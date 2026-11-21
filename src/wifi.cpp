@@ -7,6 +7,7 @@
 #include <esp_wifi.h>
 #include <esp_sntp.h>
 #include <esp_netif.h>
+#include <esp_timer.h>
 #include <time.h>
 #include <atomic>
 
@@ -71,7 +72,11 @@ static uint32_t last_ap_retry = 0;
 #define CONNECT_RETRIES         2
 #define STA_RESTART_SETTLE_MS   100
 
-static volatile bool ntp_synced = false;
+using WiFiSetup::ClockSource;
+static ClockSource clock_source = ClockSource::Unknown;
+static uint64_t clock_set_ms;
+static int64_t clock_epoch_ms;
+static portMUX_TYPE clock_mux = portMUX_INITIALIZER_UNLOCKED;
 static bool got_ip = false;
 static bool sta_disconnected = false;
 static volatile bool hint_refresh_pending = false;
@@ -122,9 +127,20 @@ static void check_mdns() {
 }
 
 
+static void observe_wall_clock(ClockSource source) {
+    timeval tv;
+    const uint64_t now = esp_timer_get_time() / 1000;
+    if (gettimeofday(&tv, nullptr) != 0) return;
+    portENTER_CRITICAL(&clock_mux);
+    clock_source = source;
+    clock_set_ms = now;
+    clock_epoch_ms = int64_t(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
+    portEXIT_CRITICAL(&clock_mux);
+}
+
 static void ntp_sync_cb(struct timeval *tv) {
-    const bool first_sync = !ntp_synced;
-    ntp_synced = true;
+    const bool first_sync = !WiFiSetup::time_synced();
+    observe_wall_clock(ClockSource::Ntp);
     struct tm t;
     time_t now = time(nullptr);
     localtime_r(&now, &t);
@@ -933,7 +949,24 @@ bool WiFiSetup::is_connected() {
 }
 
 bool WiFiSetup::time_synced() {
-    return ntp_synced;
+    portENTER_CRITICAL(&clock_mux);
+    const bool synced = clock_source == ClockSource::Ntp;
+    portEXIT_CRITICAL(&clock_mux);
+    return synced;
+}
+
+WiFiSetup::WallTime WiFiSetup::wall_time_at(uint32_t uptime_ms) {
+    const uint64_t now = esp_timer_get_time() / 1000;
+    const uint32_t age = uint32_t(now) - uptime_ms;
+    portENTER_CRITICAL(&clock_mux);
+    const auto source = clock_source;
+    const uint64_t set_ms = clock_set_ms;
+    const int64_t epoch_ms = clock_epoch_ms;
+    portEXIT_CRITICAL(&clock_mux);
+    if (source == ClockSource::Unknown || age > now || now - age < set_ms) return {};
+    const int64_t ms = epoch_ms + int64_t(now - age - set_ms);
+    if (ms <= 0 || ms / 1000 > UINT32_MAX) return {};
+    return {uint32_t(ms / 1000), uint16_t(ms % 1000), source};
 }
 
 struct FallbackTime {
@@ -945,15 +978,15 @@ struct FallbackTime {
 static esp_err_t apply_fallback_time(void *ctx) {
     auto *fallback = static_cast<FallbackTime *>(ctx);
     // Serialize with SNTP so a completed sync cannot be overwritten by fallback.
-    if (ntp_synced && !fallback->force) return ESP_OK;
+    if (WiFiSetup::time_synced() && !fallback->force) return ESP_OK;
     struct timeval tv = { .tv_sec = fallback->epoch, .tv_usec = 0 };
     fallback->applied = settimeofday(&tv, nullptr) == 0;
-    if (fallback->applied) ntp_synced = false;
+    if (fallback->applied) observe_wall_clock(ClockSource::ResMed);
     return ESP_OK;
 }
 
 bool WiFiSetup::set_fallback_time(int year, int month, int day, int hour, int min, int sec, bool force) {
-    if (ntp_synced && !force) return false;
+    if (time_synced() && !force) return false;
 
     auto &cfg = Config::get();
     if (cfg.tz.length() > 0) {

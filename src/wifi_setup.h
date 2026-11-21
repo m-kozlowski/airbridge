@@ -7,6 +7,14 @@ namespace WiFiSetup {
     void request_reconfigure(bool network, bool clock);
     void profiles_changed();
     bool is_connected();
+    enum class ClockSource : uint8_t { Unknown, Ntp, ResMed };
+    struct WallTime {
+        uint32_t seconds;
+        uint16_t milliseconds;
+        ClockSource source;
+    };
+    // ESP wall time at a recent monotonic tick; unknown across a clock step.
+    WallTime wall_time_at(uint32_t uptime_ms);
     bool time_synced();
     bool set_fallback_time(int year, int month, int day, int hour, int min, int sec, bool force = false);
     void force_ntp_sync();

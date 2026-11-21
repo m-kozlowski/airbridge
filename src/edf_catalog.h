@@ -4,6 +4,7 @@
 #include <stdint.h>
 
 #include "json_cursor.h"
+#include "wifi_setup.h"
 
 namespace EdfCatalog {
 
@@ -19,6 +20,7 @@ struct Entry {
     uint8_t flags;
     uint32_t finalized_epoch;
     uint32_t str_digest;
+    WiFiSetup::WallTime esp_start;
 
     bool recording_ready() const {
         constexpr uint8_t required = ENTRY_LIVE_COMPLETE |

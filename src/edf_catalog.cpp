@@ -14,6 +14,7 @@
 #include <string.h>
 
 #include "crc.h"
+#include "edf_clock_stamp.h"
 #include "debug_log.h"
 #include "memory_manager.h"
 #include "sd_storage.h"
@@ -29,15 +30,17 @@ constexpr const char *CATALOG_DIR = "/airbridge";
 constexpr const char *CATALOG_PATH = "/airbridge/catalog.bin";
 constexpr const char *CATALOG_PART = "/airbridge/catalog.bin.part";
 constexpr const char *CATALOG_BACKUP = "/airbridge/catalog.bin.bak";
-constexpr uint16_t CATALOG_VERSION = 1;
+constexpr uint16_t CATALOG_VERSION = 2;
 constexpr uint16_t HEADER_SIZE = 24;
-constexpr uint16_t ENTRY_SIZE = 32;
+constexpr uint16_t V1_ENTRY_SIZE = 32;
+constexpr uint16_t ENTRY_SIZE = V1_ENTRY_SIZE + EdfClockStamp::SIZE;
 constexpr uint32_t MAX_ENTRIES = 4096;
 
 struct Header {
     uint32_t count;
     uint32_t generation;
     uint32_t entries_crc;
+    uint16_t stride = ENTRY_SIZE;
 };
 
 static Status status = {true};
@@ -47,8 +50,9 @@ static uint32_t changed_indexes[32] = {};
 static uint32_t change_count = 0;
 static SemaphoreHandle_t mutex = nullptr;
 static fs::FS *storage = nullptr;
-// Keep the 32-byte wire representation: 4096 entries occupy at most 128 KiB.
+// Keep the on-card representation; v1 expands only on the next commit.
 static uint8_t *entries = nullptr;
+static uint16_t entry_stride = ENTRY_SIZE;
 static uint32_t validated_files_revision = 0;
 static bool initialized = false;
 
@@ -95,10 +99,11 @@ static void encode_header(const Header &header, uint8_t *out) {
 }
 
 static bool decode_header(const uint8_t *data, Header &header) {
-    if (memcmp(data, "ABEC", 4) != 0 ||
-        SdStorage::get_le16(data + 4) != CATALOG_VERSION ||
-        SdStorage::get_le16(data + 6) != HEADER_SIZE ||
-        SdStorage::get_le16(data + 8) != ENTRY_SIZE) {
+    const uint16_t version = SdStorage::get_le16(data + 4);
+    header.stride = SdStorage::get_le16(data + 8);
+    if (memcmp(data, "ABEC", 4) != 0 || SdStorage::get_le16(data + 6) != HEADER_SIZE ||
+        !((version == 1 && header.stride == V1_ENTRY_SIZE) ||
+          (version == CATALOG_VERSION && header.stride == ENTRY_SIZE))) {
         return false;
     }
     header.count = SdStorage::get_le32(data + 12);
@@ -114,21 +119,24 @@ static void encode_entry(const Entry &entry, uint8_t *out) {
     out[23] = entry.flags;
     SdStorage::put_le32(out + 24, entry.finalized_epoch);
     SdStorage::put_le32(out + 28, entry.str_digest);
+    EdfClockStamp::encode(entry.esp_start, out + V1_ENTRY_SIZE);
 }
 
-static bool decode_entry(const uint8_t *data, Entry &entry) {
+static bool decode_entry(const uint8_t *data, uint16_t stride, Entry &entry) {
     memset(&entry, 0, sizeof(entry));
     memcpy(entry.therapy_day, data, 8);
     memcpy(entry.file_prefix, data + 8, 15);
     entry.flags = data[23];
     entry.finalized_epoch = SdStorage::get_le32(data + 24);
     entry.str_digest = SdStorage::get_le32(data + 28);
-    return valid_entry(entry);
+    return valid_entry(entry) && (stride == V1_ENTRY_SIZE ||
+        EdfClockStamp::decode(data + V1_ENTRY_SIZE, entry.esp_start));
 }
 
 // The caller holds the catalog mutex; this accessor never loads or touches SD.
 static bool metadata_entry(uint32_t index, Entry &entry) {
-    return index < status.entries && decode_entry(entries + size_t(index) * ENTRY_SIZE, entry);
+    return index < status.entries &&
+        decode_entry(entries + size_t(index) * entry_stride, entry_stride, entry);
 }
 
 static bool read_header(fs::File &file, Header &header) {
@@ -136,7 +144,7 @@ static bool read_header(fs::File &file, Header &header) {
     if (!file || file.size() < HEADER_SIZE ||
         file.read(bytes, sizeof(bytes)) != sizeof(bytes) ||
         !decode_header(bytes, header) ||
-        file.size() != HEADER_SIZE + header.count * ENTRY_SIZE) {
+        file.size() != HEADER_SIZE + header.count * header.stride) {
         return false;
     }
 
@@ -144,8 +152,9 @@ static bool read_header(fs::File &file, Header &header) {
 }
 
 static bool read_valid_entries(fs::File &file, const Header &header, uint8_t *destination = nullptr) {
-    const size_t length = size_t(header.count) * ENTRY_SIZE;
-    const size_t block_size = std::min(length, SdStorage::READ_CHUNK_BYTES);
+    const size_t length = size_t(header.count) * header.stride;
+    const size_t block_size = std::min(length,
+        SdStorage::READ_CHUNK_BYTES / header.stride * header.stride);
     auto *scratch = !destination && block_size ? static_cast<uint8_t *>(
         aircannect::Memory::alloc_large(block_size)) : nullptr;
     if (!destination && block_size && !scratch) return false;
@@ -157,9 +166,9 @@ static bool read_valid_entries(fs::File &file, const Header &header, uint8_t *de
         valid = file.read(block, count) == count;
         if (!valid) break;
         crc = crc32_ieee_update(crc, block, count);
-        for (size_t i = 0; valid && i < count; i += ENTRY_SIZE) {
+        for (size_t i = 0; valid && i < count; i += header.stride) {
             Entry decoded;
-            valid = decode_entry(block + i, decoded);
+            valid = decode_entry(block + i, header.stride, decoded);
         }
     }
     aircannect::Memory::free(scratch);
@@ -182,9 +191,9 @@ static bool load_catalog() {
         set_error("validation failed");
         return false;
     }
-    const size_t bytes = size_t(header.count) * ENTRY_SIZE;
+    const size_t bytes = size_t(header.count) * header.stride;
     auto *loaded = bytes ? static_cast<uint8_t *>(
-        aircannect::Memory::alloc_large(bytes, bytes <= 4096)) : nullptr;
+        aircannect::Memory::alloc_large(bytes, header.count <= 128)) : nullptr;
     if (bytes && !loaded) {
         set_error("catalog allocation failed");
         return false;
@@ -197,6 +206,7 @@ static bool load_catalog() {
     }
     aircannect::Memory::free(entries);
     entries = loaded;
+    entry_stride = header.stride;
     portENTER_CRITICAL(&status_mux);
     status.ready = false;
     initialized = true;
@@ -307,7 +317,7 @@ bool commit(const Entry &entry) {
     if (!load_catalog()) { xSemaphoreGive(mutex); return false; }
     uint32_t changed_index = status.entries;
     for (uint32_t i = 0; i < status.entries; ++i) {
-        if (!memcmp(entries + i * ENTRY_SIZE + 8, entry.file_prefix, 15)) {
+        if (!memcmp(entries + i * entry_stride + 8, entry.file_prefix, 15)) {
             changed_index = i;
             break;
         }
@@ -319,9 +329,14 @@ bool commit(const Entry &entry) {
     };
     const size_t size = size_t(new_header.count) * ENTRY_SIZE;
     auto *next = new_header.count <= MAX_ENTRIES ? static_cast<uint8_t *>(
-        aircannect::Memory::alloc_large(size, size <= 4096)) : nullptr;
+        aircannect::Memory::alloc_large(size, new_header.count <= 128)) : nullptr;
     if (!next) { xSemaphoreGive(mutex); return false; }
-    if (status.entries) memcpy(next, entries, size_t(status.entries) * ENTRY_SIZE);
+    if (entry_stride == V1_ENTRY_SIZE) {
+        for (uint32_t i = 0; i < status.entries; ++i) {
+            memcpy(next + i * ENTRY_SIZE, entries + i * entry_stride, entry_stride);
+            memset(next + i * ENTRY_SIZE + entry_stride, 0, ENTRY_SIZE - entry_stride);
+        }
+    } else if (status.entries) memcpy(next, entries, size_t(status.entries) * ENTRY_SIZE);
     encode_entry(entry, next + changed_index * ENTRY_SIZE);
     new_header.entries_crc = crc32_ieee(next, size);
     uint8_t header_bytes[HEADER_SIZE];
@@ -355,6 +370,7 @@ bool commit(const Entry &entry) {
     if (success) {
         aircannect::Memory::free(entries);
         entries = next;
+        entry_stride = ENTRY_SIZE;
         next = nullptr;
         portENTER_CRITICAL(&status_mux);
         status.entries = new_header.count;
@@ -378,8 +394,7 @@ bool read(uint32_t index, Entry &entry) {
         xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
         return false;
     }
-    const bool success = load_catalog() && index < status.entries &&
-        decode_entry(entries + size_t(index) * ENTRY_SIZE, entry);
+    const bool success = load_catalog() && metadata_entry(index, entry);
     xSemaphoreGive(mutex);
     return success;
 }
@@ -394,9 +409,9 @@ bool find(const char *file_prefix, Entry &entry) {
     bool found = false;
     if (load_catalog()) {
         for (uint32_t i = 0; i < status.entries; i++) {
-            const auto *bytes = entries + size_t(i) * ENTRY_SIZE;
+            const auto *bytes = entries + size_t(i) * entry_stride;
             if (!memcmp(bytes + 8, file_prefix, 15)) {
-                found = decode_entry(bytes, entry);
+                found = decode_entry(bytes, entry_stride, entry);
                 break;
             }
         }
@@ -415,7 +430,7 @@ bool snapshot_prefixes(char *out, size_t out_size, uint32_t &count) {
     const bool success = load_catalog() && status.entries <= out_size / 16 &&
         (!status.entries || out);
     for (uint32_t i = 0; success && i < status.entries; i++) {
-        memcpy(out + size_t(i) * 16, entries + size_t(i) * ENTRY_SIZE + 8, 15);
+        memcpy(out + size_t(i) * 16, entries + size_t(i) * entry_stride + 8, 15);
         out[size_t(i) * 16 + 15] = 0;
     }
     if (success) count = status.entries;
@@ -432,10 +447,10 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
     bool success = load_catalog();
     uint32_t capacity = 0;
     for (uint32_t i = 0; success && i < status.entries; i++) {
-        const auto *bytes = entries + size_t(i) * ENTRY_SIZE;
+        const auto *bytes = entries + size_t(i) * entry_stride;
         if (memcmp(bytes, day, 8)) continue;
         Entry entry;
-        success = decode_entry(bytes, entry);
+        success = decode_entry(bytes, entry_stride, entry);
         if (!success) break;
         if (count == capacity) {
             const uint32_t next = capacity ? capacity * 2 : 4;

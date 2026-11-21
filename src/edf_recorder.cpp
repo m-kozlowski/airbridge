@@ -180,6 +180,7 @@ static size_t header_capacity = 0;
 
 static uint32_t segment_duration_ms = 0;
 static Air10Clock::Anchor session_clock;
+static WiFiSetup::WallTime session_esp_start{};
 static Air10Clock::PhaseAnchor session_phase;
 static uint16_t session_native_day = 0;
 static char recording_id[81] = {};
@@ -402,9 +403,10 @@ static PendingRead read_pending(const char *path, EdfPending::Record &record) {
     fs::File file = storage->open(path, FILE_READ);
     if (!file || file.isDirectory()) return PendingRead::Unavailable;
     uint8_t bytes[EdfPending::WIRE_SIZE];
-    if (file.size() != sizeof(bytes)) return PendingRead::Invalid;
-    if (file.read(bytes, sizeof(bytes)) != sizeof(bytes)) return PendingRead::Unavailable;
-    return EdfPending::decode(bytes, sizeof(bytes), record)
+    const size_t size = file.size();
+    if (size != EdfPending::V3_SIZE && size != sizeof(bytes)) return PendingRead::Invalid;
+    if (file.read(bytes, size) != size) return PendingRead::Unavailable;
+    return EdfPending::decode(bytes, size, record)
         ? PendingRead::Ready : PendingRead::Invalid;
 }
 
@@ -428,6 +430,7 @@ static bool write_pending(const EdfPending::Record &record) {
 static bool save_pending(const AirSenseState::Identity &identity,
                           const char *prefix = nullptr, const char *day = nullptr) {
     EdfPending::Record pending;
+    if (!prefix) pending.esp_start = session_esp_start;
     pending.native_day = session_native_day;
     pending.mid = identity.mid; pending.vid = identity.vid;
     memcpy(pending.srn, identity.srn, sizeof(pending.srn));
@@ -443,21 +446,39 @@ static bool save_pending(const AirSenseState::Identity &identity,
     return true;
 }
 
-static void recover_pending() {
+static bool recover_pending() {
+    errno = 0;
     fs::File dir = storage->open("/airbridge/pending");
-    if (!dir || !dir.isDirectory()) return;
+    if (!dir) return errno == ENOENT || (!errno && !storage->exists("/airbridge/pending"));
+    if (!dir.isDirectory()) return false;
     fs::File item;
-    while ((item = dir.openNextFile())) {
+    while (true) {
+        errno = 0;
+        item = dir.openNextFile();
+        if (!item) return errno == 0;
         String path = item.path();
         item.close();
         if (!path.endsWith(".part") && !path.endsWith(".bak")) continue;
         String target = path.substring(0, path.lastIndexOf('.'));
         EdfPending::Record record;
-        if (read_pending(target.c_str(), record) == PendingRead::Ready) storage->remove(path);
-        else if (read_pending(path.c_str(), record) == PendingRead::Ready) {
-            storage->remove(target);
-            if (!storage->rename(path, target)) post_error("STR journal recovery failed");
-        } else post_error("invalid STR pending journal");
+        if (storage->exists(target)) {
+            const auto result = read_pending(target.c_str(), record);
+            if (result == PendingRead::Unavailable) return false;
+            if (result == PendingRead::Ready) {
+                storage->remove(path);
+                continue;
+            }
+        }
+        const auto copy = read_pending(path.c_str(), record);
+        if (copy == PendingRead::Unavailable) return false;
+        if (copy == PendingRead::Invalid) {
+            post_error("invalid STR pending journal");
+            continue;
+        }
+        if ((storage->exists(target) && !storage->remove(target)) || !storage->rename(path, target)) {
+            post_error("STR journal recovery failed");
+            return false;
+        }
     }
 }
 
@@ -1422,6 +1443,7 @@ static bool commit_session_catalog(bool identification_ready,
     if (str_ready)
         entry.flags |= EdfCatalog::ENTRY_STR_READY;
     entry.finalized_epoch = static_cast<uint32_t>(time(nullptr));
+    entry.esp_start = session_esp_start;
     if (!EdfCatalog::commit(entry)) {
         post_error("session catalog commit failed");
         return false;
@@ -1759,7 +1781,18 @@ static bool reconcile_catalog() {
                 entry.flags |= EdfCatalog::ENTRY_IDENTIFICATION_READY;
             char pending[80];
             pending_path(prefix, pending, sizeof(pending));
-            if (!storage->exists(pending) && str_contains_day(day_name))
+            if (storage->exists(pending)) {
+                EdfPending::Record intent;
+                if (read_pending(pending, intent) != PendingRead::Ready ||
+                    strcmp(intent.prefix, prefix) || strcmp(intent.day, day_name)) {
+                    post_error("cannot recover session journal");
+                    day.close();
+                    root.close();
+                    aircannect::Memory::free(known_prefixes);
+                    return false;
+                }
+                entry.esp_start = intent.esp_start;
+            } else if (str_contains_day(day_name))
                 entry.flags |= EdfCatalog::ENTRY_STR_READY;
             entry.finalized_epoch = finalized_epoch
                 ? finalized_epoch : static_cast<uint32_t>(time(nullptr));
@@ -2507,6 +2540,7 @@ static bool make_paths_and_metadata(const ControlEvent &event,
         return false;
     }
     if (!rollover && !anchor_session_clock(event)) return false;
+    session_esp_start = WiFiSetup::wall_time_at(session_clock.captured_ms);
     const time_t civil = static_cast<time_t>(session_clock.native_start);
     struct tm start_tm;
     gmtime_r(&civil, &start_tm);
@@ -3296,8 +3330,7 @@ static bool prepare_storage() {
     if (!SdStorage::mounted()) SdStorage::init();
     if (!SdStorage::try_acquire()) return false;
     storage = SdStorage::filesystem();
-    if (storage) {
-        recover_pending();
+    if (storage && recover_pending()) {
         (void)scan_pending();
         recover_partial_outputs();
         recover_identification_files();
