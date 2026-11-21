@@ -8,6 +8,9 @@
 
 namespace aircannect {
 
+bool sleephq_parse_devices_page(const char *json, uint32_t &ring_id,
+                                size_t &count, char *error, size_t error_size);
+
 static constexpr size_t AC_SLEEPHQ_SECRET_MAX = 193;
 static constexpr size_t AC_SLEEPHQ_ID_MAX = 21;
 static constexpr size_t AC_SLEEPHQ_ERROR_MAX = 96;

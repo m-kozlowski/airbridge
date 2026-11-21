@@ -120,7 +120,8 @@ void usb_ejected();
 // External file changes are scoped to the owners that consume those paths.
 // Recorder/catalog commits and private cache writes retain their own revisions.
 enum class FileScope : uint8_t {
-    All, Catalog, Recording, Reports, Export, Firmware, SessionFiles, Str, Oximetry, LiveOximetry, Count
+    All, Catalog, Recording, Reports, Export, Firmware, SessionFiles, Str, Oximetry, LiveOximetry,
+    OximetryExport, Count
 };
 uint32_t files_revision(FileScope scope = FileScope::All);
 // Canonical absolute paths; includes descendants and affected parent directories.
@@ -221,7 +222,7 @@ public:
     // Create missing parents of a validated absolute file path (<256 bytes).
     // One directory per executor step. Existing parents must be directories.
     // Failure may leave empty parents; each creation publishes a file revision.
-    bool ensure_parent(const char *path) const;
+    bool ensure_parent(const char *path, bool notify = true) const;
 
     // Publish a finished temporary file. Overwrite retains the old file at
     // backup until rename succeeds, and restores it on a failed rename.

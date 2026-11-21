@@ -56,22 +56,30 @@ struct Name {
 inline bool digits(std::string_view s, size_t n) {
     return s.size() == n && s.find_first_not_of("0123456789") == s.npos;
 }
-template <class T, class Accept>
-bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept) {
-    Turn sd;
+template <class Visit>
+bool entries(const Session &sd, const std::string &path, Visit visit) {
     Reader dir;
-    if (!sd.acquire()) return false;
     if (!dir.open(sd, path.c_str(), true))
         return sd.run([&](fs::FS &fs) { return !fs.exists(path.c_str()); });
     Reader::Entry e{};
     bool end;
     while (dir.next(e, end)) {
         if (end) return true;
-        if (e.directory != dirs || !accept(std::string_view(e.name))) continue;
-        T name;
-        if (strlcpy(name.text, e.name, sizeof(name.text)) >= sizeof(name.text) || !items.push(name))
-            return false;
+        if (!visit(e)) return false;
     }
     return false;
+}
+template <class T, class Accept>
+bool names(const Session &sd, const std::string &path, Items<T> &items, bool dirs, Accept accept) {
+    return entries(sd, path, [&](const Reader::Entry &e) {
+        if (e.directory != dirs || !accept(std::string_view(e.name))) return true;
+        T name;
+        return strlcpy(name.text, e.name, sizeof(name.text)) < sizeof(name.text) && items.push(name);
+    });
+}
+template <class T, class Accept>
+bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept) {
+    Turn sd;
+    return sd.acquire() && names(sd, path, items, dirs, accept);
 }
 }

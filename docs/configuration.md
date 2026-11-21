@@ -113,8 +113,9 @@ AirBridge, independently of `resmed_time`.
 ### Storage export
 
 SMB and SleepHQ export require SD support and a mounted card. Both are disabled
-by default. Automatic export sends pending recordings after startup and therapy,
-only while therapy is inactive.
+by default. Automatic export sends pending recordings after startup, after
+therapy, and when new oximetry recordings arrive. It runs only while therapy
+is inactive.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -128,7 +129,8 @@ only while therapy is inactive.
 | `sleephq_client_id` | *(empty)* | SleepHQ API client ID |
 | `sleephq_client_secret` | *(empty)* | SleepHQ API client secret |
 | `sleephq_team_id` | *(empty)* | Optional numeric team ID; current team is resolved when empty |
-| `sleephq_device_id` | *(empty)* | Optional SleepHQ device ID attached to new imports |
+| `sleephq_device_id` | *(empty)* | Optional SleepHQ device ID for CPAP imports |
+| `sleephq_oximetry_source` | *(empty)* | Oximetry source folder (e.g. a ring serial or `udp`) to export to SleepHQ. Empty disables oximetry export. |
 
 ### Oximetry
 

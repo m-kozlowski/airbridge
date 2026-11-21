@@ -22,6 +22,7 @@ struct SleepHqConfig {
     char client_secret[AC_SLEEPHQ_SECRET_MAX] = {};
     char team_id[AC_SLEEPHQ_ID_MAX] = {};
     char device_id[AC_SLEEPHQ_ID_MAX] = {};
+    char oximetry_source[33] = {};
 };
 
 struct SleepHqUploadRequest {
@@ -76,7 +77,7 @@ public:
     bool create_import(
         uint32_t team_id,
         SleepHqImportInfo &out,
-        const BackgroundOperationControl *operation = nullptr);
+        const BackgroundOperationControl *operation = nullptr, bool oximetry = false);
     bool attach_file(const SleepHqAttachRequest &request,
                      SleepHqUploadResult &out,
                      const BackgroundOperationControl *operation = nullptr);
@@ -120,6 +121,8 @@ public:
         const BackgroundOperationControl *operation = nullptr);
 
 private:
+    uint32_t oximetry_device_id_ = 0;
+    bool resolve_oximetry_device(const BackgroundOperationControl *operation);
     bool read_list(const char *path, SleepHqRemoteFileListStreamParser &parser,
                    size_t &count, bool &has_more,
                    const BackgroundOperationControl *operation);

@@ -126,10 +126,11 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         if (!old.read_at(0, reinterpret_cast<uint8_t *>(prefix.data()), prefix.size())) return false;
         old.close();
         if (prefix != signature) return true;
-        if (!sd.mutate(backup.c_str(), csv.c_str(), [&](fs::FS &fs) {
-                return fs.exists(csv.c_str()) ? fs.remove(backup.c_str())
-                                              : fs.rename(backup.c_str(), csv.c_str());
-            })) return false;
+        bool exists = false;
+        if (!sd.run([&](fs::FS &fs) { exists = fs.exists(csv.c_str()); return true; })) return false;
+        if (exists) {
+            if (!sd.mutate(backup.c_str(), [&](fs::FS &fs) { return fs.remove(backup.c_str()); })) return false;
+        } else if (sd.publish_file(backup.c_str(), csv.c_str(), false, nullptr)) return false;
     }
     if (old.open(sd, csv.c_str())) {
         char first[112];

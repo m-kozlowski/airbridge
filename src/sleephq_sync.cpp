@@ -529,6 +529,8 @@ Run::Run(const Config &config, StorageYieldCallback yield, void *yield_context)
     client_.configure(config_);
 }
 
+uint32_t account_hash(const Config &config) { return config_hash(config); }
+
 bool Run::resume(SdStorage::Session &storage, BackgroundOperationControl &operation,
                  Progress &progress, ProgressCallback callback, void *context,
                  char *error, size_t error_size, BacklogChanges *changes) {
@@ -1217,6 +1219,105 @@ Run::~Run() {
         inventory_->~Inventory();
         free(inventory_);
     }
+}
+
+bool Run::sync_csv(SdStorage::Session &storage, const char *path, uint64_t size,
+                   const char *journal, int64_t modified, uint32_t prefix,
+                   BackgroundOperationControl &operation, Progress &progress,
+                   ProgressCallback callback, void *context, char *error, size_t error_size) {
+    const char *name = strrchr(path, '/') + 1;
+    const std::string directory = "." + std::string(path, name - path);
+    memcpy(progress.current_day, name - 9, 8);
+    progress.current_day[8] = 0;
+    copy_cstr(progress.file, sizeof(progress.file), path);
+    progress.phase = "oximetry";
+    ++progress.files_seen;
+    publish(progress, callback, context);
+    auto request = [&](auto call) {
+        if (!network_request(progress, operation, call)) {
+            set_error(error, error_size, client_.last_error());
+            return false;
+        }
+        operation.note_progress(millis());
+        return true;
+    };
+    if (!team_id_ && !request([&] { return client_.resolve_team_id(team_id_, &operation); })) return false;
+
+    struct Saved { uint64_t bytes; int64_t modified; uint32_t prefix, team, id, reserved; };
+    Saved previous{};
+    if (!storage.run([&](fs::FS &fs) {
+        const auto backup = std::string(journal) + ".bak";
+        const char *saved = fs.exists(journal) ? journal : backup.c_str();
+        if (!fs.exists(saved)) return true;
+        auto f = fs.open(saved);
+        return f && f.size() == sizeof(previous) &&
+               f.read(reinterpret_cast<uint8_t *>(&previous), sizeof(previous)) == sizeof(previous);
+    })) { set_error(error, error_size, "oximetry_journal_read"); return false; }
+    const bool resume = previous.id && previous.team == team_id_ && previous.bytes == size &&
+                        previous.modified == modified && previous.prefix == prefix;
+    aircannect::SleepHqImportInfo info{};
+    if (!resume) {
+        if (!request([&] { return client_.create_import(team_id_, info, &operation, true); })) return false;
+        previous = {size, modified, prefix, team_id_, info.id, 0};
+        std::string part = std::string(journal) + ".part", backup = std::string(journal) + ".bak";
+        if (!storage.mutate(journal, [&](fs::FS &fs) {
+            return replace_file(fs, journal, part.c_str(), backup.c_str(),
+                                reinterpret_cast<const uint8_t *>(&previous), sizeof(previous));
+        })) { set_error(error, error_size, "oximetry_journal_write"); return false; }
+    }
+    progress.import_id = previous.id;
+    struct Match { const char *name, *path; uint64_t size; bool found; };
+    Match match{name, directory.c_str(), size, false};
+    if (resume) {
+        bool more = true;
+        for (uint32_t page = 1; more && !match.found; ++page) {
+            size_t count = 0;
+            if (!request([&] { return client_.list_import_files(previous.id, page,
+                [](void *ctx, const aircannect::SleepHqRemoteFile &f) {
+                    auto &m = *static_cast<Match *>(ctx);
+                    m.found |= !strcmp(m.name, f.name) && !strcmp(m.path, f.path) && m.size == f.size;
+                    return true;
+                }, &match, count, more, &operation); })) return false;
+        }
+    }
+    if (!match.found) {
+        FileReader reader;
+        reader.storage = &storage;
+        reader.size = size;
+        reader.progress = &progress;
+        struct Yield {
+            Run &run;
+            uint32_t revision;
+        } y{*this, SdStorage::files_revision(SdStorage::FileScope::OximetryExport)};
+        if (yield_) {
+            reader.checkpoint_context = &y;
+            reader.checkpoint = [](void *ctx) {
+                auto &y = *static_cast<Yield *>(ctx);
+                return y.run.yield_(y.run.yield_context_) &&
+                    y.revision == SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
+            };
+        }
+        copy_cstr(reader.path, sizeof(reader.path), path);
+        if (!reader.open()) { set_error(error, error_size, "source_changed"); return false; }
+        SleepHqUploadRequest upload{previous.id, name, directory.c_str(), nullptr, size, FileReader::read,
+                                    FileReader::reset, &reader, &operation};
+        SleepHqUploadResult result;
+        if (!request([&] { return client_.upload_file(upload, result); })) return false;
+        ++progress.files_uploaded;
+        progress.bytes_uploaded += result.bytes;
+    } else {
+        ++progress.files_skipped;
+    }
+    if (!request([&] { return client_.get_import(previous.id, info, &operation); })) return false;
+    if (match.found && sleephq_classify_import_status(info.status) == SleepHqImportStatusKind::Success)
+        return true;
+    char prior[sizeof(info.processed_at)]{};
+    copy_cstr(prior, sizeof(prior), info.processed_at);
+    if ((!match.found || status_needs_process(info.status) ||
+        sleephq_classify_import_status(info.status) == SleepHqImportStatusKind::Failure) &&
+        !request([&] { return client_.process_import(previous.id, &operation); })) return false;
+    return wait_import(client_, previous.id, operation, info, prior, progress, callback, context,
+                       error, error_size);
 }
 
 bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,

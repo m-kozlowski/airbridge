@@ -40,6 +40,7 @@ struct BacklogChanges {
 };
 
 bool configured(const Config &config);
+uint32_t account_hash(const Config &config);
 bool check_account(const Config &config,
                    aircannect::BackgroundOperationControl &operation,
                    char *error, size_t error_size);
@@ -69,6 +70,10 @@ public:
                       void *callback_context, char *error, size_t error_size,
                       BacklogChanges *changes = nullptr);
     const char *last_request() const { return client_.last_request(); }
+    bool sync_csv(SdStorage::Session &storage, const char *path, uint64_t size,
+                  const char *journal, int64_t modified, uint32_t prefix,
+                  aircannect::BackgroundOperationControl &operation, Progress &progress,
+                  ProgressCallback callback, void *context, char *error, size_t error_size);
 
 private:
     struct Inventory;

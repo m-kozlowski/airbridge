@@ -331,6 +331,7 @@
   "config.help.sleephq_client_id": "Identyfikator klienta API SleepHQ",
   "config.help.sleephq_client_secret": "Sekret klienta API SleepHQ",
   "config.help.sleephq_device_id": "Opcjonalny identyfikator urządzenia SleepHQ",
+  "config.help.sleephq_oximetry_source": "Katalog źródła oksymetrii do wysłania (pusty: wyłączone)",
   "config.help.sleephq_enabled": "Włącz synchronizację SleepHQ",
   "config.help.sleephq_team_id": "Opcjonalny identyfikator zespołu (pusty = wykryj automatycznie)",
   "config.help.smb_auto_after_therapy": "Synchronizuj zaległe pliki po uruchomieniu i po terapii",

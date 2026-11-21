@@ -113,6 +113,7 @@ static const KVEntry kv_table[] = {
     KV_SECRET("sleephq_client_secret", "shq_secret", sleephq_client_secret, "", SleepHq),
     KV_STR("sleephq_team_id", "shq_team", sleephq_team_id, "", SleepHq),
     KV_STR("sleephq_device_id", "shq_device", sleephq_device_id, "", SleepHq),
+    KV_STR("sleephq_oximetry_source", "shq_oxi", sleephq_oximetry_source, "", SleepHq),
 #if AB_WIREGUARD_ENABLED
     KV_WG_MODE("wg_mode", "wg_mode", wireguard.mode, 0, Vpn, "off=Off", "away=Away from home Wi-Fi", "always=Always"),
     KV_STR("wg_home", "wg_home", wireguard.home_ssids, "", Vpn),

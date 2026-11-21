@@ -2,6 +2,7 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "oxi_live.h"
 #include "oximetry_csv.h"
+#include "oxi_export_path.h"
 #include "airsense_state.h"
 #include "debug_log.h"
 #include "edf_clock_stamp.h"
@@ -68,7 +69,7 @@ struct Chunk {
         if (mount_revision() != media) return false;
         if (!bytes) {
             if ((!fs.exists(parent.c_str()) && !fs.mkdir(parent.c_str())) || fs.exists(final.c_str()) ||
-                !fs.rename(part.c_str(), final.c_str()))
+                !OxiExport::before_publish(fs, final.c_str()) || !fs.rename(part.c_str(), final.c_str()))
                 return false;
             notify_files_changed(final.c_str());
             return true;

@@ -1,4 +1,5 @@
 #include "sd_storage.h"
+#include "oxi_export_path.h"
 
 #include <Arduino.h>
 #include <algorithm>
@@ -93,6 +94,8 @@ uint32_t file_scope_mask(const char *path) {
         if (paths_overlap(path, root.path)) mask |= root.scopes;
     if (paths_overlap(path, "/airbridge/oximetry")) {
         const char *ext = strrchr(strrchr(path, '/'), '.');
+        if (!ext || !strcasecmp(ext, ".bin") || !strcasecmp(ext, ".csv") || !strcasecmp(ext, ".rev"))
+            mask |= 1u << unsigned(FileScope::OximetryExport);
         if (!ext || !strcasecmp(ext, ".bin") || !strcasecmp(ext, ".json"))
             mask |= 1u << unsigned(FileScope::Oximetry);
         if (!ext || (!strcasecmp(ext, ".csv") && !strncasecmp(strrchr(path, '/') + 1, "live-", 5)))
@@ -1539,8 +1542,9 @@ const char *Session::publish_file(const char *temporary, const char *path,
             file.close();
             if (!overwrite) { error = "file_exists"; return false; }
             if (fs.exists(backup)) { error = "backup_exists"; return false; }
-            if (!fs.rename(path, backup)) return false;
         }
+        if (!OxiExport::before_publish(fs, path)) { error = "day_revision_write"; return false; }
+        if (exists && !fs.rename(path, backup)) return false;
         if (!fs.rename(temporary, path)) {
             if (exists && !fs.rename(backup, path)) {
                 error = "replace_restore_failed";
@@ -1559,7 +1563,7 @@ const char *Session::publish_file(const char *temporary, const char *path,
 #endif
 }
 
-bool Session::ensure_parent(const char *path) const {
+bool Session::ensure_parent(const char *path, bool notify) const {
 #if AB_STORAGE_HAS_SDCARD
     char parent[256];
     if (!path || path[0] != '/' || strlen(path) >= sizeof(parent)) return false;
@@ -1578,7 +1582,7 @@ bool Session::ensure_parent(const char *path) const {
                 return directory && directory.isDirectory();
             }
             if (!fs.mkdir(parent)) return false;
-            notify_files_changed(parent);
+            if (notify) notify_files_changed(parent);
             return true;
         });
         *p = saved;
@@ -1587,7 +1591,7 @@ bool Session::ensure_parent(const char *path) const {
     }
     return valid();
 #else
-    (void)path;
+    (void)path; (void)notify;
     return false;
 #endif
 }
