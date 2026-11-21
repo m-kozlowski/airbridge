@@ -1403,7 +1403,23 @@ static String buildExportsJson(bool full = true, uint8_t smb_fields = EXPORT_ALL
 
 static void handleExportStatus(AsyncWebServerRequest *request) {
     if (!checkAuth(request)) return;
-    auto *response = request->beginResponse(200, "application/json", buildExportsJson());
+    String json;
+#if AB_STORAGE_HAS_SDCARD
+    if (request->hasParam("sources")) {
+        json = "{\"oximetry_sources\":[";
+        ExportSync::sleephq_sources([](void *ctx, const char *id, const char *name) {
+            auto &out = *static_cast<String *>(ctx);
+            if (!out.endsWith("[")) out += ',';
+            out += '{';
+            jsonAddString(out, "id", id, false);
+            jsonAddString(out, "name", name);
+            out += '}';
+        }, &json);
+        json += "]}";
+    } else
+#endif
+        json = buildExportsJson();
+    auto *response = request->beginResponse(200, "application/json", json);
     response->addHeader("Cache-Control", "no-store");
     request->send(response);
 }

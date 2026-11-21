@@ -272,6 +272,7 @@ AirSense UART. Inspect `response` text for errors even when `ok` is true.
 | Method and path | Parameters | Response |
 |---|---|---|
 | `GET /api/export` | None | `supported`, `smb`, `sleephq` status objects; non-SD builds return `{"supported":false}` |
+| `GET /api/export?sources=1` | None | On SD builds, `oximetry_sources`: remembered or archived devices as `{id,name}`. UDP is always selectable separately. |
 | `POST /api/export/smb` | `action=sync` (default) or `action=check` | `202 {"ok":true,"state":"pending"}`, or `409` with `error` |
 | `POST /api/export/sleephq` | Same | Same |
 

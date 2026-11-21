@@ -17,6 +17,7 @@ using namespace OxiArchive;
 constexpr uint32_t LiveHold = 1200, LiveBlock = 96 * 1024;
 Parts ring_index, live_index;
 uint32_t ring_files = 0, live_files = 0;
+bool rings_loaded = false, live_loaded = false;
 std::mutex index_mutex;
 std::atomic<uint32_t> generation{0};
 
@@ -372,21 +373,24 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
         for (size_t i = 0; i < a.recordings.count; ++i) {
             const auto &p = a.recordings.p[i], &q = b.recordings.p[i];
             if (p.step != q.step || p.stride != q.stride || p.size != q.size || p.offset != q.offset ||
+                p.ring_start_ms != q.ring_start_ms ||
                 strcmp(p.path, q.path) || strcmp(p.peer, q.peer) || strcmp(p.serial, q.serial))
                 return true;
         }
         return false;
     };
     const bool changed =
-        (replace_rings && (different(ring_index, rings) || (rings.count && ring_files != rfiles))) ||
-        (replace_live && (different(live_index, live) || (live.count && live_files != lfiles)));
+        (replace_rings && (!rings_loaded || different(ring_index, rings) || ring_files != rfiles)) ||
+        (replace_live && (!live_loaded || different(live_index, live) || live_files != lfiles));
     if (replace_rings) {
         replace(ring_index, rings);
         ring_files = rfiles;
+        rings_loaded = true;
     }
     if (replace_live) {
         replace(live_index, live);
         live_files = lfiles;
+        live_loaded = true;
     }
     if (changed) {
         auto next = generation.load();
@@ -398,6 +402,46 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
 
 uint32_t revision() {
     return generation.load();
+}
+
+bool visit_devices(bool (*visit)(void *, const char *, const char *), void *ctx) {
+    std::lock_guard<std::mutex> lock(index_mutex);
+    for (auto *list : {&ring_index, &live_index})
+        for (size_t i = 0; i < list->recordings.count; ++i) {
+            const auto &r = list->recordings.p[i];
+            if (!visit(ctx, r.stride ? r.device : r.source, r.serial)) return false;
+        }
+    return true;
+}
+
+bool originals(Items<Original> &out, bool &ready) {
+    std::lock_guard<std::mutex> lock(index_mutex);
+    ready = rings_loaded && live_loaded && ring_files == files_revision(FileScope::Oximetry) &&
+            live_files == files_revision(FileScope::LiveOximetry);
+    if (!ready) return true;
+    for (const auto *list : {&ring_index, &live_index}) {
+        uint32_t previous = UINT32_MAX;
+        for (size_t i = 0; i < list->count; ++i) {
+            const auto &p = list->p[i];
+            const auto &r = list->recordings.p[p.recording];
+            if (p.recording != previous) {
+                Original o;
+                o.live = !r.stride;
+                strlcpy(o.source, r.source, sizeof(o.source));
+                strlcpy(o.device, o.live ? r.source : r.device, sizeof(o.device));
+                strlcpy(o.serial, r.serial, sizeof(o.serial));
+                const char *name = strrchr(r.path, '/') + 1;
+                strlcpy(o.name, name, sizeof(o.name));
+                if (!o.live) strcpy(o.name + strlen(o.name) - 3, "csv");
+                o.start = o.end = o.live ? p.start - r.offset * 1000 : r.ring_start_ms;
+                if (!out.push(o)) return false;
+                previous = p.recording;
+            }
+            auto &o = out.p[out.count - 1];
+            o.end = o.live ? p.end - r.offset * 1000 : o.end + p.end - p.start;
+        }
+    }
+    return true;
 }
 
 bool days(aircannect::LargeTextBuffer &out) {

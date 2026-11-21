@@ -4154,7 +4154,7 @@ const CFG_SECTIONS = /* CONFIG_SECTIONS */ [];
 let configStorageSupported = false;
 let configSection = 'network';
 
-function renderConfigFields(root, d) {
+function renderConfigFields(root, d, oxiSources = []) {
   root.innerHTML = '';
   var lastGroup = '';
   const category = key => {
@@ -4178,6 +4178,13 @@ function renderConfigFields(root, d) {
     var row = document.createElement('div'); row.className = 'row';
     var isPass = categoryInfo?.secrets?.includes(k) || k.includes('pass') || k.includes('secret');
     var opts = categoryInfo?.options[k];
+    if (k === 'sleephq_oximetry_source') {
+      opts = [['', t('common.disabled')], ['auto', t('config.option.sleephq_oximetry_source.auto')], ['udp','UDP']];
+      for (const {id, name} of oxiSources) {
+        if (!opts.some(o => o[0] === id)) opts.push([id, name || id]);
+      }
+      if (!opts.some(o => o[0] === v)) opts.push([v, v]);
+    }
     var label = document.createElement('label');
     var title = document.createElement('span');
     uiText(title, uiMessage('config.label.' + k, {}, k));
@@ -4200,7 +4207,7 @@ function renderConfigFields(root, d) {
         var option = document.createElement('option');
         option.value = o[0];
         uiText(option, o[1] == null ? uiMessage('config.unknown', {value:o[0]}) :
-          k === 'ui_language' && o[0] !== 'auto' ? o[1] :
+          k === 'sleephq_oximetry_source' || (k === 'ui_language' && o[0] !== 'auto') ? o[1] :
           uiMessage('config.option.' + k + '.' + o[0], {}, o[1]));
         control.appendChild(option);
       });
@@ -4444,8 +4451,17 @@ async function loadConfigFields(root, section, messageId) {
     if (!r) { root.dataset.stale = '1'; return; }
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'config_read_failed');
+    let sources = [];
+    if (configStorageSupported && Object.hasOwn(d, 'sleephq_oximetry_source')) {
+      try {
+        const result = await api('/api/export?sources=1');
+        if (result?.ok) sources = (await result.json()).oximetry_sources || [];
+      } catch (_) { /* Saved and built-in choices remain available. */ }
+    }
     const drafts = collectConfigChanges(root);
-    renderConfigFields(root, d);
+    if (drafts.sleephq_oximetry_source && !sources.some(s => s.id === drafts.sleephq_oximetry_source))
+      sources.push({id:drafts.sleephq_oximetry_source});
+    renderConfigFields(root, d, sources);
     root.querySelectorAll('[data-key]').forEach(input => {
       if (!Object.hasOwn(drafts, input.dataset.key)) return;
       input.value = drafts[input.dataset.key];

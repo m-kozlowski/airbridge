@@ -126,6 +126,8 @@ PublicationStamp publication_stamp();
 bool busy();
 void get_status(Status &out);
 void get_sleephq_status(SleepHqStatus &out);
+using SourceVisitor = void (*)(void *, const char *id, const char *name);
+void sleephq_sources(SourceVisitor visit, void *ctx);
 const char *action_blocked(Engine engine, Action action);
 const char *backlog_state(const Backlog &backlog, bool smb);
 const char *state_name(State state);

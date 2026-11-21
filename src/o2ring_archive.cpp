@@ -228,19 +228,13 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     ReportOximetry::Part track;
     strlcpy(track.source, source, sizeof(track.source));
     if (b.serial) strlcpy(track.serial, source, sizeof(track.serial));
-    if (strlen(b.peer) == 17) {
-        char addr[17] = "ble-";
-        unsigned n = 4;
-        for (unsigned i = 0; i < 17; ++i) {
-            if (i % 3 == 2 ? b.peer[i] != ':' : !isxdigit((unsigned char)b.peer[i])) { n = 0; break; }
-            if (i % 3 != 2) addr[n++] = tolower((unsigned char)b.peer[i]);
-        }
-        if (n == 16) strlcpy(track.peer, addr, sizeof(track.peer));
-    }
+    char addr[17];
+    if (OximetryCsv::ble_source(b.peer, addr)) strlcpy(track.peer, addr, sizeof(track.peer));
     strlcpy(track.path, bin.c_str(), sizeof(track.path));
     track.size = in.size();
     track.stride = b.layout.stride();
     track.step = b.interval * 1000;
+    track.ring_start_ms = b.utc * int64_t(1000);
     for (size_t a = 0; a < axis.count; ++a) {
         const uint32_t limit = a+1 < axis.count ? axis.p[a+1].first : b.samples;
         for (uint32_t i = axis.p[a].first; i < limit;) {

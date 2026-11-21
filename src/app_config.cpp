@@ -2,6 +2,7 @@
 #include "ui_languages_generated.h"
 #include "ui_themes_generated.h"
 #include "auth_utils.h"
+#include "o2ring_import.h"
 #include "network_hints.h"
 #include "debug_log.h"
 #include <Preferences.h>
@@ -554,7 +555,11 @@ bool Config::set_value(const char *key, const char *value) {
             if (strcmp(value, tag) == 0) supported = true;
         if (!supported) return false;
     }
-    if (strcasecmp(key, "auth_whitelist") == 0) {
+    if (!strcasecmp(key, "sleephq_oximetry_source") && *value) {
+        std::string_view id(value);
+        if (id.substr(0, 5) == "ring:") id.remove_prefix(5);
+        if (!O2Ring::valid_source(id)) return false;
+    } else if (strcasecmp(key, "auth_whitelist") == 0) {
         if (!aircannect::valid_auth_whitelist(value)) return false;
     } else if (strcasecmp(key, "syslog_host") == 0 && *value) {
         in_addr address;

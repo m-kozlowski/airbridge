@@ -130,7 +130,10 @@ is inactive.
 | `sleephq_client_secret` | *(empty)* | SleepHQ API client secret |
 | `sleephq_team_id` | *(empty)* | Optional numeric team ID; current team is resolved when empty |
 | `sleephq_device_id` | *(empty)* | Optional SleepHQ device ID for CPAP imports |
-| `sleephq_oximetry_source` | *(empty)* | Oximetry source folder (e.g. a ring serial or `udp`) to export to SleepHQ. Empty disables oximetry export. |
+| `sleephq_oximetry_source` | *(empty)* | Empty disables oximetry uploads; `auto` includes all devices; `udp` or a device ID selects just that source. Independent of the local report selection. |
+
+For the same ring, SleepHQ export prefers the downloaded recording. When
+ring downloads are enabled, its live CSV waits until local noon as a fallback.
 
 ### Oximetry
 

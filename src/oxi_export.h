@@ -98,14 +98,10 @@ inline bool inspect(const Session &sd, const std::string &source, const std::str
 
 // Do not hold a directory reader across an upload or a storage yield.
 template<class Visit, class Stop>
-bool walk(const Session &sd, const std::string &account, bool csv_only, std::string_view preference,
-          const char *from, const char *to, bool check_only, Visit visit, Stop stop) {
+bool walk_smb(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop) {
     using namespace OxiArchive;
     Items<Name> sources;
-    if (preference.empty()) return true;
-    if (!names(sd, OximetryCsv::Root, sources, true, [&](auto s) {
-        return O2Ring::valid_source(s) && (!csv_only || s == preference);
-    })) return false;
+    if (!names(sd, OximetryCsv::Root, sources, true, O2Ring::valid_source)) return false;
     for (size_t s = 0; s < sources.count; ++s) {
         const std::string source = sources.p[s].text;
         const std::string base = std::string(OximetryCsv::Root) + "/" + source;
@@ -117,7 +113,7 @@ bool walk(const Session &sd, const std::string &account, bool csv_only, std::str
                 if (d.size() != 12 || d.substr(8) != ".rev") return true;
                 d = d.substr(0, 8);
             }
-            if (!digits(d, 8) || (*from && (d < from || d > to))) return true;
+            if (!digits(d, 8)) return true;
             Day day{{}, entry.directory, entry.directory ? 0 : entry.size};
             d.copy(day.text, 8);
             return dates.push(day);
@@ -141,14 +137,14 @@ bool walk(const Session &sd, const std::string &account, bool csv_only, std::str
             Items<Filename> files;
             if (!names(sd, dir, files, false, [&](auto n) {
                 auto k = recording(source, date, n);
-                return k == Kind::Csv || (!csv_only && k == Kind::Bin);
+                return k != Kind::Other;
             })) return false;
             for (size_t i = 0; i < files.count; ++i) {
                 if (stop()) return false;
                 const std::string name = files.p[i].text;
                 File f{dir + "/" + name, source + "/" + date + "/" + name, state + "/" + name, 0, {}};
                 bool eligible;
-                if (!inspect(sd, source, name, recording(source, date, name), csv_only, f, eligible))
+                if (!inspect(sd, source, name, recording(source, date, name), false, f, eligible))
                     return false;
                 if (!eligible) continue;
                 File::Stamp confirmed{};
@@ -156,13 +152,6 @@ bool walk(const Session &sd, const std::string &account, bool csv_only, std::str
                 if (receipt == Read::Error) return false;
                 if (receipt == Read::Ok && confirmed == f.stamp) continue;
                 if (!visit(f) || (!check_only && !save(sd, f.receipt + ".done", f.stamp))) return false;
-                if (!check_only && csv_only) {
-                    const auto journal = f.receipt + ".import";
-                    if (!sd.mutate(journal.c_str(), [&](fs::FS &fs) {
-                        return !fs.exists(journal.c_str()) || fs.remove(journal.c_str());
-                    }))
-                        return false;
-                }
             }
             if (!check_only && rev) {
                 uint64_t now;

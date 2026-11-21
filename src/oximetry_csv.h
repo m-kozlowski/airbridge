@@ -2,6 +2,7 @@
 
 #include "air10_clock.h"
 #include <cstdio>
+#include <cctype>
 #include <ctime>
 #include <string_view>
 
@@ -13,6 +14,21 @@ inline constexpr char Columns[] =
 inline bool live_source(std::string_view s) {
     return s == "udp" || (s.size() == 16 && s.substr(0, 4) == "ble-" &&
                           s.substr(4).find_first_not_of("0123456789abcdef") == s.npos);
+}
+
+inline bool ble_source(std::string_view address, char (&id)[17]) {
+    if (address.size() != 17) return false;
+    memcpy(id, "ble-", 4);
+    size_t n = 4;
+    for (size_t i = 0; i < address.size(); ++i) {
+        const unsigned char c = address[i];
+        if (i % 3 == 2) {
+            if (c != ':') return false;
+        } else if (isxdigit(c)) id[n++] = tolower(c);
+        else return false;
+    }
+    id[n] = 0;
+    return true;
 }
 
 inline bool live_file(std::string_view s) {
