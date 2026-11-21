@@ -1,0 +1,473 @@
+#include "board.h"
+#if AB_STORAGE_HAS_SDCARD
+#include "report_oximetry.h"
+#include "oximetry_csv.h"
+#include "ring_bin_layout.h"
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <cmath>
+#include <mutex>
+#include <memory>
+#include <esp_random.h>
+
+namespace ReportOximetry {
+namespace {
+using namespace OxiArchive;
+constexpr uint32_t LiveHold = 1200, LiveBlock = 96 * 1024;
+Parts ring_index, live_index;
+uint32_t ring_files = 0, live_files = 0;
+std::mutex index_mutex;
+std::atomic<uint32_t> generation{0};
+
+struct Row {
+    int64_t utc = 0;
+    float values[4]{-1, -1, -1, -1};
+};
+
+bool csv_row(char *line, Row &r) {
+    char *field[8] = {line};
+    for (unsigned i = 1; i < 8; ++i) {
+        auto *comma = strchr(field[i - 1], ',');
+        if (!comma) return false;
+        *comma = 0;
+        field[i] = comma + 1;
+    }
+    const char *p = field[6];
+    if (strlen(p) != 24 || p[4] != '-' || p[7] != '-' || p[10] != 'T' || p[13] != ':' || p[16] != ':' ||
+        p[19] != '.' || p[23] != 'Z' || !digits({p + 20, 3}, 3))
+        return false;
+    const char dac[] = {p[8], p[9], p[5], p[6], p[0], p[1], p[2], p[3], 0};
+    const char tic[] = {p[11], p[12], p[14], p[15], p[17], p[18], 0};
+    Air10Clock::Calendar cal;
+    if (!Air10Clock::parse_calendar(dac, tic, cal)) return false;
+    r.utc = Air10Clock::civil_seconds(cal) * 1000 + atoi(p + 20);
+    constexpr unsigned columns[] = {1, 2, 3, 7};
+    for (unsigned c = 0; c < 4; ++c) {
+        auto *v = field[columns[c]];
+        if (!*v) continue;
+        char *end;
+        float n = strtof(v, &end);
+        if (*end || !std::isfinite(n)) return false;
+        if (n < 0 || (c == 0 && (n < 1 || n > 100)) || (c == 1 && (n < 1 || n == 255))) continue;
+        r.values[c] = n;
+    }
+    return true;
+}
+
+bool live_file_parts(const char *source, const std::string &path, const char *id, Parts &parts) {
+    Turn sd;
+    Reader in;
+    if (!sd.acquire() || !in.open(sd, path.c_str())) return false;
+    if (in.size() > UINT32_MAX) return true;
+    char buf[512]{};
+    const auto size = uint32_t(in.size());
+    const auto n = std::min<size_t>(size, sizeof(buf) - 1);
+    if (!n) return true;
+    if (!in.read_at(0, reinterpret_cast<uint8_t *>(buf), n)) return false;
+    const auto signature = std::string("# Source=") + source + "/" + id + " Version=3 OffsetSeconds=";
+    const auto eol = strstr(buf, "\r\n");
+    if (!eol || strncmp(buf, signature.c_str(), signature.size()) ||
+        strncmp(eol + 2, OximetryCsv::Columns, sizeof(OximetryCsv::Columns) - 1))
+        return true;
+    Part part;
+    const auto parsed = std::from_chars(buf + signature.size(), eol, part.offset);
+    if (parsed.ec != std::errc{} || parsed.ptr == eol || *parsed.ptr != ' ' ||
+        part.offset < -3155760000LL || part.offset > 3155760000LL)
+        return true;
+    strlcpy(part.path, path.c_str(), sizeof(part.path));
+    strlcpy(part.source, source, sizeof(part.source));
+    part.size = size;
+    part.first = (eol - buf) + 2 + sizeof(OximetryCsv::Columns) - 1;
+    const auto initial = parts.count;
+    const auto files = parts.recordings.count;
+    while (part.first < size) {
+        const uint32_t cut = part.first + std::min(LiveBlock, size - part.first);
+        const auto tail = std::min<uint32_t>(cut - part.first, 240);
+        if (!in.read_at(cut - tail, reinterpret_cast<uint8_t *>(buf), tail)) return false;
+        std::string_view lines(buf, tail);
+        const auto end = lines.rfind("\r\n");
+        if (end == lines.npos || (cut == size && end + 2 != tail)) break;
+        const auto prev = lines.substr(0, end).rfind('\n');
+        if (prev == lines.npos && cut - tail != part.first) break;
+        buf[end] = 0;
+        Row last, first;
+        if (!csv_row(buf + (prev == lines.npos ? 0 : prev + 1), last)) break;
+        part.bytes = cut - tail + end + 2 - part.first;
+        auto prefix = std::min<uint32_t>(part.bytes, 112);
+        if (!in.read_at(part.first, reinterpret_cast<uint8_t *>(buf), prefix)) return false;
+        buf[prefix] = 0;
+        auto *nl = strstr(buf, "\r\n");
+        if (!nl) break;
+        *nl = 0;
+        if (!csv_row(buf, first) || first.utc > last.utc) break;
+        part.start = first.utc + part.offset * 1000;
+        part.end = last.utc + part.offset * 1000 + LiveHold;
+        if (parts.count > initial)
+            parts.p[parts.count - 1].end = std::min(parts.p[parts.count - 1].end, part.start);
+        if (!parts.push(part)) return false;
+        part.first += part.bytes;
+    }
+    if (part.first != size) {
+        parts.count = initial;
+        parts.recordings.count = files;
+    }
+    return true;
+}
+
+// AirCANnect's archived identity rules. Empty values denote conflicting
+// evidence; never resolve an old recording from the currently paired sensor.
+struct Links {
+    struct Pair {
+        char key[33], value[33];
+    };
+    Items<Pair> entries;
+    bool link(const char *key, const char *value) {
+        if (!*key || !*value) return true;
+        for (size_t i = 0; i < entries.count; ++i) {
+            auto &entry = entries.p[i];
+            if (strcmp(key, entry.key)) continue;
+            if (strcmp(value, entry.value)) entry.value[0] = 0;
+            return true;
+        }
+        Pair next{};
+        strlcpy(next.key, key, sizeof(next.key));
+        strlcpy(next.value, value, sizeof(next.value));
+        return entries.push(next);
+    }
+    const char *lookup(const char *key) const {
+        for (size_t i = 0; i < entries.count; ++i)
+            if (!strcmp(entries.p[i].key, key)) return entries.p[i].value;
+        return "";
+    }
+};
+
+bool resolve(Parts &rings) {
+    Links archive_peer, serial_peer, peer_serial;
+    for (size_t i = 0; i < rings.recordings.count; ++i) {
+        const auto &r = rings.recordings.p[i];
+        if (!archive_peer.link(r.source, r.peer) || !serial_peer.link(r.serial, r.peer) ||
+            !peer_serial.link(r.peer, r.serial))
+            return false;
+    }
+    for (size_t i = 0; i < rings.recordings.count; ++i) {
+        auto &r = rings.recordings.p[i];
+        const auto peer = *r.peer ? r.peer : archive_peer.lookup(r.source);
+        const auto serial = *r.serial ? r.serial : peer_serial.lookup(peer);
+        const auto bound = serial_peer.lookup(serial);
+        const auto match =
+            *serial ? (*bound && !strcmp(peer_serial.lookup(bound), serial) ? bound : "") : peer;
+        snprintf(r.device, sizeof(r.device), "%s%s", *match ? "" : "ring:",
+                 *match    ? match
+                 : *serial ? serial
+                           : r.source);
+    }
+    return true;
+}
+
+// As in AirCANnect, whole blocks carry duration-weighted histograms. RAW is
+// needed only for zoom, clipped blocks, or resolving overlapping recordings.
+struct Overview {
+    static constexpr unsigned Step = 5000;
+    struct Weight {
+        float value;
+        uint32_t ms;
+    };
+    Items<Weight> hist[4];
+    float low[4]{}, high[4]{};
+    unsigned covered[4]{};
+    int64_t slot = -1;
+    bool comma = false;
+    aircannect::LargeTextBuffer &out;
+    explicit Overview(aircannect::LargeTextBuffer &body) : out(body) {}
+
+    bool flush() {
+        if (slot < 0) return true;
+        char text[160];
+        int n = snprintf(text, sizeof(text), "%s[%lld", comma ? "," : "", (long long)slot);
+        if (!out.append(text, n)) return false;
+        for (unsigned c = 0; c < 4; ++c) {
+            if (!covered[c])
+                out += ",null";
+            else {
+                n = snprintf(text, sizeof(text), ",[%.9g,%.9g,%u]", double(low[c]), double(high[c]),
+                             covered[c]);
+                out.append(text, n);
+            }
+            covered[c] = 0;
+        }
+        comma = true;
+        return out.append("]");
+    }
+    bool add(int64_t at, int64_t end, const float *values) {
+        for (unsigned c = 0; c < 4 && at < end; ++c)
+            if (values[c] >= 0) {
+                auto &h = hist[c];
+                size_t i = 0;
+                for (; i < h.count && h.p[i].value != values[c]; ++i) {
+                }
+                if (i < h.count)
+                    h.p[i].ms += end - at;
+                else if (!h.push({values[c], uint32_t(end - at)}))
+                    return false;
+            }
+        while (at < end) {
+            if (at / Step != slot) {
+                if (!flush()) return false;
+                slot = at / Step;
+            }
+            const auto next = std::min(end, (slot + 1) * Step);
+            for (unsigned c = 0; c < 4; ++c)
+                if (values[c] >= 0) {
+                    low[c] = covered[c] ? std::min(low[c], values[c]) : values[c];
+                    high[c] = covered[c] ? std::max(high[c], values[c]) : values[c];
+                    covered[c] += next - at;
+                }
+            at = next;
+        }
+        return true;
+    }
+    bool finish() {
+        if (!flush() || !out.append("],\"hist\":[")) return false;
+        for (unsigned c = 0; c < 4; ++c) {
+            out += c ? ",[" : "[";
+            char text[48];
+            for (size_t i = 0; i < hist[c].count; ++i) {
+                const auto &w = hist[c].p[i];
+                int n = snprintf(text, sizeof(text), "%s%.9g,%u", i ? "," : "", double(w.value),
+                                 unsigned(w.ms));
+                if (!out.append(text, n)) return false;
+            }
+            out += "]";
+        }
+        return out.append("]}");
+    }
+};
+
+bool samples(const SdStorage::Session &sd, const Part &part, bool raw, aircannect::LargeTextBuffer &out) {
+    SdStorage::Reader file;
+    if (!file.open(sd, part.path) || file.size() != part.size) return false;
+    const size_t cap = SdStorage::READ_CHUNK_BYTES;
+    auto *buf = static_cast<uint8_t *>(aircannect::Memory::alloc_large(cap));
+    if (!buf) return false;
+    std::unique_ptr<uint8_t, decltype(&aircannect::Memory::free)> owned(buf, aircannect::Memory::free);
+    char row[112], value[112];
+    size_t used = 0, rows = 0;
+    int64_t prior = part.start;
+    Overview summary(out);
+    float previous[4]{};
+    const auto hold = part.step ? part.step : LiveHold;
+    auto credit = [&](int64_t end) {
+        return !rows ||
+               summary.add(prior - part.start, std::min(end, prior + hold) - part.start, previous);
+    };
+    out += raw ? "{\"rows\":[" : "{\"step\":5000,\"cells\":[";
+    auto append = [&](int64_t at, const float *v) {
+        if (at < prior || at > part.end) return false;
+        if (!raw) {
+            if (!credit(at)) return false;
+            std::copy(v, v + 4, previous);
+            prior = at;
+            ++rows;
+            return true;
+        }
+        auto n = snprintf(value, sizeof(value), "%s[%lld,%.9g,%.9g,%.9g,%.9g]", rows ? "," : "",
+                          (long long)(at - part.start), double(v[0]), double(v[1]), double(v[2]),
+                          double(v[3]));
+        ++rows;
+        prior = at;
+        return n > 0 && size_t(n) < sizeof(value) && out.append(value, n);
+    };
+    for (uint32_t pos = 0; pos < part.bytes;) {
+        size_t n = std::min<size_t>(part.bytes - pos, cap);
+        if (part.stride) n -= n % part.stride;
+        if (!file.read_at(part.first + pos, buf, n)) return false;
+        if (part.stride) {
+            O2Ring::RingBinLayout layout{part.stride == 3};
+            for (size_t i = 0; i < n; i += part.stride) {
+                const auto *s = buf + i;
+                const bool valid = layout.oxyii || !s[2];
+                float v[] = {valid && s[0] && s[0] <= 100 ? float(s[0]) : -1.f,
+                             valid && s[1] && s[1] != 255 ? float(s[1]) : -1.f, float(layout.motion(s)),
+                             -1};
+                if (!append(part.start + rows * int64_t(part.step), v)) return false;
+            }
+        } else
+            for (size_t i = 0; i < n; ++i) {
+                if (buf[i] == '\n') {
+                    if (!used || row[used - 1] != '\r') return false;
+                    row[used - 1] = 0;
+                    Row sample;
+                    if (!csv_row(row, sample) || !append(sample.utc + part.offset * 1000, sample.values))
+                        return false;
+                    used = 0;
+                } else if (used < sizeof(row))
+                    row[used++] = buf[i];
+                else
+                    return false;
+            }
+        pos += n;
+    }
+    if (!rows || used) return false;
+    return raw ? out.append("]}") : credit(part.end) && summary.finish();
+}
+}
+
+bool Parts::push(const Part &part) {
+    if (!recordings.count || strcmp(recordings.p[recordings.count - 1].path, part.path)) {
+        if (!recordings.push(part)) return false;
+    }
+    Extent extent = part;
+    extent.recording = recordings.count - 1;
+    return Items<Extent>::push(extent);
+}
+
+bool live_parts(Parts &out) {
+    using namespace OxiArchive;
+    Items<Name> sources;
+    if (!names(OximetryCsv::Root, sources, true, OximetryCsv::live_source)) return false;
+    for (size_t i = 0; i < sources.count; ++i) {
+        const auto source = sources.p[i].text;
+        const auto root = std::string(OximetryCsv::Root) + "/" + source;
+        Items<Name> days;
+        if (!names(root, days, true, [](auto n) { return digits(n, 8); })) return false;
+        for (size_t d = 0; d < days.count; ++d) {
+            const auto directory = root + "/" + days.p[d].text;
+            struct Filename {
+                char text[41];
+            };
+            Items<Filename> files;
+            if (!names(directory, files, false, [&](auto n) {
+                    return OximetryCsv::live_file(n) && n.substr(5, 8) == days.p[d].text;
+                }))
+                return false;
+            for (size_t f = 0; f < files.count; ++f)
+                if (!live_file_parts(source, directory + "/" + files.p[f].text, files.p[f].text, out))
+                    return false;
+        }
+    }
+    return true;
+}
+
+bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, uint32_t rfiles,
+             uint32_t lfiles) {
+    if (replace_rings && !resolve(rings)) return false;
+    std::lock_guard<std::mutex> lock(index_mutex);
+    auto replace = [](Parts &dst, Parts &src) {
+        std::swap(dst.p, src.p);
+        std::swap(dst.count, src.count);
+        std::swap(dst.capacity, src.capacity);
+        std::swap(dst.recordings.p, src.recordings.p);
+        std::swap(dst.recordings.count, src.recordings.count);
+        std::swap(dst.recordings.capacity, src.recordings.capacity);
+    };
+    auto different = [](const Parts &a, const Parts &b) {
+        if (a.count != b.count || a.recordings.count != b.recordings.count) return true;
+        for (size_t i = 0; i < a.count; ++i) {
+            const auto &p = a.p[i], &q = b.p[i];
+            if (p.start != q.start || p.end != q.end || p.first != q.first || p.bytes != q.bytes ||
+                p.recording != q.recording)
+                return true;
+        }
+        for (size_t i = 0; i < a.recordings.count; ++i) {
+            const auto &p = a.recordings.p[i], &q = b.recordings.p[i];
+            if (p.step != q.step || p.stride != q.stride || p.size != q.size || p.offset != q.offset ||
+                strcmp(p.path, q.path) || strcmp(p.peer, q.peer) || strcmp(p.serial, q.serial))
+                return true;
+        }
+        return false;
+    };
+    const bool changed =
+        (replace_rings && (different(ring_index, rings) || (rings.count && ring_files != rfiles))) ||
+        (replace_live && (different(live_index, live) || (live.count && live_files != lfiles)));
+    if (replace_rings) {
+        replace(ring_index, rings);
+        ring_files = rfiles;
+    }
+    if (replace_live) {
+        replace(live_index, live);
+        live_files = lfiles;
+    }
+    if (changed) {
+        auto next = generation.load();
+        if (!next) next = esp_random();
+        generation.store(next == UINT32_MAX ? 1 : next + 1);
+    }
+    return true;
+}
+
+uint32_t revision() {
+    return generation.load();
+}
+
+bool days(aircannect::LargeTextBuffer &out) {
+    std::lock_guard<std::mutex> lock(index_mutex);
+    OxiArchive::Items<uint16_t> dates;
+    for (auto *list : {&ring_index, &live_index})
+        for (size_t i = 0; i < list->count; ++i) {
+            const auto &part = list->p[i];
+            auto first = Air10Clock::therapy_day(part.start / 1000);
+            auto last = Air10Clock::therapy_day((part.end - 1) / 1000);
+            for (unsigned d = first; d <= last; ++d)
+                if ((!dates.count || dates.p[dates.count - 1] != d) && !dates.push(d)) return false;
+        }
+    if (dates.count) std::sort(dates.p, dates.p + dates.count);
+    char text[48];
+    snprintf(text, sizeof(text), ",\"archive\":%u,\"oximetry_days\":[", unsigned(revision()));
+    out += text;
+    for (size_t i = 0; i < dates.count; ++i)
+        if (!i || dates.p[i] != dates.p[i - 1]) {
+            snprintf(text, sizeof(text), "%s%u", i ? "," : "", unsigned(dates.p[i]));
+            out += text;
+        }
+    return out.append("]");
+}
+
+int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
+         aircannect::LargeTextBuffer &out) {
+    const int64_t noon = (int64_t(day) * 86400 + 43200) * 1000;
+    Part chosen;
+    uint32_t files = 0;
+    out.clear();
+    {
+        std::lock_guard<std::mutex> lock(index_mutex);
+        if (version != revision()) return 409;
+        if (part) {
+            if (part > ring_index.count + live_index.count) return 404;
+            chosen = part <= ring_index.count ? ring_index.at(part - 1)
+                                              : live_index.at(part - ring_index.count - 1);
+            if (chosen.start >= noon + 86400000 || chosen.end <= noon) return 404;
+            files = chosen.stride ? ring_files : live_files;
+        } else {
+            out += "{\"parts\":[";
+            bool comma = false;
+            uint32_t id = 0;
+            for (auto *list : {&ring_index, &live_index})
+                for (size_t i = 0; i < list->count; ++i) {
+                    const auto &p = list->p[i];
+                    ++id;
+                    if (p.start >= noon + 86400000 || p.end <= noon) continue;
+                    char entry[240];
+                    const auto &rec = list->recordings.p[p.recording];
+                    const auto *file = strrchr(rec.path, '/') + 1;
+                    const int n = snprintf(entry, sizeof(entry),
+                                           "%s{\"id\":%u,\"device\":\"%s\",\"recording\":\"%s/"
+                                           "%s\",\"start\":%lld,\"end\":%lld,\"step\":%u}",
+                                           comma ? "," : "", unsigned(id),
+                                           rec.stride ? rec.device : rec.source, rec.source, file,
+                                           (long long)p.start, (long long)p.end, unsigned(rec.step));
+                    if (n < 0 || size_t(n) >= sizeof(entry) || !out.append(entry, n)) return 503;
+                    comma = true;
+                }
+            return out.append("]}") ? 200 : 503;
+        }
+    }
+    const auto current = [&]() {
+        return files == files_revision(chosen.stride ? FileScope::Oximetry : FileScope::LiveOximetry);
+    };
+    if (!current()) return 409;
+    if (!samples(sd, chosen, raw, out)) return 422;
+    return version == revision() && current() ? 200 : 409;
+}
+}
+#endif

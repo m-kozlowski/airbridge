@@ -2,6 +2,7 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "o2ring_history.h"
 #include "o2ring_csv.h"
+#include "report_oximetry.h"
 #include "oxi_archive_walk.h"
 #include "edf_catalog.h"
 #include "airsense_state.h"
@@ -50,7 +51,7 @@ bool observe(Bin *bins, size_t count, const char *source, const std::string &pat
         bins[i].observe(doc["utc_ms"], doc["ring_minus_utc_s"], {ids.c_str(), ids.size()});
         if (before != bins[i].observed_ms) {
             bins[i].serial = serial;
-            if (valid_peer) strlcpy(bins[i].peer, peer, sizeof(bins[i].peer));
+            strlcpy(bins[i].peer, valid_peer ? peer : "", sizeof(bins[i].peer));
         }
     }
     return true;
@@ -96,28 +97,10 @@ bool slices(const Bin &b, Items<Slice> &out) {
     return true;
 }
 
-bool convert(const std::string &root, const char *source, Bin &b) {
-    const auto base = root + "/" + std::string(b.id, 8) + "/" + b.id;
+bool export_csv(const std::string &base, const char *source, const Bin &b, Turn &sd, Reader &in,
+                const uint8_t *header, const Items<Slice> &axis, uint32_t input_revision,
+                uint32_t catalog_revision) {
     const auto bin = base + ".bin", csv = base + ".csv", part = csv + ".part", backup = csv + ".bak";
-    Turn sd;
-    Reader in;
-    if (!sd.acquire() || !in.open(sd, bin.c_str())) return false;
-    const auto input_revision = files_revision(FileScope::Oximetry);
-    const auto catalog_revision = EdfCatalog::revision();
-    uint8_t header[45];
-    if (in.size() < sizeof(header)) return true;
-    if (!in.read_at(0, header, sizeof(header))) return false;
-    uint8_t footer[RingBinLayout::SFooter];
-    if (RingBinLayout::s_header(header)) {
-        if (in.size() < RingBinLayout::SMinSize) return true;
-        if (!in.read_at(in.size() - sizeof(footer), footer, sizeof(footer))) return false;
-    }
-    if (!b.decode_header(header, in.size(), footer)) {
-        Log::logf(CAT_OXI, LOG_WARN, "Invalid O2Ring BIN %s\n", bin.c_str());
-        return true;
-    }
-    Items<Slice> axis;
-    if (!slices(b, axis)) return false;
     const std::string signature = std::string("# Source=") + source + "/" + b.id + " Version=3 ";
     bool mixed = std::any_of(axis.p, axis.p + axis.count,
                              [&](const Slice &s) { return s.offset != axis.p[0].offset; });
@@ -218,7 +201,62 @@ bool convert(const std::string &root, const char *source, Bin &b) {
            !sd.publish_file(part.c_str(), csv.c_str(), true, backup.c_str());
 }
 
-bool archive_source(const char *source) {
+bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry::Parts &parts,
+             bool &converted) {
+    const auto base = root + "/" + std::string(b.id, 8) + "/" + b.id;
+    const auto bin = base + ".bin";
+    Turn sd;
+    Reader in;
+    if (!sd.acquire() || !in.open(sd, bin.c_str())) return false;
+    const auto input_revision = files_revision(FileScope::Oximetry);
+    const auto catalog_revision = EdfCatalog::revision();
+    uint8_t header[45];
+    if (in.size() < sizeof(header)) return true;
+    if (!in.read_at(0, header, sizeof(header))) return false;
+    uint8_t footer[RingBinLayout::SFooter];
+    if (RingBinLayout::s_header(header)) {
+        if (in.size() < RingBinLayout::SMinSize) return true;
+        if (!in.read_at(in.size() - sizeof(footer), footer, sizeof(footer))) return false;
+    }
+    if (!b.decode_header(header, in.size(), footer)) {
+        Log::logf(CAT_OXI, LOG_WARN, "Invalid O2Ring BIN %s\n", bin.c_str());
+        return true;
+    }
+    Items<Slice> axis;
+    if (!slices(b, axis)) return false;
+    ReportOximetry::Part track;
+    strlcpy(track.source, source, sizeof(track.source));
+    if (b.serial) strlcpy(track.serial, source, sizeof(track.serial));
+    if (strlen(b.peer) == 17) {
+        char addr[17] = "ble-";
+        unsigned n = 4;
+        for (unsigned i = 0; i < 17; ++i) {
+            if (i % 3 == 2 ? b.peer[i] != ':' : !isxdigit((unsigned char)b.peer[i])) { n = 0; break; }
+            if (i % 3 != 2) addr[n++] = tolower((unsigned char)b.peer[i]);
+        }
+        if (n == 16) strlcpy(track.peer, addr, sizeof(track.peer));
+    }
+    strlcpy(track.path, bin.c_str(), sizeof(track.path));
+    track.size = in.size();
+    track.stride = b.layout.stride();
+    track.step = b.interval * 1000;
+    for (size_t a = 0; a < axis.count; ++a) {
+        const uint32_t limit = a+1 < axis.count ? axis.p[a+1].first : b.samples;
+        for (uint32_t i = axis.p[a].first; i < limit;) {
+            const auto count = std::min<uint32_t>(3072, limit-i);
+            track.start = (b.utc + axis.p[a].offset + int64_t(i)*b.interval) * 1000;
+            track.end = track.start + int64_t(count)*track.step;
+            track.first = b.layout.offset(i);
+            track.bytes = count * track.stride;
+            if (!parts.push(track)) return false;
+            i += count;
+        }
+    }
+    if (!export_csv(base, source, b, sd, in, header, axis, input_revision, catalog_revision)) converted = false;
+    return true;
+}
+
+bool archive_source(const char *source, ReportOximetry::Parts &parts, bool &converted) {
     const auto root = std::string(Root) + "/" + source;
     Items<Name> days;
     if (!names(root, days, true, [](auto n) { return digits(n, 8); })) return false;
@@ -254,38 +292,52 @@ bool archive_source(const char *source) {
         }
     }
     for (size_t i = 0; i < bins.count; ++i)
-        if (!convert(root, source, bins.p[i])) return false;
+        if (!convert(root, source, bins.p[i], parts, converted)) return false;
     return true;
 }
 
-bool scan() {
-    Items<Name> sources;
-    if (!names(Root, sources, true, valid_source)) return false;
-    for (size_t i = 0; i < sources.count; ++i)
-        if (!archive_source(sources.p[i].text)) return false;
-    return true;
+bool scan(bool rings = true, bool live = true) {
+    ReportOximetry::Parts memory, streams;
+    const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
+    const auto old_clocks = EdfCatalog::revision();
+    bool converted = true;
+    if (rings) {
+        Items<Name> sources;
+        if (!names(Root, sources, true, valid_source)) return false;
+        for (size_t i = 0; i < sources.count; ++i)
+            if (!archive_source(sources.p[i].text, memory, converted)) return false;
+    }
+    if (live && !ReportOximetry::live_parts(streams)) return false;
+    if ((rings && (old_files != files_revision(FileScope::Oximetry) || old_clocks != EdfCatalog::revision())) ||
+        (live && old_live != files_revision(FileScope::LiveOximetry))) return false;
+    return ReportOximetry::publish(memory, rings, streams, live, old_files, old_live) && converted;
 }
 }
 
 void start_archive() {
-    static uint32_t files = UINT32_MAX, catalog, last_try;
+    static uint32_t files = UINT32_MAX, csv = UINT32_MAX, catalog, last_try;
     if (working.load() || !mounted() || !local_access_allowed() ||
         !AirSenseState::local_background_allowed())
         return;
     const auto f = files_revision(FileScope::Oximetry), c = EdfCatalog::revision();
-    if (f == files && c == catalog && !retry.load()) return;
+    const auto l = files_revision(FileScope::LiveOximetry);
+    const unsigned work = unsigned(f != files || c != catalog || retry.load()) |
+                          (unsigned(l != csv || retry.load()) << 1);
+    if (!work) return;
     if (retry.load() && millis() - last_try < 5000) return;
     files = f;
+    csv = l;
     catalog = c;
     last_try = millis();
     working.store(true);
     if (xTaskCreate(
-            [](void *) {
-                retry.store(!scan());
+            [](void *arg) {
+                const auto mask = reinterpret_cast<uintptr_t>(arg);
+                retry.store(!scan(mask & 1, mask & 2));
                 working.store(false);
                 vTaskDelete(nullptr);
             },
-            "ring_csv", 6144, nullptr, 1, nullptr) != pdPASS) {
+            "ring_csv", 6144, reinterpret_cast<void *>(uintptr_t(work)), 1, nullptr) != pdPASS) {
         retry.store(true);
         working.store(false);
     }

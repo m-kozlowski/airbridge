@@ -9,10 +9,7 @@ bool OxiLive::recover_partials() {
     using namespace OxiArchive;
     using namespace OximetryCsv;
     Items<Name> sources;
-    if (!names(Root, sources, true, [](std::string_view s) {
-            return s == "udp" || (s.size() == 16 && s.substr(0, 4) == "ble-" &&
-                                  s.substr(4).find_first_not_of("0123456789abcdef") == s.npos);
-        }))
+    if (!names(Root, sources, true, live_source))
         return false;
     for (size_t i = 0; i < sources.count; ++i) {
         const std::string root = std::string(Root) + "/" + sources.p[i].text + "/";
@@ -21,10 +18,7 @@ bool OxiLive::recover_partials() {
         };
         Items<Partial> parts;
         if (!names(root.substr(0, root.size() - 1), parts, false, [](std::string_view s) {
-                return s.size() == 45 && s.substr(0, 5) == "live-" && digits(s.substr(5, 8), 8) &&
-                       s[13] == '-' && digits(s.substr(14, 13), 13) && s[27] == '-' &&
-                       s.substr(28, 8).find_first_not_of("0123456789abcdef") == s.npos &&
-                       s.substr(36) == ".csv.part";
+                return s.size() == 45 && s.substr(40) == ".part" && live_file(s.substr(0, 40));
             }))
             return false;
         for (size_t j = 0; j < parts.count; ++j) {

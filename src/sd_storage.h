@@ -120,7 +120,7 @@ void usb_ejected();
 // External file changes are scoped to the owners that consume those paths.
 // Recorder/catalog commits and private cache writes retain their own revisions.
 enum class FileScope : uint8_t {
-    All, Catalog, Recording, Reports, Export, Firmware, SessionFiles, Str, Oximetry, Count
+    All, Catalog, Recording, Reports, Export, Firmware, SessionFiles, Str, Oximetry, LiveOximetry, Count
 };
 uint32_t files_revision(FileScope scope = FileScope::All);
 // Canonical absolute paths; includes descendants and affected parent directories.

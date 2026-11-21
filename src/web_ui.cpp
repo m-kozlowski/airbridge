@@ -536,6 +536,7 @@ static void appendStatusFields(Output &json, const DeviceStatus::Snapshot &statu
         jsonAddUInt32(json, "report_revision", status.report_revision);
         jsonAddUInt32(json, "report_data_revision", status.report_data_revision);
         jsonAddUInt32(json, "report_artifact_revision", status.report_artifact_revision);
+        jsonAddUInt32(json, "report_oximetry_revision", status.report_oximetry_revision);
         jsonAddString(json, "report_state", EdfReport::state_name(status.report_state));
         jsonAddString(json, "report_error", status.report_error);
         jsonAddBool(json, "report_available", status.report_available);
@@ -986,7 +987,7 @@ private:
 
 static bool reportQueryKeys(AsyncWebServerRequest *request) {
     const char *keys[] = {"source", "action", "view", "day", "period", "job",
-                          "revision"};
+                          "revision", "archive", "part", "level"};
     const size_t count = request->params();
     if (count > sizeof(keys) / sizeof(keys[0])) return false;
     for (size_t i = 0; i < count; i++) {
@@ -1099,6 +1100,7 @@ static void handleReport(AsyncWebServerRequest *request) {
         if (param->value() == "days") local.action = EdfReport::Action::Days;
         else if (param->value() == "reindex") local.action = EdfReport::Action::Reindex;
         else if (param->value() == "history") local.action = EdfReport::Action::History;
+        else if (param->value() == "oximetry") local.action = EdfReport::Action::Oximetry;
         else if (param->value() == "prepare") local.action = EdfReport::Action::Prepare;
         else if (param->value() != "summary") { invalid(); return; }
     }
@@ -1117,6 +1119,18 @@ static void handleReport(AsyncWebServerRequest *request) {
     local.day = static_cast<uint16_t>(day);
     local.period = SleepReport::period_days(static_cast<uint16_t>(period));
     local.revision = static_cast<uint32_t>(revision);
+    if (request->hasParam("archive") || request->hasParam("part")) {
+        uint64_t archive = 0, part = 0;
+        if (local.action != EdfReport::Action::Oximetry || !reportNumber(request, "archive", UINT32_MAX, archive) ||
+            !reportNumber(request, "part", UINT32_MAX, part)) { invalid(); return; }
+        local.archive = archive;
+        local.part = part;
+    }
+    if (const auto *level = request->getParam("level")) {
+        if (local.action != EdfReport::Action::Oximetry || !local.part ||
+            (level->value() != "raw" && level->value() != "overview")) { invalid(); return; }
+        local.raw = level->value() == "raw";
+    }
 
     if (source == SleepReport::Source::Device) {
         if (local.action != EdfReport::Action::Summary || request->hasParam("revision") ||
@@ -3030,6 +3044,7 @@ static uint16_t statusChanges(const DeviceStatus::Snapshot &a,
     if (a.report_source != b.report_source || a.report_revision != b.report_revision ||
         a.report_data_revision != b.report_data_revision ||
         a.report_artifact_revision != b.report_artifact_revision ||
+        a.report_oximetry_revision != b.report_oximetry_revision ||
         a.report_state != b.report_state || strcmp(a.report_error, b.report_error) ||
         a.report_available != b.report_available)
         fields |= STATUS_REPORT;

@@ -823,6 +823,7 @@
   "report.average": "{channel} · avg",
   "report.baseline": "Previous 7 days: {value} {unit} ({count}/7 days)",
   "report.channel": "Channel",
+  "report.oximetrySource": "Oximetry source",
   "report.chartFailed": "EDF chart unavailable: {detail}. Refresh to retry.",
   "report.chartLoading": "Loading chart data...",
   "report.chartPartial": "Incomplete chart data.",

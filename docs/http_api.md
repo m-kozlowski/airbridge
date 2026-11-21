@@ -304,12 +304,20 @@ POST may have saved some values; read the settings back before retrying.
 
 Report defaults: `action=summary`, `view=day`; default source is `edf` on SD
 builds, otherwise `device`. EDF actions: `days`, `summary`, `history`,
-`prepare`, `reindex`. `prepare` returns an artifact manifest. Device reports
+`prepare`, `oximetry`, `reindex`. `prepare` returns an artifact manifest. Device reports
 support only `summary`. Query `period=0..5` selects 1, 7, 30, 90, 180 or 365
 days and requires `view=period`. `day` is a day number; use values returned
 by the report API. With `day=0`, EDF selects the latest date with a
 completed recording; device reports select the last day the device saved.
 Optional EDF `revision` takes the returned `data_revision`.
+
+When archived oximetry is available, `days` also returns `archive` and
+`oximetry_days` (including dates without CPAP sessions). Request
+`action=oximetry&day=D&archive=V` for that day's parts and device IDs.
+Add `part=N` for 5-second min/max cells and duration-weighted histograms,
+or `part=N&level=raw` for individual samples. Times are EDF milliseconds;
+raw row offsets are relative to the part start. A stale archive returns
+`409`; use the current index after `report_oximetry_revision` changes.
 
 ```sh
 curl --anyauth -u "$AUTH" "$BASE/api/settings"

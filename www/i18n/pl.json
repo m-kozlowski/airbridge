@@ -829,6 +829,7 @@
   "report.average": "{channel} · średnia",
   "report.baseline": "Poprzednie 7 dni: {value} {unit} ({count}/7 dni)",
   "report.channel": "Kanał",
+  "report.oximetrySource": "Źródło oksymetrii",
   "report.chartFailed": "Wykres EDF jest niedostępny: {detail}. Odśwież, aby ponowić.",
   "report.chartLoading": "Wczytywanie wykresów...",
   "report.chartPartial": "Niekompletne dane wykresu.",

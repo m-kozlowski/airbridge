@@ -3,11 +3,24 @@
 #include "air10_clock.h"
 #include <cstdio>
 #include <ctime>
+#include <string_view>
 
 namespace OximetryCsv {
 inline constexpr char Root[] = "/airbridge/oximetry";
 inline constexpr char Columns[] =
     "Time,Oxygen Level,Pulse Rate,Motion,O2 Reminder,PR Reminder,UTC,PI\r\n";
+
+inline bool live_source(std::string_view s) {
+    return s == "udp" || (s.size() == 16 && s.substr(0, 4) == "ble-" &&
+                          s.substr(4).find_first_not_of("0123456789abcdef") == s.npos);
+}
+
+inline bool live_file(std::string_view s) {
+    return s.size() == 40 && s.substr(0, 5) == "live-" &&
+           s.substr(5, 8).find_first_not_of("0123456789") == s.npos && s[13] == '-' &&
+           s.substr(14, 13).find_first_not_of("0123456789") == s.npos && s[27] == '-' &&
+           s.substr(28, 8).find_first_not_of("0123456789abcdef") == s.npos && s.substr(36) == ".csv";
+}
 
 inline int64_t timezone_offset(time_t when) {
     tm t{};

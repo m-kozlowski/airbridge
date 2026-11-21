@@ -95,6 +95,8 @@ uint32_t file_scope_mask(const char *path) {
         const char *ext = strrchr(strrchr(path, '/'), '.');
         if (!ext || !strcasecmp(ext, ".bin") || !strcasecmp(ext, ".json"))
             mask |= 1u << unsigned(FileScope::Oximetry);
+        if (!ext || (!strcasecmp(ext, ".csv") && !strncasecmp(strrchr(path, '/') + 1, "live-", 5)))
+            mask |= 1u << unsigned(FileScope::LiveOximetry);
     }
     // Receipt directories are account-specific; the roots above cover ancestors.
     if (!strncasecmp(path, "/airbridge/smb_", 15) ||
