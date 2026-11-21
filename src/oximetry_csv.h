@@ -1,0 +1,34 @@
+#pragma once
+
+#include "air10_clock.h"
+#include <cstdio>
+#include <ctime>
+
+namespace OximetryCsv {
+inline constexpr char Root[] = "/airbridge/oximetry";
+inline constexpr char Columns[] =
+    "Time,Oxygen Level,Pulse Rate,Motion,O2 Reminder,PR Reminder,UTC,PI\r\n";
+
+inline int64_t timezone_offset(time_t when) {
+    tm t{};
+    if (!localtime_r(&when, &t)) return 0;
+    return Air10Clock::civil_seconds(
+               {t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec}) -
+           when;
+}
+
+inline size_t format_row(char (&out)[112], time_t utc, unsigned milliseconds, int64_t offset, int oxygen,
+                         int pulse, int motion, float pi) {
+    tm t{};
+    char native[32], iso[32], movement[8]{}, perfusion[16]{};
+    time_t edf = utc + offset;
+    if (!gmtime_r(&edf, &t) || !strftime(native, sizeof(native), "%H:%M:%S %b %d %Y", &t) ||
+        !gmtime_r(&utc, &t) || !strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S", &t))
+        return 0;
+    if (motion >= 0) snprintf(movement, sizeof(movement), "%d", motion);
+    if (pi >= 0) snprintf(perfusion, sizeof(perfusion), "%.6g", double(pi));
+    int n = snprintf(out, sizeof(out), "%s,%d,%d,%s,,,%s.%03uZ,%s\r\n", native, oxygen, pulse, movement,
+                     iso, milliseconds, perfusion);
+    return n > 0 && size_t(n) < sizeof(out) ? size_t(n) : 0;
+}
+}

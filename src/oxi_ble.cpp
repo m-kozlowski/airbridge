@@ -1,5 +1,6 @@
 #include "oxi_ble.h"
 #include "oxi_ble_policy.h"
+#include "oxi_ble_measurement.h"
 #include "oxi_arbiter.h"
 #include "wifi_setup.h"
 #include "uart_arbiter.h"
@@ -18,6 +19,7 @@
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "o2ring_history.h"
+#include "oxi_live.h"
 #endif
 
 #define OXI_TASK_STACK      4096
@@ -397,7 +399,12 @@ static void plx_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t
     uint16_t pr_raw = data[3] | (data[4] << 8);
     int16_t spo2 = parse_sfloat(spo2_raw);
     int16_t pr = parse_sfloat(pr_raw);
-    if (spo2 > 0 && spo2 <= 100 && pr > 0 && pr < 500) {
+    const bool valid = spo2 > 0 && spo2 <= 100 && pr > 0 && pr < 500;
+#if AB_STORAGE_HAS_SDCARD
+    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), spo2, pr, valid,
+                     OxiBleMeasurement::plx_pi(data, len, chr->getUUID() == PLX_SPOT_UUID));
+#endif
+    if (valid) {
         feed_ble_sample(spo2, pr, true);
     } else {
         feed_ble_sample(-1, -1, false);
@@ -423,15 +430,13 @@ static void hr_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t 
 }
 
 static void nonin_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
-    if (len >= 5) {
-        uint8_t spo2 = data[2];
-        uint16_t pr = data[3] | (data[4] << 8);
-        if (spo2 > 0 && spo2 <= 100 && pr > 0 && pr < 500) {
-            feed_ble_sample((int8_t)spo2, (int16_t)pr, true);
-        } else {
-            feed_ble_sample(-1, -1, false);
-        }
-    }
+    OxiBleMeasurement::Nonin s;
+    if (!OxiBleMeasurement::df19(data, len, s)) return;
+#if AB_STORAGE_HAS_SDCARD
+    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), s.oxygen, s.pulse, s.valid, s.pi);
+#endif
+    const bool valid = s.valid && s.oxygen > 0 && s.pulse > 0;
+    feed_ble_sample(valid ? s.oxygen : -1, valid ? s.pulse : -1, valid);
 }
 
 
@@ -1128,7 +1133,8 @@ static bool subscribe_services(NimBLEClient *cl, const char *name) {
         }
         if (!got_spo2) {
             NimBLERemoteCharacteristic *plxSpot = plxSvc->getCharacteristic(PLX_SPOT_UUID);
-            if (plxSpot && plxSpot->canIndicate() && plxSpot->subscribe(false, plx_notify_cb)) {
+            if (plxSpot && (plxSpot->canNotify() || plxSpot->canIndicate()) &&
+                plxSpot->subscribe(plxSpot->canNotify(), plx_notify_cb)) {
                 Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed PLX Spot\n");
                 got_spo2 = got_hr = true;
             }

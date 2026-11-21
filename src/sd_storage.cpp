@@ -50,6 +50,7 @@ static Status status = {
 };
 static portMUX_TYPE status_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t file_mutation_revision[size_t(FileScope::Count)] = {};
+static uint32_t mount_generation = 0;
 
 namespace {
 bool paths_overlap(const char *left, const char *right) {
@@ -993,6 +994,7 @@ void mount_card() {
     set_bus_status(mount_card_info);
 #endif
     // Also covers a USB round trip missed by consumers observing mounted=true.
+    __atomic_add_fetch(&mount_generation, 1u, __ATOMIC_RELEASE);
     for (auto &revision : file_mutation_revision) ++revision;
     __atomic_store_n(&status.mounted, true, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
@@ -1191,6 +1193,10 @@ bool usb_transfer(bool write, uint32_t sector, uint8_t *buffer, size_t size,
 
 bool mounted() {
     return __atomic_load_n(&status.mounted, __ATOMIC_ACQUIRE);
+}
+
+uint32_t mount_revision() {
+    return __atomic_load_n(&mount_generation, __ATOMIC_ACQUIRE);
 }
 
 fs::FS *filesystem() {

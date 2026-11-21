@@ -12,6 +12,7 @@
 #include <freertos/semphr.h>
 
 #include "air10_clock.h"
+#include "edf_clock_stamp.h"
 #include "crc.h"
 #include "memory_manager.h"
 #include "report_edf.h"
@@ -371,7 +372,7 @@ bool clock_window(int64_t utc, ClockWindow &out) {
         const auto &row = rows[i];
         const auto &v = row.value;
         if (v.esp_start.source == WiFiSetup::ClockSource::Unknown) continue;
-        const int64_t start = int64_t(v.esp_start.seconds) + (v.esp_start.milliseconds != 0);
+        const int64_t start = EdfClockStamp::first_second(v.esp_start);
         if (start > utc) { out.until = std::min(out.until,start); continue; }
         if (row.scanned != ALL_FILES) { ready = false; break; }
         int64_t native;

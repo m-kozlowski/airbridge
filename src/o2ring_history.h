@@ -1,8 +1,9 @@
 #pragma once
 #include "o2ring_import.h"
+#include "oximetry_csv.h"
 
 namespace O2Ring {
-constexpr char Root[] = "/airbridge/oximetry";
+using OximetryCsv::Root;
 using Send = bool (*)(Command, uint16_t, const uint8_t *, size_t);
 using Sample = void (*)(const uint8_t *, bool charging);
 

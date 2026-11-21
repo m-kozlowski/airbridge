@@ -1,5 +1,5 @@
 #pragma once
-#include "air10_clock.h"
+#include "oximetry_csv.h"
 #include "ring_bin_layout.h"
 #include <cstdio>
 #include <ctime>
@@ -73,17 +73,9 @@ struct Recording {
     }
 };
 
-inline constexpr char Columns[] =
-    "Time,Oxygen Level,Pulse Rate,Motion,O2 Reminder,PR Reminder,UTC,PI\r\n";
+using OximetryCsv::Columns;
 
 inline size_t csv_row(char (&out)[112], time_t utc, int64_t offset, const uint8_t *p, RingBinLayout layout = {}) {
-    tm t{};
-    char native[32], iso[32];
-    time_t edf = utc + offset;
-    if (!gmtime_r(&edf, &t) || !strftime(native, sizeof(native), "%H:%M:%S %b %d %Y", &t) ||
-        !gmtime_r(&utc, &t) || !strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S.000Z", &t))
-        return 0;
-    int n = snprintf(out, sizeof(out), "%s,%u,%u,%u,,,%s,\r\n", native, p[0], p[1], layout.motion(p), iso);
-    return n > 0 && size_t(n) < sizeof(out) ? size_t(n) : 0;
+    return OximetryCsv::format_row(out, utc, 0, offset, p[0], p[1], layout.motion(p), -1);
 }
 }

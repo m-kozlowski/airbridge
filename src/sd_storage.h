@@ -98,6 +98,7 @@ bool valid_write_path(const char *path);
 bool factory_format();
 void init();
 bool mounted();
+uint32_t mount_revision();  // Successful mounts, including return from USB.
 fs::FS *filesystem();
 void refresh_usage();
 void get_status(Status &out);

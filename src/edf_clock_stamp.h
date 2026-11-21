@@ -6,6 +6,9 @@
 // The native half of the pair is the EDF header second in file_prefix.
 namespace EdfClockStamp {
 constexpr size_t SIZE = 8;
+inline int64_t first_second(const WiFiSetup::WallTime &esp) {
+    return int64_t(esp.seconds) + (esp.milliseconds != 0);
+}
 
 inline void encode(const WiFiSetup::WallTime &t, uint8_t *out) {
     SdStorage::put_le32(out, t.seconds);

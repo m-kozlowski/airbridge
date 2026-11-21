@@ -1,4 +1,5 @@
 #include "edf_recorder.h"
+#include "oxi_live.h"
 #include "air10_stream.h"
 #include "hex_util.h"
 
@@ -2781,6 +2782,7 @@ static void start_session(const ControlEvent &event) {
     portEXIT_CRITICAL(&status_mux);
 
     capture_active = true;
+    OxiLive::start_segment(session_clock.captured_ms, session_clock.native_start, session_esp_start);
     EdfCatalog::publish_session(session_metadata());
     Log::logf(CAT_EDF, LOG_INFO,
               "recording %s/%s MID=%u VID=%u\n",
@@ -2845,6 +2847,7 @@ static bool advance_segment(uint32_t captured_ms) {
     const uint32_t boundary = session_clock.captured_ms + segment_duration_ms;
     const uint32_t seconds = segment_duration_ms / 1000;
     close_segment(boundary);
+    OxiLive::end_segment(boundary);
     session_clock.native_start += seconds;
     session_clock.captured_ms = boundary;
     session_native_day = Air10Clock::therapy_day(session_clock.native_start);
@@ -2867,6 +2870,7 @@ static bool advance_segment(uint32_t captured_ms) {
         return false;
     }
     reset_session_state(true);
+    OxiLive::start_segment(boundary, session_clock.native_start, session_esp_start);
     EdfCatalog::publish_session(session_metadata());
     Log::logf(CAT_EDF, LOG_INFO, "noon rollover %s/%s\n",
               status.therapy_day, status.file_prefix);
@@ -2895,6 +2899,7 @@ static void stop_session(const ControlEvent &event) {
     // Keep clock synchronization out of the gap before the first STR check.
     status.post_processing = true;
     portEXIT_CRITICAL(&status_mux);
+    OxiLive::end_segment(event.captured_ms);
     SdStorage::refresh_usage();
     if (recording_storage_owned) SdStorage::release();
     recording_storage_owned = false;
@@ -3440,8 +3445,11 @@ static void recorder_task(void *) {
             sample_pld();
             sample_oximetry();
         }
-        if (status.active) update_record_status();
-        else if (have_storage) {
+        if (status.active) {
+            update_record_status();
+            if (recording_storage_owned && !uxQueueMessagesWaiting(raw_queue) &&
+                !uxQueueMessagesWaiting(control_queue)) OxiLive::drain(*storage);
+        } else if (have_storage) {
             process_pending();
             if (AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
                 !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&

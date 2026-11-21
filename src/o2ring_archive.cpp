@@ -2,6 +2,7 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "o2ring_history.h"
 #include "o2ring_csv.h"
+#include "oxi_archive_walk.h"
 #include "edf_catalog.h"
 #include "airsense_state.h"
 #include "debug_log.h"
@@ -13,71 +14,9 @@
 namespace O2Ring {
 namespace {
 using namespace SdStorage;
+using namespace OxiArchive;
 std::atomic<bool> working{false}, retry{false};
 
-struct Turn : Session {
-    ~Turn() {
-        end();
-    }
-    bool acquire() {
-        const auto start = millis();
-        while (mounted() && local_access_allowed() && AirSenseState::local_background_allowed() &&
-               millis() - start < 1500) {
-            if (begin()) return true;
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-        return false;
-    }
-};
-
-// FAT names are copied before descending: there are only two background
-// readers. Large directories stay in PSRAM, not on the BLE or recorder stack.
-template <class T> struct Items {
-    static_assert(std::is_trivially_copyable_v<T>);
-    T *p = nullptr;
-    size_t count = 0, capacity = 0;
-    ~Items() {
-        aircannect::Memory::free(p);
-    }
-    bool push(const T &item) {
-        if (count == capacity) {
-            size_t next = capacity ? capacity * 2 : 8;
-            if (next > 65536) return false;
-            auto *q = static_cast<T *>(
-                aircannect::Memory::realloc_large(p, sizeof(T) * next, sizeof(T) * next <= 4096));
-            if (!q) return false;
-            p = q;
-            capacity = next;
-        }
-        new (&p[count++]) T(item);
-        return true;
-    }
-};
-
-struct Name {
-    char text[34]{};
-};
-bool digits(std::string_view s, size_t n) {
-    return s.size() == n && s.find_first_not_of("0123456789") == s.npos;
-}
-template <class Accept>
-bool names(const std::string &path, Items<Name> &items, bool dirs, Accept accept) {
-    Turn sd;
-    Reader dir;
-    if (!sd.acquire()) return false;
-    if (!dir.open(sd, path.c_str(), true))
-        return sd.run([&](fs::FS &fs) { return !fs.exists(path.c_str()); });
-    Reader::Entry e{};
-    bool end;
-    while (dir.next(e, end)) {
-        if (end) return true;
-        if (e.directory != dirs || !accept(std::string_view(e.name))) continue;
-        Name name;
-        if (strlcpy(name.text, e.name, sizeof(name.text)) >= sizeof(name.text) || !items.push(name))
-            return false;
-    }
-    return false;
-}
 
 struct Bin : Recording {
     char peer[18]{};
@@ -123,13 +62,7 @@ struct Slice {
     bool paired;
 };
 
-int64_t timezone_offset(time_t when) {
-    tm t{};
-    if (!localtime_r(&when, &t)) return 0;
-    return Air10Clock::civil_seconds(
-               {t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec}) -
-           when;
-}
+using OximetryCsv::timezone_offset;
 
 bool slices(const Bin &b, Items<Slice> &out) {
     uint32_t index = 0;
@@ -358,4 +291,5 @@ void start_archive() {
     }
 }
 }
+
 #endif

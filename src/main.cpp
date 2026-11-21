@@ -9,6 +9,7 @@
 #include "wireguard_service.h"
 #include "oxi_ble.h"
 #include "oxi_udp.h"
+#include "oxi_live.h"
 #include "oxi_arbiter.h"
 #include "airbridge_ota.h"
 #include "resmed_firmware_repository.h"
@@ -210,6 +211,9 @@ void setup() {
     if (!WiFiSetup::time_synced()) Air10Clock::pull_time();
 
     OxiArbiter::init();
+#if AB_STORAGE_HAS_SDCARD
+    OxiLive::init();
+#endif
     OxiBle::init();
     OxiUdp::init();
 

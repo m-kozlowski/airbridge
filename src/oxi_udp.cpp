@@ -2,6 +2,10 @@
 #include "oxi_arbiter.h"
 #include "app_config.h"
 #include "debug_log.h"
+#include "board.h"
+#if AB_STORAGE_HAS_SDCARD
+#include "oxi_live.h"
+#endif
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
 
@@ -72,6 +76,9 @@ static void udp_task(void *param) {
         int16_t hr = parse_sfloat(hr_raw);
 
         if (spo2 >= 0 && spo2 <= 100 && hr >= 0 && hr <= 500) {
+#if AB_STORAGE_HAS_SDCARD
+            OxiLive::observe(nullptr, spo2, hr, true);
+#endif
             if (OxiArbiter::active_source() == OXI_SRC_NONE) {
                 char address[INET_ADDRSTRLEN];
                 if (inet_ntop(AF_INET, &remote.sin_addr, address, sizeof(address)))
@@ -80,6 +87,9 @@ static void udp_task(void *param) {
             Log::logf(CAT_OXI, LOG_DEBUG, "UDP SpO2=%d HR=%d\n", spo2, hr);
             OxiArbiter::feed(OXI_SRC_UDP, spo2, hr, true);
         } else if (spo2 < 0 || hr < 0) {
+#if AB_STORAGE_HAS_SDCARD
+            OxiLive::observe(nullptr, -1, -1, false);
+#endif
             Log::logf(CAT_OXI, LOG_DEBUG, "UDP invalid (raw=%04X,%04X)\n", spo2_raw, hr_raw);
             OxiArbiter::feed(OXI_SRC_UDP, -1, -1, false);
         } else {
