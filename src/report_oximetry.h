@@ -11,6 +11,7 @@ struct Recording {
     int64_t offset = 0;
     int64_t ring_start_ms = 0;
     uint32_t size = 0, step = 0;
+    uint16_t hold_ms = 0;
     uint8_t stride = 0;
 };
 struct Extent {

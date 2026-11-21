@@ -24,7 +24,7 @@ constexpr uint32_t FlushMs = 15000, GapMs = 120000, DayMs = 86400000;
 struct Sample {
     uint32_t utc, tick, media;
     float pi;
-    uint16_t ms, pulse;
+    uint16_t ms, pulse, poll_ms;
     int16_t motion = -1;
     uint8_t oxygen, peer[6];
     bool ble;
@@ -129,6 +129,7 @@ struct Recording {
     size_t used = 0;
     uint32_t committed = 0, first = 0, last = 0, dirty = 0;
     int64_t last_utc = 0, offset = 0, night = 0;
+    uint16_t poll_ms = 0;
     bool paired = false, created = false;
     uint32_t segment = 0;
 
@@ -175,12 +176,13 @@ struct Recording {
         buf = static_cast<char *>(aircannect::Memory::alloc_large(WRITE_CHUNK_BYTES));
         if (!buf) return false;
         used = snprintf(buf, WRITE_CHUNK_BYTES,
-                        "# Source=%s/%s Version=3 OffsetSeconds=%lld BLE=%s SN= Axis=0:%lld:%s\r\n%s",
-                        source, id, (long long)delta, addr, (long long)delta, edf ? "edf" : "zone",
+                        "# Source=%s/%s Version=3 OffsetSeconds=%lld BLE=%s SN= PollMs=%u Axis=0:%lld:%s\r\n%s",
+                        source, id, (long long)delta, addr, unsigned(s.poll_ms), (long long)delta, edf ? "edf" : "zone",
                         OximetryCsv::Columns);
         first = last = s.tick;
         dirty = now;
         offset = delta;
+        poll_ms = s.poll_ms;
         paired = edf;
         night = day;
         memcpy(peer, s.peer, sizeof(peer));
@@ -195,7 +197,7 @@ Result append(const Sample &s, uint32_t now, const Segment &axis) {
     const int64_t night = (int64_t(s.utc) + zone - 43200) / 86400;
     if (f.buf && (memcmp(f.peer, s.peer, sizeof(s.peer)) || !s.utc || s.epoch_ms() < f.last_utc ||
                   s.tick - f.first >= DayMs || s.tick - f.last >= GapMs || f.night != night ||
-                  f.offset != offset || f.segment != axis.id)) {
+                  f.offset != offset || f.segment != axis.id || f.poll_ms != s.poll_ms)) {
         auto result = f.finish();
         if (result != Result::Idle) return result;
     }
@@ -333,7 +335,8 @@ void init() {
     Log::logf(CAT_OXI, LOG_WARN, "Live CSV capture unavailable: out of memory\n");
 }
 
-void observe(const uint8_t *peer, int oxygen, int pulse, bool valid, float pi, int16_t motion) {
+void observe(const uint8_t *peer, int oxygen, int pulse, bool valid, float pi, int16_t motion,
+             uint16_t poll_ms) {
     if (!input || !mounted() || !local_access_allowed()) return;
     Sample s{};
     s.tick = millis();
@@ -345,6 +348,7 @@ void observe(const uint8_t *peer, int oxygen, int pulse, bool valid, float pi, i
     s.pulse = valid ? pulse : 255;
     s.pi = pi;
     s.motion = motion;
+    s.poll_ms = poll_ms;
     s.ble = peer != nullptr;
     if (peer) memcpy(s.peer, peer, sizeof(s.peer));
     if (!xQueueSend(input, &s, 0)) ++lost;

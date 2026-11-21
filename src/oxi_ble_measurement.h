@@ -4,6 +4,8 @@
 #include <cstdint>
 
 namespace OxiBleMeasurement {
+constexpr uint16_t ViatomPollMs = 2000;
+
 inline float plx_pi(const uint8_t *p, size_t n, bool spot) {
     if (!p || n < 7 || !(p[0] & (spot ? 0x08 : 0x10))) return -1;
     const auto f = p[0];

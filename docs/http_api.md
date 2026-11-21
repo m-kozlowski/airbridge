@@ -317,7 +317,9 @@ When archived oximetry is available, `days` also returns `archive` and
 `action=oximetry&day=D&archive=V` for that day's parts and device IDs.
 Add `part=N` for 5-second min/max cells and duration-weighted histograms,
 or `part=N&level=raw` for individual samples. Times are EDF milliseconds;
-raw row offsets are relative to the part start. A stale archive returns
+raw row offsets are relative to the part start. For live parts, `hold_ms`
+limits how long a reading covers before the next row or the part end.
+A stale archive returns
 `409`; use the current index after `report_oximetry_revision` changes.
 
 ```sh

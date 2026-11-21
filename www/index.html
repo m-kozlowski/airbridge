@@ -2704,8 +2704,9 @@ function reportArchiveDates(index) {
 }
 
 async function reportOxiIndex(index, day, generation, signal, offline) {
-  const key = 'oxi-index:'+index.dataset+':'+index.archive+':'+day;
+  const suffix = index.dataset+':'+index.archive+':'+day, key = 'oxi-index:2:'+suffix;
   let data = await reportCachedBinary(key);
+  if (!data && offline) data = await reportCachedBinary('oxi-index:'+suffix);
   if (!data && !offline) {
     data = await edfReportRequest('oxi-index','action=oximetry&day='+day+'&archive='+index.archive,generation,signal);
     await reportStoreBinary(key,data);
@@ -2781,7 +2782,7 @@ async function loadReportOxiPlots(request, px, signal) {
     const fine=request.view[0]<p.end && request.view[1]>p.start && (request.view[1]-request.view[0])/px<5000;
     let raw=fine || overlap || !ranges.some(([a,b])=>a<=p.start && b>=p.end);
     const prefix='oxi:'+state.dataset+':'+state.version+':'+p.id+':';
-    const key=prefix+(raw?'raw':'overview');
+    const key=prefix+(raw?'raw':p.hold_ms>1200?'overview:'+p.hold_ms:'overview');
     let data=await reportCachedBinary(key);
     if (!data && !raw) {
       data=await reportCachedBinary(prefix+'raw');
@@ -2824,7 +2825,7 @@ function reportOxiTracks(blocks) {
     const edges = [];
     for (const b of blocks) for (let i=0;i<b.rows.length;i++) {
       const row=b.rows[i], value=row[c+1], start=b.start+row[0];
-      const end=Math.min(b.end,start+(b.step || 1200),b.start+(b.rows[i+1]?.[0] ?? Infinity));
+      const end=Math.min(b.end,start+(b.step || b.hold_ms || 1200),b.start+(b.rows[i+1]?.[0] ?? Infinity));
       if (!(value >= 0) || end <= start) continue;
       const span={start,end,value,live:!b.step};
       edges.push([start,1,span],[end,0,span]);
@@ -2871,8 +2872,13 @@ function reportOxiSelection(tracks, ranges, summaries=[]) {
       }
     }
     const values=[...hist.keys()].sort((a,b)=>a-b);
-    const percentile=p=>{ let ms=0; return values.find(v=>(ms+=hist.get(v))>=p*duration); };
-    return {...c,spans,min:values[0],mean:sum/duration,median:percentile(.5),p95:percentile(.95),max:values.at(-1)};
+    const valueAtRank=rank=>{ let ms=0; return values.find(v=>(ms+=hist.get(v))>rank); };
+    const percentile=percent=>{
+      if (!duration) return;
+      const rank=(duration-1)*percent, lo=valueAtRank(Math.floor(rank/100)), fraction=(rank%100)/100;
+      return fraction ? lo+fraction*(valueAtRank(Math.ceil(rank/100))-lo) : lo;
+    };
+    return {...c,spans,min:values[0],mean:sum/duration,median:percentile(50),p95:percentile(95),max:values.at(-1)};
   }).filter(c=>Number.isFinite(c.mean));
 }
 

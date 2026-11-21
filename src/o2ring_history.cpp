@@ -1,6 +1,7 @@
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "o2ring_history.h"
+#include "oxi_ble_measurement.h"
 #include "air10_clock.h"
 #include "crc.h"
 #include "debug_log.h"
@@ -475,7 +476,7 @@ bool poll(uint32_t now, Send send, Sample sample) {
         if (bad || !reply(cmd, now, sample)) return false;
     }
 
-    if (!probed || now - last_live >= 2000) {
+    if (!probed || now - last_live >= OxiBleMeasurement::ViatomPollMs) {
         last_live = now;
         return send_command(send, Live, now);
     }

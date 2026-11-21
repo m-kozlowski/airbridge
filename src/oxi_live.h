@@ -11,7 +11,8 @@ namespace OxiLive {
 void init();
 // Called at reception. A null BLE address denotes UDP; otherwise the six
 // bytes are in NimBLE wire order. No filesystem work or waiting here.
-void observe(const uint8_t *peer, int oxygen, int pulse, bool valid, float pi = -1, int16_t motion = -1);
+void observe(const uint8_t *peer, int oxygen, int pulse, bool valid, float pi = -1, int16_t motion = -1,
+             uint16_t poll_ms = 0);
 void start_segment(uint32_t tick, int64_t native, WiFiSetup::WallTime esp);
 void end_segment(uint32_t tick);
 // Recorder only, under its existing SD lease and after draining UART.

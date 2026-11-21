@@ -601,7 +601,7 @@ static void feed_viatom_live(const uint8_t *p, bool charging) {
 #if AB_STORAGE_HAS_SDCARD
     if (!charging && (p[11] & 1))
         OxiLive::observe(pClient->getPeerAddress().getVal(), p[0], pulse, valid,
-                         p[10] == 0xff ? -1.0f : p[10] / 10.0f, p[9]);
+                         p[10] == 0xff ? -1.0f : p[10] / 10.0f, p[9], OxiBleMeasurement::ViatomPollMs);
 #endif
     feed_ble_sample(valid ? p[0] : -1, valid ? pulse : -1, valid);
 }
@@ -776,7 +776,7 @@ static void oxyii_process_frame(uint8_t *frame, size_t frame_len) {
     if (!charging && payload_len >= 10)
         OxiLive::observe(pClient->getPeerAddress().getVal(), spo2, pulse, valid,
                          measured ? payload[7] / 10.0f : -1.0f,
-                         measured && payload_len >= 12 ? payload[11] : -1);
+                         measured && payload_len >= 12 ? payload[11] : -1, OXYII_SENSOR_POLL_MS);
 #endif
     Log::logf(CAT_OXI, LOG_DEBUG, "OxyII: SpO2=%d HR=%d valid=%d\n",
               spo2, pulse, valid);
@@ -1942,7 +1942,7 @@ void OxiBle::task(void *param) {
                           addr.c_str(), connected_name, charging_ended ? "; charging ended" : "");
                 set_viatom_datetime();
                 last_viatom_poll = millis();
-            } else if (millis() - last_viatom_poll >= 2000) {
+            } else if (millis() - last_viatom_poll >= OxiBleMeasurement::ViatomPollMs) {
                 last_viatom_poll = millis();
                 // CMD_READ_SENSORS packet: AA 17 E8 00 00 00 00 CRC
                 uint8_t cmd[] = {0xAA, 0x17, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x00};

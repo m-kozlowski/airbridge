@@ -2,6 +2,7 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "report_oximetry.h"
 #include "oximetry_csv.h"
+#include "oxi_ble_measurement.h"
 #include "ring_bin_layout.h"
 #include <algorithm>
 #include <atomic>
@@ -14,7 +15,8 @@
 namespace ReportOximetry {
 namespace {
 using namespace OxiArchive;
-constexpr uint32_t LiveHold = 1200, LiveBlock = 96 * 1024;
+constexpr uint16_t JitterMs = 200, DefaultHold = 1000 + JitterMs;
+constexpr uint32_t LiveBlock = 96 * 1024;
 Parts ring_index, live_index;
 uint32_t ring_files = 0, live_files = 0;
 bool rings_loaded = false, live_loaded = false;
@@ -56,6 +58,35 @@ bool csv_row(char *line, Row &r) {
     return true;
 }
 
+uint16_t live_hold(const char *source, std::string_view header, char *prefix_rows) {
+    if (!strcmp(source, "udp")) return DefaultHold;
+    constexpr auto slow = OxiBleMeasurement::ViatomPollMs;
+    const auto pos = header.find(" PollMs=");
+    if (pos != header.npos) {
+        const auto field = header.substr(pos + 8);
+        uint16_t period = 0;
+        auto end = field.data() + field.size();
+        const auto parsed = std::from_chars(field.data(), end, period);
+        return parsed.ec == std::errc{} && (parsed.ptr == end || *parsed.ptr == ' ') && period == slow
+            ? slow + JitterMs : DefaultHold;
+    }
+    // Untagged v3: only ring live rows have motion. A single missing
+    // one-second reading is not evidence of a two-second polling period.
+    int64_t last = 0;
+    unsigned rows = 0;
+    while (auto *end = strstr(prefix_rows, "\r\n")) {
+        *end = 0;
+        Row r;
+        if (!csv_row(prefix_rows, r) || r.values[2] < 0 ||
+            (rows && (r.utc - last < slow - JitterMs || r.utc - last > slow + JitterMs)))
+            return DefaultHold;
+        last = r.utc;
+        ++rows;
+        prefix_rows = end + 2;
+    }
+    return rows >= 3 ? slow + JitterMs : DefaultHold;
+}
+
 bool live_file_parts(const char *source, const std::string &path, const char *id, Parts &parts) {
     Turn sd;
     Reader in;
@@ -80,6 +111,7 @@ bool live_file_parts(const char *source, const std::string &path, const char *id
     strlcpy(part.source, source, sizeof(part.source));
     part.size = size;
     part.first = (eol - buf) + 2 + sizeof(OximetryCsv::Columns) - 1;
+    part.hold_ms = live_hold(source, {buf, size_t(eol - buf)}, buf + part.first);
     const auto initial = parts.count;
     const auto files = parts.recordings.count;
     while (part.first < size) {
@@ -103,7 +135,7 @@ bool live_file_parts(const char *source, const std::string &path, const char *id
         *nl = 0;
         if (!csv_row(buf, first) || first.utc > last.utc) break;
         part.start = first.utc + part.offset * 1000;
-        part.end = last.utc + part.offset * 1000 + LiveHold;
+        part.end = last.utc + part.offset * 1000 + part.hold_ms;
         if (parts.count > initial)
             parts.p[parts.count - 1].end = std::min(parts.p[parts.count - 1].end, part.start);
         if (!parts.push(part)) return false;
@@ -257,7 +289,7 @@ bool samples(const SdStorage::Session &sd, const Part &part, bool raw, aircannec
     int64_t prior = part.start;
     Overview summary(out);
     float previous[4]{};
-    const auto hold = part.step ? part.step : LiveHold;
+    const auto hold = part.step ? part.step : part.hold_ms;
     auto credit = [&](int64_t end) {
         return !rows ||
                summary.add(prior - part.start, std::min(end, prior + hold) - part.start, previous);
@@ -373,7 +405,7 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
         for (size_t i = 0; i < a.recordings.count; ++i) {
             const auto &p = a.recordings.p[i], &q = b.recordings.p[i];
             if (p.step != q.step || p.stride != q.stride || p.size != q.size || p.offset != q.offset ||
-                p.ring_start_ms != q.ring_start_ms ||
+                p.ring_start_ms != q.ring_start_ms || p.hold_ms != q.hold_ms ||
                 strcmp(p.path, q.path) || strcmp(p.peer, q.peer) || strcmp(p.serial, q.serial))
                 return true;
         }
@@ -438,7 +470,8 @@ bool originals(Items<Original> &out, bool &ready) {
                 previous = p.recording;
             }
             auto &o = out.p[out.count - 1];
-            o.end = o.live ? p.end - r.offset * 1000 : o.end + p.end - p.start;
+            // Display freshness does not extend the interval matched by SleepHQ.
+            o.end = o.live ? p.end - r.offset * 1000 - (r.hold_ms - DefaultHold) : o.end + p.end - p.start;
         }
     }
     return true;
@@ -496,10 +529,10 @@ int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t 
                     const auto *file = strrchr(rec.path, '/') + 1;
                     const int n = snprintf(entry, sizeof(entry),
                                            "%s{\"id\":%u,\"device\":\"%s\",\"recording\":\"%s/"
-                                           "%s\",\"start\":%lld,\"end\":%lld,\"step\":%u}",
+                                           "%s\",\"start\":%lld,\"end\":%lld,\"step\":%u,\"hold_ms\":%u}",
                                            comma ? "," : "", unsigned(id),
                                            rec.stride ? rec.device : rec.source, rec.source, file,
-                                           (long long)p.start, (long long)p.end, unsigned(rec.step));
+                                           (long long)p.start, (long long)p.end, unsigned(rec.step), unsigned(rec.hold_ms));
                     if (n < 0 || size_t(n) >= sizeof(entry) || !out.append(entry, n)) return 503;
                     comma = true;
                 }
