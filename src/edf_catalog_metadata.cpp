@@ -113,6 +113,7 @@ static void set_entry(Row &row, const Entry &entry, bool reset) {
         memcpy(row.value.file_prefix, entry.file_prefix, sizeof(entry.file_prefix));
         parse_prefix(entry.file_prefix, row.value.start_seconds);
     }
+    row.value.esp_start = entry.esp_start;
     row.value.closed = (entry.flags & ENTRY_LIVE_COMPLETE) && !row.value.part_mask;
 }
 
@@ -361,6 +362,34 @@ void refresh_metadata() {
     SdStorage::release();
 }
 
+bool clock_window(int64_t utc, ClockWindow &out) {
+    if (!metadata_mutex || xSemaphoreTake(metadata_mutex, portMAX_DELAY) != pdTRUE) return false;
+    out = {};
+    bool ready = history_ready && files_revision == SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
+    int64_t selected = -1;
+    for (uint32_t i = 0; ready && i < row_count; ++i) {
+        const auto &row = rows[i];
+        const auto &v = row.value;
+        if (v.esp_start.source == WiFiSetup::ClockSource::Unknown) continue;
+        const int64_t start = int64_t(v.esp_start.seconds) + (v.esp_start.milliseconds != 0);
+        if (start > utc) { out.until = std::min(out.until,start); continue; }
+        if (row.scanned != ALL_FILES) { ready = false; break; }
+        int64_t native;
+        if (!parse_prefix(v.file_prefix,native)) continue;
+        const auto first = start + v.start_seconds - native;
+        if (utc < first) { out.until = std::min(out.until,first); continue; }
+        const auto end = start + v.end_seconds - native;
+        if (utc < end && start >= selected) {
+            selected = start;
+            out.offset = native - start;
+            out.until = std::min(out.until,end);
+            out.paired = true;
+        }
+    }
+    xSemaphoreGive(metadata_mutex);
+    return ready;
+}
+
 void release_page(Page &page) {
     aircannect::Memory::free(page.sessions);
     page = {};
@@ -464,6 +493,7 @@ PageResult copy_page(const char *since, Page &out, const char *cursor, uint32_t 
 namespace EdfCatalog {
 void publish_session(const SessionMetadata &) {}
 void refresh_metadata() {}
+bool clock_window(int64_t, ClockWindow &) { return false; }
 void release_page(Page &page) { page = {}; }
 PageResult copy_page(const char *, Page &out, const char *, uint32_t, bool) {
     out = {};

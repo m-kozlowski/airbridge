@@ -259,7 +259,9 @@ curl --anyauth -u "$AUTH" -H 'Content-Type: application/json' \
 
 BLE actions: `scan`, `stop_scan`, `connect` (optional `addr`), `disconnect`,
 `enable`, `disable`, `start_feed`, `stop_feed`, `delete_bond` (`addr`),
-`delete_all_bonds`, `autoconnect` (`addr`, `enabled: "true"` or `"false"`).
+`delete_all_bonds`, `autoconnect` and `recordings` (`addr`, `enabled: "true"`
+or `"false"`). Only supported known sensors have a boolean `recordings` in
+the GET response.
 Scan completion changes `ble_revision` in status; then fetch `/api/ble`.
 
 For `/api/cmd`, `$` commands target AirBridge; other commands target

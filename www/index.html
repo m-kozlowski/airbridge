@@ -4866,16 +4866,20 @@ function renderBleDevices(id, devices, known) {
     const actions = row.querySelector('.ble-device-actions');
     const message = known ? 'bleKnownMsg' : 'bleMsg';
     if (known) {
-      const auto = document.createElement('button');
-      auto.className = 'btn ble-auto' + (device.autoconnect ? ' btn-accent' : '');
-      uiText(auto, uiMessage(device.autoconnect ? 'ble.autoOn' : 'ble.autoOff'));
-      auto.setAttribute('aria-pressed', String(device.autoconnect));
-      auto.onclick = async () => {
-        auto.disabled = true;
-        await bleAction('autoconnect', device.addr, {enabled:String(!device.autoconnect)}, message);
-        auto.disabled = false;
-      };
-      actions.appendChild(auto);
+      for (const [key, on, off] of [['autoconnect','ble.autoOn','ble.autoOff'],
+                                    ['recordings','ble.recordingsOn','ble.recordingsOff']]) {
+        if (!(key in device)) continue;
+        const button = document.createElement('button');
+        button.className = 'btn ble-auto' + (device[key] ? ' btn-accent' : '');
+        uiText(button, uiMessage(device[key] ? on : off));
+        button.setAttribute('aria-pressed', String(device[key]));
+        button.onclick = async () => {
+          button.disabled = true;
+          await bleAction(key, device.addr, {enabled:String(!device[key])}, message);
+          button.disabled = false;
+        };
+        actions.appendChild(button);
+      }
     }
     const connect = document.createElement('button');
     connect.className = 'btn btn-accent ble-connect';

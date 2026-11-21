@@ -1887,6 +1887,7 @@ static void handleBleStatus(AsyncWebServerRequest *request) {
         jsonAddString(json, "addr", known[i].addr, false);
         jsonAddString(json, "name", known[i].name);
         jsonAddBool(json, "autoconnect", known[i].autoconnect);
+        if (known[i].supports_recordings) jsonAddBool(json, "recordings", known[i].recordings);
         json += '}';
     }
     json += "]}";
@@ -1930,13 +1931,15 @@ static void handleBleAction(AsyncWebServerRequest *request) {
         }
         result = "connecting";
         ok = true;
-    } else if (action == "autoconnect") {
+    } else if (action == "autoconnect" || action == "recordings") {
         if (enabled != "true" && enabled != "false") {
             request->send(400, "application/json", "{\"error\":\"enabled must be true or false\"}");
             return;
         }
-        ok = OxiBle::set_autoconnect(addr.c_str(), enabled == "true");
-        result = ok ? "autoconnect saved" : "unknown sensor or settings write failed";
+        ok = action == "recordings" ? OxiBle::set_recordings(addr.c_str(), enabled == "true")
+                                    : OxiBle::set_autoconnect(addr.c_str(), enabled == "true");
+        result = ok ? (action == "recordings" ? "history setting saved" : "autoconnect saved")
+                    : "unknown sensor or settings write failed";
     } else if (action == "disconnect") {
         OxiBle::disconnect();
         result = "disconnected";

@@ -2663,6 +2663,7 @@ static EdfCatalog::SessionMetadata session_metadata(uint8_t finalized_mask = 0) 
     memcpy(metadata.therapy_day, status.therapy_day, sizeof(metadata.therapy_day));
     memcpy(metadata.file_prefix, status.file_prefix, sizeof(metadata.file_prefix));
     metadata.start_seconds = session_clock.native_start;
+    metadata.esp_start = session_esp_start;
     uint32_t coverage = 0;
     size_t i = 0;
     for (const OutputFile *output : {&brp.output, &pld.output, &sad.output, &eve, &csl}) {

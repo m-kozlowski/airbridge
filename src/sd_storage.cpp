@@ -90,6 +90,11 @@ uint32_t file_scope_mask(const char *path) {
     uint32_t mask = 1u << unsigned(FileScope::All);
     for (const auto &root : roots)
         if (paths_overlap(path, root.path)) mask |= root.scopes;
+    if (paths_overlap(path, "/airbridge/oximetry")) {
+        const char *ext = strrchr(strrchr(path, '/'), '.');
+        if (!ext || !strcasecmp(ext, ".bin") || !strcasecmp(ext, ".json"))
+            mask |= 1u << unsigned(FileScope::Oximetry);
+    }
     // Receipt directories are account-specific; the roots above cover ancestors.
     if (!strncasecmp(path, "/airbridge/smb_", 15) ||
         !strncasecmp(path, "/airbridge/shq_", 15)) mask |= exports;

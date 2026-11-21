@@ -15,6 +15,10 @@
 #include <new>
 #include <strings.h>
 #include "nvs_optional.h"
+#include "board.h"
+#if AB_STORAGE_HAS_SDCARD
+#include "o2ring_history.h"
+#endif
 
 #define OXI_TASK_STACK      4096
 #define OXI_TASK_PRIO       4
@@ -192,6 +196,11 @@ static void known_load() {
         auto_key[0] = 'n';
         if (p.isKey(auto_key))
             strlcpy(device.name, p.getString(auto_key, "").c_str(), sizeof(device.name));
+#if AB_STORAGE_HAS_SDCARD
+        device.supports_recordings = O2Ring::model(device.name);
+        auto_key[0] = 'r';
+        device.recordings = device.supports_recordings && p.getBool(auto_key, false);
+#endif
         portENTER_CRITICAL(&known_mux);
         known_devices[known_count++] = device;
         portEXIT_CRITICAL(&known_mux);
@@ -275,6 +284,9 @@ static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
         device.addr_type = addr_type;
         bool renamed = name_saved && strcmp(device.name, learned_name) != 0;
         if (renamed) strlcpy(device.name, learned_name, sizeof(device.name));
+#if AB_STORAGE_HAS_SDCARD
+        device.supports_recordings = O2Ring::model(device.name);
+#endif
         portEXIT_CRITICAL(&known_mux);
         if (renamed) status_revision.fetch_add(1);
     }
@@ -294,6 +306,9 @@ static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
     auto &device = known_devices[known_count++];
     strlcpy(device.addr, addr, sizeof(device.addr));
     if (name_saved) strlcpy(device.name, learned_name, sizeof(device.name));
+#if AB_STORAGE_HAS_SDCARD
+    device.supports_recordings = O2Ring::model(device.name);
+#endif
     device.autoconnect = autoconnect;
     device.addr_type = addr_type;
     portEXIT_CRITICAL(&known_mux);
@@ -321,6 +336,8 @@ static bool known_remove(const char *addr) {
             key[0] = 't';
             p.remove(key);
             key[0] = 'n';
+            if (p.isKey(key)) p.remove(key);
+            key[0] = 'r';
             if (p.isKey(key)) p.remove(key);
             p.end();
         }
@@ -564,6 +581,14 @@ static std::atomic<bool> viatom_initial_probe{false};
 static std::atomic<bool> viatom_time_pending{false};
 #define VIATOM_WRITE_CHUNK_LEN 20
 #define VIATOM_WRITE_CHUNK_DELAY_MS 50
+
+#if AB_STORAGE_HAS_SDCARD
+static bool history_link = false;
+static char history_peer[18]{};
+static void history_notify_cb(NimBLERemoteCharacteristic *, uint8_t *p, size_t n, bool) {
+    O2Ring::notify(p, n);
+}
+#endif
 
 static void viatom_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
     if (len > 0 && Log::get_cat_level(CAT_OXI) >= LOG_DEBUG) {
@@ -1021,7 +1046,7 @@ class OxiClientCB : public NimBLEClientCallbacks {
 static OxiClientCB clientCB;
 
 
-static bool subscribe_services(NimBLEClient *cl) {
+static bool subscribe_services(NimBLEClient *cl, const char *name) {
     bool got_spo2 = false;
     bool got_hr = false;
 
@@ -1081,7 +1106,15 @@ static bool subscribe_services(NimBLEClient *cl) {
         NimBLERemoteService *viatomSvc = cl->getService(VIATOM_SERVICE_UUID);
         if (viatomSvc) {
             NimBLERemoteCharacteristic *viatomRead = viatomSvc->getCharacteristic(VIATOM_READ_UUID);
-            if (viatomRead && viatomRead->canNotify() && viatomRead->subscribe(true, viatom_notify_cb)) {
+            auto notify = viatom_notify_cb;
+#if AB_STORAGE_HAS_SDCARD
+            history_link = O2Ring::model(name);
+            if (history_link) {
+                O2Ring::begin(cl->getPeerAddress().toString().c_str());
+                notify = history_notify_cb;
+            }
+#endif
+            if (viatomRead && viatomRead->canNotify() && viatomRead->subscribe(true, notify)) {
                 Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed Viatom read\n");
                 viatom_initial_probe.store(false);
                 viatom_time_pending.store(false);
@@ -1175,37 +1208,25 @@ static void set_nonin_datetime(NimBLEClient *cl) {
     }
 }
 
-static void set_viatom_datetime() {
-    if (!WiFiSetup::time_synced() || !viatom_write_chr) return;
-
-    struct tm t;
-    time_t now = time(nullptr);
-    localtime_r(&now, &t);
-
-    // json {"SetTIME":"YYYY-MM-DD,HH:MM:SS"}
-    char json[48];
-    strftime(json, sizeof(json), "{\"SetTIME\":\"%Y-%m-%d,%H:%M:%S\"}", &t);
-    int json_len = strlen(json);
-
-    // AA CMD ~CMD BLK_LO BLK_HI LEN_LO LEN_HI [json] CRC8
-    int pkt_len = 7 + json_len + 1;
+static bool viatom_send(uint8_t cmd, uint16_t index, const uint8_t *payload, size_t size) {
     uint8_t pkt[64];
+    if (size > sizeof(pkt)-8) return false;
+    int pkt_len = 8 + size;
     pkt[0] = 0xAA;
-    pkt[1] = 0x16;  // CMD_CONFIG
-    pkt[2] = 0x16 ^ 0xFF;
-    pkt[3] = 0x00; pkt[4] = 0x00;  // block
-    pkt[5] = json_len & 0xFF;
-    pkt[6] = (json_len >> 8) & 0xFF;
-    memcpy(pkt + 7, json, json_len);
-
-    uint8_t crc = crc8_ccitt(pkt, 7 + json_len);
-    pkt[7 + json_len] = crc;
+    pkt[1] = cmd;
+    pkt[2] = ~cmd;
+    pkt[3] = uint8_t(index);
+    pkt[4] = uint8_t(index >> 8);
+    pkt[5] = size;
+    pkt[6] = 0;
+    if (size) memcpy(pkt + 7, payload, size);
+    pkt[7 + size] = crc8_ccitt(pkt, 7 + size);
 
     bool ok = true;
     for (int off = 0; off < pkt_len; off += VIATOM_WRITE_CHUNK_LEN) {
         int chunk_len = pkt_len - off;
         if (chunk_len > VIATOM_WRITE_CHUNK_LEN) chunk_len = VIATOM_WRITE_CHUNK_LEN;
-        if (!viatom_write_chr->writeValue(pkt + off, chunk_len, false)) {
+        if (!viatom_write_chr || !viatom_write_chr->writeValue(pkt + off, chunk_len, false)) {
             ok = false;
             break;
         }
@@ -1214,7 +1235,17 @@ static void set_viatom_datetime() {
         }
     }
 
-    if (ok) {
+    return ok;
+}
+
+static void set_viatom_datetime() {
+    if (!WiFiSetup::time_synced()) return;
+    struct tm t;
+    time_t now = time(nullptr);
+    localtime_r(&now, &t);
+    char json[48];
+    size_t n = strftime(json, sizeof(json), "{\"SetTIME\":\"%Y-%m-%d,%H:%M:%S\"}", &t);
+    if (n && viatom_send(0x16,0,reinterpret_cast<uint8_t *>(json),n)) {
         Log::logf(CAT_OXI, LOG_INFO, "Viatom datetime set: %s\n", json);
     } else {
         Log::logf(CAT_OXI, LOG_WARN, "Viatom datetime write failed\n");
@@ -1317,6 +1348,9 @@ void OxiBle::task(void *param) {
     char connected_name[32] = {};
 
     while (true) {
+#if AB_STORAGE_HAS_SDCARD
+        O2Ring::start_archive();
+#endif
         if (handle_memory_pause()) {
             vTaskDelay(pdMS_TO_TICKS(50));
             continue;
@@ -1355,12 +1389,28 @@ void OxiBle::task(void *param) {
         }
 
         bool charging = charging_requested.exchange(false);
+#if AB_STORAGE_HAS_SDCARD
+        if (history_link && (state != OXI_STREAMING || !viatom_write_chr)) {
+            history_link = false;
+            O2Ring::end();
+        }
+#endif
         OxiBlePolicy::Disconnect data_problem = OxiBlePolicy::Disconnect::None;
         if (state == OXI_STREAMING) {
             portENTER_CRITICAL(&sample_mux);
             data_problem = ble_samples.check(millis());
             portEXIT_CRITICAL(&sample_mux);
         }
+#if AB_STORAGE_HAS_SDCARD
+        if (history_link && O2Ring::keep_connected(millis())) {
+            charging = false;
+            if (data_problem == OxiBlePolicy::Disconnect::Invalid)
+                data_problem = OxiBlePolicy::Disconnect::None;
+        } else if (history_link && O2Ring::off_finger_timeout(millis()) &&
+                   data_problem == OxiBlePolicy::Disconnect::None) {
+            data_problem = OxiBlePolicy::Disconnect::Invalid;
+        }
+#endif
         if (disconnect_requested || charging || data_problem != OxiBlePolicy::Disconnect::None) {
             disconnect_requested = false;
             request_connect(CONN_NONE, nullptr);
@@ -1657,7 +1707,7 @@ void OxiBle::task(void *param) {
                     portENTER_CRITICAL(&sample_mux);
                     ble_samples.start(millis());
                     portEXIT_CRITICAL(&sample_mux);
-                    if (!subscribe_services(pClient)) {
+                    if (!subscribe_services(pClient, dev_name.length() ? dev_name.c_str() : saved_name)) {
                         Log::logf(CAT_OXI, LOG_DEBUG, "No suitable services, disconnecting\n");
                         pClient->disconnect();
                         continue;
@@ -1694,6 +1744,9 @@ void OxiBle::task(void *param) {
                         Log::logf(CAT_OXI, LOG_WARN, "Sensor connected but not saved: known list full or NVS write failed\n");
                     }
                     failed_addr[0] = 0;
+#if AB_STORAGE_HAS_SDCARD
+                    if (history_link) strlcpy(history_peer, addr.c_str(), sizeof(history_peer));
+#endif
                     last_failure = nullptr;
                     connected = true;
                     break;
@@ -1765,6 +1818,25 @@ void OxiBle::task(void *param) {
         update_observer(state == OXI_OBSERVING && scanner->isScanning());
 
         // Viatom: poll sensor readings every 2s while streaming
+#if AB_STORAGE_HAS_SDCARD
+        if (history_link && state == OXI_STREAMING && viatom_write_chr && pClient->isConnected()) {
+            portENTER_CRITICAL(&known_mux);
+            int i = known_index(history_peer);
+            bool download = i >= 0 && known_devices[i].recordings;
+            portEXIT_CRITICAL(&known_mux);
+            O2Ring::downloads(download);
+            if (!O2Ring::poll(millis(), [](O2Ring::Command c, uint16_t b, const uint8_t *p, size_t n) {
+                    return viatom_send(c, b, p, n);
+                }, [](const uint8_t *p, bool charging) {
+                    if (!viatom_initial_probe.exchange(true) && !charging)
+                        known_set_charging(history_peer, false);
+                    if (charging) charging_requested.store(true);
+                    const int pulse = p[1] | uint16_t(p[2]) << 8;
+                    const bool valid = !charging && p[0] && p[0] <= 100 && pulse > 0 && pulse < 250;
+                    feed_ble_sample(valid ? p[0] : -1, valid ? pulse : -1, valid);
+                })) pClient->disconnect();
+        } else
+#endif
         if (state == OXI_STREAMING && viatom_write_chr && pClient->isConnected()) {
             static uint32_t last_viatom_poll = 0;
             if (viatom_time_pending.exchange(false) && !charging_requested.load()) {
@@ -1877,13 +1949,16 @@ int OxiBle::get_known_devices(oxi_known_device_t *out, int max) {
     return n;
 }
 
-bool OxiBle::set_autoconnect(const char *addr, bool enabled) {
+static bool set_known_option(const char *addr, bool enabled, bool recordings) {
     char key[15];
     if (!autoconnect_key(addr, key) || !known_store_mutex || !known_ready) return false;
     xSemaphoreTake(known_store_mutex, portMAX_DELAY);
     portENTER_CRITICAL(&known_mux);
     int index = known_index(addr);
-    bool unchanged = index >= 0 && known_devices[index].autoconnect == enabled;
+    if (recordings && index >= 0 && !known_devices[index].supports_recordings) index = -1;
+    if (recordings) key[0] = 'r';
+    auto field = recordings ? &oxi_known_device_t::recordings : &oxi_known_device_t::autoconnect;
+    bool unchanged = index >= 0 && known_devices[index].*field == enabled;
     portEXIT_CRITICAL(&known_mux);
     bool ok = unchanged;
     if (index >= 0 && !unchanged) {
@@ -1894,14 +1969,22 @@ bool OxiBle::set_autoconnect(const char *addr, bool enabled) {
         }
         if (ok) {
             portENTER_CRITICAL(&known_mux);
-            known_devices[index].autoconnect = enabled;
-            if (!enabled) known_devices[index].holdoff = {};
+            known_devices[index].*field = enabled;
+            if (!enabled && !recordings) known_devices[index].holdoff = {};
             portEXIT_CRITICAL(&known_mux);
             status_revision.fetch_add(1);
         }
     }
     xSemaphoreGive(known_store_mutex);
     return ok;
+}
+
+bool OxiBle::set_autoconnect(const char *addr, bool enabled) {
+    return set_known_option(addr, enabled, false);
+}
+
+bool OxiBle::set_recordings(const char *addr, bool enabled) {
+    return set_known_option(addr, enabled, true);
 }
 
 // Internal: must run on the BLE task (touches NimBLE + NVS).

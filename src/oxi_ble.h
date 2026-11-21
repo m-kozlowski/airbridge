@@ -35,6 +35,7 @@ struct oxi_known_device_t {
     char addr[18] = {};
     char name[32] = {};
     bool autoconnect = true;
+    bool supports_recordings = false, recordings = false;
 };
 
 struct oxi_scan_result_t {
@@ -70,6 +71,7 @@ namespace OxiBle {
 
     int get_known_devices(oxi_known_device_t *out, int max);
     bool set_autoconnect(const char *addr, bool enabled);
+    bool set_recordings(const char *addr, bool enabled);
 
     // Async: enqueue a deletion request. Actual stop-scan / disconnect /
     // unpair happens in the BLE task. Safe to call from any context.

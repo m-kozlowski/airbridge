@@ -52,6 +52,7 @@ struct SessionMetadata {
     char therapy_day[9] = {};
     char file_prefix[16] = {};
     int64_t start_seconds = 0, end_seconds = 0;
+    WiFiSetup::WallTime esp_start{};
     uint32_t file_sizes[SESSION_FILE_COUNT] = {};
     uint8_t files_mask = 0, part_mask = 0;
     bool closed = false;
@@ -84,6 +85,14 @@ void release_page(Page &page);
 void publish_session(const SessionMetadata &session);
 // Standby worker only. Acquires/releases its own opportunistic SD access.
 void refresh_metadata();
+
+// EDF civil seconds minus ESP seconds for this instant. When no recorded
+// session covers it, the caller uses its local timezone, not a guessed anchor.
+struct ClockWindow {
+    int64_t offset = 0, until = INT64_MAX;
+    bool paired = false;
+};
+bool clock_window(int64_t esp_seconds, ClockWindow &out);
 
 // Recorder/storage worker only, with SD ownership. Reloads after a filesystem
 // revision (including remount); does not reconstruct a missing existing catalog.
