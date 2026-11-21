@@ -595,6 +595,17 @@ static void history_notify_cb(NimBLERemoteCharacteristic *, uint8_t *p, size_t n
 }
 #endif
 
+static void feed_viatom_live(const uint8_t *p, bool charging) {
+    const int pulse = p[1] | uint16_t(p[2]) << 8;
+    const bool valid = !charging && p[0] > 0 && p[0] <= 100 && pulse > 0 && pulse < 250;
+#if AB_STORAGE_HAS_SDCARD
+    if (!charging && (p[11] & 1))
+        OxiLive::observe(pClient->getPeerAddress().getVal(), p[0], pulse, valid,
+                         p[10] == 0xff ? -1.0f : p[10] / 10.0f, p[9]);
+#endif
+    feed_ble_sample(valid ? p[0] : -1, valid ? pulse : -1, valid);
+}
+
 static void viatom_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
     if (len > 0 && Log::get_cat_level(CAT_OXI) >= LOG_DEBUG) {
         char hex[64] = {};
@@ -613,14 +624,7 @@ static void viatom_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, siz
             return;
         }
         if (!viatom_initial_probe.exchange(true)) viatom_time_pending.store(true);
-        uint8_t spo2 = data[7];
-        uint16_t hr = data[8] | ((uint16_t)data[9] << 8);
-        bool no_finger = (spo2 == 0 || spo2 == 0xFF || hr == 0 || hr == 0xFF);
-        if (!no_finger && spo2 <= 100 && hr < 250) {
-            feed_ble_sample((int8_t)spo2, (int16_t)hr, true);
-        } else {
-            feed_ble_sample(-1, -1, false);
-        }
+        feed_viatom_live(data + 7, false);
     }
 }
 
@@ -763,11 +767,16 @@ static void oxyii_process_frame(uint8_t *frame, size_t frame_len) {
     if (payload_len >= 10) pulse |= uint16_t(payload[9]) << 8;
     bool valid = spo2 > 0 && spo2 <= 100 && pulse > 0 && pulse != 0xFF && pulse < 250;
 #if AB_STORAGE_HAS_SDCARD
+    const bool measured = valid || payload[5] == 1;
+    const bool charging = payload_len >= 13 && (payload[12] == 1 || payload[12] == 2);
     if (history_link) {
-        const bool charging = payload_len >= 13 && (payload[12] == 1 || payload[12] == 2);
-        O2Ring::Oxyii::contact(valid || payload[5] == 1, payload[5], charging, millis());
+        O2Ring::Oxyii::contact(measured, payload[5], charging, millis());
         if (charging) charging_requested.store(true);
     }
+    if (!charging && payload_len >= 10)
+        OxiLive::observe(pClient->getPeerAddress().getVal(), spo2, pulse, valid,
+                         measured ? payload[7] / 10.0f : -1.0f,
+                         measured && payload_len >= 12 ? payload[11] : -1);
 #endif
     Log::logf(CAT_OXI, LOG_DEBUG, "OxyII: SpO2=%d HR=%d valid=%d\n",
               spo2, pulse, valid);
@@ -1920,9 +1929,7 @@ void OxiBle::task(void *param) {
                     if (!viatom_initial_probe.exchange(true) && !charging)
                         known_set_charging(history_peer, false);
                     if (charging) charging_requested.store(true);
-                    const int pulse = p[1] | uint16_t(p[2]) << 8;
-                    const bool valid = !charging && p[0] && p[0] <= 100 && pulse > 0 && pulse < 250;
-                    feed_ble_sample(valid ? p[0] : -1, valid ? pulse : -1, valid);
+                    feed_viatom_live(p, charging);
                 })) pClient->disconnect();
         } else
 #endif
