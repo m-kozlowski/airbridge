@@ -143,9 +143,9 @@ only while therapy is inactive.
 
 BLE oximeters are managed from the **Oximetry** tab. For UDP oximetry, see [udp_oximetry.md](udp_oximetry.md).
 
-**History** (off by default, per O2Ring) saves stored recordings to the SD
+**History** (off by default, per O2Ring or O2Ring-S) saves stored recordings to the SD
 card after the ring is removed or placed on charge. It does not affect live
-readings. Not available for O2Ring-S.
+readings.
 
 Only one source feeds at a time. First to deliver data wins, 10 seconds of silence releases.
 

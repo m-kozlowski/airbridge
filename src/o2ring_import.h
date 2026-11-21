@@ -11,6 +11,16 @@ inline bool model(const char *name) {
     return !strcmp(name, "O2Ring") || (!strncmp(name, "O2Ring ", 7) && name[7] >= '0' && name[7] <= '9');
 }
 
+inline bool oxyii_model(std::string_view name) {
+    for (std::string_view model : {"O2Ring S", "O2Ring-S", "SHQO2Pro", "S8-AW"}) {
+        if (name == model || (name.size() > model.size() && name.substr(0, model.size()) == model &&
+            (name[model.size()] == ' ' || name[model.size()] == '_'))) return true;
+    }
+    return name.substr(0, 6) == "T8520_";
+}
+
+inline bool supports_recordings(const char *name) { return model(name) || oxyii_model(name); }
+
 inline bool valid_source(std::string_view sn) {
     return !sn.empty() && sn.size() <= 32 &&
            sn.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
@@ -30,6 +40,7 @@ struct Import {
     char id[15]{};
     uint32_t offset = 0, size = 0;
     bool enabled = false, publish = false, recheck = false;
+    bool byte_addressed = false;
     enum Window { Unknown, Worn, Removed, Charging } window = Unknown;
     uint32_t idle_since = 0, last_contact = 0, last_write = 0;
     bool wrote = false;
@@ -124,7 +135,7 @@ struct Import {
     }
 
     bool opened(uint32_t length) {
-        if (!length || length > Block * 65536U) return false;
+        if (!length || (!byte_addressed && length > Block * 65536U)) return false;
         size = length;
         step = Step::Stat;
         return true;
@@ -138,7 +149,7 @@ struct Import {
         }
         if (!has_partial) recheck = false;
         offset = static_cast<uint32_t>(partial);
-        if (offset != size) offset -= offset % Block;
+        if (!byte_addressed && offset != size) offset -= offset % Block;
         step = offset == size ? Step::Close : Step::Read;
     }
 

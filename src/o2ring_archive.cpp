@@ -174,7 +174,12 @@ bool convert(const std::string &root, const char *source, Bin &b) {
     uint8_t header[45];
     if (in.size() < sizeof(header)) return true;
     if (!in.read_at(0, header, sizeof(header))) return false;
-    if (!b.decode_header(header, in.size())) {
+    uint8_t footer[RingBinLayout::SFooter];
+    if (RingBinLayout::s_header(header)) {
+        if (in.size() < RingBinLayout::SMinSize) return true;
+        if (!in.read_at(in.size() - sizeof(footer), footer, sizeof(footer))) return false;
+    }
+    if (!b.decode_header(header, in.size(), footer)) {
         Log::logf(CAT_OXI, LOG_WARN, "Invalid O2Ring BIN %s\n", bin.c_str());
         return true;
     }
@@ -212,7 +217,7 @@ bool convert(const std::string &root, const char *source, Bin &b) {
     }
     if (old.open(sd, csv.c_str())) {
         char first[112];
-        if (!csv_row(first, b.utc, axis.p[0].offset, header + 40)) return false;
+        if (!csv_row(first, b.utc, axis.p[0].offset, header + b.layout.offset(0), b.layout)) return false;
         const auto expected = meta + first;
         const size_t n = std::min<uint64_t>(old.size(), expected.size());
         std::string prefix(n, '\0');
@@ -262,13 +267,14 @@ bool convert(const std::string &root, const char *source, Bin &b) {
                 !out.open(sd, part.c_str(), bytes))
                 return false;
         }
-        size_t n = std::min<size_t>(sizeof(raw) / 5, b.samples - i);
-        if (!in.read_at(40 + uint64_t(i) * 5, raw, n * 5)) return false;
+        const size_t stride = b.layout.stride();
+        size_t n = std::min<size_t>(sizeof(raw) / stride, b.samples - i);
+        if (!in.read_at(b.layout.offset(i), raw, n * stride)) return false;
         for (size_t j = 0; j < n; ++j, ++i) {
             if (slice + 1 < axis.count && i == axis.p[slice + 1].first) ++slice;
             char row[112];
             const size_t len =
-                csv_row(row, b.utc + int64_t(i) * b.interval, axis.p[slice].offset, raw + j * 5);
+                csv_row(row, b.utc + int64_t(i) * b.interval, axis.p[slice].offset, raw + j * stride, b.layout);
             if (!len || (used + len > WRITE_CHUNK_BYTES && !flush())) return false;
             memcpy(chunk + used, row, len);
             used += len;

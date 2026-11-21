@@ -1,6 +1,6 @@
 #pragma once
 #include "air10_clock.h"
-#include "sd_storage.h"
+#include "ring_bin_layout.h"
 #include <cstdio>
 #include <ctime>
 #include <string_view>
@@ -11,6 +11,7 @@ struct Recording {
     int64_t wall = 0, local_start = 0, utc = 0, observed_ms = 0;
     bool listed = false;
     uint32_t samples = 0, interval = 0;
+    RingBinLayout layout;
 
     bool identify(std::string_view name) {
         if (name.size() != 14) return false;
@@ -34,7 +35,15 @@ struct Recording {
         return utc >= 0;
     }
 
-    bool decode_header(const uint8_t *p, uint64_t size) {
+    bool decode_header(const uint8_t *p, uint64_t size, const uint8_t *footer = nullptr) {
+        layout.oxyii = RingBinLayout::s_header(p);
+        if (layout.oxyii) {
+            if (!footer || !RingBinLayout::s_footer_matches(footer, RingBinLayout::SFooter, size) ||
+                SdStorage::get_le32(footer + 8) != wall) return false;
+            samples = SdStorage::get_le32(footer + 12);
+            interval = 1;
+            return true;
+        }
         if (p[0] != 3 || p[1] || size <= 40 || size != SdStorage::get_le32(p + 9) || (size - 40) % 5)
             return false;
         char stamp[16];
@@ -67,14 +76,14 @@ struct Recording {
 inline constexpr char Columns[] =
     "Time,Oxygen Level,Pulse Rate,Motion,O2 Reminder,PR Reminder,UTC,PI\r\n";
 
-inline size_t csv_row(char (&out)[112], time_t utc, int64_t offset, const uint8_t *p) {
+inline size_t csv_row(char (&out)[112], time_t utc, int64_t offset, const uint8_t *p, RingBinLayout layout = {}) {
     tm t{};
     char native[32], iso[32];
     time_t edf = utc + offset;
     if (!gmtime_r(&edf, &t) || !strftime(native, sizeof(native), "%H:%M:%S %b %d %Y", &t) ||
         !gmtime_r(&utc, &t) || !strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S.000Z", &t))
         return 0;
-    int n = snprintf(out, sizeof(out), "%s,%u,%u,%u,,,%s,\r\n", native, p[0], p[1], p[3], iso);
+    int n = snprintf(out, sizeof(out), "%s,%u,%u,%u,,,%s,\r\n", native, p[0], p[1], layout.motion(p), iso);
     return n > 0 && size_t(n) < sizeof(out) ? size_t(n) : 0;
 }
 }

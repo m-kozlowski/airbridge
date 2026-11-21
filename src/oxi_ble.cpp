@@ -197,7 +197,7 @@ static void known_load() {
         if (p.isKey(auto_key))
             strlcpy(device.name, p.getString(auto_key, "").c_str(), sizeof(device.name));
 #if AB_STORAGE_HAS_SDCARD
-        device.supports_recordings = O2Ring::model(device.name);
+        device.supports_recordings = O2Ring::supports_recordings(device.name);
         auto_key[0] = 'r';
         device.recordings = device.supports_recordings && p.getBool(auto_key, false);
 #endif
@@ -285,7 +285,7 @@ static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
         bool renamed = name_saved && strcmp(device.name, learned_name) != 0;
         if (renamed) strlcpy(device.name, learned_name, sizeof(device.name));
 #if AB_STORAGE_HAS_SDCARD
-        device.supports_recordings = O2Ring::model(device.name);
+        device.supports_recordings = O2Ring::supports_recordings(device.name);
 #endif
         portEXIT_CRITICAL(&known_mux);
         if (renamed) status_revision.fetch_add(1);
@@ -307,7 +307,7 @@ static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
     strlcpy(device.addr, addr, sizeof(device.addr));
     if (name_saved) strlcpy(device.name, learned_name, sizeof(device.name));
 #if AB_STORAGE_HAS_SDCARD
-    device.supports_recordings = O2Ring::model(device.name);
+    device.supports_recordings = O2Ring::supports_recordings(device.name);
 #endif
     device.autoconnect = autoconnect;
     device.addr_type = addr_type;
@@ -628,6 +628,7 @@ static void viatom_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, siz
 #define OXYII_NO_PENDING_CMD         0xFE
 #define OXYII_SENSOR_POLL_MS         1000
 #define OXYII_RESPONSE_TIMEOUT_MS    1500
+#define OXYII_FILE_TIMEOUT_MS        6000
 #define OXYII_RX_BUF_LEN             640
 #define OXYII_TX_BUF_LEN             32
 
@@ -657,6 +658,13 @@ static const char *oxyii_command_name(uint8_t cmd) {
         case OXYII_CMD_SETUP: return "setup";
         case OXYII_CMD_SET_TIME: return "set_time";
         case OXYII_CMD_AUTH: return "auth";
+#if AB_STORAGE_HAS_SDCARD
+        case O2Ring::Oxyii::Identity: return "identity";
+        case O2Ring::Oxyii::List: return "file_list";
+        case O2Ring::Oxyii::Open: return "file_open";
+        case O2Ring::Oxyii::Read: return "file_read";
+        case O2Ring::Oxyii::Close: return "file_close";
+#endif
         case OXYII_NO_PENDING_CMD: return "none";
         default: return "unknown";
     }
@@ -692,7 +700,7 @@ static void oxyii_reset() {
     oxyii_stream_started = false;
 }
 
-static void oxyii_process_frame(const uint8_t *frame, size_t frame_len) {
+static void oxyii_process_frame(uint8_t *frame, size_t frame_len) {
     if (frame_len < 8 || frame[0] != 0xA5) return;
 
     uint8_t cmd = frame[1];
@@ -710,19 +718,30 @@ static void oxyii_process_frame(const uint8_t *frame, size_t frame_len) {
     }
 
     uint8_t pending_cmd = oxyii_pending_cmd;
+    if (pending_cmd != cmd) return;
+#if AB_STORAGE_HAS_SDCARD
+    if (history_link && O2Ring::Oxyii::file_command(cmd)) {
+        const uint32_t sent = oxyii_pending_ms;
+        oxyii_clear_pending();
+        if (!O2Ring::Oxyii::reply(cmd, frame + 7, payload_len, sent, millis())) {
+            oxyii_log_problem(cmd, "invalid file reply");
+            pClient->disconnect();
+        }
+        return;
+    }
+#endif
     oxyii_clear_pending();
-    if (pending_cmd == OXYII_CMD_SETUP && cmd == OXYII_CMD_SETUP) {
+    if (cmd == OXYII_CMD_SETUP) {
         oxyii_need_time_sync = true;
         return;
     }
-    if (pending_cmd == OXYII_CMD_SET_TIME && cmd == OXYII_CMD_SET_TIME) return;
-    if (pending_cmd != OXYII_CMD_LIVE_SAMPLES || cmd != OXYII_CMD_LIVE_SAMPLES) {
-        Log::logf(CAT_OXI, LOG_DEBUG, "OxyII RX ignored cmd=%s pending=%s\n",
-                  oxyii_command_name(cmd), oxyii_command_name(pending_cmd));
-        return;
-    }
+    if (cmd != OXYII_CMD_LIVE_SAMPLES) return;
 
-    if (payload_len < 9) {
+    size_t min_live = 9;
+#if AB_STORAGE_HAS_SDCARD
+    if (history_link) min_live = 10;
+#endif
+    if (payload_len < min_live) {
         oxyii_log_problem(OXYII_CMD_LIVE_SAMPLES, "short response");
         return;
     }
@@ -735,8 +754,16 @@ static void oxyii_process_frame(const uint8_t *frame, size_t frame_len) {
 
     const uint8_t *payload = frame + 7;
     uint8_t spo2 = payload[6];
-    uint8_t pulse = payload[8];
+    uint16_t pulse = payload[8];
+    if (payload_len >= 10) pulse |= uint16_t(payload[9]) << 8;
     bool valid = spo2 > 0 && spo2 <= 100 && pulse > 0 && pulse != 0xFF && pulse < 250;
+#if AB_STORAGE_HAS_SDCARD
+    if (history_link) {
+        const bool charging = payload_len >= 13 && (payload[12] == 1 || payload[12] == 2);
+        O2Ring::Oxyii::contact(valid || payload[5] == 1, payload[5], charging, millis());
+        if (charging) charging_requested.store(true);
+    }
+#endif
     Log::logf(CAT_OXI, LOG_DEBUG, "OxyII: SpO2=%d HR=%d valid=%d\n",
               spo2, pulse, valid);
     if (valid) {
@@ -796,6 +823,9 @@ static bool oxyii_write_frame(uint8_t cmd, const uint8_t *payload, size_t payloa
 
 static bool oxyii_send_command(uint8_t cmd, const uint8_t *payload, size_t payload_len,
                                uint32_t now_ms, bool expect_reply = true) {
+#if AB_STORAGE_HAS_SDCARD
+    if (history_link && expect_reply) O2Ring::Oxyii::expect(cmd, oxyii_sequence);
+#endif
     if (!oxyii_write_frame(cmd, payload, payload_len)) return false;
 
     if (expect_reply) {
@@ -855,9 +885,29 @@ static bool oxyii_sync_datetime(uint32_t now_ms) {
 static void oxyii_poll(uint32_t now_ms) {
     if (!oxyii_write_chr || !pClient || !pClient->isConnected()) return;
 
+    uint32_t timeout = OXYII_RESPONSE_TIMEOUT_MS;
+#if AB_STORAGE_HAS_SDCARD
+    if (history_link) {
+        size_t length;
+        if (auto *frame = O2Ring::Oxyii::take_frame(length)) {
+            oxyii_process_frame(frame, length);
+            if (!oxyii_write_chr || !pClient->isConnected()) return;
+            if (oxyii_pending_cmd != OXYII_NO_PENDING_CMD)
+                O2Ring::Oxyii::expect(oxyii_pending_cmd, uint8_t(oxyii_sequence - 1));
+        }
+        if (O2Ring::Oxyii::file_command(oxyii_pending_cmd)) timeout = OXYII_FILE_TIMEOUT_MS;
+    }
+#endif
     if (oxyii_pending_cmd != OXYII_NO_PENDING_CMD &&
-        now_ms - oxyii_pending_ms >= OXYII_RESPONSE_TIMEOUT_MS) {
+        now_ms - oxyii_pending_ms >= timeout) {
         oxyii_log_problem(oxyii_pending_cmd, "response timeout");
+#if AB_STORAGE_HAS_SDCARD
+        if (history_link && O2Ring::Oxyii::file_command(oxyii_pending_cmd) &&
+            oxyii_pending_cmd != O2Ring::Oxyii::Identity) {
+            pClient->disconnect();
+            return;
+        }
+#endif
         oxyii_reset_rx();
         oxyii_clear_pending();
     }
@@ -890,6 +940,25 @@ static void oxyii_poll(uint32_t now_ms) {
         return;
     }
 
+#if AB_STORAGE_HAS_SDCARD
+    if (history_link) {
+        // History obtains the pre-set RTC and commits the file list before C0.
+        oxyii_need_time_sync = false;
+        if (now_ms - oxyii_last_poll_ms < OXYII_SENSOR_POLL_MS) {
+            O2Ring::Oxyii::Request r;
+            if (!O2Ring::Oxyii::next(now_ms, r)) {
+                Log::logf(CAT_OXI, LOG_WARN, "O2Ring-S recording not saved\n");
+                pClient->disconnect();
+            } else if (r.cmd == O2Ring::Oxyii::SetTime) {
+                if (!oxyii_sync_datetime(now_ms)) oxyii_log_problem(r.cmd, "write failed");
+            } else if (r.cmd && !oxyii_send_command(r.cmd, r.payload, r.length, now_ms)) {
+                oxyii_log_problem(r.cmd, "write failed");
+                pClient->disconnect();
+            }
+            return;
+        }
+    }
+#endif
     if (oxyii_need_time_sync) {
         if (!WiFiSetup::time_synced()) {
             Log::logf(CAT_OXI, LOG_DEBUG, "Skipping OxyII datetime - NTP not synced\n");
@@ -1087,12 +1156,24 @@ static bool subscribe_services(NimBLEClient *cl, const char *name) {
                 oxyii_reset();
                 oxyii_write_chr = oxyiiWrite;
                 oxyii_need_auth = true;
-                if (oxyiiNotify->subscribe(true, oxyii_notify_cb)) {
+                auto notify = oxyii_notify_cb;
+#if AB_STORAGE_HAS_SDCARD
+                history_link = O2Ring::oxyii_model(name);
+                if (history_link) {
+                    O2Ring::begin(cl->getPeerAddress().toString().c_str(), true);
+                    notify = history_notify_cb;
+                }
+#endif
+                if (oxyiiNotify->subscribe(true, notify)) {
                     Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed OxyII notify\n");
                     got_spo2 = got_hr = true;
                 } else {
                     Log::logf(CAT_OXI, LOG_DEBUG, "OxyII notification subscribe failed\n");
                     oxyii_reset();
+#if AB_STORAGE_HAS_SDCARD
+                    if (history_link) O2Ring::end();
+                    history_link = false;
+#endif
                 }
             } else {
                 Log::logf(CAT_OXI, LOG_DEBUG,
@@ -1390,7 +1471,7 @@ void OxiBle::task(void *param) {
 
         bool charging = charging_requested.exchange(false);
 #if AB_STORAGE_HAS_SDCARD
-        if (history_link && (state != OXI_STREAMING || !viatom_write_chr)) {
+        if (history_link && (state != OXI_STREAMING || (!viatom_write_chr && !oxyii_write_chr))) {
             history_link = false;
             O2Ring::end();
         }
@@ -1819,12 +1900,14 @@ void OxiBle::task(void *param) {
 
         // Viatom: poll sensor readings every 2s while streaming
 #if AB_STORAGE_HAS_SDCARD
-        if (history_link && state == OXI_STREAMING && viatom_write_chr && pClient->isConnected()) {
+        if (history_link && state == OXI_STREAMING) {
             portENTER_CRITICAL(&known_mux);
             int i = known_index(history_peer);
             bool download = i >= 0 && known_devices[i].recordings;
             portEXIT_CRITICAL(&known_mux);
             O2Ring::downloads(download);
+        }
+        if (history_link && state == OXI_STREAMING && viatom_write_chr && pClient->isConnected()) {
             if (!O2Ring::poll(millis(), [](O2Ring::Command c, uint16_t b, const uint8_t *p, size_t n) {
                     return viatom_send(c, b, p, n);
                 }, [](const uint8_t *p, bool charging) {
