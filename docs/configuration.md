@@ -132,9 +132,6 @@ is inactive.
 | `sleephq_device_id` | *(empty)* | Optional SleepHQ device ID for CPAP imports |
 | `sleephq_oximetry_source` | *(empty)* | Empty disables oximetry uploads; `auto` includes all devices; `udp` or a device ID selects just that source. Independent of the local report selection. |
 
-For the same ring, SleepHQ export prefers the downloaded recording. When
-ring downloads are enabled, its live CSV waits until local noon as a fallback.
-
 ### Oximetry
 
 | Key | Default | Description |
