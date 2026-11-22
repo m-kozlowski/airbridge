@@ -107,7 +107,7 @@ enum class Result { Idle, More, Busy, Error };
 Result submit(Chunk &chunk) {
     if (!recorder.load()) {
         Session sd;
-        const bool granted = sd.begin();
+        const bool granted = sd.begin(Access::LiveOximetry);
         const bool ok = granted && media == mount_revision() && chunk.background(sd);
         const bool error = !ok && sd.valid();
         sd.end();
@@ -236,10 +236,11 @@ Result step(uint32_t now) {
         next_recovery = now;
     }
     if (!mounted() || !local_access_allowed()) return Result::Busy;
-    if (!recorder.load() && !AirSenseState::local_background_allowed()) return Result::Busy;
+    if (!recorder.load() && !AirSenseState::live_oximetry_allowed()) return Result::Busy;
     Sample s;
     const bool queued = xQueuePeek(input, &s, 0);
-    if (!queued && !recovered && !recorder.load() && int32_t(now - next_recovery) >= 0) {
+    if (!queued && !recovered && !recorder.load() && int32_t(now - next_recovery) >= 0 &&
+        AirSenseState::local_background_allowed()) {
         recovered = recover_partials();
         if (!recovered) next_recovery = now + 5000;
     }

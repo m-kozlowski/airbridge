@@ -20,7 +20,7 @@ enum class CardType : uint8_t { Unknown, Sd, Sdhc, Mmc, Sdio };
 enum class Bus : uint8_t { None, Sdmmc, Spi };
 // Firmware is exclusive and remains valid under the ResMed owner's OTA claim.
 // Only ResmedOta may request it; ordinary sessions still stop during raw UART.
-enum class Access : uint8_t { Background, ReadOnly, Exclusive, Firmware };
+enum class Access : uint8_t { Background, ReadOnly, Exclusive, Firmware, LiveOximetry };
 enum class IoEvent : uint8_t { Waiting, WaitingForReader, Complete };
 
 struct SpiError {

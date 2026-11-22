@@ -34,5 +34,6 @@ bool system_idle();
 bool esp_update_allowed();
 bool device_standby();
 bool local_background_allowed();
+bool live_oximetry_allowed();
 
 }  // namespace AirSenseState

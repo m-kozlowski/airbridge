@@ -257,6 +257,11 @@ bool local_background_allowed() {
     return (state == SYS_IDLE || state == SYS_ERROR) && rop() != 1;
 }
 
+bool live_oximetry_allowed() {
+    const auto state = Arbiter::get_state();
+    return state == SYS_THERAPY || ((state == SYS_IDLE || state == SYS_ERROR) && rop() != 1);
+}
+
 void poll() {
     const auto state = Arbiter::get_state();
     const bool allowed = state == SYS_IDLE || state == SYS_THERAPY || state == SYS_ERROR;

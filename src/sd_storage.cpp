@@ -365,11 +365,23 @@ bool firmware_allowed() {
         ResmedOta::is_active() && (state == SYS_IDLE || state == SYS_OTA_AIRSENSE);
 }
 
+bool background_slot(Access access) {
+    return access == Access::Background || access == Access::LiveOximetry;
+}
+
+bool access_allowed(Access access) {
+    if (access == Access::Firmware) return firmware_allowed();
+    if (access == Access::LiveOximetry)
+        return local_access_allowed() && !__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE) &&
+               AirSenseState::live_oximetry_allowed();
+    return background_allowed();
+}
+
 bool background_allowed(uint32_t expected) {
     if (!expected) return false;
     for (const Lease &session : sessions)
         if (expected == __atomic_load_n(&session.generation, __ATOMIC_ACQUIRE))
-            return session.access == Access::Firmware ? firmware_allowed() : background_allowed();
+            return access_allowed(session.access);
     return false;
 }
 
@@ -437,8 +449,9 @@ void process_request(Request &value) {
 #endif
     } else if (request->kind == Request::Begin) {
         refresh_background_waiters();
-        if (!mounted() || !(request->access == Access::Firmware ? firmware_allowed() : background_allowed())) return;
-        const bool background_turn = request->access == Access::Background &&
+        if (!mounted() || !access_allowed(request->access)) return;
+        const bool background = background_slot(request->access);
+        const bool background_turn = background &&
             request_background_turn(*request);
         if (maintenance_pending()) return;
         if (request->access == Access::Exclusive || request->access == Access::Firmware) {
@@ -452,7 +465,7 @@ void process_request(Request &value) {
             }
             if (exclusive_waiter != request->generation || active_sessions || direct_owner) return;
         } else if (direct_owner || exclusive_waiter) {
-            if (exclusive_waiter && request->access == Access::Background) {
+            if (exclusive_waiter && background) {
                 background_resume_pending = true;
             }
             return;
@@ -467,7 +480,7 @@ void process_request(Request &value) {
             if (read_blocked(request->path)) return;
             for (size_t i = 1; i < 3; ++i)
                 if (!sessions[i].generation) { slot = &sessions[i]; break; }
-        } else if (request->access == Access::Background) {
+        } else if (background) {
             if (!background_turn || sessions[0].generation) return;
             slot = &sessions[0];
             refresh_background_waiters(request->generation);
@@ -482,7 +495,7 @@ void process_request(Request &value) {
         slot->access = request->access;
         __atomic_store_n(&slot->generation, request->generation, __ATOMIC_RELEASE);
         __atomic_add_fetch(&active_sessions, 1, __ATOMIC_RELEASE);
-        if (request->access == Access::Background) {
+        if (background) {
             __atomic_store_n(&background_turn_at, millis(), __ATOMIC_RELEASE);
             if (background_resume_pending &&
                 uint32_t(millis() - background_resume_at) < BACKGROUND_RESUME_MS)
@@ -604,7 +617,7 @@ bool dispatch(Request &request, bool control) {
     request.done = xSemaphoreCreateBinaryStatic(&done_state);
     request.success = false;
     Request *pointer = &request;
-    QueueHandle_t queue = control ? requests : request.access == Access::Background
+    QueueHandle_t queue = control ? requests : background_slot(request.access)
         ? background_requests : interactive_requests;
     const bool queued = xQueueSend(queue, &pointer, control ? portMAX_DELAY : 0) == pdTRUE;
     if (queued) {
@@ -1488,7 +1501,7 @@ bool Session::yield_requested() const {
     const bool peer_waiting = __atomic_load_n(&first_background_waiter, __ATOMIC_ACQUIRE) &&
         uint32_t(millis() - __atomic_load_n(&first_background_waiter_at, __ATOMIC_ACQUIRE)) < BACKGROUND_RESUME_MS;
     const bool turn_complete = uint32_t(millis() - __atomic_load_n(&background_turn_at, __ATOMIC_ACQUIRE)) >= BACKGROUND_TURN_MS;
-    return access_ == Access::Background && valid() && (maintenance_pending() ||
+    return background_slot(access_) && valid() && (maintenance_pending() ||
         (peer_waiting && turn_complete) ||
         (__atomic_load_n(&exclusive_waiter, __ATOMIC_ACQUIRE) &&
          generation_ != __atomic_load_n(&protected_background, __ATOMIC_ACQUIRE)));
