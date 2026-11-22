@@ -1,6 +1,7 @@
 #include "oxi_sources.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "oximetry_csv.h"
+#include <algorithm>
 #include <mutex>
 
 namespace OxiSources {
@@ -81,10 +82,21 @@ void clear_known() {
 
 void snapshot(Snapshot &out) {
     std::lock_guard<std::mutex> lock(mutex);
+    uint8_t order[Limit];
+    static_assert(Limit <= UINT8_MAX);
     out.count = 0;
-    for (const auto &e : entries) {
-        if (!*e.id) continue;
-        auto &c = out.choices[out.count++];
+    for (size_t i = 0; i < Limit; ++i)
+        if (*entries[i].id) order[out.count++] = i;
+
+    std::sort(order, order + out.count, [](uint8_t a, uint8_t b) {
+        const auto &left = entries[a], &right = entries[b];
+        if (left.known != right.known) return left.known;
+        if (left.last != right.last) return left.last > right.last;
+        return strcmp(left.id, right.id) < 0;
+    });
+    for (size_t i = 0; i < out.count; ++i) {
+        const auto &e = entries[order[i]];
+        auto &c = out.choices[i];
         strlcpy(c.id, e.id, sizeof(c.id));
         strlcpy(c.name, *e.name ? e.name : *e.serial ? e.serial : e.id, sizeof(c.name));
     }
