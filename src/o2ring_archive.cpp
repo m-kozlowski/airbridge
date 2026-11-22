@@ -309,10 +309,10 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     return true;
 }
 
-bool archive_source(const char *source, ReportOximetry::Parts &parts, bool &converted) {
+bool archive_source(const char *source, const char *day, ReportOximetry::Parts &parts, bool &converted) {
     const auto root = std::string(Root) + "/" + source;
     Items<Name> days;
-    if (!names(root, days, true, [](auto n) { return digits(n, 8); })) return false;
+    if (!recording_days(root, day, days)) return false;
     Items<Bin> bins;
     for (size_t d = 0; d < days.count; ++d) {
         Items<Name> files;
@@ -356,21 +356,36 @@ bool archive_source(const char *source, ReportOximetry::Parts &parts, bool &conv
     return true;
 }
 
-bool scan(bool rings = true, bool live = true) {
+bool scan(bool rings = true, bool live = true, bool incremental = false) {
+    static uint32_t published_clocks;
+    static bool ring_complete = false;
     ReportOximetry::Parts memory, streams;
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
     const auto old_clocks = EdfCatalog::revision();
     bool converted = true;
     if (rings) {
+        OximetryFolder folder;
+        if (incremental && ring_complete && old_clocks == published_clocks &&
+            !ReportOximetry::retain_other_folders(false, memory, folder)) return false;
         Items<Name> sources;
         if (!names(Root, sources, true, valid_source)) return false;
         for (size_t i = 0; i < sources.count; ++i)
-            if (!archive_source(sources.p[i].text, memory, converted)) return false;
+            if ((!*folder.source || !strcasecmp(folder.source, sources.p[i].text)) &&
+                !archive_source(sources.p[i].text, folder.day, memory, converted)) return false;
     }
-    if (live && !ReportOximetry::live_parts(streams)) return false;
+    if (live) {
+        OximetryFolder folder;
+        if (incremental && !ReportOximetry::retain_other_folders(true, streams, folder)) return false;
+        if (!ReportOximetry::live_parts(streams, folder)) return false;
+    }
     if ((rings && (old_files != files_revision(FileScope::Oximetry) || old_clocks != EdfCatalog::revision())) ||
         (live && old_live != files_revision(FileScope::LiveOximetry))) return false;
-    return ReportOximetry::publish(memory, rings, streams, live, old_files, old_live) && converted;
+    if (!ReportOximetry::publish(memory, rings, streams, live, old_files, old_live)) return false;
+    if (rings) {
+        published_clocks = old_clocks;
+        ring_complete = converted;
+    }
+    return converted;
 }
 }
 
@@ -393,7 +408,7 @@ void start_archive() {
     if (xTaskCreate(
             [](void *arg) {
                 const auto mask = reinterpret_cast<uintptr_t>(arg);
-                retry.store(!scan(mask & 1, mask & 2));
+                retry.store(!scan(mask & 1, mask & 2, true));
                 working.store(false);
                 vTaskDelete(nullptr);
             },

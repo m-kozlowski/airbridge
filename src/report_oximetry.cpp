@@ -355,15 +355,34 @@ bool Parts::push(const Part &part) {
     return Items<Extent>::push(extent);
 }
 
-bool live_parts(Parts &out) {
+bool retain_other_folders(bool live, Parts &out, SdStorage::OximetryFolder &changed) {
+    std::lock_guard<std::mutex> lock(index_mutex);
+    if (!(live ? live_loaded : rings_loaded)) return true;
+    changed = SdStorage::oximetry_changes(live ? FileScope::LiveOximetry : FileScope::Oximetry,
+                                          live ? live_files : ring_files);
+    if (!*changed.source) return true;
+    const auto &old = live ? live_index : ring_index;
+    for (size_t i = 0; i < old.count; ++i) {
+        const auto &rec = old.recordings.p[old.p[i].recording];
+        if (!strcasecmp(changed.source, rec.source)) {
+            const auto *day = rec.path + sizeof(OximetryCsv::Root) + strlen(rec.source) + 1;
+            if (!*changed.day || !strncmp(changed.day, day, 8)) continue;
+        }
+        if (!out.push(old.at(i))) return false;
+    }
+    return true;
+}
+
+bool live_parts(Parts &out, const SdStorage::OximetryFolder &changed) {
     using namespace OxiArchive;
     Items<Name> sources;
     if (!names(OximetryCsv::Root, sources, true, OximetryCsv::live_source)) return false;
     for (size_t i = 0; i < sources.count; ++i) {
         const auto source = sources.p[i].text;
+        if (*changed.source && strcasecmp(source, changed.source)) continue;
         const auto root = std::string(OximetryCsv::Root) + "/" + source;
         Items<Name> days;
-        if (!names(root, days, true, [](auto n) { return digits(n, 8); })) return false;
+        if (!recording_days(root, changed.day, days)) return false;
         for (size_t d = 0; d < days.count; ++d) {
             const auto directory = root + "/" + days.p[d].text;
             struct Filename {

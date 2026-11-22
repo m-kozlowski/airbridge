@@ -1273,10 +1273,61 @@ uint32_t files_revision(FileScope scope) {
     return revision;
 }
 
+struct FolderHistory {
+    OximetryFolder folder;
+    uint32_t revision, source_since, day_since;
+};
+
+static FolderHistory &folder_history(FileScope scope) {
+    static FolderHistory recent[2]{};
+    return recent[scope == FileScope::LiveOximetry];
+}
+
+static OximetryFolder oximetry_folder(const char *path) {
+    OximetryFolder folder;
+    constexpr char prefix[] = "/airbridge/oximetry/";
+    if (!path || strncasecmp(path, prefix, sizeof(prefix) - 1)) return folder;
+    const char *source = path + sizeof(prefix) - 1;
+    const auto n = strcspn(source, "/");
+    if (!n || n >= sizeof(folder.source)) return folder;
+    memcpy(folder.source, source, n);
+    if (source[n]) {
+        const auto *day = source + n + 1;
+        if (strspn(day, "0123456789") == 8 && (!day[8] || day[8] == '/'))
+            memcpy(folder.day, day, 8);
+    }
+    return folder;
+}
+
+OximetryFolder oximetry_changes(FileScope scope, uint32_t since) {
+    OximetryFolder folder;
+    portENTER_CRITICAL(&status_mux);
+    const auto &h = folder_history(scope);
+    const auto revision = file_mutation_revision[size_t(scope)];
+    if (revision == h.revision && revision != since && revision - since <= revision - h.source_since) {
+        folder = h.folder;
+        if (revision - since > revision - h.day_since) folder.day[0] = 0;
+    }
+    portEXIT_CRITICAL(&status_mux);
+    return folder;
+}
+
 void notify_files_changed(const char *path, const char *destination) {
     const uint32_t mask = file_scope_mask(path) |
         (destination ? file_scope_mask(destination) : 0);
+    const uint32_t ox = (1u << unsigned(FileScope::Oximetry)) | (1u << unsigned(FileScope::LiveOximetry));
+    const auto folder = (mask & ox) && !destination ? oximetry_folder(path) : OximetryFolder{};
     portENTER_CRITICAL(&status_mux);
+    for (auto scope : {FileScope::Oximetry, FileScope::LiveOximetry}) {
+        if (!(mask & (1u << unsigned(scope)))) continue;
+        auto &h = folder_history(scope);
+        const auto before = file_mutation_revision[size_t(scope)];
+        if (h.revision != before || strcasecmp(folder.source, h.folder.source))
+            h.source_since = h.day_since = before;
+        else if (strcmp(folder.day, h.folder.day)) h.day_since = before;
+        h.folder = folder;
+        h.revision = before + 1;
+    }
     for (size_t i = 0; i < size_t(FileScope::Count); ++i)
         if (mask & (1u << i)) ++file_mutation_revision[i];
     portEXIT_CRITICAL(&status_mux);

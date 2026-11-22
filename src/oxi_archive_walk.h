@@ -82,4 +82,11 @@ bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept) {
     Turn sd;
     return sd.acquire() && names(sd, path, items, dirs, accept);
 }
+
+inline bool recording_days(const std::string &root, const char *day, Items<Name> &days) {
+    if (!*day) return names(root, days, true, [](auto n) { return digits(n, 8); });
+    Name selected{};
+    memcpy(selected.text, day, 9);
+    return days.push(selected);
+}
 }

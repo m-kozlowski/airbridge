@@ -24,7 +24,8 @@ struct Parts : OxiArchive::Items<Extent> {
     bool push(const Part &part);
     Part at(size_t i) const { return {recordings.p[p[i].recording], p[i]}; }
 };
-bool live_parts(Parts &out);
+bool retain_other_folders(bool live, Parts &out, SdStorage::OximetryFolder &changed);
+bool live_parts(Parts &out, const SdStorage::OximetryFolder &changed = {});
 bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, uint32_t ring_files,
              uint32_t live_files);
 uint32_t revision();
