@@ -41,7 +41,7 @@ struct Original {
 };
 bool originals(OxiArchive::Items<Original> &out, bool &ready);
 bool visit_devices(bool (*visit)(void *, const char *id, const char *label), void *ctx);
-bool days(aircannect::LargeTextBuffer &out);
+bool days(aircannect::LargeTextBuffer &out, uint32_t &version);
 int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
          aircannect::LargeTextBuffer &out);
 }

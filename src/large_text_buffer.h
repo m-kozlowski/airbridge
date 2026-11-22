@@ -30,6 +30,11 @@ public:
 
     bool append(const char *text);
     bool append(const char *text, size_t len);
+    bool remove_suffix(char suffix) {
+        if (!length_ || data_[length_ - 1] != suffix) return false;
+        data_[--length_] = 0;
+        return true;
+    }
 
 private:
     bool ensure_capacity(size_t needed);

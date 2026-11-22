@@ -550,8 +550,10 @@ bool originals(Items<Original> &out, bool &ready) {
     return true;
 }
 
-bool days(aircannect::LargeTextBuffer &out) {
+bool days(aircannect::LargeTextBuffer &out, uint32_t &version) {
     std::lock_guard<std::mutex> lock(index_mutex);
+    version = revision();
+    if (!version) return true;
     OxiArchive::Items<uint16_t> dates;
     for (auto *list : {&ring_index, &live_index})
         for (size_t i = 0; i < list->count; ++i) {
@@ -563,7 +565,7 @@ bool days(aircannect::LargeTextBuffer &out) {
         }
     if (dates.count) std::sort(dates.p, dates.p + dates.count);
     char text[48];
-    snprintf(text, sizeof(text), ",\"archive\":%u,\"oximetry_days\":[", unsigned(revision()));
+    snprintf(text, sizeof(text), ",\"archive\":%u,\"oximetry_days\":[", unsigned(version));
     out += text;
     for (size_t i = 0; i < dates.count; ++i)
         if (!i || dates.p[i] != dates.p[i - 1]) {

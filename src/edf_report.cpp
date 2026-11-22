@@ -2321,7 +2321,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     }
     job.body.print("]");
     aircannect::Memory::free(days);
-    if (include_archive && ReportOximetry::revision() && !ReportOximetry::days(job.body)) return false;
+    if (include_archive && !ReportOximetry::days(job.body, job.archive_revision)) return false;
     return job.body.print("}") && job.body.good();
 }
 
@@ -3939,7 +3939,7 @@ bool work_once() {
     publish(State::Building);
     const uint32_t index_started = timing.stamp();
     bool recovered_index = false;
-    if (job && job->request.action == Action::Days && !index_ready && !ReportOximetry::revision()) {
+    if (job && job->request.action == Action::Days && !index_ready) {
         ReportArtifact::Document document;
         Payload saved;
         if (ReportArtifact::document_lookup(session, "/airbridge/report/index", nullptr, document) == ReportArtifact::Lookup::Ready &&
@@ -3954,7 +3954,9 @@ bool work_once() {
                 parsed["revision"] = revision() + 1;
                 parsed["data_revision"] = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
                 const size_t written = serializeJson(parsed, job->body);
-                recovered_index = job->body.good() && written == measureJson(parsed);
+                recovered_index = job->body.good() && written == measureJson(parsed) &&
+                    job->body.remove_suffix('}') && ReportOximetry::days(job->body, job->archive_revision) &&
+                    job->body.append("}");
             }
             if (!recovered_index) job->body.clear();
         }
@@ -4477,6 +4479,7 @@ int poll(uint32_t id, Result &out) {
         get_status(publication);
         if (job.code == 200 && (!SdStorage::local_access_allowed() || !SdStorage::mounted() || !publication.mounted ||
             job.data_revision != publication.data_revision ||
+            (job.request.action == Action::Days && job.archive_revision != ReportOximetry::revision()) ||
             SdStorage::files_revision(SdStorage::FileScope::Reports) != job.files_revision)) { code = 409; break; }
         EdfCatalog::Status catalog;
         EdfCatalog::get_status(catalog);

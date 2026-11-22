@@ -2255,7 +2255,7 @@ function applyReportStatus(d) {
     reportArchiveRevision = d.report_oximetry_revision;
     reportCalendar.cache = null;
     if (source === 'edf' && document.getElementById('p-report').classList.contains('active')) {
-      if (reportLoading) reportDirty = true;
+      if (reportLoading) { reportDataEpoch++; reportDirty = true; }
       else if (reportPlot.summary?.view === 'day') refreshReportOximetry().catch(reportOxiError);
       else if (!changed && !reportPlot.summary && document.getElementById('reportView').value === 'day') loadReport();
     }
@@ -2536,6 +2536,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
     if (offline) days = await reportCachedBinary('current-index');
     else {
       days = await edfReportRequest('days','action=days',generation,signal);
+      if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
       await reportStoreBinary('current-index',days);
     }
   }
