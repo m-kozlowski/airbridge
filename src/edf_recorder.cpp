@@ -1766,8 +1766,10 @@ static CatalogRecovery recover_catalog_entry(const char *day, const char *prefix
         EdfPending::Record intent;
         const auto read = read_pending(path, intent);
         have_intent = read == PendingRead::Ready && !strcmp(intent.prefix, prefix) && !strcmp(intent.day, day);
-        if (!have_intent && (read == PendingRead::Unavailable || !reject_pending(path)))
+        if (!have_intent && (read == PendingRead::Unavailable || !reject_pending(path))) {
+            post_error("cannot recover session journal");
             return CatalogRecovery::WaitForJournal;
+        }
         if (have_intent) entry.esp_start = intent.esp_start;
     } else if (errno && errno != ENOENT) return CatalogRecovery::WaitForJournal;
     if (retry_dir) {
