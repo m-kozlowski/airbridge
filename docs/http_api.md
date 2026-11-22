@@ -319,8 +319,9 @@ Add `part=N` for 5-second min/max cells and duration-weighted histograms,
 or `part=N&level=raw` for individual samples. Times are EDF milliseconds;
 raw row offsets are relative to the part start. For live parts, `hold_ms`
 limits how long a reading covers before the next row or the part end.
-A stale archive returns
-`409`; use the current index after `report_oximetry_revision` changes.
+For a part request, its own `version` can be used as `archive`. This remains
+valid across changes to other nights. A stale version returns `409`; use
+the current index after `report_oximetry_revision` changes.
 
 ```sh
 curl --anyauth -u "$AUTH" "$BASE/api/settings"

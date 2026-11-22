@@ -2729,6 +2729,15 @@ async function refreshReportOximetry() {
   if (!summary.day && index.oximetry_days?.length) { loadReport(true); return; }
   if (!next && !reportPlot.oxi) return;
   if (!next && summary.oximetry_only) { loadReport(true); return; }
+  const open = reportPlot.oxi;
+  if (open && next && open.dataset===next.dataset && open.day===next.day &&
+      next.parts.length===open.parts.length && next.parts.every((p,i)=>{
+        const old=open.parts[i];
+        return p.version && p.version===old.version && p.id===old.id && p.device===old.device;
+      })) {
+    open.version=next.version;
+    return;
+  }
   configureReportOximetry(next,reportPlot.oxi?.device);
 }
 
@@ -2781,7 +2790,8 @@ async function loadReportOxiPlots(request, px, signal) {
     const overlap=parts.some(q=>p!==q && p.start<q.end && q.start<p.end);
     const fine=request.view[0]<p.end && request.view[1]>p.start && (request.view[1]-request.view[0])/px<5000;
     let raw=fine || overlap || !ranges.some(([a,b])=>a<=p.start && b>=p.end);
-    const prefix='oxi:'+state.dataset+':'+state.version+':'+p.id+':';
+    const version=p.version || state.version;
+    const prefix=(p.version?'oxi-part:':'oxi:')+state.dataset+':'+version+':'+p.id+':';
     const key=prefix+(raw?'raw':p.hold_ms>1200?'overview:'+p.hold_ms:'overview');
     let data=await reportCachedBinary(key);
     if (!data && !raw) {
@@ -2790,7 +2800,7 @@ async function loadReportOxiPlots(request, px, signal) {
     }
     if (!data) {
       if (lastStatus.report_available!==true) throw new Error('report_range_not_cached');
-      data=await edfReportRequest('oxi-block','action=oximetry&day='+state.day+'&archive='+state.version+
+      data=await edfReportRequest('oxi-block','action=oximetry&day='+state.day+'&archive='+version+
         '&part='+p.id+'&level='+(raw?'raw':'overview'),request.generation,signal);
       await reportStoreBinary(key,data);
     }

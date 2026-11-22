@@ -4322,7 +4322,8 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     if (!publication.mounted) return reject("no_sd");
     if (!publication.available) return reject("not_idle");
     if (request.revision && request.revision != publication.data_revision) return reject("stale_revision");
-    if (request.action == Action::Oximetry && request.archive != ReportOximetry::revision()) return reject("stale_revision");
+    if (request.action == Action::Oximetry && !request.part && request.archive != ReportOximetry::revision())
+        return reject("stale_revision");
     const bool locked = mutex && xSemaphoreTake(mutex, 0) == pdTRUE;
     bool full = false;
     if (join_active(request, id, full)) {
@@ -4345,6 +4346,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
         if (request.action != Action::Reindex && current_index &&
             !job.recovered_index && !job.cancelled && !job.issue && job.state == JobState::Complete && job.code == 200 &&
             job.data_revision == publication.data_revision && job.request == request &&
+            (request.action != Action::Oximetry || job.archive_revision == publication.oximetry_revision) &&
             (request.action != Action::Days || (job.artifact_revision == publication.artifact_revision &&
                                                job.archive_revision == publication.oximetry_revision)) &&
             ((request.action != Action::Summary && request.action != Action::History && request.action != Action::Days) ||

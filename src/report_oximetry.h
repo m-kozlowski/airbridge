@@ -17,11 +17,14 @@ struct Recording {
 struct Extent {
     int64_t start = 0, end = 0;
     uint32_t first = 0, bytes = 0, recording = 0;
+    uint32_t id = 0, version = 0;
 };
 struct Part : Recording, Extent {};
 struct Parts : OxiArchive::Items<Extent> {
     OxiArchive::Items<Recording> recordings;
+    OxiArchive::Items<uint32_t> by_id;
     bool push(const Part &part);
+    const Extent *find(uint32_t id) const;
     Part at(size_t i) const { return {recordings.p[p[i].recording], p[i]}; }
 };
 bool retain_other_folders(bool live, Parts &out, SdStorage::OximetryFolder &changed);
