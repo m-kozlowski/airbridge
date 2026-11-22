@@ -9,6 +9,7 @@
 
 #include <Arduino.h>
 #include <FS.h>
+#include <algorithm>
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -145,6 +146,7 @@ static uint32_t next_start_ms = 0;
 static uint32_t next_recording_state_ms = 0;
 static bool storage_ready = false;
 static bool journals_deferred = false;
+static uint32_t journal_retry_ms = 0, journal_retry_at = 0;
 static uint32_t next_storage_ms = 0;
 
 static fs::FS *storage = nullptr;
@@ -1729,7 +1731,79 @@ static bool prefix_in_snapshot(const char *prefixes, uint32_t count,
     return false;
 }
 
+struct DeferredSession {
+    char day[9], prefix[16];
+    uint32_t modified;
+    DeferredSession *next;
+};
+static DeferredSession *deferred_sessions = nullptr;
+
+enum class CatalogRecovery { Done, WaitForJournal, Failed };
+
+static CatalogRecovery recover_catalog_entry(const char *day, const char *prefix,
+                                             uint32_t modified, bool journals_recovered,
+                                             const char *retry_dir = nullptr) {
+    char path[80];
+    pending_path(prefix, path, sizeof(path));
+    if (!journals_recovered) {
+        char copy[88];
+        for (const char *suffix : {".part", ".bak"}) {
+            snprintf(copy, sizeof(copy), "%s%s", path, suffix);
+            errno = 0;
+            fs::File f = storage->open(copy, FILE_READ);
+            if (f ? !f.isDirectory() : errno && errno != ENOENT)
+                return CatalogRecovery::WaitForJournal;
+        }
+    }
+    EdfCatalog::Entry entry{};
+    strncpy(entry.therapy_day, day, sizeof(entry.therapy_day) - 1);
+    strncpy(entry.file_prefix, prefix, sizeof(entry.file_prefix) - 1);
+    entry.flags = EdfCatalog::ENTRY_LIVE_COMPLETE;
+    if (status.identification_ready) entry.flags |= EdfCatalog::ENTRY_IDENTIFICATION_READY;
+    bool have_intent = false;
+    errno = 0;
+    if (storage->exists(path)) {
+        EdfPending::Record intent;
+        const auto read = read_pending(path, intent);
+        have_intent = read == PendingRead::Ready && !strcmp(intent.prefix, prefix) && !strcmp(intent.day, day);
+        if (!have_intent && (read == PendingRead::Unavailable || !reject_pending(path)))
+            return CatalogRecovery::WaitForJournal;
+        if (have_intent) entry.esp_start = intent.esp_start;
+    } else if (errno && errno != ENOENT) return CatalogRecovery::WaitForJournal;
+    if (retry_dir) {
+        errno = 0;
+        if (!session_files_complete_at(retry_dir, prefix))
+            return errno && errno != ENOENT ? CatalogRecovery::Failed : CatalogRecovery::Done;
+    }
+    if (!have_intent && str_contains_day(day)) entry.flags |= EdfCatalog::ENTRY_STR_READY;
+    entry.finalized_epoch = modified ? modified : static_cast<uint32_t>(time(nullptr));
+    if (!EdfCatalog::commit(entry)) return CatalogRecovery::Failed;
+    Log::logf(CAT_EDF, LOG_INFO, "catalog recovered %s/%s\n", day, prefix);
+    return CatalogRecovery::Done;
+}
+
+static bool retry_catalog_entries(bool journals_recovered) {
+    auto link = &deferred_sessions;
+    while (auto *s = *link) {
+        EdfCatalog::Entry known;
+        char dir[40];
+        snprintf(dir, sizeof(dir), "/DATALOG/%s", s->day);
+        if (!EdfCatalog::find(s->prefix, known) &&
+            recover_catalog_entry(s->day, s->prefix, s->modified, journals_recovered, dir) != CatalogRecovery::Done) {
+            link = &s->next;
+            continue;
+        }
+        *link = s->next;
+        aircannect::Memory::free(s);
+    }
+    return !deferred_sessions;
+}
+
 static bool reconcile_catalog(bool journals_recovered = true) {
+    while (auto *s = deferred_sessions) {
+        deferred_sessions = s->next;
+        aircannect::Memory::free(s);
+    }
     if (!storage->exists("/DATALOG")) return true;
     EdfCatalog::Status catalog;
     EdfCatalog::get_status(catalog);
@@ -1796,45 +1870,19 @@ static bool reconcile_catalog(bool journals_recovered = true) {
                 ? prefix_in_snapshot(known_prefixes, known_count, prefix)
                 : EdfCatalog::find(prefix, entry);
             if (known) continue;
-            entry = {};
-            strncpy(entry.therapy_day, day_name,
-                    sizeof(entry.therapy_day) - 1);
-            strncpy(entry.file_prefix, prefix,
-                    sizeof(entry.file_prefix) - 1);
-            entry.flags = EdfCatalog::ENTRY_LIVE_COMPLETE;
-            if (status.identification_ready)
-                entry.flags |= EdfCatalog::ENTRY_IDENTIFICATION_READY;
-            char pending[80];
-            pending_path(prefix, pending, sizeof(pending));
-            if (!journals_recovered) {
-                char copy[88];
-                bool awaiting_copy = false;
-                for (const char *suffix : {".part", ".bak"}) {
-                    snprintf(copy, sizeof(copy), "%s%s", pending, suffix);
-                    errno = 0;
-                    fs::File candidate = storage->open(copy, FILE_READ);
-                    awaiting_copy |= candidate ? !candidate.isDirectory() : errno && errno != ENOENT;
-                }
-                if (awaiting_copy) continue;
-            }
-            bool have_intent = false;
-            if (storage->exists(pending)) {
-                EdfPending::Record intent;
-                const auto read = read_pending(pending, intent);
-                have_intent = read == PendingRead::Ready && !strcmp(intent.prefix, prefix) &&
-                              !strcmp(intent.day, day_name);
-                if (!have_intent && (read == PendingRead::Unavailable || !reject_pending(pending))) {
-                    post_error("cannot recover session journal");
+            const auto result = recover_catalog_entry(day_name, prefix, finalized_epoch, journals_recovered);
+            if (result != CatalogRecovery::Done) {
+                auto *s = result == CatalogRecovery::WaitForJournal ? static_cast<DeferredSession *>(
+                    aircannect::Memory::alloc_large(sizeof(DeferredSession))) : nullptr;
+                if (s) {
+                    memcpy(s->day, day_name, sizeof(s->day));
+                    memcpy(s->prefix, prefix, sizeof(s->prefix));
+                    s->modified = finalized_epoch;
+                    s->next = deferred_sessions;
+                    deferred_sessions = s;
                     journals_deferred = true;
                     continue;
                 }
-                if (have_intent) entry.esp_start = intent.esp_start;
-            }
-            if (!have_intent && str_contains_day(day_name))
-                entry.flags |= EdfCatalog::ENTRY_STR_READY;
-            entry.finalized_epoch = finalized_epoch
-                ? finalized_epoch : static_cast<uint32_t>(time(nullptr));
-            if (!EdfCatalog::commit(entry)) {
                 status_error("catalog reconciliation failed");
                 day.close();
                 root.close();
@@ -1843,12 +1891,9 @@ static bool reconcile_catalog(bool journals_recovered = true) {
             }
             if (known_prefixes && known_count < prefix_capacity) {
                 memcpy(known_prefixes + static_cast<size_t>(known_count) * 16,
-                       entry.file_prefix, 16);
+                       prefix, 16);
                 known_count++;
             }
-            Log::logf(CAT_EDF, LOG_INFO,
-                      "catalog recovered %s/%s\n",
-                      entry.therapy_day, entry.file_prefix);
         }
         day.close();
     }
@@ -3353,11 +3398,12 @@ static bool prepare_storage() {
         EdfCatalog::get_status(catalog);
         if (catalog.ready) {
             if (journals_deferred && Arbiter::get_state() == SYS_IDLE &&
-                int32_t(millis() - next_storage_ms) >= 0 && SdStorage::try_acquire()) {
-                next_storage_ms = millis() + 60000;
+                int32_t(millis() - journal_retry_at) >= 0 && SdStorage::try_acquire()) {
                 journals_deferred = !recover_pending();
                 (void)scan_pending();
-                if (!reconcile_catalog(!journals_deferred)) journals_deferred = true;
+                if (!retry_catalog_entries(!journals_deferred)) journals_deferred = true;
+                journal_retry_ms = journals_deferred ? std::min<uint32_t>(300000, journal_retry_ms * 2) : 0;
+                journal_retry_at = millis() + journal_retry_ms;
                 SdStorage::release();
             }
             return true;
@@ -3389,6 +3435,10 @@ static bool prepare_storage() {
         EdfCatalog::get_status(catalog);
         if (catalog.ready) {
             storage_ready = reconcile_catalog(!journals_deferred);
+            if (journals_deferred) {
+                journal_retry_ms = 5000;
+                journal_retry_at = millis() + journal_retry_ms;
+            }
         }
     }
     SdStorage::release();
