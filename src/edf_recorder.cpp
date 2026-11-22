@@ -3356,6 +3356,7 @@ static bool prepare_storage() {
                 int32_t(millis() - next_storage_ms) >= 0 && SdStorage::try_acquire()) {
                 next_storage_ms = millis() + 60000;
                 journals_deferred = !recover_pending();
+                (void)scan_pending();
                 if (!reconcile_catalog(!journals_deferred)) journals_deferred = true;
                 SdStorage::release();
             }
