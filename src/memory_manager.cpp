@@ -26,6 +26,12 @@ bool reclaim() {
 
 }  // namespace
 
+void begin() {
+#if defined(BOARD_HAS_PSRAM) && CONFIG_IDF_TARGET_ESP32S3
+    if (detect_psram()) heap_caps_malloc_extmem_enable(1024);
+#endif
+}
+
 void set_reclaimer(Reclaimer reclaimer) {
     __atomic_store_n(&cache_reclaimer, reclaimer, __ATOMIC_RELEASE);
 }

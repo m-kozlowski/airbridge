@@ -16,6 +16,7 @@
 #include "file_upload.h"
 #include "resmed_ota.h"
 #include "factory_reset.h"
+#include "memory_manager.h"
 #include "tls_memory.h"
 #include "web_ui.h"
 #include "qframe.h"
@@ -140,6 +141,7 @@ static void first_setup_notice() {
 
 void setup() {
     Arbiter::prepare_tx(PIN_AS10_TX);
+    aircannect::Memory::begin();
 
 #ifdef AB_LCD_BACKLIGHT_GPIO
     // Keep the unused local display dark, including boards with a BL pull-up.
