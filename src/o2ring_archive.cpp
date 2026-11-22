@@ -193,9 +193,10 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
             if (!sd.mutate(backup.c_str(), [&](fs::FS &fs) { return fs.remove(backup.c_str()); })) return false;
         } else if (sd.publish_file(backup.c_str(), csv.c_str(), false, nullptr)) return false;
     }
+    OximetryCsv::RowTimes times;
     if (old.open(sd, csv.c_str())) {
         char first[112];
-        if (!csv_row(first, b.utc, axis.p[0].offset, header + b.layout.offset(0), b.layout)) return false;
+        if (!csv_row(times, first, b.utc, axis.p[0].offset, header + b.layout.offset(0), b.layout)) return false;
         const std::string_view view(meta);
         bool rebuild;
         if (!check_published_csv(old, signature, view.substr(0, timing_end),
@@ -249,7 +250,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
             if (slice + 1 < axis.count && i == axis.p[slice + 1].first) ++slice;
             char row[112];
             const size_t len =
-                csv_row(row, b.utc + int64_t(i) * b.interval, axis.p[slice].offset, raw + j * stride, b.layout);
+                csv_row(times, row, b.utc + int64_t(i) * b.interval, axis.p[slice].offset, raw + j * stride, b.layout);
             if (!len || (used + len > WRITE_CHUNK_BYTES && !flush())) return false;
             memcpy(chunk + used, row, len);
             used += len;

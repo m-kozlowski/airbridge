@@ -72,7 +72,8 @@ struct Recording {
 
 using OximetryCsv::Columns;
 
-inline size_t csv_row(char (&out)[112], time_t utc, int64_t offset, const uint8_t *p, RingBinLayout layout = {}) {
-    return OximetryCsv::format_row(out, utc, 0, offset, p[0], p[1], layout.motion(p), -1);
+inline size_t csv_row(OximetryCsv::RowTimes &times, char (&out)[112], time_t utc, int64_t offset,
+                      const uint8_t *p, RingBinLayout layout = {}) {
+    return OximetryCsv::format_row(times, out, utc, 0, offset, p[0], p[1], layout.motion(p), -1);
 }
 }

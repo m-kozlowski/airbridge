@@ -49,9 +49,16 @@ bool csv_row(char *line, Row &r) {
     for (unsigned c = 0; c < 4; ++c) {
         auto *v = field[columns[c]];
         if (!*v) continue;
-        char *end;
-        float n = strtof(v, &end);
-        if (*end || !std::isfinite(n)) return false;
+        const char *end = c == 3 ? v + strlen(v) : field[columns[c] + 1] - 1;
+        unsigned integer;
+        const auto parsed = std::from_chars(v, end, integer);
+        float n;
+        if (parsed.ec == std::errc{} && parsed.ptr == end && integer <= (1u << 24)) n = float(integer);
+        else {
+            char *tail;
+            n = strtof(v, &tail);
+            if (*tail || !std::isfinite(n)) return false;
+        }
         if (n < 0 || (c == 0 && (n < 1 || n > 100)) || (c == 1 && (n < 1 || n == 255))) continue;
         r.values[c] = n;
     }

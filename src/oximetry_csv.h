@@ -46,18 +46,39 @@ inline int64_t timezone_offset(time_t when) {
            when;
 }
 
-inline size_t format_row(char (&out)[112], time_t utc, unsigned milliseconds, int64_t offset, int oxygen,
-                         int pulse, int motion, float pi) {
-    tm t{};
-    char native[32], iso[32], movement[8]{}, perfusion[16]{};
-    time_t edf = utc + offset;
-    if (!gmtime_r(&edf, &t) || !strftime(native, sizeof(native), "%H:%M:%S %b %d %Y", &t) ||
-        !gmtime_r(&utc, &t) || !strftime(iso, sizeof(iso), "%Y-%m-%dT%H:%M:%S", &t))
+struct Minute {
+    char text[32]{};
+    time_t start = 0;
+    bool set(time_t when, const char *format, size_t ss) {
+        if (*text && when >= start && when - start < 60) {
+            const unsigned second = when - start;
+            text[ss] = '0' + second / 10;
+            text[ss+1] = '0' + second % 10;
+            return true;
+        }
+        tm t{};
+        if (!gmtime_r(&when, &t) || !strftime(text, sizeof(text), format, &t)) return false;
+        start = when - t.tm_sec;
+        return true;
+    }
+};
+
+struct RowTimes { Minute native, iso; };
+inline size_t format_row(RowTimes &times, char (&out)[112], time_t utc, unsigned milliseconds, int64_t offset,
+                         int oxygen, int pulse, int motion, float pi) {
+    char movement[8]{}, perfusion[16]{};
+    if (!times.native.set(utc + offset, "%H:%M:%S %b %d %Y", 6) ||
+        !times.iso.set(utc, "%Y-%m-%dT%H:%M:%S", 17))
         return 0;
     if (motion >= 0) snprintf(movement, sizeof(movement), "%d", motion);
     if (pi >= 0) snprintf(perfusion, sizeof(perfusion), "%.6g", double(pi));
-    int n = snprintf(out, sizeof(out), "%s,%d,%d,%s,,,%s.%03uZ,%s\r\n", native, oxygen, pulse, movement,
-                     iso, milliseconds, perfusion);
+    int n = snprintf(out, sizeof(out), "%s,%d,%d,%s,,,%s.%03uZ,%s\r\n", times.native.text, oxygen, pulse,
+                     movement, times.iso.text, milliseconds, perfusion);
     return n > 0 && size_t(n) < sizeof(out) ? size_t(n) : 0;
+}
+inline size_t format_row(char (&out)[112], time_t utc, unsigned milliseconds, int64_t offset, int oxygen,
+                         int pulse, int motion, float pi) {
+    RowTimes times;
+    return format_row(times, out, utc, milliseconds, offset, oxygen, pulse, motion, pi);
 }
 }
