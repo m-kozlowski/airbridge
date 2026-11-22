@@ -232,6 +232,7 @@ TaskHandle_t maintenance_waiter = nullptr;
 bool maintenance_granted = false;
 TaskHandle_t worker = nullptr;
 TaskHandle_t direct_owner = nullptr;
+bool direct_recording = false;
 #if AB_USB_MSC_ENABLED
 #if AB_STORAGE_SPI_SD_ENABLED
 uint32_t usb_sectors = 0;
@@ -526,6 +527,7 @@ void process_request(Request &value) {
             (request->kind == Request::Acquire || !active_sessions) &&
             (!idle || idle_acquire_allowed())) {
             if (!idle) revoke_sessions();
+            __atomic_store_n(&direct_recording, request->kind == Request::Acquire, __ATOMIC_RELEASE);
             __atomic_store_n(&direct_owner, request->caller, __ATOMIC_RELEASE);
             request->success = true;
         }
@@ -1142,6 +1144,22 @@ void advance_usb() {
 
 bool local_access_allowed() {
     return __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE) == Mode::Local;
+}
+
+ExclusiveBlock exclusive_block() {
+#if AB_STORAGE_HAS_SDCARD
+    if (!local_access_allowed()) return ExclusiveBlock::Usb;
+    if (!mounted()) return ExclusiveBlock::Unmounted;
+    if (__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE)) return ExclusiveBlock::Recording;
+    if (__atomic_load_n(&direct_owner, __ATOMIC_ACQUIRE))
+        return __atomic_load_n(&direct_recording, __ATOMIC_ACQUIRE)
+            ? ExclusiveBlock::Recording : ExclusiveBlock::Maintenance;
+    if (maintenance_pending()) return ExclusiveBlock::Maintenance;
+    if (!AirSenseState::local_background_allowed()) return ExclusiveBlock::SystemBusy;
+    return ExclusiveBlock::None;
+#else
+    return ExclusiveBlock::Unmounted;
+#endif
 }
 
 bool request_usb(bool enabled, const char **error) {

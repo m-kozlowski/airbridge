@@ -111,6 +111,9 @@ const char *bus_name(Bus bus);
 // Disabling USB also works with a connected host; its unwritten cache is lost.
 bool request_usb(bool enabled, const char **error = nullptr);
 bool local_access_allowed();
+// None means an exclusive session may try, not that a slot is already free.
+enum class ExclusiveBlock : uint8_t { None, Unmounted, Usb, Recording, Maintenance, SystemBusy };
+ExclusiveBlock exclusive_block();
 
 // USB transport callbacks. Buffer and completion remain owned until done.
 bool usb_transfer(bool write, uint32_t sector, uint8_t *buffer, size_t size,

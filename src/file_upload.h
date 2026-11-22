@@ -17,7 +17,8 @@ enum class Destination : uint8_t { Sd, Staging };
 enum class State : uint8_t { Idle, Receiving, Finalizing, Ready, Failed, Cancelled };
 enum class Result : uint8_t {
     Accepted, Busy, Unsupported, Unavailable, InvalidName, InvalidSize,
-    UnknownId, InvalidChunk, QueueFull, NoMemory, Closed
+    UnknownId, InvalidChunk, QueueFull, NoMemory, Closed,
+    SdUnavailable, SdUsb, SdRecording, SdMaintenance
 };
 
 struct Status {

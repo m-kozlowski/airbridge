@@ -51,6 +51,19 @@ bool interrupted() {
 }
 
 #if AB_STORAGE_HAS_SDCARD
+Result sd_admission() {
+    using Block = SdStorage::ExclusiveBlock;
+    switch (SdStorage::exclusive_block()) {
+    case Block::None: return Result::Accepted;
+    case Block::Unmounted: return Result::SdUnavailable;
+    case Block::Usb: return Result::SdUsb;
+    case Block::Recording: return Result::SdRecording;
+    case Block::Maintenance: return Result::SdMaintenance;
+    case Block::SystemBusy: return Result::Busy;
+    }
+    return Result::Unavailable;
+}
+
 bool file_read(void *context, uint64_t offset, uint8_t *out, size_t size) {
     return !interrupted() && static_cast<SdStorage::Reader *>(context)->read_at(offset, out, size);
 }
@@ -89,22 +102,25 @@ void run_upload() {
         snprintf(temporary, sizeof(temporary), "/.upload-%lu.part", static_cast<unsigned long>(id));
         snprintf(backup, sizeof(backup), "/.upload-%lu.bak", static_cast<unsigned long>(id));
         const uint32_t started = millis();
-        bool admitted = session.begin(SdStorage::Access::Exclusive);
-        while (!admitted && !interrupted() && SdStorage::local_access_allowed() &&
-               uint32_t(millis() - started) < 2000) {
+        Result admission;
+        while ((admission = sd_admission()) == Result::Accepted &&
+               !session.begin(SdStorage::Access::Exclusive)) {
+            if (interrupted() || uint32_t(millis() - started) >= 2000) {
+                failure = "storage_busy";
+                break;
+            }
             vTaskDelay(pdMS_TO_TICKS(10));
-            admitted = session.begin(SdStorage::Access::Exclusive);
         }
-        if (!admitted) failure = "storage_busy";
-        else if (!session.ensure_parent(path)) failure = "directory_failed";
-        else if (!session.run([&](fs::FS &fs) {
+        if (admission != Result::Accepted) failure = result_name(admission);
+        if (!failure && !session.ensure_parent(path)) failure = "directory_failed";
+        if (!failure && !session.run([&](fs::FS &fs) {
             if (fs.exists(path)) {
                 fs::File current = fs.open(path);
                 if (!overwrite || !current || current.isDirectory()) return false;
             }
             return !fs.exists(temporary) && !fs.exists(backup);
         })) failure = "file_exists";
-        else if (!(private_created = output.open(session, temporary))) failure = "open_failed";
+        if (!failure && !(private_created = output.open(session, temporary))) failure = "open_failed";
     }
 #else
     if (destination == Destination::Sd) failure = "unsupported";
@@ -275,7 +291,8 @@ Result begin_upload(Destination destination, const char *filename, size_t size, 
         return Result::InvalidSize;
     if (destination == Destination::Sd) {
 #if AB_STORAGE_HAS_SDCARD
-        if (!SdStorage::mounted() || !SdStorage::local_access_allowed()) return Result::Unavailable;
+        const auto admission = sd_admission();
+        if (admission != Result::Accepted) return admission;
 #else
         return Result::Unsupported;
 #endif
@@ -500,6 +517,10 @@ const char *result_name(Result result) {
     case Result::QueueFull: return "queue_full";
     case Result::NoMemory: return "no_memory";
     case Result::Closed: return "closed";
+    case Result::SdUnavailable: return "storage_unavailable";
+    case Result::SdUsb: return "usb_storage_active";
+    case Result::SdRecording: return "sd_recording";
+    case Result::SdMaintenance: return "sd_maintenance";
     }
     return "unavailable";
 }
