@@ -51,7 +51,7 @@ void init();
 // Index is the byte offset (not chunk ordinal); order must be contiguous.
 // A false submission is terminal for that ID, including queue saturation.
 // final means input accepted, NOT durable completion: observe complete/state.
-// size=0 accepts an unknown multipart size, bounded by the destination limit.
+// The indexed HTTP protocol declares the file size, including empty SD files.
 // bootloader explicitly selects the 16KiB canonical recovery destination. It
 // requires a supported matching BID and valid CRC, not exact dump-build bytes;
 // the caller must obtain the user's patched-bootloader intent/consent.

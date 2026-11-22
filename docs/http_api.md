@@ -393,9 +393,8 @@ sequence to backfill a short interruption. Invalid SpO2 or pulse is `-1`;
 | Format | Content-Type | Success |
 |---|---|---|
 | Raw chunks | `application/octet-stream` | `202`: `ok`, `upload_id`, `written`, `chunk_bytes`, `complete` |
-| One multipart file | `multipart/form-data` | `202`: `ok`, `upload_id` |
 
-All options are query parameters. Multipart text fields are ignored.
+All options are query parameters. Multipart requests return `415`.
 
 - Raw: first request sends `name` (staging) or absolute `path` (SD), total
   `size` in bytes, `offset=0`, and `final=0` or `1`. The body is the first
@@ -403,8 +402,6 @@ All options are query parameters. Multipart text fields are ignored.
 - Raw: wait for each response before sending the next chunk. Send `id`
   equal to `upload_id`, `offset` equal to `written`, and `final=1` on the
   last chunk. Follow the returned `chunk_bytes` limit (at most 65536).
-- Multipart: send one file field, e.g. `file`, with optional query `path`
-  and `size`. Its filename supplies the staging name.
 - For SD, `overwrite=1` permits replacement; default is `0`.
 - For SD, `bootloader=1` uploads a 16 KiB patched bootloader to
   `/airbridge/resmed-firmware/bootloaders/<BID>/patched.bin`, overriding
@@ -417,8 +414,9 @@ Failures return `400`, `409` or `503` with an `error`, such as
 `invalid_chunk`, `unknown_id`, `busy` or `no_memory`.
 
 ```sh
-curl --anyauth -u "$AUTH" -F file=@sample.txt \
-  "$BASE/api/upload?path=/sample.txt"
+# Single request for a file of at most 4096 bytes.
+curl --anyauth -u "$AUTH" -H 'Content-Type: application/octet-stream' --data-binary @sample.txt \
+  "$BASE/api/upload?path=/sample.txt&size=$(wc -c < sample.txt | tr -d ' ')&offset=0&final=1"
 ```
 
 ## Firmware

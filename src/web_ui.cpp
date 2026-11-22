@@ -1587,7 +1587,6 @@ static bool ownsUpload(AsyncWebServerRequest *request) {
 struct FirmwareUploadRequest {
     uint32_t id;
     bool final;
-    bool chunked;
     bool last;
     uint32_t base;
     uint32_t end;
@@ -1654,7 +1653,6 @@ static void handleFirmwareBody(AsyncWebServerRequest *request, uint8_t *data,
         }
         request->_tempObject = input;
         input->id = id;
-        input->chunked = true;
         input->last = last == "1";
         input->base = offset;
         input->end = offset + total;
@@ -1678,7 +1676,7 @@ static void handleFirmwareBody(AsyncWebServerRequest *request, uint8_t *data,
                 FileUpload::cancel_input(pending->id);
         });
     }
-    if (!input || !input->chunked || input->received != index || input->end != input->base + total) {
+    if (!input || input->received != index || input->end != input->base + total) {
         if (input) FileUpload::cancel_input(input->id);
         request->send(400, "application/json", "{\"error\":\"invalid_chunk\"}");
         return;
@@ -1701,56 +1699,12 @@ static void handleFirmwareBody(AsyncWebServerRequest *request, uint8_t *data,
     input->final = complete;
 }
 
-static void handleUploadChunk(AsyncWebServerRequest *request, const String& filename,
-                               size_t index, uint8_t *data, size_t len, bool final) {
-    if (request->getResponse() || !checkAuth(request)) return;
-    auto *input = static_cast<FirmwareUploadRequest *>(request->_tempObject);
-    if (index == 0) {
-        if (input) {
-            FileUpload::cancel(input->id);
-            request->send(400, "application/json", "{\"error\":\"one_file_required\"}");
-            return;
-        }
-        uint32_t size = 0;
-        if (request->hasParam("size") && !aircannect::parse_uint32_decimal(
-                request->getParam("size")->value().c_str(), size)) {
-            request->send(400, "application/json", "{\"error\":\"invalid_size\"}");
-            return;
-        }
-        input = static_cast<FirmwareUploadRequest *>(calloc(1, sizeof(*input)));
-        if (!input) {
-            request->send(503, "application/json", "{\"error\":\"no_memory\"}");
-            return;
-        }
-        request->_tempObject = input;
-        const auto result = beginFileUpload(request, filename.c_str(), size, input->id);
-        if (result != FileUpload::Result::Accepted) {
-            String json = "{\"ok\":false";
-            jsonAddString(json, "error", FileUpload::result_name(result));
-            json += '}';
-            request->send(409, "application/json", json);
-            return;
-        }
-        request->onDisconnect([request]() {
-            auto *pending = static_cast<FirmwareUploadRequest *>(request->_tempObject);
-            if (pending && !pending->final) FileUpload::cancel(pending->id);
-        });
-    }
-    if (!input || !input->id) return;
-    const auto result = FileUpload::submit_chunk(input->id, index, data, len, final);
-    if (result != FileUpload::Result::Accepted) {
-        FileUpload::cancel(input->id);
-        String json = "{\"ok\":false";
-        jsonAddString(json, "error", FileUpload::result_name(result));
-        json += '}';
-        request->send(409, "application/json", json);
-        return;
-    }
-    input->final = final;
-}
-
 static void handleUploadDone(AsyncWebServerRequest *request) {
     if (request->getResponse() || !checkAuth(request)) return;
+    if (request->multipart()) {
+        request->send(415, "application/json", "{\"error\":\"unsupported_media_type\"}");
+        return;
+    }
     if (!request->_tempObject && request->hasParam("path") && request->hasParam("size") &&
         request->getParam("size")->value() == "0") {
         handleFirmwareBody(request, nullptr, 0, 0, 0);
@@ -1768,36 +1722,29 @@ static void handleUploadDone(AsyncWebServerRequest *request) {
     }
     String json = "{\"ok\":true";
     jsonAddInt(json, "upload_id", input->id);
-    if (input->chunked) {
-        jsonAddInt(json, "written", input->end);
-        jsonAddInt(json, "chunk_bytes", upload.chunk_bytes);
-        json += input->last ? ",\"complete\":true" : ",\"complete\":false";
-    }
+    jsonAddInt(json, "written", input->end);
+    jsonAddInt(json, "chunk_bytes", upload.chunk_bytes);
+    json += input->last ? ",\"complete\":true" : ",\"complete\":false";
     json += '}';
-    if (input->chunked) {
-        const auto deferred = deferResponse(request);
-        if (!deferred) { FileUpload::cancel_input(input->id); return; }
-        const auto result = FileUpload::when_drained(input->id, input->end,
-            [deferred, json](bool success, const char *error) {
-                if (deferred->cancelled()) return;
-                String body = json;
-                if (!success) {
-                    body = "{\"ok\":false";
-                    jsonAddString(body, "error", error);
-                    body += '}';
-                }
-                deferred->publish(std::unique_ptr<AsyncWebServerResponse>(new(std::nothrow)
-                    AsyncBasicResponse(success ? 202 : 409, "application/json",
-                        body)));
-            });
-        if (result != FileUpload::Result::Accepted) {
-            FileUpload::cancel_input(input->id);
+    const auto deferred = deferResponse(request);
+    if (!deferred) { FileUpload::cancel_input(input->id); return; }
+    const auto result = FileUpload::when_drained(input->id, input->end,
+        [deferred, json](bool success, const char *error) {
+            if (deferred->cancelled()) return;
+            String body = json;
+            if (!success) {
+                body = "{\"ok\":false";
+                jsonAddString(body, "error", error);
+                body += '}';
+            }
             deferred->publish(std::unique_ptr<AsyncWebServerResponse>(new(std::nothrow)
-                AsyncBasicResponse(409, "application/json", "{\"error\":\"upload_not_owned\"}")));
-        }
-        return;
+                AsyncBasicResponse(success ? 202 : 409, "application/json", body)));
+        });
+    if (result != FileUpload::Result::Accepted) {
+        FileUpload::cancel_input(input->id);
+        deferred->publish(std::unique_ptr<AsyncWebServerResponse>(new(std::nothrow)
+            AsyncBasicResponse(409, "application/json", "{\"error\":\"upload_not_owned\"}")));
     }
-    request->send(202, "application/json", json);
 }
 
 
@@ -3014,7 +2961,7 @@ void WebUI::init(uint16_t port) {
     });
 #endif
     http->on("/api/live", HTTP_GET, handleLive);
-    http->on(AsyncURIMatcher::exact("/api/upload"), HTTP_POST, handleUploadDone, handleUploadChunk, handleFirmwareBody);
+    http->on(AsyncURIMatcher::exact("/api/upload"), HTTP_POST, handleUploadDone, nullptr, handleFirmwareBody);
     http->on(AsyncURIMatcher::exact("/api/resmed/repository"), HTTP_GET, handleFirmwareRepository);
     http->on(AsyncURIMatcher::exact("/api/resmed/repository"), HTTP_POST, handleFirmwareRepositoryRefresh, NULL, handleJsonBody);
     http->on("/api/ble", HTTP_GET, handleBleStatus);
