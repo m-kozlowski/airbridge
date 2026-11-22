@@ -18,7 +18,7 @@ enum class State : uint8_t { Idle, Receiving, Finalizing, Ready, Failed, Cancell
 enum class Result : uint8_t {
     Accepted, Busy, Unsupported, Unavailable, InvalidName, InvalidSize,
     UnknownId, InvalidChunk, QueueFull, NoMemory, Closed,
-    SdUnavailable, SdUsb, SdRecording
+    SdUnavailable, SdUsb, SdRecording, DeviceNotIdle
 };
 
 struct Status {

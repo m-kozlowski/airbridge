@@ -355,9 +355,17 @@ uint32_t retain_file(OpenFile &slot, const fs::File &file, uint32_t owner) {
     return slot.id;
 }
 
+ExclusiveBlock background_block(bool recording_active) {
+    if (!local_access_allowed()) return ExclusiveBlock::Usb;
+    if (!mounted()) return ExclusiveBlock::Unmounted;
+    if (recording_active || __atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE))
+        return ExclusiveBlock::Recording;
+    return AirSenseState::local_background_allowed() ? ExclusiveBlock::None : ExclusiveBlock::DeviceNotIdle;
+}
+
 bool background_allowed() {
-    return local_access_allowed() && !__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE) &&
-        AirSenseState::local_background_allowed();
+    // The scheduler checks direct_owner separately, including during recorder release.
+    return background_block(false) == ExclusiveBlock::None;
 }
 
 bool firmware_allowed() {
@@ -1147,11 +1155,7 @@ bool local_access_allowed() {
 
 ExclusiveBlock exclusive_block() {
 #if AB_STORAGE_HAS_SDCARD
-    if (!local_access_allowed()) return ExclusiveBlock::Usb;
-    if (!mounted()) return ExclusiveBlock::Unmounted;
-    if (__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE) ||
-        __atomic_load_n(&recording_owner, __ATOMIC_ACQUIRE)) return ExclusiveBlock::Recording;
-    return ExclusiveBlock::None;
+    return background_block(__atomic_load_n(&recording_owner, __ATOMIC_ACQUIRE) != nullptr);
 #else
     return ExclusiveBlock::Unmounted;
 #endif

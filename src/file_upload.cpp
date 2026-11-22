@@ -58,6 +58,7 @@ Result sd_admission() {
     case Block::Unmounted: return Result::SdUnavailable;
     case Block::Usb: return Result::SdUsb;
     case Block::Recording: return Result::SdRecording;
+    case Block::DeviceNotIdle: return Result::DeviceNotIdle;
     }
     return Result::Unavailable;
 }
@@ -518,6 +519,7 @@ const char *result_name(Result result) {
     case Result::SdUnavailable: return "storage_unavailable";
     case Result::SdUsb: return "usb_storage_active";
     case Result::SdRecording: return "sd_recording";
+    case Result::DeviceNotIdle: return "device_not_idle";
     }
     return "unavailable";
 }

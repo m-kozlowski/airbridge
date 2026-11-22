@@ -411,7 +411,8 @@ Maximum staging size is 1 MiB; SD files are limited to 4294967295 bytes.
 Wait for the matching `file_upload.id` and `file_upload.ready` in status
 before using the uploaded file. Follow `/events` for status changes.
 SD uploads are refused immediately for `storage_unavailable` (no mounted card),
-`usb_storage_active` or `sd_recording`. Other SD contention returns
+`usb_storage_active`, `sd_recording` or `device_not_idle` (therapy, transparent
+UART, bootloader or OTA). Other SD contention returns
 `storage_busy` if exclusive access is still unavailable after two seconds.
 Other errors include
 `invalid_chunk`, `unknown_id`, `busy` or `no_memory`.
