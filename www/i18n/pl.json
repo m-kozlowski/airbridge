@@ -581,7 +581,6 @@
   "error.response_too_large": "Odpowiedź serwera jest za duża",
   "error.sd_unavailable": "Karta SD niedostępna",
   "error.sd_recording": "Trwa nagrywanie na kartę SD.",
-  "error.sd_maintenance": "Trwa konserwacja karty SD.",
   "error.selection_unavailable": "Wybrane pozycje są niedostępne",
   "error.settings_readback_failed": "Ustawienia zapisano, ale nie udało się ich odświeżyć; odczytaj je przed kolejnym zapisem",
   "error.settings_request_failed": "Żądanie ustawień nie powiodło się",

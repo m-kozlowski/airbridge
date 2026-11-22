@@ -579,7 +579,6 @@
   "error.response_too_large": "Server response is too large",
   "error.sd_unavailable": "SD card unavailable",
   "error.sd_recording": "Recording to SD card.",
-  "error.sd_maintenance": "SD card maintenance is in progress.",
   "error.selection_unavailable": "Selected entries unavailable",
   "error.settings_readback_failed": "Settings saved, but refresh failed; read back before another write",
   "error.settings_request_failed": "Settings request failed",

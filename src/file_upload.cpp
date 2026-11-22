@@ -58,8 +58,6 @@ Result sd_admission() {
     case Block::Unmounted: return Result::SdUnavailable;
     case Block::Usb: return Result::SdUsb;
     case Block::Recording: return Result::SdRecording;
-    case Block::Maintenance: return Result::SdMaintenance;
-    case Block::SystemBusy: return Result::Busy;
     }
     return Result::Unavailable;
 }
@@ -102,16 +100,16 @@ void run_upload() {
         snprintf(temporary, sizeof(temporary), "/.upload-%lu.part", static_cast<unsigned long>(id));
         snprintf(backup, sizeof(backup), "/.upload-%lu.bak", static_cast<unsigned long>(id));
         const uint32_t started = millis();
-        Result admission;
-        while ((admission = sd_admission()) == Result::Accepted &&
-               !session.begin(SdStorage::Access::Exclusive)) {
+        for (;;) {
+            const Result admission = sd_admission();
+            if (admission != Result::Accepted) { failure = result_name(admission); break; }
             if (interrupted() || uint32_t(millis() - started) >= 2000) {
                 failure = "storage_busy";
                 break;
             }
+            if (session.begin(SdStorage::Access::Exclusive)) break;
             vTaskDelay(pdMS_TO_TICKS(10));
         }
-        if (admission != Result::Accepted) failure = result_name(admission);
         if (!failure && !session.ensure_parent(path)) failure = "directory_failed";
         if (!failure && !session.run([&](fs::FS &fs) {
             if (fs.exists(path)) {
@@ -520,7 +518,6 @@ const char *result_name(Result result) {
     case Result::SdUnavailable: return "storage_unavailable";
     case Result::SdUsb: return "usb_storage_active";
     case Result::SdRecording: return "sd_recording";
-    case Result::SdMaintenance: return "sd_maintenance";
     }
     return "unavailable";
 }

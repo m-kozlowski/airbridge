@@ -112,7 +112,7 @@ const char *bus_name(Bus bus);
 bool request_usb(bool enabled, const char **error = nullptr);
 bool local_access_allowed();
 // None means an exclusive session may try, not that a slot is already free.
-enum class ExclusiveBlock : uint8_t { None, Unmounted, Usb, Recording, Maintenance, SystemBusy };
+enum class ExclusiveBlock : uint8_t { None, Unmounted, Usb, Recording };
 ExclusiveBlock exclusive_block();
 
 // USB transport callbacks. Buffer and completion remain owned until done.

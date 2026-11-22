@@ -232,7 +232,7 @@ TaskHandle_t maintenance_waiter = nullptr;
 bool maintenance_granted = false;
 TaskHandle_t worker = nullptr;
 TaskHandle_t direct_owner = nullptr;
-bool direct_recording = false;
+TaskHandle_t recording_owner = nullptr;
 #if AB_USB_MSC_ENABLED
 #if AB_STORAGE_SPI_SD_ENABLED
 uint32_t usb_sectors = 0;
@@ -527,7 +527,6 @@ void process_request(Request &value) {
             (request->kind == Request::Acquire || !active_sessions) &&
             (!idle || idle_acquire_allowed())) {
             if (!idle) revoke_sessions();
-            __atomic_store_n(&direct_recording, request->kind == Request::Acquire, __ATOMIC_RELEASE);
             __atomic_store_n(&direct_owner, request->caller, __ATOMIC_RELEASE);
             request->success = true;
         }
@@ -1150,12 +1149,8 @@ ExclusiveBlock exclusive_block() {
 #if AB_STORAGE_HAS_SDCARD
     if (!local_access_allowed()) return ExclusiveBlock::Usb;
     if (!mounted()) return ExclusiveBlock::Unmounted;
-    if (__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE)) return ExclusiveBlock::Recording;
-    if (__atomic_load_n(&direct_owner, __ATOMIC_ACQUIRE))
-        return __atomic_load_n(&direct_recording, __ATOMIC_ACQUIRE)
-            ? ExclusiveBlock::Recording : ExclusiveBlock::Maintenance;
-    if (maintenance_pending()) return ExclusiveBlock::Maintenance;
-    if (!AirSenseState::local_background_allowed()) return ExclusiveBlock::SystemBusy;
+    if (__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&recording_owner, __ATOMIC_ACQUIRE)) return ExclusiveBlock::Recording;
     return ExclusiveBlock::None;
 #else
     return ExclusiveBlock::Unmounted;
@@ -1376,6 +1371,7 @@ bool acquire() {
     Request request = {};
     request.kind = Request::Acquire;
     const bool taken = dispatch(request, true);
+    if (taken) __atomic_store_n(&recording_owner, request.caller, __ATOMIC_RELEASE);
     cancel_acquire();
     __atomic_sub_fetch(&recorder_waiting, 1, __ATOMIC_ACQ_REL);
     return taken;
@@ -1465,8 +1461,13 @@ void release() {
 #if AB_STORAGE_HAS_SDCARD
     Request request = {};
     request.kind = Request::Release;
-    if (!dispatch(request, true))
+    if (dispatch(request, true)) {
+        TaskHandle_t expected = request.caller;
+        __atomic_compare_exchange_n(&recording_owner, &expected, nullptr,
+            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    } else {
         Log::logf(CAT_STORAGE, LOG_ERROR, "release by non-owner\n");
+    }
 #endif
 }
 
