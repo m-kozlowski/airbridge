@@ -23,6 +23,7 @@
 #include "edf_recorder.h"
 #include "edf_catalog.h"
 #include "export_sync.h"
+#include "oxi_sources.h"
 #include "airbridge_ota.h"
 #include "custom_settings.h"
 #include "clinical_jobs.h"
@@ -1407,14 +1408,15 @@ static void handleExportStatus(AsyncWebServerRequest *request) {
 #if AB_STORAGE_HAS_SDCARD
     if (request->hasParam("sources")) {
         json = "{\"oximetry_sources\":[";
-        ExportSync::sleephq_sources([](void *ctx, const char *id, const char *name) {
-            auto &out = *static_cast<String *>(ctx);
-            if (!out.endsWith("[")) out += ',';
-            out += '{';
-            jsonAddString(out, "id", id, false);
-            jsonAddString(out, "name", name);
-            out += '}';
-        }, &json);
+        OxiSources::Snapshot sources;
+        OxiSources::snapshot(sources);
+        for (size_t i = 0; i < sources.count; ++i) {
+            if (i) json += ',';
+            json += '{';
+            jsonAddString(json, "id", sources.choices[i].id, false);
+            jsonAddString(json, "name", sources.choices[i].name);
+            json += '}';
+        }
         json += "]}";
     } else
 #endif

@@ -1,6 +1,7 @@
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "report_oximetry.h"
+#include "oxi_sources.h"
 #include "oximetry_csv.h"
 #include "oxi_ble_measurement.h"
 #include "ring_bin_layout.h"
@@ -357,6 +358,7 @@ bool samples(const SdStorage::Session &sd, const Part &part, bool raw, aircannec
 bool Parts::push(const Part &part) {
     if (!recordings.count || strcmp(recordings.p[recordings.count - 1].path, part.path)) {
         if (!recordings.push(part)) return false;
+        if (!part.stride) recordings.p[recordings.count - 1].utc_start_ms = part.start - part.offset * 1000;
     }
     Extent extent = part;
     extent.recording = recordings.count - 1;
@@ -449,7 +451,7 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
                     const auto &a = src.recordings.p[p.recording], &b = dst.recordings.p[q.recording];
                     if (p.start == q.start && p.end == q.end && p.bytes == q.bytes && a.offset == b.offset &&
                         a.step == b.step && a.hold_ms == b.hold_ms && a.stride == b.stride &&
-                        a.ring_start_ms == b.ring_start_ms && a.size == b.size) {
+                        a.utc_start_ms == b.utc_start_ms && a.size == b.size) {
                         p.id = q.id;
                         p.version = q.version;
                         continue;
@@ -501,22 +503,21 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
         live_files = lfiles;
         live_loaded = true;
     }
-    if (changed) generation.store(version);
+    if (changed) {
+        OxiSources::ArchiveUpdate sources;
+        for (auto *list : {&ring_index, &live_index}) {
+            for (size_t i = 0; i < list->recordings.count; ++i) {
+                const auto &r = list->recordings.p[i];
+                sources.recording(r.stride ? r.device : r.source, r.serial, r.utc_start_ms);
+            }
+        }
+        generation.store(version);
+    }
     return true;
 }
 
 uint32_t revision() {
     return generation.load();
-}
-
-bool visit_devices(bool (*visit)(void *, const char *, const char *), void *ctx) {
-    std::lock_guard<std::mutex> lock(index_mutex);
-    for (auto *list : {&ring_index, &live_index})
-        for (size_t i = 0; i < list->recordings.count; ++i) {
-            const auto &r = list->recordings.p[i];
-            if (!visit(ctx, r.stride ? r.device : r.source, r.serial)) return false;
-        }
-    return true;
 }
 
 bool originals(Items<Original> &out, bool &ready) {
@@ -538,7 +539,7 @@ bool originals(Items<Original> &out, bool &ready) {
                 const char *name = strrchr(r.path, '/') + 1;
                 strlcpy(o.name, name, sizeof(o.name));
                 if (!o.live) strcpy(o.name + strlen(o.name) - 3, "csv");
-                o.start = o.end = o.live ? p.start - r.offset * 1000 : r.ring_start_ms;
+                o.start = o.end = r.utc_start_ms;
                 if (!out.push(o)) return false;
                 previous = p.recording;
             }

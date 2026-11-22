@@ -9,7 +9,7 @@ namespace ReportOximetry {
 struct Recording {
     char path[144]{}, source[33]{}, peer[17]{}, serial[33]{}, device[39]{};
     int64_t offset = 0;
-    int64_t ring_start_ms = 0;
+    int64_t utc_start_ms = 0;
     uint32_t size = 0, step = 0;
     uint16_t hold_ms = 0;
     uint8_t stride = 0;
@@ -40,7 +40,6 @@ struct Original {
     bool live = false;
 };
 bool originals(OxiArchive::Items<Original> &out, bool &ready);
-bool visit_devices(bool (*visit)(void *, const char *id, const char *label), void *ctx);
 bool days(aircannect::LargeTextBuffer &out, uint32_t &version);
 int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
          aircannect::LargeTextBuffer &out);

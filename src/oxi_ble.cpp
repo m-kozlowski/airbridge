@@ -20,6 +20,7 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "o2ring_history.h"
 #include "oxi_live.h"
+#include "oxi_sources.h"
 #endif
 
 #define OXI_TASK_STACK      4096
@@ -60,6 +61,9 @@ static const NimBLEUUID WS20A_WRITE_UUID((uint16_t)0xFFE9);
 static TaskHandle_t oxi_task_handle = nullptr;
 static volatile oxi_state_t state = OXI_DISABLED;
 static std::atomic<uint32_t> status_revision{0};
+#if AB_STORAGE_HAS_SDCARD
+static std::atomic<uint32_t> recordings_policy_revision{0};
+#endif
 static inline void set_state(oxi_state_t s) {
     if (state == s) return;
     state = s;
@@ -206,6 +210,10 @@ static void known_load() {
         portENTER_CRITICAL(&known_mux);
         known_devices[known_count++] = device;
         portEXIT_CRITICAL(&known_mux);
+#if AB_STORAGE_HAS_SDCARD
+        OxiSources::set_known(device.addr, device.name);
+        if (device.recordings) ++recordings_policy_revision;
+#endif
     }
     p.end();
     Log::logf(CAT_OXI, LOG_DEBUG, "Loaded %d known devices\n", known_count);
@@ -291,6 +299,9 @@ static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
 #endif
         portEXIT_CRITICAL(&known_mux);
         if (renamed) status_revision.fetch_add(1);
+#if AB_STORAGE_HAS_SDCARD
+        if (renamed) OxiSources::set_known(addr, learned_name);
+#endif
     }
     if (exists || !room) {
         xSemaphoreGive(known_store_mutex);
@@ -315,6 +326,9 @@ static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
     device.addr_type = addr_type;
     portEXIT_CRITICAL(&known_mux);
     bool saved = known_save();
+#if AB_STORAGE_HAS_SDCARD
+    OxiSources::set_known(addr, name_saved ? learned_name : "");
+#endif
     xSemaphoreGive(known_store_mutex);
     Log::logf(CAT_OXI, LOG_INFO, "Added known device: %s\n", addr);
     return saved && metadata_saved;
@@ -324,6 +338,9 @@ static bool known_remove(const char *addr) {
     xSemaphoreTake(known_store_mutex, portMAX_DELAY);
     portENTER_CRITICAL(&known_mux);
     int index = known_index(addr);
+#if AB_STORAGE_HAS_SDCARD
+    const bool downloads = index >= 0 && known_devices[index].recordings;
+#endif
     if (index >= 0) {
         for (int i = index; i + 1 < known_count; i++) known_devices[i] = known_devices[i + 1];
         known_devices[--known_count] = {};
@@ -331,6 +348,10 @@ static bool known_remove(const char *addr) {
     portEXIT_CRITICAL(&known_mux);
     if (index >= 0) {
         known_save();
+#if AB_STORAGE_HAS_SDCARD
+        OxiSources::forget_known(addr);
+        if (downloads) ++recordings_policy_revision;
+#endif
         Preferences p;
         char key[15];
         if (autoconnect_key(addr, key) && p.begin("oxi_known", false)) {
@@ -360,6 +381,10 @@ static void known_clear() {
     known_count = 0;
     for (auto &device : known_devices) device = {};
     portEXIT_CRITICAL(&known_mux);
+#if AB_STORAGE_HAS_SDCARD
+    OxiSources::clear_known();
+    ++recordings_policy_revision;
+#endif
     xSemaphoreGive(known_store_mutex);
     status_revision.fetch_add(1);
     Log::logf(CAT_OXI, LOG_INFO, "Cleared all known devices\n");
@@ -2045,6 +2070,22 @@ int OxiBle::get_known_devices(oxi_known_device_t *out, int max) {
     return n;
 }
 
+#if AB_STORAGE_HAS_SDCARD
+bool OxiBle::recordings_enabled(const char *id) {
+    bool enabled = false;
+    portENTER_CRITICAL(&known_mux);
+    for (int i = 0; i < known_count; ++i) {
+        char peer[17];
+        if (known_devices[i].recordings && OximetryCsv::ble_source(known_devices[i].addr, peer) &&
+            !strcmp(peer, id)) { enabled = true; break; }
+    }
+    portEXIT_CRITICAL(&known_mux);
+    return enabled;
+}
+
+uint32_t OxiBle::recordings_revision() { return recordings_policy_revision.load(); }
+#endif
+
 static bool set_known_option(const char *addr, bool enabled, bool recordings) {
     char key[15];
     if (!autoconnect_key(addr, key) || !known_store_mutex || !known_ready) return false;
@@ -2068,6 +2109,9 @@ static bool set_known_option(const char *addr, bool enabled, bool recordings) {
             known_devices[index].*field = enabled;
             if (!enabled && !recordings) known_devices[index].holdoff = {};
             portEXIT_CRITICAL(&known_mux);
+#if AB_STORAGE_HAS_SDCARD
+            if (recordings) ++recordings_policy_revision;
+#endif
             status_revision.fetch_add(1);
         }
     }

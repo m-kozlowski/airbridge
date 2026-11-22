@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include "board.h"
 
 typedef enum {
     OXI_DISABLED,
@@ -72,6 +73,10 @@ namespace OxiBle {
     int get_known_devices(oxi_known_device_t *out, int max);
     bool set_autoconnect(const char *addr, bool enabled);
     bool set_recordings(const char *addr, bool enabled);
+#if AB_STORAGE_HAS_SDCARD
+    bool recordings_enabled(const char *source_id);
+    uint32_t recordings_revision();
+#endif
 
     // Async: enqueue a deletion request. Actual stop-scan / disconnect /
     // unpair happens in the BLE task. Safe to call from any context.

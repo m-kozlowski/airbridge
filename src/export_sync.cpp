@@ -29,7 +29,6 @@
 #include "oxi_export.h"
 #include "sleephq_oximetry.h"
 #include "oxi_ble.h"
-#include <mutex>
 #include "storage_smb_client.h"
 #include "tls_memory.h"
 #include "uart_arbiter.h"
@@ -1287,48 +1286,7 @@ static void sleephq_failed(const char *error, const SleepHqSync::Progress &progr
               request[0] ? request : "-", progress.file[0] ? progress.file : "-");
 }
 
-struct SourceChoice { char id[39], name[39]; bool downloads; };
-static OxiArchive::Items<SourceChoice> choices;
-static std::mutex choices_mutex;
-static uint32_t choices_revision = 0;
 static time_t ox_deadline = 0;
-
-static bool refresh_sources(uint32_t archive, uint32_t ble) {
-    static uint32_t indexed = UINT32_MAX, known = UINT32_MAX;
-    if (archive == indexed && ble == known) return true;
-    OxiArchive::Items<SourceChoice> next;
-    auto add = [&](const char *id, const char *label, bool downloads) {
-        if (!strcmp(id, "udp")) return true;
-        for (size_t i = 0; i < next.count; ++i)
-            if (!strcmp(id, next.p[i].id)) return true;
-        SourceChoice c{};
-        strlcpy(c.id, id, sizeof(c.id));
-        strlcpy(c.name, *label ? label : id, sizeof(c.name));
-        c.downloads = downloads;
-        return next.push(c);
-    };
-    oxi_known_device_t devices[MAX_KNOWN_DEVICES];
-    int n = OxiBle::get_known_devices(devices, MAX_KNOWN_DEVICES);
-    for (int i = 0; i < n; ++i) {
-        char id[17];
-        if (OximetryCsv::ble_source(devices[i].addr, id) &&
-            !add(id, devices[i].name, devices[i].recordings)) return false;
-    }
-    if (!ReportOximetry::visit_devices([](void *ctx, const char *id, const char *label) {
-            return (*static_cast<decltype(add) *>(ctx))(id, label, false);
-        }, &add)) return false;
-    std::lock_guard<std::mutex> lock(choices_mutex);
-    if (choices.count != next.count ||
-        (next.count && memcmp(choices.p, next.p, next.count * sizeof(SourceChoice)))) {
-        std::swap(choices.p, next.p);
-        std::swap(choices.count, next.count);
-        std::swap(choices.capacity, next.capacity);
-        ++choices_revision;
-    }
-    indexed = archive;
-    known = ble;
-    return true;
-}
 
 template<class Visit>
 static bool selected_csv(const std::string &account, const char *preference, const char *from,
@@ -1338,7 +1296,6 @@ static bool selected_csv(const std::string &account, const char *preference, con
         if (count_only) ox_deadline = 0;
         return true;
     }
-    if (!refresh_sources(ReportOximetry::revision(), OxiBle::revision())) return false;
     OxiArchive::Items<ReportOximetry::Original> records;
     bool ready = false;
     if (!ReportOximetry::originals(records, ready)) return false;
@@ -1348,14 +1305,8 @@ static bool selected_csv(const std::string &account, const char *preference, con
     }
     SleepHqOximetry::Plan plan;
     if (!plan.begin(records, preference)) return false;
-    auto downloads = [](const char *id) {
-        // Only this worker replaces the list; HTTP readers do not modify it.
-        for (size_t i = 0; i < choices.count; ++i)
-            if (!strcmp(id, choices.p[i].id)) return choices.p[i].downloads;
-        return false;
-    };
     bool ok = SleepHqOximetry::sync(storage, account, plan, from, to, count_only, visit,
-        [&] { return run_aborted(&run); }, downloads, time(nullptr));
+        [&] { return run_aborted(&run); }, OxiBle::recordings_enabled, time(nullptr));
     if (ok && count_only) ox_deadline = plan.deadline;
     return ok;
 }
@@ -1645,10 +1596,10 @@ struct OximetryQueue {
     bool sent[Count]{};
     bool changed() {
         const auto archive = ReportOximetry::revision();
-        refresh_sources(archive, OxiBle::revision());
-        bool sources = archive != report || devices != choices_revision;
+        const auto policies = OxiBle::recordings_revision();
+        bool sources = archive != report || devices != policies;
         report = archive;
-        devices = choices_revision;
+        devices = policies;
         if (ox_deadline && time(nullptr) >= ox_deadline) {
             ox_deadline = 0;
             sources = true;
@@ -2103,11 +2054,6 @@ static void export_task(void *) {
 
 }  // namespace
 
-void sleephq_sources(SourceVisitor visit, void *ctx) {
-    std::lock_guard<std::mutex> lock(choices_mutex);
-    for (size_t i = 0; i < choices.count; ++i) visit(ctx, choices.p[i].id, choices.p[i].name);
-}
-
 const char *state_name(State value) {
     switch (value) {
         case State::Unsupported: return "unsupported";
@@ -2340,7 +2286,6 @@ const char *action_blocked(Engine, Action) { return "unsupported"; }
 const char *backlog_state(const Backlog &, bool) { return "unsupported"; }
 
 const char *state_name(State) { return "unsupported"; }
-void sleephq_sources(SourceVisitor, void *) {}
 void init() {}
 uint32_t revision() { return 0; }
 PublicationStamp publication_stamp() { return {}; }

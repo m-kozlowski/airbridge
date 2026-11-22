@@ -289,7 +289,7 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     track.size = in.size();
     track.stride = b.layout.stride();
     track.step = b.interval * 1000;
-    track.ring_start_ms = b.utc * int64_t(1000);
+    track.utc_start_ms = b.utc * int64_t(1000);
     for (size_t a = 0; parts && a < axis.count; ++a) {
         const uint32_t limit = a+1 < axis.count ? axis.p[a+1].first : b.samples;
         for (uint32_t i = axis.p[a].first; i < limit;) {
