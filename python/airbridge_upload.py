@@ -5,20 +5,61 @@ Example: airbridge_upload.py airbridge image.bin --path /test/image.bin --overwr
 """
 
 import argparse
+from contextlib import closing
 import http.client
 import os
 from pathlib import Path
 import sys
+import time
 from urllib.parse import urlencode
 
 from airbridge_flash import FlashError as UploadError
-from airbridge_flash import auth_header, connection, decode_response, parse_target
+from airbridge_flash import auth_header, connection, decode_response, parse_target, request_json
 from airbridge_flash import emit, finish_status, print_progress, update_status
 
 
 CHUNK_SIZE = 4096
 MAX_CHUNK_SIZE = 64 * 1024
 MAX_FILE_BYTES = 0xffffffff
+
+
+def connect_chunk(target, timeout):
+    # Three connects and both delays fit within the device's 30 s input timeout.
+    for attempt in range(3):
+        conn = connection(target, min(timeout, 3))
+        try:
+            conn.connect()
+            conn.sock.settimeout(timeout)
+            return conn
+        except (OSError, http.client.HTTPException) as error:
+            conn.close()
+            if attempt == 2:
+                raise UploadError(f'could not connect; chunk not sent: {error}') from error
+            time.sleep(2 ** attempt)
+
+
+def confirm_final_chunk(target, upload_id, destination, size, auth, timeout):
+    if upload_id is None:
+        raise UploadError('final response lost before upload ID was received; outcome unknown')
+    deadline = time.monotonic() + min(timeout, 15)
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            reply = request_json(target, 'GET', '/api/status', auth, min(remaining, 3))
+        except (OSError, http.client.HTTPException):
+            pass
+        else:
+            status = reply.get('file_upload')
+            if (not isinstance(status, dict) or status.get('id') != upload_id or
+                    status.get('path') != destination or status.get('sd') is not True):
+                raise UploadError(f'upload {upload_id} is not in device status; outcome unknown')
+            if status.get('error'):
+                raise UploadError(f"upload {upload_id} failed: {status['error']}")
+            if status.get('active') is False:
+                if status.get('ready') is True and status.get('written') == size and status.get('size') == size:
+                    return
+                raise UploadError(f'upload {upload_id} stopped without confirming all bytes')
+        time.sleep(max(0, min(0.5, deadline - time.monotonic())))
+    raise UploadError(f'no final status for upload {upload_id}; outcome unknown')
 
 
 def upload(target, source, destination, overwrite=False, auth=None, timeout=60):
@@ -47,18 +88,20 @@ def upload(target, source, destination, overwrite=False, auth=None, timeout=60):
                 query.update(path=destination, size=size, overwrite=int(overwrite))
             else:
                 query['id'] = upload_id
-            conn = connection(target, timeout)
+            headers = {'Content-Type': 'application/octet-stream', 'Accept': 'application/json'}
+            if auth:
+                headers['Authorization'] = auth
             try:
-                headers = {'Content-Type': 'application/octet-stream', 'Accept': 'application/json'}
-                if auth:
-                    headers['Authorization'] = auth
-                conn.request('POST', target.base_path + '/api/upload?' + urlencode(query),
-                             body=data, headers=headers)
-                result = decode_response(conn.getresponse())
+                with closing(connect_chunk(target, timeout)) as conn:
+                    conn.request('POST', target.base_path + '/api/upload?' + urlencode(query),
+                                 body=data, headers=headers)
+                    result = decode_response(conn.getresponse())
             except (OSError, http.client.HTTPException) as error:
-                raise UploadError(f'connection failed: {error}; outcome unknown, not retrying') from error
-            finally:
-                conn.close()
+                if not final:
+                    raise UploadError(f'upload interrupted at offset {offset}; not resending: {error}') from error
+                confirm_final_chunk(target, upload_id, destination, size, auth, timeout)
+                print_progress(target, size, size, force=True)
+                return size
             received_id = result.get('upload_id')
             if (result.get('ok') is not True or type(received_id) is not int or received_id <= 0 or
                     (upload_id is not None and received_id != upload_id) or
