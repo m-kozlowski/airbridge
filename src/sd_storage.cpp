@@ -12,6 +12,8 @@
 
 #if AB_STORAGE_HAS_SDCARD
 #include <limits>
+#include <ctime>
+#include <new>
 #include <unistd.h>
 #include <FS.h>
 #include <freertos/queue.h>
@@ -269,11 +271,22 @@ void configure_host(sdmmc_host_t &host, sdmmc_slot_config_t &slot) {
 }
 #endif
 
+uint8_t local_fat_drive = FF_DRV_NOT_USED;
+
 struct OpenFile {
     fs::File file;
     uint32_t id = 0;
     uint32_t owner = 0;
-    void close() { file.close(); id = owner = 0; }
+    FF_DIR *directory = nullptr;
+    void close() {
+        if (directory) {
+            f_closedir(directory);
+            delete directory;
+            directory = nullptr;
+        }
+        file.close();
+        id = owner = 0;
+    }
 };
 // Background parsing needs two inputs; each browser producer needs one.
 // Four readers + writer leave three of the mount's eight handles for callbacks.
@@ -1010,6 +1023,11 @@ void mount_card() {
     const uint64_t card_bytes = storage_card.cardSize();
     const uint64_t total_bytes = storage_card.totalBytes();
     const uint64_t used_bytes = storage_card.usedBytes();
+#if AB_STORAGE_SPI_SD_ENABLED
+    local_fat_drive = storage_card.drive();
+#else
+    local_fat_drive = mount_card_info ? ff_diskio_get_pdrv_card(mount_card_info) : FF_DRV_NOT_USED;
+#endif
     portENTER_CRITICAL(&status_mux);
     status.card_bytes = card_bytes;
     status.total_bytes = total_bytes;
@@ -1696,6 +1714,21 @@ bool Reader::open(const Session &session, const char *path, bool directory) {
         }
         if (held >= (session.access_ == Access::ReadOnly ? 1u : 2u)) return false;
         if (!slot) return false;
+        if (directory) {
+            char native[258];
+            if (local_fat_drive >= FF_VOLUMES || path[0] != '/' || strlen(path) >= sizeof(native) - 2)
+                return false;
+            snprintf(native, sizeof(native), "%u:%s", unsigned(local_fat_drive), path);
+            auto *cursor = new (std::nothrow) FF_DIR{};
+            if (!cursor || f_opendir(cursor, native) != FR_OK) {
+                delete cursor;
+                return false;
+            }
+            slot->directory = cursor;
+            handle_ = retain_file(*slot, {}, session.generation_);
+            size_ = modified_ = 0;
+            return true;
+        }
         fs::File file = fs.open(path, FILE_READ);
         if (!file || file.isDirectory() != directory) return false;
         size_ = file.size();
@@ -1718,15 +1751,24 @@ bool Reader::next(Entry &entry, bool &end) {
     if (!handle_) return false;
     return session_.run([&](fs::FS &) {
         OpenFile *reader = find_file(handle_);
-        if (!reader || !reader->file.isDirectory()) return false;
-        fs::File file = reader->file.openNextFile();
-        if (!file) { end = true; return true; }
-        const char *name = file.name();
-        if (!name || strlen(name) >= sizeof(entry.name)) return false;
-        strcpy(entry.name, name);
-        entry.directory = file.isDirectory();
-        entry.size = file.size();
-        entry.modified = file.getLastWrite();
+        if (!reader || !reader->directory) return false;
+        FILINFO info;
+        if (f_readdir(reader->directory, &info) != FR_OK) return false;
+        if (!info.fname[0]) { end = true; return true; }
+        if (strlen(info.fname) >= sizeof(entry.name)) return false;
+        strcpy(entry.name, info.fname);
+        entry.directory = (info.fattrib & AM_DIR) != 0;
+        entry.size = entry.directory ? 0 : info.fsize;
+        // Match the local FAT timestamp returned by the ESP-IDF VFS stat().
+        struct tm t{};
+        t.tm_year = 80 + (info.fdate >> 9);
+        t.tm_mon = ((info.fdate >> 5) & 15) - 1;
+        t.tm_mday = info.fdate & 31;
+        t.tm_hour = info.ftime >> 11;
+        t.tm_min = (info.ftime >> 5) & 63;
+        t.tm_sec = (info.ftime & 31) * 2;
+        t.tm_isdst = -1;
+        entry.modified = mktime(&t);
         return true;
     });
 #else
