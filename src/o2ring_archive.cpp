@@ -23,7 +23,13 @@ struct Bin : Recording {
     char peer[18]{};
     bool serial = false;
 };
-bool observe(Bin *bins, size_t count, const char *source, const std::string &path) {
+
+struct SourceIdentity {
+    bool serial, conflicting_peers = false;
+    char peer[18]{};
+};
+
+bool observe(Bin *bins, size_t count, const char *source, SourceIdentity &identity, const std::string &path) {
     Turn sd;
     Reader file;
     if (!sd.acquire() || !file.open(sd, path.c_str())) return false;
@@ -43,16 +49,23 @@ bool observe(Bin *bins, size_t count, const char *source, const std::string &pat
     if (err || !doc["utc_ms"].is<int64_t>() || !doc["ring_minus_utc_s"].is<int64_t>()) return true;
     const auto ids = doc["FileList"].as<JsonString>();
     if (ids.isNull()) return true;
+    const int64_t when = doc["utc_ms"], delta = doc["ring_minus_utc_s"];
+    if (when < 1704067200000LL || when > 4102444800000LL || delta < -3155760000LL ||
+        delta > 3155760000LL) return true;
+
     const char *peer = doc["ble"] | "";
-    bool valid_peer = strlen(peer) == 17 && strspn(peer, "0123456789abcdefABCDEF:") == 17;
-    bool serial = !strcmp(source, doc["serial"] | "");
+    char canonical[17];
+    const bool valid_peer = OximetryCsv::ble_source(peer, canonical);
+    if (valid_peer) {
+        if (!*identity.peer) strlcpy(identity.peer, peer, sizeof(identity.peer));
+        else if (strcasecmp(identity.peer, peer)) identity.conflicting_peers = true;
+    }
+    if (!strcmp(source, doc["serial"] | "")) identity.serial = true;
     for (size_t i = 0; i < count; ++i) {
         auto before = bins[i].observed_ms;
-        bins[i].observe(doc["utc_ms"], doc["ring_minus_utc_s"], {ids.c_str(), ids.size()});
-        if (before != bins[i].observed_ms) {
-            bins[i].serial = serial;
+        bins[i].observe(when, delta, {ids.c_str(), ids.size()});
+        if (before != bins[i].observed_ms)
             strlcpy(bins[i].peer, valid_peer ? peer : "", sizeof(bins[i].peer));
-        }
     }
     return true;
 }
@@ -97,6 +110,48 @@ bool slices(const Bin &b, Items<Slice> &out) {
     return true;
 }
 
+bool check_published_csv(Reader &file, std::string_view signature, std::string_view timing,
+                         std::string_view axis, std::string_view first, bool &rebuild) {
+    rebuild = false;
+    char block[512];
+    bool same = true;
+    for (uint64_t off = 0; off < file.size();) {
+        const auto n = std::min<uint64_t>(sizeof(block), file.size() - off);
+        if (!file.read_at(off, reinterpret_cast<uint8_t *>(block), n)) return false;
+        std::string_view bytes(block, n);
+        if (!off) {
+            const auto line = bytes.substr(0, bytes.find_first_of("\r\n"));
+            if (line.substr(0, signature.size()) != signature) return true;
+            const auto clock = line.find(" RingClock="), ble = line.find(" BLE="),
+                       sn = line.find(" SN="), pos = line.find(" Axis=");
+            if (!(clock < ble && ble < sn && sn < pos && pos != line.npos)) return true;
+            // Clock evidence and device identity describe what was known at publication.
+            same = line.substr(0, clock) == timing;
+            bytes.remove_prefix(pos);
+        }
+        off += n;
+        const auto lf = bytes.find('\n');
+        const auto part = bytes.substr(0, lf == bytes.npos ? bytes.size() : lf + 1);
+        if (axis.substr(0, part.size()) != part) same = false;
+        axis.remove_prefix(std::min(axis.size(), part.size()));
+        if (lf == bytes.npos) continue;
+
+        bytes.remove_prefix(lf + 1);
+        constexpr std::string_view columns = Columns;
+        const auto needed = columns.size() + first.size();
+        const auto start = off - bytes.size();
+        if (bytes.size() < needed && off < file.size()) {
+            const auto tail = std::min<uint64_t>(needed, file.size() - start);
+            if (!file.read_at(start, reinterpret_cast<uint8_t *>(block), tail)) return false;
+            bytes = {block, size_t(tail)};
+        }
+        if (bytes.substr(0, columns.size()) != columns) return true;
+        rebuild = !same || !axis.empty() || bytes.substr(columns.size(), first.size()) != first;
+        return true;
+    }
+    return true;
+}
+
 bool export_csv(const std::string &base, const char *source, const Bin &b, Turn &sd, Reader &in,
                 const uint8_t *header, const Items<Slice> &axis, uint32_t input_revision,
                 uint32_t catalog_revision) {
@@ -107,17 +162,23 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
     std::string meta =
         signature + "StartUTC=" + std::to_string(b.utc) + " Samples=" + std::to_string(b.samples) +
         " Interval=" + std::to_string(b.interval) +
-        " OffsetSeconds=" + (mixed ? "mixed" : std::to_string(axis.p[0].offset)) + " RingClock=" +
-        (b.listed        ? "listed"
-         : b.observed_ms ? "inferred"
-                         : "unconfirmed") +
-        " BLE=" + b.peer + " SN=" + (b.serial ? source : "") + " Axis=";
+        " OffsetSeconds=" + (mixed ? "mixed" : std::to_string(axis.p[0].offset));
+    const size_t timing_end = meta.size();
+    meta += " RingClock=";
+    meta += b.listed ? "listed" : b.observed_ms ? "inferred" : "unconfirmed";
+    meta += " BLE=";
+    meta += b.peer;
+    meta += " SN=";
+    if (b.serial) meta += source;
+    const size_t axis_start = meta.size();
+    meta += " Axis=";
     for (size_t i = 0; i < axis.count; ++i) {
         const auto &s = axis.p[i];
         meta += (i ? "," : "") + std::to_string(s.first) + ":" + std::to_string(s.offset) +
                 (s.paired ? ":edf" : ":zone");
     }
     meta += "\r\n";
+    const size_t axis_size = meta.size() - axis_start;
     meta += Columns;
     Reader old;
     if (old.open(sd, backup.c_str())) {
@@ -135,14 +196,11 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
     if (old.open(sd, csv.c_str())) {
         char first[112];
         if (!csv_row(first, b.utc, axis.p[0].offset, header + b.layout.offset(0), b.layout)) return false;
-        const auto expected = meta + first;
-        const size_t n = std::min<uint64_t>(old.size(), expected.size());
-        std::string prefix(n, '\0');
-        for (size_t off = 0; off < n; off += READ_CHUNK_BYTES)
-            if (!old.read_at(off, reinterpret_cast<uint8_t *>(prefix.data()) + off,
-                             std::min(READ_CHUNK_BYTES, n - off)))
-                return false;
-        if (prefix == expected || prefix.compare(0, signature.size(), signature)) return true;
+        const std::string_view view(meta);
+        bool rebuild;
+        if (!check_published_csv(old, signature, view.substr(0, timing_end),
+                                 view.substr(axis_start, axis_size), first, rebuild)) return false;
+        if (!rebuild) return true;
         old.close();
     } else if (!sd.run([&](fs::FS &fs) { return !fs.exists(csv.c_str()); }))
         return false;
@@ -268,6 +326,8 @@ bool archive_source(const char *source, ReportOximetry::Parts &parts, bool &conv
         }
     }
     if (!bins.count) return true;
+    // Without an SN, the importer names the folder after the twelve hex digits of the MAC.
+    SourceIdentity identity{strlen(source) != 12 || strspn(source, "0123456789abcdefABCDEF") != 12};
     const auto clocks = root + "/clock";
     Items<Name> years;
     if (!names(clocks, years, true, [](auto n) { return digits(n, 4); })) return false;
@@ -283,11 +343,16 @@ bool archive_source(const char *source, ReportOximetry::Parts &parts, bool &conv
                 }))
                 return false;
             for (size_t i = 0; i < files.count; ++i)
-                if (!observe(bins.p, bins.count, source, month + "/" + files.p[i].text)) return false;
+                if (!observe(bins.p, bins.count, source, identity, month + "/" + files.p[i].text)) return false;
         }
     }
-    for (size_t i = 0; i < bins.count; ++i)
-        if (!convert(root, source, bins.p[i], parts, converted)) return false;
+    for (size_t i = 0; i < bins.count; ++i) {
+        auto &bin = bins.p[i];
+        bin.serial = identity.serial;
+        if (!*bin.peer && !identity.conflicting_peers)
+            strlcpy(bin.peer, identity.peer, sizeof(bin.peer));
+        if (!convert(root, source, bin, parts, converted)) return false;
+    }
     return true;
 }
 

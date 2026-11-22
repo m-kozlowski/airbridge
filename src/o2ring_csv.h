@@ -59,9 +59,6 @@ struct Recording {
     }
 
     void observe(int64_t when, int64_t delta, std::string_view ids) {
-        if (when < 1704067200000LL || when > 4102444800000LL || delta < -3155760000LL ||
-            delta > 3155760000LL)
-            return;
         auto pos = ids.find(id);
         bool member = pos != ids.npos && (!pos || ids[pos - 1] == ',') &&
                       (pos + 14 == ids.size() || ids[pos + 14] == ',');
