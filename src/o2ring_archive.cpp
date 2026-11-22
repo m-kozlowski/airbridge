@@ -16,8 +16,11 @@ namespace O2Ring {
 namespace {
 using namespace SdStorage;
 using namespace OxiArchive;
-std::atomic<bool> working{false}, retry{false};
-
+std::atomic<bool> working{false};
+Items<OximetryFolder> failed_folders;
+enum Work : unsigned { ScanRings = 1, ScanLive = 2, RetryCsv = 4 };
+unsigned pending_work = 0;
+uint32_t retry_delay = 0, retry_at = 0;
 
 struct Bin : Recording {
     char peer[18]{};
@@ -253,7 +256,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
            !sd.publish_file(part.c_str(), csv.c_str(), true, backup.c_str());
 }
 
-bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry::Parts &parts,
+bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry::Parts *parts,
              bool &converted) {
     const auto base = root + "/" + std::string(b.id, 8) + "/" + b.id;
     const auto bin = base + ".bin";
@@ -287,7 +290,7 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     track.stride = b.layout.stride();
     track.step = b.interval * 1000;
     track.ring_start_ms = b.utc * int64_t(1000);
-    for (size_t a = 0; a < axis.count; ++a) {
+    for (size_t a = 0; parts && a < axis.count; ++a) {
         const uint32_t limit = a+1 < axis.count ? axis.p[a+1].first : b.samples;
         for (uint32_t i = axis.p[a].first; i < limit;) {
             const auto count = std::min<uint32_t>(3072, limit-i);
@@ -295,7 +298,7 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
             track.end = track.start + int64_t(count)*track.step;
             track.first = b.layout.offset(i);
             track.bytes = count * track.stride;
-            if (!parts.push(track)) return false;
+            if (!parts->push(track)) return false;
             i += count;
         }
     }
@@ -303,7 +306,7 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     return true;
 }
 
-bool archive_source(const char *source, const char *day, ReportOximetry::Parts &parts, bool &converted) {
+bool archive_source(const char *source, const char *day, ReportOximetry::Parts *parts) {
     const auto root = std::string(Root) + "/" + source;
     Items<Name> days;
     if (!recording_days(root, day, days)) return false;
@@ -345,7 +348,23 @@ bool archive_source(const char *source, const char *day, ReportOximetry::Parts &
         bin.serial = identity.serial;
         if (!*bin.peer && !identity.conflicting_peers)
             strlcpy(bin.peer, identity.peer, sizeof(bin.peer));
+        bool converted = true;
         if (!convert(root, source, bin, parts, converted)) return false;
+        if (!converted) {
+            if (!parts) return false;
+            bool known = false;
+            for (size_t j = 0; j < failed_folders.count; ++j)
+                if (!strcmp(source, failed_folders.p[j].source) && !strncmp(bin.id, failed_folders.p[j].day, 8)) {
+                    known = true;
+                    break;
+                }
+            if (!known) {
+                OximetryFolder f{};
+                strlcpy(f.source, source, sizeof(f.source));
+                memcpy(f.day, bin.id, 8);
+                if (!failed_folders.push(f)) return false;
+            }
+        }
     }
     return true;
 }
@@ -356,7 +375,6 @@ bool scan(bool rings = true, bool live = true, bool incremental = false) {
     ReportOximetry::Parts memory, streams;
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
     const auto old_clocks = EdfCatalog::revision();
-    bool converted = true;
     if (rings) {
         OximetryFolder folder;
         if (incremental && ring_complete && old_clocks == published_clocks &&
@@ -365,7 +383,7 @@ bool scan(bool rings = true, bool live = true, bool incremental = false) {
         if (!names(Root, sources, true, valid_source)) return false;
         for (size_t i = 0; i < sources.count; ++i)
             if ((!*folder.source || !strcasecmp(folder.source, sources.p[i].text)) &&
-                !archive_source(sources.p[i].text, folder.day, memory, converted)) return false;
+                !archive_source(sources.p[i].text, folder.day, &memory)) return false;
     }
     if (live) {
         OximetryFolder folder;
@@ -377,38 +395,62 @@ bool scan(bool rings = true, bool live = true, bool incremental = false) {
     if (!ReportOximetry::publish(memory, rings, streams, live, old_files, old_live)) return false;
     if (rings) {
         published_clocks = old_clocks;
-        ring_complete = converted;
+        ring_complete = true;
     }
-    return converted;
+    return true;
+}
+
+void finish_attempt(unsigned pending) {
+    pending_work = pending;
+    retry_delay = !pending ? 0 : retry_delay ? std::min<uint32_t>(300000, retry_delay * 2) : 5000;
+    retry_at = millis() + retry_delay;
+    working.store(false);
+}
+
+void archive_work(unsigned work) {
+    unsigned remaining = 0;
+    if ((work & (ScanRings | ScanLive)) && !scan(work & ScanRings, work & ScanLive, true))
+        remaining = work & (ScanRings | ScanLive);
+    if ((work & RetryCsv) && !(work & ScanRings)) {
+        size_t keep = 0;
+        for (size_t i = 0; i < failed_folders.count; ++i) {
+            const auto &f = failed_folders.p[i];
+            if (!archive_source(f.source, f.day, nullptr)) failed_folders.p[keep++] = f;
+        }
+        failed_folders.count = keep;
+        if (!keep) {
+            aircannect::Memory::free(failed_folders.p);
+            failed_folders.p = nullptr;
+            failed_folders.capacity = 0;
+        }
+    }
+    finish_attempt(remaining | (failed_folders.count ? RetryCsv : 0u));
 }
 }
 
 void start_archive() {
-    static uint32_t files = UINT32_MAX, csv = UINT32_MAX, catalog, last_try;
+    static uint32_t files = UINT32_MAX, csv = UINT32_MAX, catalog;
     if (working.load() || !mounted() || !local_access_allowed() ||
         !AirSenseState::local_background_allowed())
         return;
     const auto f = files_revision(FileScope::Oximetry), c = EdfCatalog::revision();
     const auto l = files_revision(FileScope::LiveOximetry);
-    const unsigned work = unsigned(f != files || c != catalog || retry.load()) |
-                          (unsigned(l != csv || retry.load()) << 1);
-    if (!work) return;
-    if (retry.load() && millis() - last_try < 5000) return;
+    const unsigned changed = (f != files || c != catalog ? ScanRings : 0u) | (l != csv ? ScanLive : 0u);
+    const unsigned work = changed | pending_work;
+    if (!work || (!changed && int32_t(millis() - retry_at) < 0)) return;
+    if (changed) retry_delay = 0;
     files = f;
     csv = l;
     catalog = c;
-    last_try = millis();
     working.store(true);
     if (xTaskCreate(
             [](void *arg) {
                 const auto mask = reinterpret_cast<uintptr_t>(arg);
-                retry.store(!scan(mask & 1, mask & 2, true));
-                working.store(false);
+                archive_work(mask);
                 vTaskDelete(nullptr);
             },
             "ring_csv", 6144, reinterpret_cast<void *>(uintptr_t(work)), 1, nullptr) != pdPASS) {
-        retry.store(true);
-        working.store(false);
+        finish_attempt(work);
     }
 }
 }
