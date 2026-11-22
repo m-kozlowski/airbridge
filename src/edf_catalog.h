@@ -91,8 +91,10 @@ void refresh_metadata();
 struct ClockWindow {
     int64_t offset = 0, until = INT64_MAX;
     bool paired = false;
+    uint32_t covered_samples = 0;
+    int64_t recording_offset = 0;
 };
-bool clock_window(int64_t esp_seconds, ClockWindow &out);
+bool clock_window(int64_t esp_seconds, ClockWindow &out, uint32_t samples = 1, uint32_t interval = 1);
 
 // Recorder/storage worker only, with SD ownership. Reloads after a filesystem
 // revision (including remount); does not reconstruct a missing existing catalog.

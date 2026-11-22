@@ -78,12 +78,14 @@ struct Slice {
 
 using OximetryCsv::timezone_offset;
 
-bool slices(const Bin &b, Items<Slice> &out) {
+bool slices(const Bin &b, Items<Slice> &out, Slice &csv) {
     uint32_t index = 0;
     while (index < b.samples) {
         const int64_t utc = b.utc + int64_t(index) * b.interval;
         EdfCatalog::ClockWindow w;
-        if (!EdfCatalog::clock_window(utc, w)) return false;
+        if (!EdfCatalog::clock_window(utc, w, index ? 1 : b.samples, b.interval)) return false;
+        if (!index) csv = {0, w.covered_samples ? w.recording_offset : timezone_offset(utc),
+                           w.covered_samples != 0};
         int64_t end = std::min(w.until, b.utc + int64_t(b.samples) * b.interval);
         if (!w.paired) {
             w.offset = timezone_offset(utc);
@@ -153,16 +155,14 @@ bool check_published_csv(Reader &file, std::string_view signature, std::string_v
 }
 
 bool export_csv(const std::string &base, const char *source, const Bin &b, Turn &sd, Reader &in,
-                const uint8_t *header, const Items<Slice> &axis, uint32_t input_revision,
+                const uint8_t *header, const Slice &clock, uint32_t input_revision,
                 uint32_t catalog_revision) {
     const auto bin = base + ".bin", csv = base + ".csv", part = csv + ".part", backup = csv + ".bak";
     const std::string signature = std::string("# Source=") + source + "/" + b.id + " Version=3 ";
-    bool mixed = std::any_of(axis.p, axis.p + axis.count,
-                             [&](const Slice &s) { return s.offset != axis.p[0].offset; });
     std::string meta =
         signature + "StartUTC=" + std::to_string(b.utc) + " Samples=" + std::to_string(b.samples) +
         " Interval=" + std::to_string(b.interval) +
-        " OffsetSeconds=" + (mixed ? "mixed" : std::to_string(axis.p[0].offset));
+        " OffsetSeconds=" + std::to_string(clock.offset);
     const size_t timing_end = meta.size();
     meta += " RingClock=";
     meta += b.listed ? "listed" : b.observed_ms ? "inferred" : "unconfirmed";
@@ -171,13 +171,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
     meta += " SN=";
     if (b.serial) meta += source;
     const size_t axis_start = meta.size();
-    meta += " Axis=";
-    for (size_t i = 0; i < axis.count; ++i) {
-        const auto &s = axis.p[i];
-        meta += (i ? "," : "") + std::to_string(s.first) + ":" + std::to_string(s.offset) +
-                (s.paired ? ":edf" : ":zone");
-    }
-    meta += "\r\n";
+    meta += " Axis=0:" + std::to_string(clock.offset) + (clock.paired ? ":edf\r\n" : ":zone\r\n");
     const size_t axis_size = meta.size() - axis_start;
     meta += Columns;
     Reader old;
@@ -196,7 +190,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
     OximetryCsv::RowTimes times;
     if (old.open(sd, csv.c_str())) {
         char first[112];
-        if (!csv_row(times, first, b.utc, axis.p[0].offset, header + b.layout.offset(0), b.layout)) return false;
+        if (!csv_row(times, first, b.utc, clock.offset, header + b.layout.offset(0), b.layout)) return false;
         const std::string_view view(meta);
         bool rebuild;
         if (!check_published_csv(old, signature, view.substr(0, timing_end),
@@ -229,7 +223,6 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         if (!out.write(reinterpret_cast<const uint8_t *>(meta.data()) + off, n)) return false;
         bytes += n;
     }
-    size_t slice = 0;
     uint8_t raw[640];
     for (uint32_t i = 0; i < b.samples;) {
         if (sd.yield_requested()) {
@@ -247,10 +240,9 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         size_t n = std::min<size_t>(sizeof(raw) / stride, b.samples - i);
         if (!in.read_at(b.layout.offset(i), raw, n * stride)) return false;
         for (size_t j = 0; j < n; ++j, ++i) {
-            if (slice + 1 < axis.count && i == axis.p[slice + 1].first) ++slice;
             char row[112];
             const size_t len =
-                csv_row(times, row, b.utc + int64_t(i) * b.interval, axis.p[slice].offset, raw + j * stride, b.layout);
+                csv_row(times, row, b.utc + int64_t(i) * b.interval, clock.offset, raw + j * stride, b.layout);
             if (!len || (used + len > WRITE_CHUNK_BYTES && !flush())) return false;
             memcpy(chunk + used, row, len);
             used += len;
@@ -283,7 +275,8 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
         return true;
     }
     Items<Slice> axis;
-    if (!slices(b, axis)) return false;
+    Slice clock{};
+    if (!slices(b, axis, clock)) return false;
     ReportOximetry::Part track;
     strlcpy(track.source, source, sizeof(track.source));
     if (b.serial) strlcpy(track.serial, source, sizeof(track.serial));
@@ -306,7 +299,7 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
             i += count;
         }
     }
-    if (!export_csv(base, source, b, sd, in, header, axis, input_revision, catalog_revision)) converted = false;
+    if (!export_csv(base, source, b, sd, in, header, clock, input_revision, catalog_revision)) converted = false;
     return true;
 }
 

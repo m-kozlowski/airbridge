@@ -363,23 +363,36 @@ void refresh_metadata() {
     SdStorage::release();
 }
 
-bool clock_window(int64_t utc, ClockWindow &out) {
+bool clock_window(int64_t utc, ClockWindow &out, uint32_t samples, uint32_t interval) {
+    if (!samples || !interval) return false;
     if (!metadata_mutex || xSemaphoreTake(metadata_mutex, portMAX_DELAY) != pdTRUE) return false;
     out = {};
     bool ready = history_ready && files_revision == SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
     int64_t selected = -1;
+    int64_t winner = INT64_MAX;
+    const int64_t limit = utc + int64_t(samples) * interval;
     for (uint32_t i = 0; ready && i < row_count; ++i) {
         const auto &row = rows[i];
         const auto &v = row.value;
         if (v.esp_start.source == WiFiSetup::ClockSource::Unknown) continue;
         const int64_t start = EdfClockStamp::first_second(v.esp_start);
-        if (start > utc) { out.until = std::min(out.until,start); continue; }
+        if (start > utc) out.until = std::min(out.until,start);
+        if (start >= limit) continue;
         if (row.scanned != ALL_FILES) { ready = false; break; }
         int64_t native;
         if (!parse_prefix(v.file_prefix,native)) continue;
         const auto first = start + v.start_seconds - native;
-        if (utc < first) { out.until = std::min(out.until,first); continue; }
         const auto end = start + v.end_seconds - native;
+        if (end > utc && end > first && first < limit) {
+            const auto lo = std::max(first, utc) - utc, hi = std::min(end, limit) - utc;
+            const uint32_t covered = (hi + interval - 1) / interval - (lo + interval - 1) / interval;
+            if (covered && (covered > out.covered_samples || (covered == out.covered_samples && native < winner))) {
+                out.covered_samples = covered;
+                out.recording_offset = native - start;
+                winner = native;
+            }
+        }
+        if (utc < first) { out.until = std::min(out.until,first); continue; }
         if (utc < end && start >= selected) {
             selected = start;
             out.offset = native - start;
@@ -494,7 +507,7 @@ PageResult copy_page(const char *since, Page &out, const char *cursor, uint32_t 
 namespace EdfCatalog {
 void publish_session(const SessionMetadata &) {}
 void refresh_metadata() {}
-bool clock_window(int64_t, ClockWindow &) { return false; }
+bool clock_window(int64_t, ClockWindow &, uint32_t, uint32_t) { return false; }
 void release_page(Page &page) { page = {}; }
 PageResult copy_page(const char *, Page &out, const char *, uint32_t, bool) {
     out = {};
