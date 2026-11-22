@@ -438,7 +438,18 @@ URL supplied in `url`. Check/install requests return `409` when blocked.
 OTA status includes `state`, `version`, `update_version` (when known),
 `release_target`, `version_comparable`, `release_installable`,
 `release_notes_id`, `bytes`, `total_size`, and optional `progress`,
-`blocked`, `error`. Follow the `ota` SSE event.
+`blocked`, `error`. `upload_blocked` is the reason a local image upload
+cannot start, or an empty string. Follow the `ota` SSE event.
+
+| Start refusal | Meaning |
+|---|---|
+| `ota_unavailable` | OTA is not initialized. |
+| `ota_busy` | Another update operation owns OTA, or a reboot is pending. |
+| `usb_storage_active` | The card is shared over USB or changing ownership. |
+| `device_not_idle` | Therapy, bootloader, transparent UART or an OTA mode is active. An unresponsive AirSense (`ERROR`) does not block an ESP update. |
+| `resmed_ota_active` | An AirSense firmware operation is active. |
+| `background_work_active` | Oximetry is feeding the AirSense or an SMB/SleepHQ sync is running. A queued sync does not block ESP OTA. |
+| `network_unavailable` | No Wi-Fi station connection. Applies to release checks and URL installs, not local file uploads. |
 
 `release_installable` means a checked release image is available for the
 build target, including a same-version or older release. `blocked` gives

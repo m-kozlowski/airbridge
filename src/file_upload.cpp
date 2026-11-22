@@ -304,7 +304,7 @@ Result begin_upload(Destination destination, const char *filename, size_t size, 
         return Result::Busy;
     }
     const char *error = nullptr;
-    if (destination == Destination::Staging && !OtaManager::begin_manual_upload(&error)) {
+    if (destination == Destination::Staging && !OtaManager::begin_manual_upload(&error, true)) {
         xSemaphoreGive(mutex);
         return Result::Busy;
     }

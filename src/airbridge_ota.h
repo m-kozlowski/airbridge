@@ -52,7 +52,7 @@ namespace OtaManager {
     // Pins the exact published description; never fetches or reads storage.
     std::shared_ptr<const ReleaseNotes> release_notes(uint32_t id);
 
-    bool begin_manual_upload(const char **error = nullptr);
+    bool begin_manual_upload(const char **error = nullptr, bool resmed_staging = false);
     void end_manual_upload(bool success, const char *error = nullptr);
 
     // Image I/O requires the existing manual-upload or release-install lease.
@@ -71,4 +71,5 @@ namespace OtaManager {
     void end_resmed_flash();
     void cancel_resmed_flash_claim();
     bool busy();
+    bool esp_busy();
 }

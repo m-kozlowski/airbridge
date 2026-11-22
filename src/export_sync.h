@@ -124,6 +124,7 @@ void request_backlog_refresh(bool files_changed = false);
 uint32_t revision();
 PublicationStamp publication_stamp();
 bool busy();
+bool transfer_active();
 void get_status(Status &out);
 void get_sleephq_status(SleepHqStatus &out);
 const char *action_blocked(Engine engine, Action action);

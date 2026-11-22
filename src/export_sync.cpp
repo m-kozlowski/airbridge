@@ -34,6 +34,7 @@
 #include "uart_arbiter.h"
 #include "airsense_state.h"
 #include "air10_clock.h"
+#include "airbridge_ota.h"
 #include "wifi_setup.h"
 
 namespace ExportSync {
@@ -181,6 +182,7 @@ struct SleepHqRetry {
 static SleepHqRetry sleephq_retry = {};
 // Worker-owned diagnostics survive cooperative retries without retaining I/O.
 static ExportProgress export_progress[size_t(Engine::Count)];
+static bool running_transfer = false;
 
 static void publish_activity(Engine engine, const char *phase, const char *wait,
                              const char *file = nullptr);
@@ -2039,7 +2041,19 @@ static void export_task(void *) {
                     vTaskDelay(pdMS_TO_TICKS(100));
                     continue;
                 }
+                // Announce before checking the OTA reservation: whichever starts
+                // second sees the first, even if the next job is already queued.
+                __atomic_store_n(&running_transfer, true, __ATOMIC_RELEASE);
+                if (OtaManager::esp_busy()) {
+                    __atomic_store_n(&running_transfer, false, __ATOMIC_RELEASE);
+                    storage.end();
+                    do {
+                        vTaskDelay(pdMS_TO_TICKS(100));
+                    } while (!request_aborted(selected) && OtaManager::esp_busy());
+                    continue;
+                }
                 const RunResult result = engine.run(selected);
+                __atomic_store_n(&running_transfer, false, __ATOMIC_RELEASE);
                 const bool yielded = result == RunResult::Yielded && storage.valid() &&
                     !request_aborted(selected);
                 storage.end();
@@ -2215,6 +2229,10 @@ PublicationStamp publication_stamp() {
         __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)};
 }
 
+bool transfer_active() {
+    return __atomic_load_n(&running_transfer, __ATOMIC_ACQUIRE);
+}
+
 bool busy() {
     for (const auto &engine : engines) {
         const State state = __atomic_load_n(engine.state, __ATOMIC_ACQUIRE);
@@ -2290,6 +2308,7 @@ void init() {}
 uint32_t revision() { return 0; }
 PublicationStamp publication_stamp() { return {}; }
 bool busy() { return false; }
+bool transfer_active() { return false; }
 void therapy_started() {}
 bool request_post_therapy(const EdfCatalog::Entry &) { return false; }
 bool request_manual(Engine, Action, const char *, const char *, const char **error) {

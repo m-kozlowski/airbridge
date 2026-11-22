@@ -55,6 +55,7 @@ struct RuntimeStatus {
     uint32_t next_check_ms = 0;
     uint32_t reboot_at_ms = 0;
     bool manual_image_started = false;
+    bool resmed_staging = false;
     Operation operation = OP_NONE;
     char update_version[OtaRelease::VERSION_MAX] = {};
     char error[64] = {};
@@ -375,7 +376,7 @@ bool start_worker(TaskFunction_t function, const char *name, void *argument = nu
 }
 
 bool background_work_idle() {
-    return SdStorage::local_access_allowed() && !OxiArbiter::is_feeding() && !ExportSync::busy();
+    return SdStorage::local_access_allowed() && !OxiArbiter::is_feeding() && !ExportSync::transfer_active();
 }
 
 const char *manual_start_blocked() {
@@ -656,13 +657,15 @@ bool get_status(Status &status) {
     return true;
 }
 
-bool begin_manual_upload(const char **error) {
+bool begin_manual_upload(const char **error, bool resmed_staging) {
     if (error) *error = "ota_unavailable";
     if (!lock()) return false;
     const char *blocked = manual_start_blocked();
+    if (!blocked && resmed_staging && ExportSync::busy()) blocked = "background_work_active";
     const bool allowed = !blocked;
     if (allowed) {
         runtime.operation = OP_MANUAL;
+        runtime.resmed_staging = resmed_staging;
         runtime.manual_image_started = false;
         runtime.bytes = 0;
         runtime.total_size = 0;
@@ -716,7 +719,7 @@ const char *resmed_flash_blocked(bool from_manual_upload) {
     else if (!SdStorage::local_access_allowed()) blocked = "usb_storage_active";
     else if (!AirSenseState::system_idle()) blocked = "device_not_idle";
     else if (ResmedOta::is_active()) blocked = "resmed_ota_active";
-    else if (!background_work_idle()) blocked = "background_work_active";
+    else if (!background_work_idle() || ExportSync::busy()) blocked = "background_work_active";
     unlock();
     return blocked;
 }
@@ -749,6 +752,14 @@ void cancel_resmed_flash_claim() {
 bool busy() {
     if (!lock(pdMS_TO_TICKS(20))) return true;
     bool result = runtime.operation != OP_NONE || runtime.reboot_pending;
+    unlock();
+    return result;
+}
+
+bool esp_busy() {
+    if (!lock(pdMS_TO_TICKS(20))) return true;
+    const bool result = runtime.reboot_pending || runtime.operation == OP_INSTALL ||
+        runtime.operation == OP_CHECK || (runtime.operation == OP_MANUAL && !runtime.resmed_staging);
     unlock();
     return result;
 }
