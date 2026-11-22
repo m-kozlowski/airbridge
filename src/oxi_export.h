@@ -73,23 +73,33 @@ inline bool inspect(const Session &sd, const std::string &source, const std::str
             const auto signature = "# Source=" + source + "/" + id +
                                    " Version=3 ";
             if (prefix.substr(0, signature.size()) != signature) return true;
-            size_t pos = 0;
+            uint64_t pos = 0;
             for (;;) {
                 const auto end = prefix.find('\n');
-                if (end != prefix.npos) { pos += end + 1; break; }
+                if (end != prefix.npos) {
+                    pos += end + 1;
+                    prefix.remove_prefix(end + 1);
+                    break;
+                }
                 pos += prefix.size();
                 n = std::min<uint64_t>(f.size - pos, sizeof(buf));
-                if (!n) break;
+                if (!n) return true;
                 if (!local.read_at(pos, reinterpret_cast<uint8_t *>(buf), n)) return false;
                 prefix = {buf, n};
             }
-            constexpr size_t columns = sizeof(OximetryCsv::Columns) - 1;
-            if (f.size <= pos + columns + 2) return true;
-            char header[columns], tail[2];
-            if (!local.read_at(pos, reinterpret_cast<uint8_t *>(header), columns) ||
-                !local.read_at(f.size - 2, reinterpret_cast<uint8_t *>(tail), 2)) return false;
-            if (memcmp(header, OximetryCsv::Columns, columns) || memcmp(tail, "\r\n", 2))
-                return true;
+            constexpr std::string_view columns = OximetryCsv::Columns;
+            if (f.size - pos <= columns.size() + 2) return true;
+            struct Field { uint64_t offset; std::string_view text; };
+            for (auto field : {Field{pos, columns}, Field{f.size - 2, "\r\n"}}) {
+                auto cached = prefix.substr(std::min<uint64_t>(field.offset - pos, prefix.size()), field.text.size());
+                if (cached != field.text.substr(0, cached.size())) return true;
+                field.text.remove_prefix(cached.size());
+                if (field.text.empty()) continue;
+                if (!local.read_at(field.offset + cached.size(), reinterpret_cast<uint8_t *>(buf), field.text.size()))
+                    return false;
+                if (memcmp(buf, field.text.data(), field.text.size())) return true;
+                prefix = {};
+            }
         }
     }
     eligible = true;
