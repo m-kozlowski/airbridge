@@ -428,6 +428,14 @@ static bool write_pending(const EdfPending::Record &record) {
     return publish_single_file(part, path, backup);
 }
 
+static bool reject_pending(const char *path) {
+    String rejected(path);
+    rejected += ".rejected";
+    if (storage->exists(rejected) || !storage->rename(path, rejected)) return false;
+    Log::logf(CAT_EDF, LOG_WARN, "STR journal rejected: %s -> %s\n", path, rejected.c_str());
+    return true;
+}
+
 static bool save_pending(const AirSenseState::Identity &identity,
                           const char *prefix = nullptr, const char *day = nullptr) {
     EdfPending::Record pending;
@@ -1782,18 +1790,22 @@ static bool reconcile_catalog() {
                 entry.flags |= EdfCatalog::ENTRY_IDENTIFICATION_READY;
             char pending[80];
             pending_path(prefix, pending, sizeof(pending));
+            bool have_intent = false;
             if (storage->exists(pending)) {
                 EdfPending::Record intent;
-                if (read_pending(pending, intent) != PendingRead::Ready ||
-                    strcmp(intent.prefix, prefix) || strcmp(intent.day, day_name)) {
+                const auto read = read_pending(pending, intent);
+                have_intent = read == PendingRead::Ready && !strcmp(intent.prefix, prefix) &&
+                              !strcmp(intent.day, day_name);
+                if (!have_intent && (read == PendingRead::Unavailable || !reject_pending(pending))) {
                     post_error("cannot recover session journal");
                     day.close();
                     root.close();
                     aircannect::Memory::free(known_prefixes);
                     return false;
                 }
-                entry.esp_start = intent.esp_start;
-            } else if (str_contains_day(day_name))
+                if (have_intent) entry.esp_start = intent.esp_start;
+            }
+            if (!have_intent && str_contains_day(day_name))
                 entry.flags |= EdfCatalog::ENTRY_STR_READY;
             entry.finalized_epoch = finalized_epoch
                 ? finalized_epoch : static_cast<uint32_t>(time(nullptr));
@@ -3123,13 +3135,7 @@ static bool scan_pending(EdfPending::Record *selected = nullptr) {
             EdfPending::Record candidate;
             const PendingRead result = read_pending(path.c_str(), candidate);
             if (result == PendingRead::Invalid) {
-                String rejected = path;
-                rejected += ".rejected";
-                if (!storage->exists(rejected) && storage->rename(path, rejected)) {
-                    Log::logf(CAT_EDF, LOG_WARN, "STR journal rejected: %s -> %s\n",
-                              path.c_str(), rejected.c_str());
-                    continue;
-                }
+                if (reject_pending(path.c_str())) continue;
                 count++;
                 error = "STR journal quarantine failed";
                 continue;
