@@ -839,6 +839,7 @@
   "report.chartZoom": "Przybliż, aby zobaczyć więcej zdarzeń.",
   "report.charts": "Wykresy",
   "report.channelPlot": "Wykres EDF: {channels}",
+  "report.movement": "Ruch",
   "report.dateRange": "{from} do {to}",
   "report.day": "Dzień",
   "report.days180": "180 dni",

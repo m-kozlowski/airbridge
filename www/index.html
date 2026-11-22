@@ -2826,7 +2826,7 @@ async function loadReportOxiPlots(request, px, signal) {
   return plots;
 }
 
-const reportOxiFields = [['SpO2','SpO2','%'],['Pulse','Pulse','bpm'],['Movement','Movement',''],['PI','PI','%']];
+const reportOxiFields = [['SpO2','SpO2','%'],['Pulse','Pulse','bpm'],['Movement',uiMessage('report.movement'),''],['PI','PI','%']];
 
 // Resolve overlaps per sensor. Missing live channels do not mask memory;
 // an invalid live row still ends the preceding observation.
@@ -3097,7 +3097,7 @@ function renderReportStats(channels) {
   const statistics = document.createDocumentFragment();
   for (const channel of channels || []) {
     const row = document.createElement('tr');
-    for (const value of [channel.label + (channel.unit ? ' (' + channel.unit + ')' : ''),
+    for (const value of [channel.unit ? channel.label + ' (' + channel.unit + ')' : channel.label,
         ...['min','mean','median','p95','max'].map(key => uiMessage('common.value', {value:{number:channel[key]}}))]) {
       const cell = document.createElement('td'); uiText(cell, value); row.append(cell);
     }
@@ -3300,7 +3300,8 @@ function presentReportChannels(data) {
         const card = document.createElement('div'); card.className = 'chart-card';
         const head = document.createElement('div'); head.className = 'report-chart-head';
         const channel = group[0];
-        const title = document.createElement('span'); title.textContent = (group.length > 1 ? 'Pressure' : channel.label) + (channel.unit ? ' (' + channel.unit + ')' : '');
+        const title = document.createElement('span'), label = group.length > 1 ? 'Pressure' : channel.label;
+        uiText(title, channel.unit ? label + ' (' + channel.unit + ')' : label);
         const value = document.createElement('span'); value.className = 'report-chart-value';
         head.append(title,value);
         const members = group.map(member => ({id:member.id,title:null,value:null}));
@@ -3315,7 +3316,7 @@ function presentReportChannels(data) {
           head.append(legend);
         }
         const canvas = document.createElement('canvas'); canvas.height = 220;
-        uiText(canvas, uiMessage('report.channelPlot', {channels:group.map(c => c.label).join(', ')}), 'aria-label');
+        uiText(canvas, uiMessage('report.channelPlot', {channels:{items:group.map(c => c.label),separator:', '}}), 'aria-label');
         canvas.tabIndex = 0;
         card.append(head,canvas); plots.append(card);
         bindReportPlot(canvas);
@@ -3369,7 +3370,7 @@ function renderReportChannelOptions() {
   const options = document.getElementById('reportChannelOptions'); options.replaceChildren();
   for (const channel of reportPlot.availableChannels) {
     const button = document.createElement('button'); button.className = 'btn';
-    button.textContent = channel.label;
+    uiText(button, channel.label);
     button.setAttribute('aria-pressed',String(!reportPlot.hiddenChannels.has(channel.id)));
     button.addEventListener('click', () => {
       if (reportPlot.hiddenChannels.has(channel.id)) reportPlot.hiddenChannels.delete(channel.id);

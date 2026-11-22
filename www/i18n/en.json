@@ -833,6 +833,7 @@
   "report.chartZoom": "Zoom for more events.",
   "report.charts": "Charts",
   "report.channelPlot": "{channels} EDF plot",
+  "report.movement": "Movement",
   "report.dateRange": "{from} to {to}",
   "report.day": "Day",
   "report.days180": "180 days",
