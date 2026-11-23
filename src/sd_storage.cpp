@@ -276,6 +276,7 @@ void configure_host(sdmmc_host_t &host, sdmmc_slot_config_t &slot) {
 uint8_t local_fat_drive = FF_DRV_NOT_USED;
 CardEpoch::Id local_card_id = {};
 uint64_t local_epoch = 0;  // Protected by status_mux.
+uint64_t recorder_checked_epoch = 0;
 bool media_lost = false;
 bool loss_notified = false;
 
@@ -1163,6 +1164,14 @@ void advance_usb() {
             __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
             return;
         }
+        portENTER_CRITICAL(&status_mux);
+        const bool recording_closed = local_epoch && local_epoch == recorder_checked_epoch;
+        portEXIT_CRITICAL(&status_mux);
+        if (!recording_closed) {
+            mount_error("EDF recovery pending");
+            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            return;
+        }
         if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) || !mounted() || !CardEpoch::mark_uncertain()) {
             mount_error("cannot mark SD uncertain before USB");
             __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
@@ -1288,6 +1297,8 @@ bool request_usb(bool enabled, const char **error) {
     if (!rejected) {
         if (enabled && status.mode == Mode::Local) {
             if (!status.mounted) rejected = "SD card unavailable";
+            else if ((!local_epoch || local_epoch != recorder_checked_epoch) &&
+                     !__atomic_load_n(&recording_owner, __ATOMIC_ACQUIRE)) rejected = "EDF recovery pending";
             else {
                 status.error[0] = 0;
                 __atomic_store_n(&status.mode, Mode::ToUsb, __ATOMIC_RELEASE);
@@ -1360,6 +1371,16 @@ uint64_t card_epoch() {
     return value;
 #else
     return 0;
+#endif
+}
+
+void recorder_usb_ready(uint64_t epoch) {
+#if AB_STORAGE_HAS_SDCARD
+    portENTER_CRITICAL(&status_mux);
+    recorder_checked_epoch = epoch;
+    portEXIT_CRITICAL(&status_mux);
+#else
+    (void)epoch;
 #endif
 }
 

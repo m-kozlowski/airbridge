@@ -102,6 +102,8 @@ bool mounted();
 uint32_t mount_revision();  // Successful mounts, including return from USB.
 // Persistent identity for derived data. Zero never validates a persisted result.
 uint64_t card_epoch();
+// Recorder has checked this mount for an interrupted segment; zero while open.
+void recorder_usb_ready(uint64_t epoch);
 fs::FS *filesystem();
 void refresh_usage();
 void get_status(Status &out);

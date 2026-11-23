@@ -238,6 +238,8 @@ bool render_header(const Schema &schema, const HeaderInfo &info,
                    uint8_t *dst, size_t capacity, size_t &written);
 bool update_record_count(uint8_t *header, size_t header_size,
                          uint32_t record_count);
+// Changes only the fixed 256-byte header; the signal header CRC stays intact.
+bool set_fixed_record_count(uint8_t *header, int32_t count);
 bool render_numeric_record(const Schema &schema, const int16_t *samples,
                            size_t sample_count, uint8_t *dst,
                            size_t capacity, size_t &written);

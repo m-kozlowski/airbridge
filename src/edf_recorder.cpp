@@ -15,11 +15,13 @@
 #include <freertos/queue.h>
 #include <freertos/task.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "air10_edf.h"
 #include "air10_stored.h"
@@ -103,7 +105,8 @@ struct PressureSample {
 };
 
 struct OutputFile {
-    fs::File file;
+    int fd = -1;
+    uint8_t *fixed;
     const Air10Edf::Schema *schema;
     uint32_t records;
     uint32_t rest_crc;
@@ -268,6 +271,91 @@ static bool has_suffix(const char *text, const char *suffix) {
     const size_t suffix_len = strlen(suffix);
     return text_len >= suffix_len &&
            strcmp(text + text_len - suffix_len, suffix) == 0;
+}
+
+// Only the recorder writes these slots, while it owns the card. Keep the
+// previous slot intact until the newer state has reached the medium.
+struct SegmentState {
+    uint64_t epoch;
+    uint32_t format, sequence;
+    char day[9], prefix[16];
+    uint8_t audit, reserved[2];
+    uint32_t checksum;
+};
+static_assert(offsetof(SegmentState, checksum) == 44);
+// Stored after the open marker, one slot per EDF. Never infer an old
+// recording's signal layout from the firmware currently running.
+struct SegmentTemplate {
+    uint32_t sequence, index, header_size, record_size;
+    uint8_t sector[512];
+    uint32_t checksum;
+};
+static SegmentState segment_state{};
+static const char *const segment_states[] = {
+    "/airbridge/recorder.0", "/airbridge/recorder.1",
+};
+
+static int open_segment_file(const char *path, int flags);
+static bool write_synced(int fd, const uint8_t *bytes, size_t size);
+
+static bool segment_name_valid(const SegmentState &s) {
+    if (!s.prefix[0]) return !s.day[0];
+    if (s.prefix[15] || s.day[8] || s.prefix[8] != '_') return false;
+    for (size_t i = 0; i < 15; ++i) {
+        if (i < 8 && (s.day[i] < '0' || s.day[i] > '9')) return false;
+        if (i != 8 && (s.prefix[i] < '0' || s.prefix[i] > '9')) return false;
+    }
+    return true;
+}
+
+static bool load_segment_state(uint64_t epoch) {
+    segment_state = {};
+    segment_state.epoch = epoch;
+    segment_state.audit = 1;
+    bool found = false;
+    for (const char *path : segment_states) {
+        int fd = open_segment_file(path, O_RDONLY);
+        if (fd < 0) {
+            if (errno != ENOENT) return false;
+            continue;
+        }
+        SegmentState s{};
+        const ssize_t n = ::read(fd, &s, sizeof(s));
+        ::close(fd);
+        if (n < 0) return false;
+        if (n != sizeof(s) || s.format != 2 ||
+            s.checksum != crc32_ieee(reinterpret_cast<const uint8_t *>(&s),
+                                     offsetof(SegmentState, checksum)) ||
+            !segment_name_valid(s)) continue;
+        if (!found || int32_t(s.sequence - segment_state.sequence) > 0) segment_state = s;
+        found = true;
+    }
+    // Removal or REINDEX invalidates the scan, not the interrupted recording
+    // described by the marker and templates on the card we just mounted.
+    if (segment_state.epoch != epoch) {
+        segment_state.audit = 1;
+        segment_state.epoch = epoch;
+    }
+    return true;
+}
+
+static bool save_segment_state(const char *day, const char *prefix, bool audit) {
+    SegmentState s{};
+    s.epoch = segment_state.epoch;
+    s.sequence = segment_state.sequence + 1;
+    s.format = 2;
+    s.audit = audit;
+    snprintf(s.day, sizeof(s.day), "%s", day);
+    snprintf(s.prefix, sizeof(s.prefix), "%s", prefix);
+    const auto *bytes = reinterpret_cast<const uint8_t *>(&s);
+    s.checksum = crc32_ieee(bytes, offsetof(SegmentState, checksum));
+    int fd = open_segment_file(segment_states[s.sequence & 1], O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) return false;
+    const bool saved = write_synced(fd, bytes, sizeof(s));
+    if (::close(fd) != 0 || !saved) return false;
+    segment_state = s;
+    SdStorage::recorder_usb_ready(s.prefix[0] ? 0 : s.epoch);
+    return true;
 }
 
 static bool command_value(const char *command, char *out, size_t capacity,
@@ -1432,12 +1520,10 @@ static bool collect_str_summary(uint8_t *&record, uint32_t generation,
 }
 
 static bool session_files_complete_at(const char *directory,
-                                      const char *file_prefix) {
-    static const char *const suffixes[] = {
-        "BRP", "PLD", "SAD", "EVE", "CSL",
-    };
+                                      const char *file_prefix, bool closing = false) {
+    if (!closing && !strcmp(segment_state.prefix, file_prefix)) return false;
     char path[128];
-    for (const char *suffix : suffixes) {
+    for (const char *suffix : EdfCatalog::SESSION_SUFFIXES) {
         snprintf(path, sizeof(path), "%s/%s_%s.edf",
                  directory, file_prefix, suffix);
         if (!storage->exists(path)) return false;
@@ -1449,7 +1535,7 @@ static bool session_files_complete_at(const char *directory,
 }
 
 static bool session_files_complete() {
-    return session_files_complete_at(session_directory, status.file_prefix);
+    return session_files_complete_at(session_directory, status.file_prefix, true);
 }
 
 static bool commit_session_catalog(bool identification_ready,
@@ -1478,7 +1564,11 @@ static bool commit_session_catalog(bool identification_ready,
     return true;
 }
 
-static bool recover_partial_output(const char *partial_path) {
+struct LegacyCopy {
+    uint32_t copied = 0, rest_crc = 0;
+};
+
+static bool recover_partial_output(const char *partial_path, LegacyCopy &copy) {
     if (!partial_path || !has_suffix(partial_path, ".edf.part")) return false;
 
     char final_path[128];
@@ -1509,20 +1599,18 @@ static bool recover_partial_output(const char *partial_path) {
         Log::logf(CAT_EDF, LOG_WARN,
                   "keeping partial with final-file collision: %s\n",
                   partial_path);
-        return false;
+        copy = {};
+        return true;
     }
     // A sidecar without its EDF is an interrupted final rename from this
     // recorder. Recovery recalculates it from the complete records.
     if (storage->exists(crc_path)) storage->remove(crc_path);
     if (storage->exists(crc_partial_path)) storage->remove(crc_partial_path);
-    if (storage->exists(edf_recovery_path))
-        storage->remove(edf_recovery_path);
     if (storage->exists(crc_recovery_path))
         storage->remove(crc_recovery_path);
 
     fs::File input = storage->open(partial_path, FILE_READ);
-    fs::File output;
-    fs::File crc_output;
+    int output = -1;
     uint8_t *header = nullptr;
     uint8_t *buffer = nullptr;
     uint32_t records = 0;
@@ -1579,34 +1667,46 @@ static bool recover_partial_output(const char *partial_path) {
         if (!Air10Edf::update_record_count(header, header_size, records))
             break;
 
-        output = storage->open(edf_recovery_path, FILE_WRITE);
-        if (!output || !SdStorage::write_exact(output, header, header_size)) break;
-        uint32_t rest_crc = crc32_ieee_update(
-            crc32_ieee_initial(), header + 256, header_size - 256);
-        size_t remaining = complete_bytes;
-        while (remaining) {
+        output = open_segment_file(edf_recovery_path,
+            copy.copied ? O_WRONLY : O_WRONLY | O_CREAT | O_TRUNC);
+        if (output < 0 || copy.copied > complete_bytes) break;
+        if (copy.copied) {
+            const off_t at = header_size + copy.copied;
+            if (::lseek(output, 0, SEEK_END) != at || !input.seek(at)) break;
+        } else {
+            if (::write(output, header, header_size) != static_cast<ssize_t>(header_size)) break;
+            copy.rest_crc = crc32_ieee_update(crc32_ieee_initial(), header + 256, header_size - 256);
+        }
+        size_t remaining = complete_bytes - copy.copied;
+        for (unsigned i = 0; remaining && i < 8; ++i) {
             const size_t chunk = remaining < RECOVERY_BUFFER_SIZE
                                      ? remaining : RECOVERY_BUFFER_SIZE;
             if (input.read(buffer, chunk) != chunk ||
-                !SdStorage::write_exact(output, buffer, chunk)) {
+                ::write(output, buffer, chunk) != static_cast<ssize_t>(chunk)) {
                 remaining = SIZE_MAX;
                 break;
             }
-            rest_crc = crc32_ieee_update(rest_crc, buffer, chunk);
+            copy.rest_crc = crc32_ieee_update(copy.rest_crc, buffer, chunk);
+            copy.copied += chunk;
             remaining -= chunk;
         }
-        if (remaining != 0) break;
-        output.flush();
-        output.close();
+        if (remaining == SIZE_MAX || ::fsync(output) != 0) break;
+        const int closed = ::close(output);
+        output = -1;
+        if (closed != 0) break;
+        if (remaining) {
+            aircannect::Memory::free(header);
+            aircannect::Memory::free(buffer);
+            return true; // The next standby turn resumes this same partial.
+        }
 
         uint8_t sidecar[8];
         SdStorage::put_le32(sidecar, crc32_ieee(header, 256));
-        SdStorage::put_le32(sidecar + 4, crc32_ieee_finish(rest_crc));
-        crc_output = storage->open(crc_recovery_path, FILE_WRITE);
-        if (!crc_output || !SdStorage::write_exact(crc_output, sidecar, sizeof(sidecar)))
-            break;
-        crc_output.flush();
-        crc_output.close();
+        SdStorage::put_le32(sidecar + 4, crc32_ieee_finish(copy.rest_crc));
+        const int fd = open_segment_file(crc_recovery_path, O_WRONLY | O_CREAT | O_TRUNC);
+        if (fd < 0) break;
+        const bool synced = write_synced(fd, sidecar, sizeof(sidecar));
+        if (::close(fd) != 0 || !synced) break;
 
         if (!storage->rename(crc_recovery_path, crc_path)) break;
         if (!storage->rename(edf_recovery_path, final_path)) {
@@ -1621,8 +1721,8 @@ static bool recover_partial_output(const char *partial_path) {
     } while (false);
 
     if (input) input.close();
-    if (output) output.close();
-    if (crc_output) crc_output.close();
+    if (output >= 0) ::close(output);
+    copy = {};
     aircannect::Memory::free(header);
     aircannect::Memory::free(buffer);
     if (!recovered) {
@@ -1632,42 +1732,9 @@ static bool recover_partial_output(const char *partial_path) {
         return false;
     }
 
-    portENTER_CRITICAL(&status_mux);
-    portEXIT_CRITICAL(&status_mux);
     Log::logf(CAT_EDF, LOG_INFO,
               "recovered %s (%u records)\n", final_path, records);
     return true;
-}
-
-static void recover_partial_outputs() {
-    if (!storage->exists("/DATALOG")) return;
-    fs::File root = storage->open("/DATALOG", FILE_READ);
-    if (!root || !root.isDirectory()) return;
-
-    fs::File day;
-    while ((day = root.openNextFile(FILE_READ))) {
-        if (!day.isDirectory()) {
-            day.close();
-            continue;
-        }
-        char partial_paths[8][128] = {};
-        uint8_t partial_count = 0;
-        fs::File entry;
-        while ((entry = day.openNextFile(FILE_READ))) {
-            if (!entry.isDirectory() && partial_count < 8 &&
-                has_suffix(entry.path(), ".edf.part")) {
-                strncpy(partial_paths[partial_count], entry.path(),
-                        sizeof(partial_paths[partial_count]) - 1);
-                partial_count++;
-            }
-            entry.close();
-        }
-        day.close();
-        for (uint8_t i = 0; i < partial_count; i++)
-            (void)recover_partial_output(partial_paths[i]);
-    }
-    root.close();
-    SdStorage::refresh_usage();
 }
 
 static bool parse_brp_file_prefix(const char *path, char *prefix,
@@ -1759,73 +1826,179 @@ static bool retry_catalog_entries(bool journals_recovered) {
     return !deferred_sessions;
 }
 
-static bool reconcile_catalog(bool journals_recovered = true) {
-    while (auto *s = deferred_sessions) {
-        deferred_sessions = s->next;
-        aircannect::Memory::free(s);
-    }
-    if (!storage->exists("/DATALOG")) return true;
-    fs::File root = storage->open("/DATALOG", FILE_READ);
-    if (!root || !root.isDirectory()) return false;
+struct AuditItem {
+    AuditItem *next;
+    uint32_t modified;
+    char name[32];
+};
 
-    fs::File day;
-    while ((day = root.openNextFile(FILE_READ))) {
-        if (!day.isDirectory()) {
-            day.close();
-            continue;
-        }
-        char directory[40];
-        strncpy(directory, day.path(), sizeof(directory) - 1);
-        directory[sizeof(directory) - 1] = 0;
-        const char *day_name = strrchr(directory, '/');
-        day_name = day_name ? day_name + 1 : directory;
-        uint16_t ignored_day = 0;
-        if (!parse_therapy_day(day_name, ignored_day)) {
-            day.close();
-            continue;
-        }
+struct CatalogAudit {
+    SdStorage::Session lease;
+    SdStorage::Reader reader;
+    LegacyCopy copy;
+    AuditItem *days = nullptr, *partials = nullptr, *sessions = nullptr;
+    char dir[40] = "/DATALOG";
+    size_t index = 0, processed = 0;
+    bool root_done = false, listed = false;
+    uint32_t retry_at = 0, revision = 0;
+};
+static CatalogAudit audit;
 
-        fs::File file;
-        while ((file = day.openNextFile(FILE_READ))) {
-            char prefix[16];
-            const bool candidate = !file.isDirectory() &&
-                parse_brp_file_prefix(file.path(), prefix, sizeof(prefix));
-            if (!candidate) {
-                file.close();
-                continue;
-            }
-            const auto known = EdfCatalog::lookup(prefix);
-            if (known == EdfCatalog::Lookup::Unavailable) return false;
-            if (known == EdfCatalog::Lookup::Found) {
-                file.close();
-                continue;
-            }
-            const uint32_t finalized_epoch = static_cast<uint32_t>(file.getLastWrite());
-            file.close();
-            if (!session_files_complete_at(directory, prefix)) continue;
-            const auto result = recover_catalog_entry(day_name, prefix, finalized_epoch, journals_recovered);
-            if (result != CatalogRecovery::Done) {
-                auto *s = result == CatalogRecovery::WaitForJournal ? static_cast<DeferredSession *>(
-                    aircannect::Memory::alloc_large(sizeof(DeferredSession))) : nullptr;
-                if (s) {
-                    memcpy(s->day, day_name, sizeof(s->day));
-                    memcpy(s->prefix, prefix, sizeof(s->prefix));
-                    s->modified = finalized_epoch;
-                    s->next = deferred_sessions;
-                    deferred_sessions = s;
-                    journals_deferred = true;
-                    continue;
-                }
-                status_error("catalog reconciliation failed");
-                day.close();
-                root.close();
-                return false;
-            }
-        }
-        day.close();
-    }
-    root.close();
+static void end_audit_read() {
+    audit.reader.close();
+    audit.lease.end();
+    audit.index = 0;
+}
+
+static void pop_item(AuditItem *&head) {
+    auto *item = head;
+    head = item->next;
+    aircannect::Memory::free(item);
+}
+
+static void reset_audit() {
+    end_audit_read();
+    audit.copy = {};
+    for (auto list : {&audit.days, &audit.partials, &audit.sessions})
+        while (*list) pop_item(*list);
+    strcpy(audit.dir, "/DATALOG");
+    audit.root_done = audit.listed = false;
+    audit.processed = audit.retry_at = 0;
+    audit.revision = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
+}
+
+static bool push_item(AuditItem *&list, const char *name, uint32_t modified) {
+    auto *item = static_cast<AuditItem *>(aircannect::Memory::alloc_large(sizeof(AuditItem)));
+    if (!item) return false;
+    item->next = list;
+    strcpy(item->name, name);
+    item->modified = modified;
+    list = item;
     return true;
+}
+
+static bool audit_catalog_entry(const char *day, const char *directory,
+                                const char *prefix, uint32_t modified) {
+    const auto known = EdfCatalog::lookup(prefix);
+    if (known == EdfCatalog::Lookup::Unavailable) return false;
+    if (known == EdfCatalog::Lookup::Found) return true;
+    errno = 0;
+    if (!session_files_complete_at(directory, prefix)) return !errno || errno == ENOENT;
+    const auto result = recover_catalog_entry(day, prefix, modified, !journals_deferred);
+    if (result != CatalogRecovery::WaitForJournal) return result == CatalogRecovery::Done;
+    auto *s = static_cast<DeferredSession *>(aircannect::Memory::alloc_large(sizeof(DeferredSession)));
+    if (!s) return false;
+    memcpy(s->day, day, sizeof(s->day));
+    memcpy(s->prefix, prefix, sizeof(s->prefix));
+    s->modified = modified;
+    s->next = deferred_sessions;
+    deferred_sessions = s;
+    journals_deferred = true;
+    if (!journal_retry_ms) journal_retry_ms = 5000;
+    journal_retry_at = millis() + journal_retry_ms;
+    return true;
+}
+
+static bool audit_item(const SdStorage::Reader::Entry &entry) {
+    if (!audit.root_done) {
+        uint16_t day;
+        return !entry.directory || !parse_therapy_day(entry.name, day) ||
+            push_item(audit.days, entry.name, 0);
+    }
+    if (entry.directory) return true;
+    char prefix[16];
+    if (parse_brp_file_prefix(entry.name, prefix, sizeof(prefix)))
+        return push_item(audit.sessions, prefix, entry.modified);
+    if (!has_suffix(entry.name, ".edf.part") || strlen(entry.name) != 28) return true;
+    if (entry.size < 256) {
+        Log::logf(CAT_EDF, LOG_WARN, "keeping short legacy EDF header: %s/%s\n", audit.dir, entry.name);
+        return true;
+    }
+    char brp_name[24];
+    snprintf(brp_name, sizeof(brp_name), "%.15s_BRP.edf", entry.name);
+    if (!parse_brp_file_prefix(brp_name, prefix, sizeof(prefix))) return true;
+    for (const char *suffix : EdfCatalog::SESSION_SUFFIXES) {
+        if (entry.name[15] != '_' || strncmp(entry.name + 16, suffix, 3)) continue;
+        return push_item(audit.partials, entry.name, 0) &&
+            (strcmp(suffix, "BRP") || push_item(audit.sessions, prefix, entry.modified));
+    }
+    return true;
+}
+
+static bool audit_slice() {
+    // Directory reads are separate executor requests. A recording revokes the
+    // reader; a waiting background client gets the next turn after eight names.
+    if (!audit.listed) {
+        if (audit.lease.yield_requested()) { end_audit_read(); return true; }
+        if (!audit.lease.valid()) {
+            if (audit.reader) end_audit_read();
+            if (!audit.lease.begin()) return true;
+        }
+        if (!audit.reader && !audit.reader.open(audit.lease, audit.dir, true)) {
+            end_audit_read();
+            if (!SdStorage::try_acquire_idle()) return true;
+            errno = 0;
+            bool absent = !storage->exists(audit.dir) && errno == ENOENT;
+            SdStorage::release();
+            if (!absent) return false;
+            audit.listed = true;
+        }
+        for (int i = 0; !audit.listed && i < 8; ++i) {
+            SdStorage::Reader::Entry entry{};
+            bool end = false;
+            if (!audit.reader.next(entry, end)) { end_audit_read(); return false; }
+            if (end) { end_audit_read(); audit.listed = true; break; }
+            if (++audit.index <= audit.processed) continue;
+            if (!audit_item(entry)) return false;
+            audit.processed = audit.index;
+        }
+        return true;
+    }
+    if (audit.root_done && (audit.partials || audit.sessions)) {
+        if (!SdStorage::try_acquire_idle()) return true;
+        bool ok;
+        if (auto *p = audit.partials) {
+            char path[96];
+            snprintf(path, sizeof(path), "%s/%s", audit.dir, p->name);
+            ok = recover_partial_output(path, audit.copy);
+            if (ok && !audit.copy.copied) pop_item(audit.partials);
+        } else {
+            const auto *entry = audit.sessions;
+            ok = audit_catalog_entry(audit.days->name, audit.dir, entry->name, entry->modified);
+            if (ok) pop_item(audit.sessions);
+        }
+        SdStorage::release();
+        return ok;
+    }
+    if (audit.root_done && audit.days) pop_item(audit.days);
+    audit.root_done = true;
+    if (!audit.days) {
+        if (!SdStorage::try_acquire_idle()) return true;
+        bool ok = save_segment_state("", "", false);
+        SdStorage::release();
+        if (ok) Log::logf(CAT_EDF, LOG_INFO, "recorder card scan complete\n");
+        return ok;
+    }
+    snprintf(audit.dir, sizeof(audit.dir), "/DATALOG/%.8s", audit.days->name);
+    audit.processed = 0;
+    audit.listed = false;
+    return true;
+}
+
+static void reconcile_in_standby() {
+    if (!segment_state.audit || segment_state.prefix[0]) return;
+    if (!AirSenseState::local_background_allowed() || therapy_wanted || therapy_start_pending) {
+        end_audit_read();
+        return;
+    }
+    if (audit.retry_at && int32_t(millis() - audit.retry_at) < 0) return;
+    if (audit.revision != SdStorage::files_revision(SdStorage::FileScope::SessionFiles))
+        reset_audit();
+    if (!audit_slice()) {
+        end_audit_read();
+        audit.retry_at = millis() + 5000;
+        post_error("recorder card scan deferred");
+    }
 }
 
 static bool render_output_header(OutputFile &output, uint32_t records,
@@ -1846,26 +2019,182 @@ static void output_path(const OutputFile &output, const char *extension,
              status.file_prefix, output.schema->suffix, extension);
 }
 
+static int open_segment_file(const char *path, int flags) {
+    char native[192];
+    const char *mount = storage->mountpoint();
+    if (!mount || !*mount || snprintf(native, sizeof(native), "%s%s", mount, path)
+            >= static_cast<int>(sizeof(native))) return -1;
+    return ::open(native, flags, 0666);
+}
+
+static bool write_synced(int fd, const uint8_t *bytes, size_t size) {
+    return ::write(fd, bytes, size) == static_cast<ssize_t>(size) && ::fsync(fd) == 0;
+}
+
+static bool segment_template(size_t index, SegmentTemplate &t, bool save) {
+    if (!segment_state.prefix[0] || index >= EdfCatalog::SESSION_FILE_COUNT) return false;
+    const off_t at = sizeof(SegmentState) + index * sizeof(t);
+    auto *bytes = reinterpret_cast<uint8_t *>(&t);
+    const int fd = open_segment_file(segment_states[segment_state.sequence & 1],
+                                     save ? O_WRONLY : O_RDONLY);
+    if (fd < 0) return false;
+    bool ok = ::lseek(fd, at, SEEK_SET) == at;
+    if (ok && save) {
+        t.sequence = segment_state.sequence;
+        t.index = index;
+        t.checksum = crc32_ieee(bytes, offsetof(SegmentTemplate, checksum));
+        ok = write_synced(fd, bytes, sizeof(t));
+    } else if (ok) {
+        ok = ::read(fd, bytes, sizeof(t)) == sizeof(t) &&
+            t.sequence == segment_state.sequence && t.index == index &&
+            t.checksum == crc32_ieee(bytes, offsetof(SegmentTemplate, checksum));
+    }
+    return ::close(fd) == 0 && ok;
+}
+
+// The open-segment marker is the authority to repair this file. A final EDF
+// found on an unfamiliar card is not sufficient evidence of ownership.
+static bool repair_segment_file(const char *path, const char *crc_path, size_t index, bool &missing) {
+    missing = false;
+    int fd = open_segment_file(path, O_RDWR);
+    if (fd < 0) {
+        missing = errno == ENOENT;
+        return missing;
+    }
+    SegmentTemplate t{};
+    uint8_t *header = nullptr, *record = nullptr;
+    uint32_t corrected = 0;
+    bool ok = false;
+    do {
+        const off_t size = ::lseek(fd, 0, SEEK_END);
+        if (size < 0 || ::lseek(fd, 0, SEEK_SET) != 0) break;
+        if (!segment_template(index, t, false)) break;
+        const uint32_t h = t.header_size, bytes = t.record_size;
+        if (h < sizeof(t.sector) || h > RECOVERY_HEADER_MAX || bytes <= 2 || bytes > 65536) break;
+        if (size < static_cast<off_t>(h)) { missing = ok = true; break; }
+        // The old count is diagnostic only. Even a read error in sector zero
+        // must not prevent seeking directly to the intact signal headers.
+        char old_count[9]{};
+        if (::lseek(fd, 236, SEEK_SET) != 236 || ::read(fd, old_count, 8) != 8) {
+            old_count[0] = 0;
+            ::close(fd);
+            fd = open_segment_file(path, O_RDWR);
+            if (fd < 0) break;
+        }
+        for (char &c : old_count) if (c && (c < ' ' || c > '~')) c = '?';
+        if (::lseek(fd, sizeof(t.sector), SEEK_SET) != sizeof(t.sector)) break;
+        header = static_cast<uint8_t *>(aircannect::Memory::alloc_large(h));
+        if (!header) break;
+        memcpy(header, t.sector, sizeof(t.sector));
+        if (::read(fd, header + sizeof(t.sector), h - sizeof(t.sector)) !=
+            static_cast<ssize_t>(h - sizeof(t.sector))) break;
+        uint32_t signal_crc = 0;
+        if (!parse_hex_value(reinterpret_cast<char *>(header + 21), 4, signal_crc) ||
+            signal_crc != crc16_ccitt(header + 256, h - 256)) break;
+        const size_t full = (size - h) / bytes;
+        record = static_cast<uint8_t *>(aircannect::Memory::alloc_large(bytes));
+        if (!record) break;
+        uint32_t rest = crc32_ieee_update(crc32_ieee_initial(), header + 256, h - 256);
+        off_t end = h;
+        uint32_t records = 0;
+        bool readable = true;
+        while (size - end >= static_cast<off_t>(bytes)) {
+            if (::read(fd, record, bytes) != static_cast<ssize_t>(bytes)) {
+                readable = false;
+                break;
+            }
+            const uint16_t expected = crc16_ccitt(record, bytes - 2);
+            if (SdStorage::get_le16(record + bytes - 2) != expected) {
+                if (records + 1 == full) break;
+                record[bytes - 2] = expected & 255;
+                record[bytes - 1] = expected >> 8;
+                const off_t at = end + bytes - 2;
+                if (::lseek(fd, at, SEEK_SET) != at ||
+                    ::write(fd, record + bytes - 2, 2) != 2) { readable = false; break; }
+                ++corrected;
+            }
+            rest = crc32_ieee_update(rest, record, bytes);
+            end += bytes;
+            ++records;
+        }
+        if (!readable || (end != size && ::ftruncate(fd, end) != 0) || ::fsync(fd) != 0 ||
+            !Air10Edf::set_fixed_record_count(header, records) ||
+            ::lseek(fd, 0, SEEK_SET) != 0 || !write_synced(fd, header, sizeof(t.sector))) break;
+        uint8_t sidecar[8];
+        SdStorage::put_le32(sidecar, crc32_ieee(header, 256));
+        SdStorage::put_le32(sidecar + 4, crc32_ieee_finish(rest));
+        int crc_fd = open_segment_file(crc_path, O_WRONLY | O_CREAT | O_TRUNC);
+        if (crc_fd < 0) break;
+        ok = write_synced(crc_fd, sidecar, sizeof(sidecar));
+        ok = ::close(crc_fd) == 0 && ok;
+        if (ok) {
+            char partial[128];
+            snprintf(partial, sizeof(partial), "%s.part", crc_path);
+            if (storage->exists(partial)) ok = storage->remove(partial);
+        }
+        if (ok) Log::logf(CAT_EDF, LOG_INFO, "%s: recovered %u records (header: %.8s)\n",
+                          path, unsigned(records), old_count);
+    } while (false);
+    aircannect::Memory::free(record);
+    aircannect::Memory::free(header);
+    if (corrected) Log::logf(CAT_EDF, LOG_WARN, "%s: repaired %u record CRCs; payload unchanged\n",
+                             path, unsigned(corrected));
+    return ::close(fd) == 0 && ok;
+}
+
+static bool recover_open_segment() {
+    if (!segment_state.prefix[0]) return true;
+    bool complete = true;
+    for (size_t index = 0; index < EdfCatalog::SESSION_FILE_COUNT; ++index) {
+        const char *suffix = EdfCatalog::SESSION_SUFFIXES[index];
+        char path[96], crc[96];
+        snprintf(path, sizeof(path), "/DATALOG/%s/%s_%s.edf", segment_state.day,
+                 segment_state.prefix, suffix);
+        strcpy(crc, path);
+        strcpy(crc + strlen(crc) - 3, "crc");
+        bool missing;
+        if (!repair_segment_file(path, crc, index, missing)) {
+            status_error("open EDF recovery failed", path);
+            return false;
+        }
+        complete &= !missing;
+    }
+    if (complete) {
+        const auto known = EdfCatalog::lookup(segment_state.prefix);
+        if (known == EdfCatalog::Lookup::Unavailable ||
+            (known == EdfCatalog::Lookup::Missing &&
+             recover_catalog_entry(segment_state.day, segment_state.prefix, 0, !journals_deferred)
+                 != CatalogRecovery::Done)) return false;
+    } else {
+        Log::logf(CAT_EDF, LOG_WARN, "incomplete file set for %s, not catalogued\n", segment_state.prefix);
+    }
+    return save_segment_state("", "", segment_state.audit);
+}
+
 static bool open_output(OutputFile &output, const Air10Edf::Schema &schema) {
     output = {};
     output.schema = &schema;
 
     char path[128];
-    for (const char *extension : {"edf.part", "edf", "crc.part", "crc"}) {
-        output_path(output, extension, path);
-        if (storage->exists(path)) return false;
-    }
-    output_path(output, "edf.part", path);
-    output.file = storage->open(path, FILE_WRITE);
-    if (!output.file) return false;
-    output.created = true;
-
+    output.fixed = static_cast<uint8_t *>(aircannect::Memory::alloc_large(256));
+    if (!output.fixed) return false;
+    output_path(output, "edf", path);
     size_t header_len = 0;
     if (!render_output_header(output, 0, header_len) ||
-        !SdStorage::write_exact(output.file, header_buffer, header_len)) {
-        output.file.close();
-        return false;
-    }
+        !Air10Edf::set_fixed_record_count(header_buffer, -1)) return false;
+    size_t index = 0;
+    while (index < EdfCatalog::SESSION_FILE_COUNT &&
+           strcmp(EdfCatalog::SESSION_SUFFIXES[index], schema.suffix)) ++index;
+    SegmentTemplate t{};
+    t.header_size = header_len;
+    t.record_size = Air10Edf::record_size(schema);
+    memcpy(t.sector, header_buffer, sizeof(t.sector));
+    if (!segment_template(index, t, true)) return false;
+    output.fd = open_segment_file(path, O_WRONLY | O_CREAT | O_EXCL);
+    if (output.fd < 0) return false;
+    output.created = true;
+    if (!write_synced(output.fd, header_buffer, header_len)) return false;
+    memcpy(output.fixed, header_buffer, 256);
     output.rest_crc = crc32_ieee_update(
         crc32_ieee_initial(), header_buffer + 256, header_len - 256);
     output.open = true;
@@ -1875,68 +2204,61 @@ static bool open_output(OutputFile &output, const Air10Edf::Schema &schema) {
 static bool append_output_record(OutputFile &output,
                                  const uint8_t *data, size_t len) {
     if (output.failed || !output.open) return false;
-    if (!SdStorage::write_exact(output.file, data, len)) {
+    const off_t offset = Air10Edf::header_size(*output.schema) + output.records * len;
+    if (::lseek(output.fd, offset, SEEK_SET) != offset ||
+        !write_synced(output.fd, data, len) ||
+        !Air10Edf::set_fixed_record_count(output.fixed, output.records + 1) ||
+        ::lseek(output.fd, 0, SEEK_SET) != 0 ||
+        !write_synced(output.fd, output.fixed, 256)) {
         output.failed = true;
-        output.file.close();
+        ::close(output.fd);
+        output.fd = -1;
         output.open = false;
         status_error("SD record write failed", output.schema->suffix);
         return false;
     }
     output.rest_crc = crc32_ieee_update(output.rest_crc, data, len);
     output.records++;
-    output.file.flush();
     return true;
 }
 
 static bool finalize_output(OutputFile &output) {
     if (output.failed || !output.open) return false;
-    size_t header_len = 0;
-    if (!render_output_header(output, output.records, header_len) ||
-        !output.file.seek(0) ||
-        !SdStorage::write_exact(output.file, header_buffer, header_len)) {
+    const bool counted = output.records || (Air10Edf::set_fixed_record_count(output.fixed, 0) &&
+        ::lseek(output.fd, 0, SEEK_SET) == 0 && write_synced(output.fd, output.fixed, 256));
+    const int closed = ::close(output.fd);
+    output.fd = -1;
+    output.open = false;
+    if (!counted || closed != 0) {
         status_error("EDF header finalization failed", output.schema->suffix);
-        output.file.close();
-        output.open = false;
         return false;
     }
-    output.file.flush();
-    output.file.close();
-    output.open = false;
 
     uint8_t sidecar[8];
-    SdStorage::put_le32(sidecar, crc32_ieee(header_buffer, 256));
+    SdStorage::put_le32(sidecar, crc32_ieee(output.fixed, 256));
     SdStorage::put_le32(sidecar + 4, crc32_ieee_finish(output.rest_crc));
     char partial_path[128], final_path[128];
     output_path(output, "crc.part", partial_path);
     output_path(output, "crc", final_path);
-    fs::File crc_file = storage->open(partial_path, FILE_WRITE);
-    if (!crc_file || !SdStorage::write_exact(crc_file, sidecar, sizeof(sidecar))) {
-        if (crc_file) crc_file.close();
+    const int fd = open_segment_file(partial_path, O_CREAT | O_EXCL | O_WRONLY);
+    const bool saved = fd >= 0 && write_synced(fd, sidecar, sizeof(sidecar));
+    if (fd < 0 || ::close(fd) != 0 || !saved) {
         status_error("CRC sidecar write failed", output.schema->suffix);
         return false;
     }
-    crc_file.flush();
-    crc_file.close();
     if (!storage->rename(partial_path, final_path)) {
         status_error("CRC sidecar rename failed", output.schema->suffix);
-        return false;
-    }
-    output_path(output, "edf.part", partial_path);
-    output_path(output, "edf", final_path);
-    if (!storage->rename(partial_path, final_path)) {
-        output_path(output, "crc", final_path);
-        storage->remove(final_path);
-        status_error("EDF rename failed", output.schema->suffix);
         return false;
     }
     return true;
 }
 
 static void close_output(OutputFile &output, bool remove_partial) {
-    if (output.file) output.file.close();
+    if (output.fd >= 0) ::close(output.fd);
+    aircannect::Memory::free(output.fixed);
     if (remove_partial && output.created && storage) {
         char path[128];
-        output_path(output, "edf.part", path);
+        output_path(output, "edf", path);
         storage->remove(path);
     }
     output = {};
@@ -2643,14 +2965,29 @@ static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
     snprintf(backup, sizeof(backup), "%s.bak", path);
     if (storage->exists(path) || storage->exists(part) || storage->exists(backup))
         return false;
+    if (segment_state.prefix[0] ||
+        EdfCatalog::lookup(status.file_prefix) != EdfCatalog::Lookup::Missing) return false;
+    // Check the entire group before claiming this prefix, not one file at a time.
+    for (const char *suffix : EdfCatalog::SESSION_SUFFIXES) {
+        for (const char *ext : {"edf", "crc", "edf.part", "crc.part"}) {
+            snprintf(path, sizeof(path), "%s/%s_%s.%s", session_directory,
+                     status.file_prefix, suffix, ext);
+            errno = 0;
+            if (storage->exists(path) || (errno && errno != ENOENT)) return false;
+        }
+    }
+    if (!save_segment_state(status.therapy_day, status.file_prefix, segment_state.audit))
+        return false;
     // Persist intent before any EDF can be recovered and catalogued after reset.
     if (!save_pending(recording_identity)) {
         discard_pending();
+        (void)save_segment_state("", "", segment_state.audit);
         return false;
     }
     if (allocate_session_buffers(brp_schema, pld_schema)) return true;
     clear_session_memory(true);
     discard_pending();
+    (void)save_segment_state("", "", segment_state.audit);
     return false;
 }
 
@@ -2678,26 +3015,19 @@ static EdfCatalog::SessionMetadata session_metadata(uint8_t finalized_mask = 0) 
     for (const OutputFile *output : {&brp.output, &pld.output, &sad.output, &eve, &csl}) {
         const uint8_t bit = 1u << i;
         if (output->created && output->schema) {
-            bool partial = !(finalized_mask & bit);
             uint32_t size = Air10Edf::header_size(*output->schema) +
                 output->records * Air10Edf::record_size(*output->schema);
-            if (!output->open && partial) {
+            if (!output->open && !(finalized_mask & bit)) {
                 // A failed write can leave a short tail; report the remaining
                 // file rather than pretending it has only complete records.
                 char path[128];
-                output_path(*output, "edf.part", path);
+                output_path(*output, "edf", path);
                 fs::File file = storage->open(path, FILE_READ);
-                if (!file) {
-                    output_path(*output, "edf", path);
-                    file = storage->open(path, FILE_READ);
-                    partial = false;
-                }
                 if (!file || file.isDirectory()) { ++i; continue; }
                 size = file.size();
                 file.close();
             }
             metadata.files_mask |= bit;
-            if (partial) metadata.part_mask |= bit;
             metadata.file_sizes[i] = size;
             if (i < 3) coverage = max(coverage,
                 output->records * output->schema->record_duration_seconds);
@@ -2768,6 +3098,7 @@ static void start_session(const ControlEvent &event) {
         release_streams();
         clear_session_memory(true);
         discard_pending();
+        (void)save_segment_state("", "", segment_state.audit);
         recording_storage_owned = false;
         SdStorage::release();
         return;
@@ -2835,8 +3166,13 @@ static void close_segment(uint32_t captured_ms) {
     clear_session_memory(false);
 
     EdfCatalog::Entry catalog_entry;
-    complete = commit_session_catalog(false, false, catalog_entry) && complete;
-    EdfCatalog::publish_session(metadata);
+    complete = complete && commit_session_catalog(false, false, catalog_entry) &&
+        save_segment_state("", "", segment_state.audit);
+    auto published = metadata;
+    published.closed = complete;
+    if (!complete) published.end_seconds = 0;
+    EdfCatalog::publish_session(published);
+    if (!complete) storage_ready = false;
     const bool gaps = finished.raw_dropped || finished.decode_errors || finished.sequence_gaps;
     Log::logf(CAT_EDF, !complete ? LOG_ERROR : gaps ? LOG_WARN : LOG_INFO,
               "%s %s drops=%u decode=%u seq_gaps=%u\n",
@@ -2863,7 +3199,7 @@ static bool advance_segment(uint32_t captured_ms) {
     uint16_t mid = recording_identity.mid, vid = recording_identity.vid;
     const StreamSchema *schema = find_schema("TCE");
     const bool tcv = schema && schema_has_field(*schema, "TCV");
-    const bool opened = make_paths_and_metadata(event, mid, vid, true) &&
+    const bool opened = !segment_state.prefix[0] && make_paths_and_metadata(event, mid, vid, true) &&
         begin_segment_files(Air10Edf::brp_schema(tcv), pld_layout);
     if (!opened) {
         capture_active = false;
@@ -3319,7 +3655,8 @@ static void process_pending() {
 
 static bool prepare_storage() {
     if (!SdStorage::local_access_allowed()) return false;
-    if (!SdStorage::mounted()) storage_ready = false;
+    if (!SdStorage::mounted() || segment_state.epoch != SdStorage::card_epoch())
+        storage_ready = false;
     if (storage_ready) {
         EdfCatalog::Status catalog;
         EdfCatalog::get_status(catalog);
@@ -3348,20 +3685,27 @@ static bool prepare_storage() {
     if (state != SYS_IDLE && state != SYS_THERAPY) return false;
     next_storage_ms = millis() + 5000;
     if (!SdStorage::mounted()) SdStorage::init();
+    end_audit_read();
     if (!SdStorage::try_acquire()) return false;
     storage = SdStorage::filesystem();
     if (storage) {
         journals_deferred = !recover_pending();
         if (journals_deferred) post_error("STR journal recovery deferred");
         (void)scan_pending();
-        recover_partial_outputs();
         recover_identification_files();
         recover_str_file();
         EdfCatalog::init();
         EdfCatalog::Status catalog;
         EdfCatalog::get_status(catalog);
         if (catalog.ready) {
-            storage_ready = reconcile_catalog(!journals_deferred);
+            reset_audit();
+            while (deferred_sessions) {
+                auto *s = deferred_sessions;
+                deferred_sessions = s->next;
+                aircannect::Memory::free(s);
+            }
+            storage_ready = load_segment_state(SdStorage::card_epoch()) && recover_open_segment();
+            if (storage_ready) SdStorage::recorder_usb_ready(segment_state.epoch);
             if (journals_deferred) {
                 journal_retry_ms = 5000;
                 journal_retry_at = millis() + journal_retry_ms;
@@ -3470,6 +3814,7 @@ static void recorder_task(void *) {
             if (recording_storage_owned && !uxQueueMessagesWaiting(raw_queue) &&
                 !uxQueueMessagesWaiting(control_queue)) OxiLive::drain(*storage);
         } else if (have_storage) {
+            reconcile_in_standby();
             process_pending();
             if (AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
                 !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&

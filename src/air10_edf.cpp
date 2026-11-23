@@ -223,20 +223,31 @@ bool render_header(const Schema &schema, const HeaderInfo &info,
     return true;
 }
 
-bool update_record_count(uint8_t *header, size_t size,
-                         uint32_t record_count) {
-    if (!header || size < EDF_FIXED_HEADER_SIZE ||
-        (size - EDF_FIXED_HEADER_SIZE) % EDF_SIGNAL_HEADER_SIZE != 0) {
-        return false;
-    }
-
+static bool write_record_count(uint8_t *header, int32_t count) {
+    if (!header || count < -1) return false;
     char text[16];
-    const int len = snprintf(text, sizeof(text), "%lu",
-                             static_cast<unsigned long>(record_count));
+    const int len = snprintf(text, sizeof(text), "%ld", static_cast<long>(count));
     if (len <= 0 || static_cast<size_t>(len) > EDF_RECORD_COUNT_WIDTH)
         return false;
     memset(header + EDF_RECORD_COUNT_OFFSET, ' ', EDF_RECORD_COUNT_WIDTH);
     memcpy(header + EDF_RECORD_COUNT_OFFSET, text, len);
+    return true;
+}
+
+bool set_fixed_record_count(uint8_t *header, int32_t count) {
+    if (!write_record_count(header, count)) return false;
+    char text[5];
+    snprintf(text, sizeof(text), "%04X", unsigned(crc16_ccitt(
+        header + EDF_PATIENT_CRC_SOURCE_OFFSET, EDF_PATIENT_CRC_SOURCE_LENGTH)));
+    memcpy(header + EDF_PATIENT_OFFSET + 8, text, 4);
+    return true;
+}
+
+bool update_record_count(uint8_t *header, size_t size,
+                         uint32_t record_count) {
+    if (!header || size < EDF_FIXED_HEADER_SIZE || record_count > INT32_MAX ||
+        (size - EDF_FIXED_HEADER_SIZE) % EDF_SIGNAL_HEADER_SIZE != 0 ||
+        !write_record_count(header, record_count)) return false;
     finalize_patient_id(header, size);
     return true;
 }
