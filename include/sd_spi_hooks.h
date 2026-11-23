@@ -8,6 +8,7 @@
 namespace SdStorage {
 
 #if AB_STORAGE_SPI_SD_ENABLED
+bool spi_read_cid(uint8_t drive, uint8_t (&cid)[16]);
 // Mount-only events, emitted with the SPI transaction released.
 void spi_init_event(uint32_t requested_hz, uint32_t attempt_hz,
                     uint32_t actual_hz, bool selected, const char *reason,

@@ -3318,7 +3318,8 @@ static void process_pending() {
 }
 
 static bool prepare_storage() {
-    if (!SdStorage::local_access_allowed() || (storage_ready && !SdStorage::mounted())) return false;
+    if (!SdStorage::local_access_allowed()) return false;
+    if (!SdStorage::mounted()) storage_ready = false;
     if (storage_ready) {
         EdfCatalog::Status catalog;
         EdfCatalog::get_status(catalog);

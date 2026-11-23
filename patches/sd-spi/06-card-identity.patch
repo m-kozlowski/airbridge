@@ -1,0 +1,17 @@
+--- a/sd_diskio.cpp
++++ b/sd_diskio.cpp
+@@ -1008,3 +1008,14 @@
+   }
+   return card->type;
+ }
++
++bool SdStorage::spi_read_cid(uint8_t drive, uint8_t (&cid)[16]) {
++  if (drive >= FF_VOLUMES || !s_cards[drive]) return false;
++  AcquireSPI lock(s_cards[drive]);
++  if (!sdSelectCard(drive)) return false;
++  // SPI CMD10 reads the CID; CMD2 is the native SD bus command.
++  const bool ok = !sdCommand(drive, 10, 0, NULL)
++                  && sdReadBytes(drive, reinterpret_cast<char *>(cid), sizeof(cid));
++  sdDeselectCard(drive);
++  return ok;
++}

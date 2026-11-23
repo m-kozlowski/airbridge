@@ -34,6 +34,7 @@
 #include <diskio_sdmmc.h>
 #endif
 #include <esp_heap_caps.h>
+#include "sd_card_epoch.h"
 #include "memory_manager.h"
 #include "uart_arbiter.h"
 #include "airsense_state.h"
@@ -130,6 +131,7 @@ TaskHandle_t mount_caller = nullptr;
 bool mount_driver_called = false;
 esp_err_t mount_result = ESP_OK;
 sdmmc_card_t *mount_card_info = nullptr;
+sdmmc_card_t *mounted_sdmmc = nullptr; // Valid while the local FAT drive is registered.
 #endif
 
 // Caller holds status_mux. Only copy initialization results, never query the bus.
@@ -272,6 +274,16 @@ void configure_host(sdmmc_host_t &host, sdmmc_slot_config_t &slot) {
 #endif
 
 uint8_t local_fat_drive = FF_DRV_NOT_USED;
+CardEpoch::Id local_card_id = {};
+uint64_t local_epoch = 0;  // Protected by status_mux.
+bool media_lost = false;
+bool loss_notified = false;
+
+void set_epoch(uint64_t value) {
+    portENTER_CRITICAL(&status_mux);
+    local_epoch = value;
+    portEXIT_CRITICAL(&status_mux);
+}
 
 struct OpenFile {
     fs::File file;
@@ -586,8 +598,30 @@ Request *next_request() {
     return nullptr;
 }
 
+void release_lost_card() {
+    if (!__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE)) return;
+    if (!loss_notified) {
+        loss_notified = true;
+        if (!CardEpoch::mark_uncertain())
+            Log::logf(CAT_STORAGE, LOG_ERROR, "cannot save SD removal in NVS\n");
+        notify_files_changed();
+        revoke_sessions();
+    }
+    if (__atomic_load_n(&direct_owner, __ATOMIC_ACQUIRE)) return;
+    portENTER_CRITICAL(&status_mux);
+    clear_bus_status();
+    local_epoch = 0;
+    __atomic_store_n(&status.mounted, false, __ATOMIC_RELEASE);
+    portEXIT_CRITICAL(&status_mux);
+    storage_card.end();
+    local_fat_drive = FF_DRV_NOT_USED;
+    loss_notified = false;
+    __atomic_store_n(&media_lost, false, __ATOMIC_RELEASE);
+}
+
 void io_task(void *) {
     while (true) {
+        release_lost_card();
         advance_usb();
         notify_background_waiter();
         Request *request = next_request();
@@ -626,8 +660,10 @@ bool direct_request(Request &request) {
     }
     if (request.kind == Request::Release) {
         TaskHandle_t expected = request.caller;
-        return __atomic_compare_exchange_n(&direct_owner, &expected, nullptr,
+        const bool released = __atomic_compare_exchange_n(&direct_owner, &expected, nullptr,
             false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+        if (released) release_lost_card();
+        return released;
     }
     return false;
 }
@@ -671,13 +707,39 @@ void close_handle(uint32_t handle, Session::IoObserver observer = nullptr, void 
 }
 }  // namespace
 
+// These are synchronous FatFs disk transfers, not a timer or a card-detect pin.
+// Confirm a final transfer failure with one status command before declaring loss.
+static DRESULT check_media(BYTE drive, DRESULT result) {
+    if ((result != RES_ERROR && result != RES_NOTRDY) ||
+        drive != local_fat_drive || !mounted() || !local_access_allowed()) return result;
+#if AB_STORAGE_SPI_SD_ENABLED
+    if (!(disk_status(drive) & (STA_NODISK | STA_NOINIT))) return result;
+#else
+    if (mounted_sdmmc && sdmmc_get_status(mounted_sdmmc) == ESP_OK) return result;
+#endif
+    __atomic_store_n(&media_lost, true, __ATOMIC_RELEASE);
+    wake_worker();
+    return result;
+}
+
+extern "C" DRESULT __real_ff_disk_read(BYTE, BYTE *, LBA_t, UINT);
+extern "C" DRESULT __real_ff_disk_write(BYTE, const BYTE *, LBA_t, UINT);
+extern "C" DRESULT __wrap_ff_disk_read(BYTE drive, BYTE *data, LBA_t sector, UINT count) {
+    if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) && drive == local_fat_drive) return RES_NOTRDY;
+    return check_media(drive, __real_ff_disk_read(drive, data, sector, count));
+}
+extern "C" DRESULT __wrap_ff_disk_write(BYTE drive, const BYTE *data, LBA_t sector, UINT count) {
+    if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) && drive == local_fat_drive) return RES_NOTRDY;
+    return check_media(drive, __real_ff_disk_write(drive, data, sector, count));
+}
+
 #if !AB_STORAGE_SPI_SD_ENABLED
 extern "C" esp_err_t __real_esp_vfs_fat_sdmmc_mount(
     const char *, const sdmmc_host_t *, const sdmmc_slot_config_t *,
     const esp_vfs_fat_mount_config_t *, sdmmc_card_t **);
 
 // SD_MMC.begin() discards the result and hides the card. Capture both only for
-// the owning attempt; the card is read only after begin succeeds, then forgotten.
+// the owning attempt. Only a successful begin supplies a mounted card handle.
 extern "C" esp_err_t __wrap_esp_vfs_fat_sdmmc_mount(
     const char *path, const sdmmc_host_t *host, const sdmmc_slot_config_t *slot,
     const esp_vfs_fat_mount_config_t *config, sdmmc_card_t **card) {
@@ -776,6 +838,15 @@ bool factory_format() {
     if (!allowed) {
         mount_error("format requires pre-init boot");
         Log::logf(CAT_STORAGE, LOG_WARN, "format requires pre-init boot\n");
+        return false;
+    }
+    if (!CardEpoch::mark_uncertain()) {
+        mount_error("cannot mark SD uncertain before format");
+        portENTER_CRITICAL(&status_mux);
+        status.format_result = FormatResult::Failed;
+        snprintf(status.format_error, sizeof(status.format_error), "SD validity marker unavailable");
+        formatting = false;
+        portEXIT_CRITICAL(&status_mux);
         return false;
     }
 
@@ -1026,10 +1097,25 @@ void mount_card() {
     const uint64_t used_bytes = storage_card.usedBytes();
 #if AB_STORAGE_SPI_SD_ENABLED
     local_fat_drive = storage_card.drive();
+    if (!spi_read_cid(local_fat_drive, local_card_id)) memset(local_card_id, 0, sizeof(local_card_id));
 #else
     local_fat_drive = mount_card_info ? ff_diskio_get_pdrv_card(mount_card_info) : FF_DRV_NOT_USED;
+    mounted_sdmmc = mount_card_info;
+    memset(local_card_id, 0, sizeof(local_card_id));
+    if (mount_card_info) {
+        const auto &cid = mount_card_info->cid;
+        local_card_id[0] = cid.mfg_id;
+        put_le16(local_card_id + 1, cid.oem_id);
+        memcpy(local_card_id + 3, cid.name, 5);
+        local_card_id[8] = cid.revision;
+        put_le32(local_card_id + 9, cid.serial);
+        put_le16(local_card_id + 13, cid.date);
+    }
 #endif
+    const uint64_t epoch = CardEpoch::mount(local_card_id, mount_revision() != 0);
+    if (!epoch) Log::logf(CAT_STORAGE, LOG_WARN, "SD identity unavailable; derived data not trusted\n");
     portENTER_CRITICAL(&status_mux);
+    local_epoch = epoch;
     status.card_bytes = card_bytes;
     status.total_bytes = total_bytes;
     status.used_bytes = used_bytes;
@@ -1073,7 +1159,13 @@ void advance_usb() {
             __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
             return;
         }
+        if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) || !mounted() || !CardEpoch::mark_uncertain()) {
+            mount_error("cannot mark SD uncertain before USB");
+            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            return;
+        }
         portENTER_CRITICAL(&status_mux);
+        local_epoch = 0;
         clear_bus_status();
         __atomic_store_n(&status.mounted, false, __ATOMIC_RELEASE);
         portEXIT_CRITICAL(&status_mux);
@@ -1169,6 +1261,9 @@ void advance_usb() {
 #endif
 
 bool local_access_allowed() {
+#if AB_STORAGE_HAS_SDCARD
+    if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE)) return false;
+#endif
     return __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE) == Mode::Local;
 }
 
@@ -1251,6 +1346,32 @@ bool mounted() {
 
 uint32_t mount_revision() {
     return __atomic_load_n(&mount_generation, __ATOMIC_ACQUIRE);
+}
+
+uint64_t card_epoch() {
+#if AB_STORAGE_HAS_SDCARD
+    portENTER_CRITICAL(&status_mux);
+    const uint64_t value = status.mounted && local_access_allowed() ? local_epoch : 0;
+    portEXIT_CRITICAL(&status_mux);
+    return value;
+#else
+    return 0;
+#endif
+}
+
+bool Session::invalidate_card() const {
+#if AB_STORAGE_HAS_SDCARD
+    if (access_ == Access::ReadOnly) return false;
+    return run([](fs::FS &) {
+        const uint64_t epoch = CardEpoch::mount(local_card_id, true);
+        set_epoch(epoch);
+        if (!epoch) return false;
+        notify_files_changed();
+        return true;
+    });
+#else
+    return false;
+#endif
 }
 
 fs::FS *filesystem() {

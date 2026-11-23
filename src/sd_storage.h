@@ -99,6 +99,8 @@ bool factory_format();
 void init();
 bool mounted();
 uint32_t mount_revision();  // Successful mounts, including return from USB.
+// Persistent identity for derived data. Zero never validates a persisted result.
+uint64_t card_epoch();
 fs::FS *filesystem();
 void refresh_usage();
 void get_status(Status &out);
@@ -172,6 +174,7 @@ public:
     bool begin(Access access = Access::Background, const char *read_root = nullptr);
     void end();
     bool valid() const;
+    bool invalidate_card() const;  // Explicit reindex, on the SD worker.
     // Cooperative checkpoint hint for background work, not revocation. Admitted
     // readers finish their whole transfer; recording and USB still revoke them.
     // A waiting background peer requests handoff after a 100 ms grant. A pending

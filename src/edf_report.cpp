@@ -315,6 +315,7 @@ struct Job {
     uint16_t consumers = 1, deliveries = 0;
     bool delivered = false, cancelled = false, shared = false;
     bool background = false, recovered_index = false;
+    bool card_invalidated = false;
     mutable bool storage_yielded = false;
     uint32_t foreground_epoch = 0;
     uint32_t days_epoch = 0;
@@ -557,6 +558,7 @@ bool backfill_enabled = true;
 IndexedSession *index = nullptr;
 size_t index_count = 0;
 uint32_t catalog_generation = 0, file_revision = 0;
+uint32_t observed_files = 0;  // Protected by status_mux.
 uint32_t invalidation_generation = 0, indexed_invalidation = 0;
 bool index_ready = false;
 struct IndexScan {
@@ -565,6 +567,7 @@ struct IndexScan {
     uint32_t catalog = 0, files = 0, invalidation = 0;
     uint32_t started_ms = 0, resumes = 0;
     size_t next = 0;
+    bool new_dataset = false;
 } index_scan;
 bool cache_usage_known = false;
 uint64_t cache_bytes = 0;
@@ -576,7 +579,7 @@ size_t index_error_entry = SIZE_MAX;
 bool migrate_cache(const SdStorage::Session &session, const Job *job);
 bool artifact_headroom(const SdStorage::Session &session, uint16_t day, const Job &job);
 void invalidate_str();
-bool dataset(const SdStorage::Session &session);
+bool dataset(const SdStorage::Session &session, bool explicit_rebuild = false);
 
 void invalidate_publications() {
     aircannect::Memory::free(publications);
@@ -839,7 +842,10 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
         const bool full = index_scan.active || !index_ready || invalidated || !incremental ||
             files != file_revision || changes.catalog.entries < index_count;
         if (full) { invalidate_day(); invalidate_str(); dataset_id[0] = 0; }
-        if (!dataset(session)) { index_error = "dataset_identity"; return false; }
+        const auto old_generation = rebuild_generation;
+        if (!dataset(session, job && job->request.action == Action::Reindex)) {
+            index_error = "dataset_identity"; return false;
+        }
         const size_t old_count = index_count;
         index_error = "session_limit";
         if (changes.catalog.entries > MAX_SESSION_COUNT) return false;
@@ -860,6 +866,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
         }
         index_scan = {true, full, !index_ready || changes.catalog.entries < old_count, false,
                       changes.catalog.generation, files, invalidation, millis(), 0, 0};
+        index_scan.new_dataset = old_generation != rebuild_generation;
         index_ready = false;
     } else ++index_scan.resumes;
     const size_t count = index_scan.full ? index_count : changes.count;
@@ -895,7 +902,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
             // the old cache. Its header rejects mismatches; retain the bytes
             // until a validated replacement is available.
             index_scan.detail_changed |= changed || key_changed;
-            if (!changed && !key_changed) {
+            if (!changed && !key_changed && !index_scan.new_dataset) {
                 next.start_ms = index[i].start_ms;
                 next.end_ms = index[i].end_ms;
                 next.event_from_ms = index[i].event_from_ms;
@@ -1909,14 +1916,20 @@ bool window_events(const SdStorage::Session &session, const Job &job,
                    int64_t from, int64_t to, Payload &out, bool &comma, bool &truncated,
                    uint32_t &next, CsrPairing &csr);
 
-bool dataset(const SdStorage::Session &session) {
-    if (*dataset_id) return true;
+bool dataset(const SdStorage::Session &session, bool explicit_rebuild) {
+    const uint64_t epoch = SdStorage::card_epoch();
+    if (!epoch) return false;
+    static uint64_t loaded_epoch = 0;
+    if (*dataset_id && loaded_epoch == epoch && (!explicit_rebuild || rebuild_generation)) return true;
+    uint8_t key[32] = {};
+    SdStorage::put_le32(key, static_cast<uint32_t>(epoch));
+    SdStorage::put_le32(key + 4, static_cast<uint32_t>(epoch >> 32));
     constexpr const char *prefix = "/airbridge/report/dataset";
     ReportArtifact::Document document;
     Payload bytes;
     const auto found = ReportArtifact::document_lookup(session, prefix, nullptr, document);
     if (found == ReportArtifact::Lookup::Missing) {
-        uint8_t id[32], key[32] = {};
+        uint8_t id[32];
         esp_fill_random(id, sizeof(id));
         if (!ReportArtifact::document_publish(session, prefix, key, id, sizeof(id), document)) return false;
     } else if (found != ReportArtifact::Lookup::Ready) return false;
@@ -1929,6 +1942,17 @@ bool dataset(const SdStorage::Session &session) {
         if (!ReportArtifact::document_read(session, "/airbridge/report/rebuild", rebuild, value, nullptr) || value.length() != 4) return false;
         rebuild_generation = SdStorage::get_le32(reinterpret_cast<const uint8_t *>(value.c_str()));
     } else if (generation != ReportArtifact::Lookup::Missing) return false;
+    // Keep the dataset ID and old publications. Only new builds use the next namespace.
+    const auto &bound = generation == ReportArtifact::Lookup::Ready ? rebuild : document;
+    if (memcmp(bound.key, key, sizeof(key)) || (explicit_rebuild && !rebuild_generation)) {
+        if (rebuild_generation == UINT32_MAX) return false;
+        uint8_t value[4];
+        SdStorage::put_le32(value, rebuild_generation + 1);
+        if (!ReportArtifact::document_publish(session, "/airbridge/report/rebuild", key,
+                value, sizeof(value), rebuild)) return false;
+        ++rebuild_generation;
+    }
+    loaded_epoch = epoch;
     return aircannect::hex_encode(reinterpret_cast<const uint8_t *>(bytes.c_str()), 32,
         dataset_id, sizeof(dataset_id), aircannect::HexCase::Lower);
 }
@@ -3695,13 +3719,7 @@ bool dirty() {
 }
 
 bool reindex(const SdStorage::Session &session, Job &job) {
-    if (!dataset(session) || rebuild_generation == UINT32_MAX) return note_issue(job, "rebuild_generation");
-    uint8_t value[4], key[32] = {};
-    SdStorage::put_le32(value, rebuild_generation + 1);
-    ReportArtifact::Document document;
-    if (!ReportArtifact::document_publish(session, "/airbridge/report/rebuild", key, value, sizeof(value), document))
-        return note_issue(job, "rebuild_publish");
-    ++rebuild_generation;
+    if (!dataset(session)) return note_issue(job, "rebuild_generation");
     index_cleanup.files = UINT32_MAX;
     invalidate_day(); invalidate_str();
     backfill_revision = 0; backfill_before = UINT16_MAX; backfill_period = 0;
@@ -3709,6 +3727,8 @@ bool reindex(const SdStorage::Session &session, Job &job) {
     job.data_revision = __atomic_add_fetch(&data_revision, 1, __ATOMIC_RELEASE);
     published_index_data = 0;
     portENTER_CRITICAL(&status_mux);
+    // REINDEX already rebuilt for this SD revision; tick must not repeat it.
+    if (int32_t(file_revision - observed_files) > 0) observed_files = file_revision;
     status.data_revision = job.data_revision;
     ++status.artifact_revision;
     ++status.revision;
@@ -3911,6 +3931,8 @@ bool work_once() {
         return false;
     }
     maintenance_wait("working");
+    if (job && job->request.action == Action::Reindex && !job->card_invalidated)
+        job->card_invalidated = session.invalidate_card();
     if (job) {
         if (!job->background && foreground_turns < FOREGROUND_BURST) ++foreground_turns;
         if (!job->background && job->request.action != Action::Days) days_turns = 0;
@@ -3962,9 +3984,11 @@ bool work_once() {
         }
     }
     const bool observe_index = !job && (dirty() || maintenance_progress[size_t(MaintenancePhase::Index)].active);
-    const bool indexed = recovered_index || (observe_index ?
+    const bool epoch_failed = job && job->request.action == Action::Reindex && !job->card_invalidated;
+    if (epoch_failed) { index_failure = IndexFailure::Error; index_error = "card_epoch"; index_error_entry = SIZE_MAX; }
+    const bool indexed = !epoch_failed && (recovered_index || (observe_index ?
         maintenance_work(session, MaintenancePhase::Index,
-            [](const SdStorage::Session &source) { return refresh_index(source); }) : refresh_index(session, job));
+            [](const SdStorage::Session &source) { return refresh_index(source); }) : refresh_index(session, job)));
     observe_report_jobs(true);
     if (job) job->indexing = false;
     timing.index_us = timing.stamp() - index_started;
@@ -4259,7 +4283,7 @@ void init() {
 }
 
 void tick() {
-    static uint32_t observed_catalog = 0, observed_files = 0;
+    static uint32_t observed_catalog = 0;
     const bool local = SdStorage::local_access_allowed();
     const bool mounted = SdStorage::mounted();
     const bool available = local && mounted && worker_task && AirSenseState::local_background_allowed();
@@ -4275,7 +4299,7 @@ void tick() {
         changed = true;
     }
     if (status.available != available) { status.available = available; changed = true; }
-    if (observed_files != files) { observed_files = files; invalidated = true; changed = true; }
+    if (int32_t(files - observed_files) > 0) { observed_files = files; invalidated = true; changed = true; }
     if (invalidated) {
         status.data_revision = __atomic_add_fetch(&data_revision, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&invalidation_generation, 1, __ATOMIC_RELEASE);
