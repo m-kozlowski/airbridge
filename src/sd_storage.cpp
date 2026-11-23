@@ -1172,6 +1172,11 @@ void advance_usb() {
             __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
             return;
         }
+        if (!AirSenseState::local_background_allowed()) {
+            mount_error("device_not_idle");
+            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            return;
+        }
         if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) || !mounted() || !CardEpoch::mark_uncertain()) {
             mount_error("cannot mark SD uncertain before USB");
             __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
@@ -1297,8 +1302,8 @@ bool request_usb(bool enabled, const char **error) {
     if (!rejected) {
         if (enabled && status.mode == Mode::Local) {
             if (!status.mounted) rejected = "SD card unavailable";
-            else if ((!local_epoch || local_epoch != recorder_checked_epoch) &&
-                     !__atomic_load_n(&recording_owner, __ATOMIC_ACQUIRE)) rejected = "EDF recovery pending";
+            else if (!AirSenseState::local_background_allowed()) rejected = "device_not_idle";
+            else if (!local_epoch || local_epoch != recorder_checked_epoch) rejected = "EDF recovery pending";
             else {
                 status.error[0] = 0;
                 __atomic_store_n(&status.mode, Mode::ToUsb, __ATOMIC_RELEASE);

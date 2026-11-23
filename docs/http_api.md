@@ -181,7 +181,7 @@ between listing and download.
 | `GET /api/storage/archive` | `path=/`; optional repeated `item` child names | ZIP of selected files, recursively; empty directories are omitted |
 | `POST /api/storage/rename` | **form**: `path`, `name` (new absolute path or path relative to the source parent) | `{"ok":true,"changed":1}` |
 | `POST /api/storage/delete` | **form**: `path`; optional repeated `item` child names | `{"ok":true,"changed":N}`; directory deletion is recursive |
-| `POST /api/storage/usb` | **form**: `enabled=1` or `enabled=0` | `202 {"ok":true}`; observe `sd` in status |
+| `POST /api/storage/usb` | **form**: `enabled=1` or `enabled=0` | `202 {"ok":true}`; observe `sd` and `sd_error` in status. Enabling returns `409 device_not_idle` during therapy, OTA AirSense, bootloader or transparent mode. |
 
 Directory listing:
 

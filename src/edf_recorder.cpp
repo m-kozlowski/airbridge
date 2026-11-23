@@ -3682,13 +3682,14 @@ static bool prepare_storage() {
     }
     if (next_storage_ms && int32_t(millis() - next_storage_ms) < 0) return false;
     const system_state_t state = Arbiter::get_state();
-    if (state != SYS_IDLE && state != SYS_THERAPY) return false;
+    if (state != SYS_IDLE && state != SYS_ERROR && state != SYS_THERAPY) return false;
     next_storage_ms = millis() + 5000;
     if (!SdStorage::mounted()) SdStorage::init();
     end_audit_read();
     if (!SdStorage::try_acquire()) return false;
     storage = SdStorage::filesystem();
     if (storage) {
+        const uint32_t started_us = micros();
         journals_deferred = !recover_pending();
         if (journals_deferred) post_error("STR journal recovery deferred");
         (void)scan_pending();
@@ -3705,7 +3706,12 @@ static bool prepare_storage() {
                 aircannect::Memory::free(s);
             }
             storage_ready = load_segment_state(SdStorage::card_epoch()) && recover_open_segment();
-            if (storage_ready) SdStorage::recorder_usb_ready(segment_state.epoch);
+            if (storage_ready) {
+                SdStorage::recorder_usb_ready(segment_state.epoch);
+                Log::logf(CAT_EDF, LOG_INFO, "SD prepared in %lu us; /DATALOG scan %s\n",
+                          static_cast<unsigned long>(micros() - started_us),
+                          segment_state.audit ? "scheduled" : "skipped");
+            }
             if (journals_deferred) {
                 journal_retry_ms = 5000;
                 journal_retry_at = millis() + journal_retry_ms;
