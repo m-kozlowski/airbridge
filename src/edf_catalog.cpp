@@ -399,43 +399,31 @@ bool read(uint32_t index, Entry &entry) {
     return success;
 }
 
-bool find(const char *file_prefix, Entry &entry) {
+Lookup lookup(const char *file_prefix, Entry *entry) {
     if (!mutex || !file_prefix ||
         strlen(file_prefix) != 15 ||
         xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
-        return false;
+        return Lookup::Unavailable;
     }
 
-    bool found = false;
+    Lookup result = Lookup::Unavailable;
     if (load_catalog()) {
+        result = Lookup::Missing;
         for (uint32_t i = 0; i < status.entries; i++) {
             const auto *bytes = entries + size_t(i) * entry_stride;
             if (!memcmp(bytes + 8, file_prefix, 15)) {
-                found = decode_entry(bytes, entry_stride, entry);
+                result = !entry || decode_entry(bytes, entry_stride, *entry)
+                    ? Lookup::Found : Lookup::Unavailable;
                 break;
             }
         }
     }
     xSemaphoreGive(mutex);
-    return found;
+    return result;
 }
 
-bool snapshot_prefixes(char *out, size_t out_size, uint32_t &count) {
-    count = 0;
-    if (!mutex ||
-        xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
-        return false;
-    }
-
-    const bool success = load_catalog() && status.entries <= out_size / 16 &&
-        (!status.entries || out);
-    for (uint32_t i = 0; success && i < status.entries; i++) {
-        memcpy(out + size_t(i) * 16, entries + size_t(i) * entry_stride + 8, 15);
-        out[size_t(i) * 16 + 15] = 0;
-    }
-    if (success) count = status.entries;
-    xSemaphoreGive(mutex);
-    return success;
+bool find(const char *file_prefix, Entry &entry) {
+    return lookup(file_prefix, &entry) == Lookup::Found;
 }
 
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
@@ -519,10 +507,7 @@ bool commit(const Entry &) { return false; }
 bool changes_since(uint32_t, Changes &out) { out = {}; return false; }
 bool read(uint32_t, Entry &) { return false; }
 bool find(const char *, Entry &) { return false; }
-bool snapshot_prefixes(char *, size_t, uint32_t &count) {
-    count = 0;
-    return false;
-}
+Lookup lookup(const char *, Entry *) { return Lookup::Unavailable; }
 bool snapshot_day(const char *, Entry *&out, uint32_t &count) {
     out = nullptr;
     count = 0;

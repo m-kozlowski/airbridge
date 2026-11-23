@@ -1688,49 +1688,6 @@ static bool parse_brp_file_prefix(const char *path, char *prefix,
     return true;
 }
 
-static uint32_t count_catalog_candidates() {
-    fs::File root = storage->open("/DATALOG", FILE_READ);
-    if (!root || !root.isDirectory()) return 0;
-    uint32_t count = 0;
-    fs::File day;
-    while ((day = root.openNextFile(FILE_READ))) {
-        if (!day.isDirectory()) {
-            day.close();
-            continue;
-        }
-        const char *day_name = strrchr(day.path(), '/');
-        day_name = day_name ? day_name + 1 : day.path();
-        uint16_t ignored_day = 0;
-        if (!parse_therapy_day(day_name, ignored_day)) {
-            day.close();
-            continue;
-        }
-        fs::File file;
-        while ((file = day.openNextFile(FILE_READ))) {
-            char prefix[16];
-            if (!file.isDirectory() &&
-                parse_brp_file_prefix(file.path(), prefix, sizeof(prefix)) &&
-                count < UINT32_MAX) {
-                count++;
-            }
-            file.close();
-        }
-        day.close();
-    }
-    root.close();
-    return count;
-}
-
-static bool prefix_in_snapshot(const char *prefixes, uint32_t count,
-                               const char *prefix) {
-    if (!prefixes || !prefix) return false;
-    for (uint32_t i = 0; i < count; i++) {
-        if (strcmp(prefixes + static_cast<size_t>(i) * 16, prefix) == 0)
-            return true;
-    }
-    return false;
-}
-
 struct DeferredSession {
     char day[9], prefix[16];
     uint32_t modified;
@@ -1787,11 +1744,12 @@ static CatalogRecovery recover_catalog_entry(const char *day, const char *prefix
 static bool retry_catalog_entries(bool journals_recovered) {
     auto link = &deferred_sessions;
     while (auto *s = *link) {
-        EdfCatalog::Entry known;
         char dir[40];
         snprintf(dir, sizeof(dir), "/DATALOG/%s", s->day);
-        if (!EdfCatalog::find(s->prefix, known) &&
-            recover_catalog_entry(s->day, s->prefix, s->modified, journals_recovered, dir) != CatalogRecovery::Done) {
+        const auto known = EdfCatalog::lookup(s->prefix);
+        if (known == EdfCatalog::Lookup::Unavailable ||
+            (known == EdfCatalog::Lookup::Missing &&
+             recover_catalog_entry(s->day, s->prefix, s->modified, journals_recovered, dir) != CatalogRecovery::Done)) {
             link = &s->next;
             continue;
         }
@@ -1807,35 +1765,8 @@ static bool reconcile_catalog(bool journals_recovered = true) {
         aircannect::Memory::free(s);
     }
     if (!storage->exists("/DATALOG")) return true;
-    EdfCatalog::Status catalog;
-    EdfCatalog::get_status(catalog);
-    const uint32_t candidate_count = count_catalog_candidates();
-    const size_t prefix_capacity =
-        static_cast<size_t>(catalog.entries) + candidate_count;
-    char *known_prefixes = nullptr;
-    uint32_t known_count = 0;
-    if (prefix_capacity <= SIZE_MAX / 16) {
-        const size_t bytes = prefix_capacity * 16;
-        if (bytes) {
-            known_prefixes = static_cast<char *>(aircannect::Memory::alloc_large(
-                bytes, bytes <= 16 * 1024));
-        }
-        if (catalog.entries == 0) {
-            known_count = 0;
-        } else if (!known_prefixes ||
-                   !EdfCatalog::snapshot_prefixes(
-                       known_prefixes, bytes, known_count)) {
-            aircannect::Memory::free(known_prefixes);
-            known_prefixes = nullptr;
-            known_count = 0;
-        }
-    }
-
     fs::File root = storage->open("/DATALOG", FILE_READ);
-    if (!root || !root.isDirectory()) {
-        aircannect::Memory::free(known_prefixes);
-        return false;
-    }
+    if (!root || !root.isDirectory()) return false;
 
     fs::File day;
     while ((day = root.openNextFile(FILE_READ))) {
@@ -1859,19 +1790,19 @@ static bool reconcile_catalog(bool journals_recovered = true) {
             char prefix[16];
             const bool candidate = !file.isDirectory() &&
                 parse_brp_file_prefix(file.path(), prefix, sizeof(prefix));
-            const uint32_t finalized_epoch = candidate
-                ? static_cast<uint32_t>(file.getLastWrite()) : 0;
-            file.close();
-            if (!candidate ||
-                !session_files_complete_at(directory, prefix)) {
+            if (!candidate) {
+                file.close();
                 continue;
             }
-
-            EdfCatalog::Entry entry;
-            const bool known = known_prefixes
-                ? prefix_in_snapshot(known_prefixes, known_count, prefix)
-                : EdfCatalog::find(prefix, entry);
-            if (known) continue;
+            const auto known = EdfCatalog::lookup(prefix);
+            if (known == EdfCatalog::Lookup::Unavailable) return false;
+            if (known == EdfCatalog::Lookup::Found) {
+                file.close();
+                continue;
+            }
+            const uint32_t finalized_epoch = static_cast<uint32_t>(file.getLastWrite());
+            file.close();
+            if (!session_files_complete_at(directory, prefix)) continue;
             const auto result = recover_catalog_entry(day_name, prefix, finalized_epoch, journals_recovered);
             if (result != CatalogRecovery::Done) {
                 auto *s = result == CatalogRecovery::WaitForJournal ? static_cast<DeferredSession *>(
@@ -1888,19 +1819,12 @@ static bool reconcile_catalog(bool journals_recovered = true) {
                 status_error("catalog reconciliation failed");
                 day.close();
                 root.close();
-                aircannect::Memory::free(known_prefixes);
                 return false;
-            }
-            if (known_prefixes && known_count < prefix_capacity) {
-                memcpy(known_prefixes + static_cast<size_t>(known_count) * 16,
-                       prefix, 16);
-                known_count++;
             }
         }
         day.close();
     }
     root.close();
-    aircannect::Memory::free(known_prefixes);
     return true;
 }
 
