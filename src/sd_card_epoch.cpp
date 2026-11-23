@@ -4,6 +4,10 @@
 #include "sd_card_epoch.h"
 
 #include <esp_random.h>
+#include <esp_memory_utils.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include <freertos/semphr.h>
 #include <nvs.h>
 #include <cstring>
 
@@ -14,6 +18,22 @@ struct Record {
     uint64_t epoch;
 };
 static_assert(sizeof(Record) == 24);
+
+// Even nvs_open can write flash to create the namespace. The SD worker's
+// PSRAM stack is inaccessible with the flash cache disabled.
+template<class F> void on_nvs_stack(F operation) {
+    if (esp_ptr_internal(&operation)) { operation(); return; }
+    StaticSemaphore_t storage;
+    struct Work { F &call; SemaphoreHandle_t done; };
+    Work work{operation, xSemaphoreCreateBinaryStatic(&storage)};
+    if (xTaskCreate([](void *arg) {
+        auto &w = *static_cast<Work *>(arg);
+        w.call();
+        xSemaphoreGive(w.done);
+        vTaskDelete(nullptr);
+    }, "sd_nvs", 4096, &work, uxTaskPriorityGet(nullptr), nullptr) == pdPASS)
+        xSemaphoreTake(work.done, portMAX_DELAY);
+}
 
 bool save(nvs_handle_t handle, const Record &record) {
     return nvs_set_blob(handle, "card_v1", &record, sizeof(record)) == ESP_OK &&
@@ -52,15 +72,20 @@ Result persistent_epoch(const Id &card, bool force) {
 }  // namespace
 
 Result mount(const Id &card, bool force) {
-    const auto result = persistent_epoch(card, force);
+    Result result{};
+    on_nvs_stack([&] { result = persistent_epoch(card, force); });
     return result.value ? result : Result{new_epoch(), Source::Temporary};
 }
 
 bool mark_uncertain() {
-    nvs_handle_t handle;
-    if (nvs_open("sd_storage", NVS_READWRITE, &handle) != ESP_OK) return false;
-    const bool ok = save(handle, {});
-    nvs_close(handle);
+    bool ok = false;
+    on_nvs_stack([&] {
+        nvs_handle_t handle;
+        if (nvs_open("sd_storage", NVS_READWRITE, &handle) == ESP_OK) {
+            ok = save(handle, {});
+            nvs_close(handle);
+        }
+    });
     return ok;
 }
 }  // namespace SdStorage::CardEpoch
