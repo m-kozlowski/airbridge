@@ -603,12 +603,13 @@ bool init_worker() {
     if (!interactive_requests) interactive_requests = xQueueCreate(4, sizeof(Request *));
     if (!background_requests) background_requests = xQueueCreate(4, sizeof(Request *));
     if (!requests || !interactive_requests || !background_requests) return false;
+    constexpr size_t stack_bytes = 5120;
     BaseType_t created = pdFAIL;
     if (aircannect::Memory::psram_available())
-        created = xTaskCreatePinnedToCoreWithCaps(io_task, "sd_io", 4096,
+        created = xTaskCreatePinnedToCoreWithCaps(io_task, "sd_io", stack_bytes,
             nullptr, 1, &worker, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS)
-        created = xTaskCreatePinnedToCore(io_task, "sd_io", 4096,
+        created = xTaskCreatePinnedToCore(io_task, "sd_io", stack_bytes,
             nullptr, 1, &worker, 0);
     if (created != pdPASS) worker = nullptr;
     return worker != nullptr;
