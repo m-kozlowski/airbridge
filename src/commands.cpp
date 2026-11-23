@@ -137,6 +137,7 @@ void dispatch_command(const char *line, String &response) {
                 }
             }
             if (sd.mounted) {
+                if (sd.epoch_action) response += "epoch: " + String(sd.epoch_action) + '\n';
                 if (sd.total_bytes && sd.used_bytes <= sd.total_bytes) {
                     response += "capacity: " +
                                 String(static_cast<double>(sd.total_bytes) / 1048576, 1) + " MiB\n";

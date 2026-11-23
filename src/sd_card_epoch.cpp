@@ -19,31 +19,41 @@ bool save(nvs_handle_t handle, const Record &record) {
     return nvs_set_blob(handle, "card_v1", &record, sizeof(record)) == ESP_OK &&
            nvs_commit(handle) == ESP_OK;
 }
-}  // namespace
+uint64_t new_epoch(uint64_t old = 0) {
+    uint64_t epoch;
+    do { esp_fill_random(&epoch, sizeof(epoch)); } while (!epoch || epoch == old);
+    return epoch;
+}
 
-uint64_t mount(const Id &card, bool force) {
+Result persistent_epoch(const Id &card, bool force) {
     const Id unknown = {};
-    if (!memcmp(card, unknown, sizeof(card))) return 0;
+    if (!memcmp(card, unknown, sizeof(card))) return {};
     nvs_handle_t handle;
-    if (nvs_open("sd_storage", NVS_READWRITE, &handle) != ESP_OK) return 0;
+    if (nvs_open("sd_storage", NVS_READWRITE, &handle) != ESP_OK) return {};
     Record record{};
     size_t size = sizeof(record);
     const esp_err_t result = nvs_get_blob(handle, "card_v1", &record, &size);
     if (result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND &&
         result != ESP_ERR_NVS_INVALID_LENGTH && result != ESP_ERR_NVS_TYPE_MISMATCH) {
         nvs_close(handle);
-        return 0;
+        return {};
     }
+    Source source = Source::Reused;
     if (force || result != ESP_OK || size != sizeof(record) || !record.epoch ||
         memcmp(card, record.card, sizeof(card))) {
         memcpy(record.card, card, sizeof(card));
-        const uint64_t old = record.epoch;
-        do { esp_fill_random(&record.epoch, sizeof(record.epoch)); }
-        while (!record.epoch || record.epoch == old);
+        record.epoch = new_epoch(record.epoch);
         if (!save(handle, record)) record.epoch = 0;
+        source = Source::Saved;
     }
     nvs_close(handle);
-    return record.epoch;
+    return {record.epoch, source};
+}
+}  // namespace
+
+Result mount(const Id &card, bool force) {
+    const auto result = persistent_epoch(card, force);
+    return result.value ? result : Result{new_epoch(), Source::Temporary};
 }
 
 bool mark_uncertain() {

@@ -279,10 +279,16 @@ uint64_t local_epoch = 0;  // Protected by status_mux.
 bool media_lost = false;
 bool loss_notified = false;
 
-void set_epoch(uint64_t value) {
+void select_epoch(bool force) {
+    const auto result = CardEpoch::mount(local_card_id, force);
+    const bool temporary = result.source == CardEpoch::Source::Temporary;
+    const char *action = temporary ? "temporary" :
+        result.source == CardEpoch::Source::Saved ? "saved" : "reused";
     portENTER_CRITICAL(&status_mux);
-    local_epoch = value;
+    local_epoch = result.value;
+    status.epoch_action = action;
     portEXIT_CRITICAL(&status_mux);
+    Log::logf(CAT_STORAGE, temporary ? LOG_WARN : LOG_INFO, "SD epoch: %s\n", action);
 }
 
 struct OpenFile {
@@ -1112,10 +1118,8 @@ void mount_card() {
         put_le16(local_card_id + 13, cid.date);
     }
 #endif
-    const uint64_t epoch = CardEpoch::mount(local_card_id, mount_revision() != 0);
-    if (!epoch) Log::logf(CAT_STORAGE, LOG_WARN, "SD identity unavailable; derived data not trusted\n");
+    select_epoch(mount_revision() != 0);
     portENTER_CRITICAL(&status_mux);
-    local_epoch = epoch;
     status.card_bytes = card_bytes;
     status.total_bytes = total_bytes;
     status.used_bytes = used_bytes;
@@ -1363,9 +1367,7 @@ bool Session::invalidate_card() const {
 #if AB_STORAGE_HAS_SDCARD
     if (access_ == Access::ReadOnly) return false;
     return run([](fs::FS &) {
-        const uint64_t epoch = CardEpoch::mount(local_card_id, true);
-        set_epoch(epoch);
-        if (!epoch) return false;
+        select_epoch(true);
         notify_files_changed();
         return true;
     });

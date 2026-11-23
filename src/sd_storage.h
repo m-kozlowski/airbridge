@@ -60,6 +60,7 @@ struct Status {
     Bus bus = Bus::None;
     // First SPI fault is retained until reboot, even if a retry recovered it.
     SpiError spi_error;
+    const char *epoch_action = nullptr;
 };
 
 // Binary storage records use little-endian fields regardless of alignment.
