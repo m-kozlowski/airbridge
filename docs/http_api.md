@@ -308,8 +308,13 @@ The descriptor's `value` is the active index even if absent from `options`.
 If stock mode discovery fails, `options` is empty and `editable` is false.
 An unknown active mode returns only the read-only MOP descriptor.
 In iVAPS the height descriptor uses the selected unit (`PHT` for cm,
-`PHI` for inches). Calculated values advertised by custom firmware are
-returned with `editable:false`; writes to them are rejected.
+`PHI` for inches). With `snap_down:true`, use the lower multiple of `step`
+(`PHI`: 2 inches).
+The read-only `ZMV`, `ZTV` and `ZVK` fields advertised by custom firmware
+include an `ivaps` rule: result (`mv`, `vt`, `vt_per_kg`), input tags,
+height conversion, dead-space and ideal-weight coefficients. Their raw
+`value` is the device reading; for a profile preview calculate from the
+current inputs, since the device updates these readings only in iVAPS.
 Accessory detection and mode determine which descriptors can occur.
 `visible_if` is an optional predicate on another field's draft raw value:
 for example `["CCO","=",1]` or `["RMA","!=",0]`. An unknown operand does

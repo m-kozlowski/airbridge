@@ -3940,6 +3940,10 @@ function renderField(s) {
     input.step = s.step || 1;
     if (s.min !== undefined) input.min = s.min;
     if (s.max !== undefined) input.max = s.max;
+    if (s.snap_down) input.onchange = () => {
+      if (input.validity.stepMismatch && !input.validity.rangeUnderflow && !input.validity.rangeOverflow)
+        input.value = String(Math.floor(input.valueAsNumber / s.step) * s.step);
+    };
     value.appendChild(input);
   }
   return div;
@@ -3995,13 +3999,30 @@ async function settingsRequest(options, endpoint = '/api/settings', query = '') 
 
 let clinicalRead = null, clinicalGeneration = 0, clinicalSaving = false;
 let clinicalForm = null;
+function ivapsDraftValue(rule, va, rate, height) {
+  if (!(va > 0 && rate > 0 && height > 0)) return '--';
+  const vd = rule.vd_step_ml * Math.floor(rule.ref_ml / rule.vd_step_ml *
+    Math.pow(height / rule.ref_cm, rule.exponent));
+  const vaMl = Math.round(va * 1000);
+  if (rule.result === 'mv')
+    return (Math.floor((vaMl + Math.trunc(rate) * vd) / 100) / 10).toFixed(1);
+  if (rule.result === 'vt') return String(vd + Math.floor(vaMl / rate));
+  // Vt/kg uses minute volume before truncation, not either displayed result.
+  const ibwGrams = rule.ibw_g_per_cm * height - rule.ibw_offset_g;
+  if (rule.result !== 'vt_per_kg' || ibwGrams <= 0) return '--';
+  return (Math.floor((vaMl * 10 + Math.trunc(vd * 10 * rate)) * 1000 /
+    Math.trunc(ibwGrams * rate)) / 10).toFixed(1);
+}
+
 function bindClinicalDraft(rows) {
   const controls = new Map();
   const pairs = new Map();
+  const calculated = [];
   for (const s of settings) {
     const row = rows.get(s.cmd);
     if (!row) continue;
     controls.set(s.cmd, row.querySelector('[data-cmd]'));
+    if (s.ivaps) calculated.push([row.querySelector('output'), s.ivaps]);
     if (s.combine) {
       const key = s.combine.switch;
       if (!pairs.has(key)) {
@@ -4099,8 +4120,27 @@ function bindClinicalDraft(rows) {
       editor.value = numeric ? 'n' + Math.round(Number(controls.get(member.cmd)?.value) * (member.scale_div || 1)) : mode.value;
     }
   }
-  document.getElementById('p-clinical').onchange = refresh;
+  function draftNumber(cmd) {
+    const input = controls.get(cmd);
+    if (input) return input.validity.rangeOverflow || input.validity.rangeUnderflow ? NaN : input.valueAsNumber;
+    const field = settings.find(s => s.cmd === cmd);
+    return field?.value >= 0 ? Number(field.display ?? field.value) : NaN;
+  }
+  function updateCalculated() {
+    for (const [output, rule] of calculated) {
+      let height = draftNumber(rule.cm);
+      if (!controls.has(rule.cm)) {
+        const step = clinicalForm.fields.get(rule.inches)?.step;
+        height = Math.floor(draftNumber(rule.inches) / step) * step * rule.cm_per_inch;
+      }
+      output.textContent = ivapsDraftValue(rule, draftNumber(rule.va), draftNumber(rule.rate), height);
+    }
+  }
+  const pane = document.getElementById('p-clinical');
+  pane.oninput = updateCalculated;
+  pane.onchange = () => { refresh(); updateCalculated(); };
   refresh();
+  updateCalculated();
 }
 
 function clinicalDirty() {

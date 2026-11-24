@@ -47,6 +47,8 @@ struct FieldRule {
     struct { uint16_t required = 0, excluded = 0; } facts = {};
     const DraftCondition *when = nullptr;
     CombinedControl pair = {};
+    const char *ivaps_result = nullptr;
+    uint8_t floor_step = 0;
 
     bool available(uint16_t mode_bit, uint16_t observed) const {
         return (modes == AnyMode || (modes & mode_bit)) &&
@@ -58,7 +60,10 @@ struct FieldRule {
 constexpr FieldRule FIELD_RULES[] = {
     {""},
     {"PHT", IVaps, {HeightCm}},
-    {"PHI", IVaps, {HeightInches}},
+    {"PHI", IVaps, {HeightInches}, nullptr, {}, nullptr, 2},
+    {"ZMV", IVaps, {}, nullptr, {}, "mv"},
+    {"ZTV", IVaps, {}, nullptr, {}, "vt"},
+    {"ZVK", IVaps, {}, nullptr, {}, "vt_per_kg"},
     {"AFC", AutoSet},
     {"EPA", EprModes},
     {"EPR", EprModes, {}, &EprOn},
@@ -87,6 +92,12 @@ constexpr FieldRule FIELD_RULES[] = {
     {"APX", AnyMode, {0, NoAlarmAccessory}},
     {"SPX", AnyMode, {0, NoAlarmAccessory}},
 };
+
+// SX567 callback 13: dead space in mL, ideal body weight in grams.
+constexpr char IVAPS_CALCULATION[] =
+    R"(,"va":"WMV","rate":"IBR","cm":"PHT","inches":"PHI","cm_per_inch":2.5)"
+    R"(,"ref_cm":175,"ref_ml":120,"exponent":2.363,"vd_step_ml":2)"
+    R"(,"ibw_g_per_cm":910,"ibw_offset_g":90684})";
 
 inline uint8_t field_rule_index(const char *tag) {
     constexpr size_t count = sizeof(FIELD_RULES) / sizeof(FIELD_RULES[0]);

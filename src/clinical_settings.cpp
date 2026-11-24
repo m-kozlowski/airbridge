@@ -20,7 +20,8 @@ const char *const GROUPS[] = {"therapy", "comfort", "accessories", "options", "c
 
 enum Stage : uint8_t {
     ARRAY_START, ENTRY_START, LABEL, GROUP, GROUP_PATH_START, GROUP_PATH_ITEM,
-    VALUE, EDITABLE, SOURCE, VISIBLE_TAG, VISIBLE_OP, VISIBLE_VALUE, VISIBLE_END,
+    VALUE, EDITABLE, SOURCE, IVAPS_RESULT, IVAPS_INPUTS, SNAP_DOWN,
+    VISIBLE_TAG, VISIBLE_OP, VISIBLE_VALUE, VISIBLE_END,
     PAIR_SWITCH, PAIR_MANUAL, PAIR_MIN, PAIR_MAX, PAIR_STEP,
     PAIR_PER_C, PAIR_ZERO_C, PAIR_END, TYPE,
     OPTIONS_START, OPTION_START, OPTION_VALUE, OPTION_LABEL, OPTION_END,
@@ -377,9 +378,14 @@ bool Cursor::next(const Snapshot &snapshot) {
             case EDITABLE: {
                 bool editable = custom ? (entry.flags & CustomSettings::FLAG_EDITABLE) != 0 :
                     !stock_mode || snapshot.stock_modes_ != 0;
-                field(",\"editable\":", editable && !(value.flags & UNREADABLE) ? "true" : "false", false); return true;
+                field(",\"editable\":", editable && !rule.ivaps_result && !(value.flags & UNREADABLE) ? "true" : "false", false); return true;
             }
             case SOURCE: if (custom) { field(",\"source\":", "custom"); return true; } break;
+            case IVAPS_RESULT:
+                if (!rule.ivaps_result) { stage_ = SNAP_DOWN; break; }
+                field(",\"ivaps\":{\"result\":", rule.ivaps_result); return true;
+            case IVAPS_INPUTS: token(IVAPS_CALCULATION); return true;
+            case SNAP_DOWN: if (rule.floor_step) { token(",\"snap_down\":true"); return true; } break;
             case VISIBLE_TAG:
                 if (!(value.flags & HAS_CONDITION)) { stage_ = PAIR_SWITCH; break; }
                 field(",\"visible_if\":[", rule.when->tag); return true;
@@ -410,7 +416,7 @@ bool Cursor::next(const Snapshot &snapshot) {
                     option_offset_ = 0;
                     token(",\"options\":["); return true;
                 }
-                stage_ = custom || scaled ? SCALE : ENTRY_END;
+                stage_ = custom || scaled ? SCALE : rule.floor_step ? STEP : ENTRY_END;
                 break;
             case OPTION_START:
                 if (stock_mode) {
@@ -467,6 +473,7 @@ bool Cursor::next(const Snapshot &snapshot) {
             case MAXIMUM:
                 if (custom) { decimal(",\"max\":", entry.maximum, entry.scale, decimals); return true; } break;
             case STEP:
+                if (rule.floor_step) { integer(",\"step\":", rule.floor_step); return true; }
                 if (custom) {
                     decimal(",\"step\":", entry.step, entry.scale, decimals); return true;
                 }
