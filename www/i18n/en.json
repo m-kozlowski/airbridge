@@ -888,6 +888,7 @@
   "report.namedDay": "Therapy day {date}",
   "report.nextDay": "Next recorded day",
   "report.nextMonth": "Next month",
+  "report.noChartData": "No chart data for this day.",
   "report.noDay": "No saved data for this therapy day.",
   "report.noEdf": "No saved EDF data for this selection.",
   "report.noIntervals": "No recorded mask intervals",

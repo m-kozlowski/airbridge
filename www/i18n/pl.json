@@ -896,6 +896,7 @@
   "report.namedDay": "Dzień terapii {date}",
   "report.nextDay": "Następny zapisany dzień",
   "report.nextMonth": "Następny miesiąc",
+  "report.noChartData": "Brak danych do wykresów dla tego dnia.",
   "report.noDay": "Brak zapisanych danych dla tego dnia terapii.",
   "report.noEdf": "Brak zapisanych danych EDF dla tego wyboru.",
   "report.noIntervals": "Brak zapisanych przedziałów używania maski",
