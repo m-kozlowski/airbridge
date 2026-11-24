@@ -305,6 +305,24 @@ scaling metadata. For `MOP`, `options` contains objects such as
 The descriptor's `value` is the active index even if absent from `options`.
 If stock mode discovery fails, `options` is empty and `editable` is false.
 An unknown active mode returns only the read-only MOP descriptor.
+In iVAPS the height descriptor uses the selected unit (`PHT` for cm,
+`PHI` for inches). Calculated values advertised by custom firmware are
+returned with `editable:false`; writes to them are rejected.
+Accessory detection and mode determine which descriptors can occur.
+`visible_if` is an optional predicate on another field's draft raw value:
+for example `["CCO","=",1]` or `["RMA","!=",0]`. An unknown operand does
+not satisfy either predicate. Visibility does not constrain write order.
+If both fields change, the optional `write_after` names the switch to send first.
+
+A numeric descriptor can specify a combined control, e.g.
+`"combine":{"switch":"HMX","manual":1,"min":1,"max":8,"step":1}`.
+The range is in raw units. It replaces the manual enum option; other
+options write only the switch. Stock HTX lists Off, On and Auto when a
+heated tube is detected. The two temperature ranges
+also specify `per_c` (raw units per Celsius degree) and `zero_c` (raw
+at 0 °C). For a temperature edit, submit `HTS` for a Celsius value or `HTF`
+for a Fahrenheit value, not both. Neither write depends on `TMU`.
+
 Writes use raw integers encoded as strings. A timed-out
 POST may have saved some values; read the settings back before retrying.
 

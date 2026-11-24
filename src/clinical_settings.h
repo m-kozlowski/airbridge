@@ -10,8 +10,9 @@ namespace ClinicalSettings {
 struct Value {
     uint32_t raw;
     uint16_t descriptor;
-    uint8_t group;
-    uint8_t flags;
+    uint8_t group : 3;
+    uint8_t flags : 5;
+    uint8_t rule;
 };
 static_assert(sizeof(Value) == 8, "Clinical values must remain compact");
 
@@ -51,7 +52,6 @@ private:
 };
 
 int collect(Snapshot &snapshot);  // Worker only.
-bool read_raw(const char *cmd, int &value);
 bool known_stock(const char *cmd);
 void mode_label(int mode, char *out, size_t capacity);
 

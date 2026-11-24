@@ -52,6 +52,7 @@ static const var_def_t VAR_CATALOG[] PROGMEM = {
 
     {"WMV", "Target Va",        SET_SCALED, 10, 1, NULL},
     {"PHT", "Height (cm)",      SET_INT,    1, 0, NULL},
+    {"PHI", "Height (inches)",  SET_INT,    1, 0, NULL},
 
     {"STP", "Ramp Start Pressure", SET_SCALED, 50, 1, NULL},
     {"STU", "Ramp Start Pressure", SET_SCALED, 50, 1, NULL},
@@ -164,7 +165,7 @@ static const char * const COMFORT_LAYOUT[MODE_COUNT][COMFORT_MAX_VARS] = {
     // 1: AutoSet
     {"STU", "AFC", NULL},
     // 2: APAP
-    {"STU", "AFC", NULL},
+    {"STU", NULL},
     // 3: S
     {"EPS", NULL},
     // 4: ST
@@ -182,7 +183,7 @@ static const char * const COMFORT_LAYOUT[MODE_COUNT][COMFORT_MAX_VARS] = {
     // 10: PAC
     {"EPS", NULL},
     // 11: AutoSet Her
-    {"STU", "AFC", NULL},
+    {"STU", NULL},
 };
 
 

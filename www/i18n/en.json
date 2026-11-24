@@ -153,6 +153,7 @@
   "clinical.label.MXS": "Max PS",
   "clinical.label.NMF": "Non-Vent Mask",
   "clinical.label.PHT": "Height (cm)",
+  "clinical.label.PHI": "Height (inches)",
   "clinical.label.PRD": "Pressure Units",
   "clinical.label.QFC": "Airplane Mode",
   "clinical.label.RMA": "Ramp",

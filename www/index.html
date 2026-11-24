@@ -109,14 +109,16 @@ input::file-selector-button{font:inherit}
 .setting-group h4{font-size:13px;color:var(--text);margin-bottom:4px}
 .row label{flex:1;font-size:14px}
 .row select,.row input[type=number],.row input[type=date]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;min-width:140px;font-size:14px}
+#p-clinical{max-width:980px}
 .clinical-section:has(>div:empty){display:none}
 .clinical-section{margin-top:20px}
-.clinical-section>h4{font-size:12px;font-weight:600;color:var(--text-dim);text-transform:uppercase;letter-spacing:.04em;border-bottom:1px solid var(--border);padding-bottom:6px}
-.clinical-section .row{flex-wrap:wrap;gap:6px 16px}
-.clinical-section .row label{flex:1 1 max-content;max-width:100%;overflow-wrap:anywhere}
-.clinical-value{display:flex;align-items:center;gap:6px;width:12rem;max-width:100%;margin-left:auto}
+.clinical-section>h4{font-size:12px;font-weight:500;color:var(--blue);text-transform:uppercase;margin-bottom:6px}
+.clinical-section .row{flex-wrap:wrap;gap:6px 16px;border-bottom-color:var(--border)}
+.clinical-caption{flex:1 1 max-content;max-width:100%;overflow-wrap:anywhere}
+.clinical-caption small{display:block;margin-top:2px;font-size:11px;color:var(--text-faint)}
+.clinical-value{--field-width:10rem;display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:4px 8px;max-width:100%;margin-left:auto}
 .clinical-value small{color:var(--text-dim);overflow-wrap:anywhere}
-.clinical-value select,.clinical-value input[type=number]{flex:1 1 0;width:0;min-width:0;font:inherit;font-size:14px}
+.clinical-section .clinical-value select,.clinical-section .clinical-value input[type=number]{width:var(--field-width);min-width:0;max-width:100%;font-variant-numeric:tabular-nums}
 #p-report .row{gap:12px;flex-wrap:wrap}
 #p-report .btn-row{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .report-controls{display:flex;align-items:flex-end;gap:10px 16px;flex-wrap:wrap}
@@ -399,9 +401,9 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
   .icon-button{width:44px;height:44px}
 }
 @media(max-width:768px){
-  .clinical-value{width:9rem}
-  .clinical-value:has(select){width:max-content;min-width:min(9rem,100%)}
-  .clinical-value select{flex:auto;width:auto;max-width:100%}
+  .clinical-value{--field-width:9rem}
+  .clinical-value:has(select){min-width:min(var(--field-width),100%)}
+  .clinical-section .clinical-value select{width:max-content;min-width:min(var(--field-width),100%)}
   [data-config-form] .row{flex-direction:column;align-items:stretch;gap:8px}
   [data-config-form] .row input,[data-config-form] .row select{width:100%}
   #p-setup .row{flex-direction:column;align-items:stretch;gap:8px}
@@ -3866,19 +3868,49 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden && re
 function renderField(s) {
   const div = document.createElement('div');
   div.className = 'row';
+  const caption = document.createElement('div');
+  caption.className = 'clinical-caption';
+  div.appendChild(caption);
   const label = document.createElement('label');
   label.htmlFor = 'clinical-' + s.cmd;
   if (s.source === 'custom') label.textContent = s.label;
   else uiText(label, uiMessage('clinical.label.' + s.cmd, {}, s.label));
-  div.appendChild(label);
+  caption.appendChild(label);
+  const tag = document.createElement('small');
+  tag.id = label.htmlFor + '-tag';
+  tag.textContent = '#' + s.cmd;
+  caption.appendChild(tag);
   const value = document.createElement('div');
   value.className = 'clinical-value';
   div.appendChild(value);
-  if (s.type === 'enum') {
+  const options = s.options || [];
+  const readonly = s.editable === false && !(s.cmd === 'MOP' && !options.length);
+  const output = readonly ? value.appendChild(document.createElement('output')) : null;
+  let description = tag.id;
+  if (s.units) {
+    const unit = document.createElement('small');
+    unit.id = label.htmlFor + '-unit';
+    unit.textContent = s.units;
+    value.appendChild(unit);
+    description += ' ' + unit.id;
+  }
+  if (output) {
+    output.id = label.htmlFor;
+    output.setAttribute('aria-describedby', description);
+    output.textContent = s.value < 0 ? '--' : (s.display ?? String(s.value));
+    if (s.type === 'enum') {
+      const option = options.find((o, i) => (typeof o === 'object' ? o.value : i) === s.value);
+      if (option !== undefined) {
+        const text = typeof option === 'object' ? option.label : option;
+        if (s.source === 'custom') output.textContent = text;
+        else uiText(output, uiMessage('clinical.option.' + s.cmd + '.' + s.value, {}, text));
+      }
+    }
+  } else if (s.type === 'enum') {
     const select = document.createElement('select');
     select.id = label.htmlFor;
+    select.setAttribute('aria-describedby', description);
     select.dataset.cmd = s.cmd;
-    const options = s.options || [];
     options.forEach((o, i) => {
       const option = document.createElement('option');
       option.value = typeof o === 'object' ? o.value : i;
@@ -3900,6 +3932,7 @@ function renderField(s) {
   } else {
     const input = document.createElement('input');
     input.id = label.htmlFor;
+    input.setAttribute('aria-describedby', description);
     input.type = 'number';
     input.dataset.cmd = s.cmd;
     input.value = s.display !== undefined ? s.display : (s.value >= 0 ? s.value : '');
@@ -3907,15 +3940,7 @@ function renderField(s) {
     input.step = s.step || 1;
     if (s.min !== undefined) input.min = s.min;
     if (s.max !== undefined) input.max = s.max;
-    input.disabled = s.editable === false;
     value.appendChild(input);
-  }
-  if (s.units) {
-    const unit = document.createElement('small');
-    unit.id = label.htmlFor + '-unit';
-    unit.textContent = s.units;
-    value.children[0].setAttribute('aria-describedby', unit.id);
-    value.appendChild(unit);
   }
   return div;
 }
@@ -3965,9 +3990,110 @@ async function settingsRequest(options, endpoint = '/api/settings', query = '') 
 }
 
 let clinicalRead = null, clinicalGeneration = 0, clinicalSaving = false;
+function bindClinicalDraft(rows) {
+  const controls = new Map();
+  const pairs = new Map();
+  for (const s of settings) {
+    const row = rows.get(s.cmd);
+    if (!row) continue;
+    controls.set(s.cmd, row.querySelector('[data-cmd]'));
+    if (s.combine) {
+      const key = s.combine.switch;
+      if (!pairs.has(key)) pairs.set(key, {members:[]});
+      pairs.get(key).members.push(s);
+    }
+  }
+  const visible = s => {
+    if (!s.visible_if) return true;
+    const [key, op, expected] = s.visible_if;
+    const raw = controls.get(key)?.value ?? settings.find(field => field.cmd === key)?.value;
+    if (raw == null || raw === '' || Number(raw) < 0) return false;
+    return op === '=' ? Number(raw) === expected : op === '!=' && Number(raw) !== expected;
+  };
+  for (const [key, pair] of pairs) {
+    const mode = controls.get(key);
+    if (!mode || mode.tagName !== 'SELECT') continue;
+    const editor = document.createElement('select');
+    editor.id = mode.id;
+    mode.id += '-raw';
+    mode.hidden = true;
+    editor.setAttribute('aria-describedby', mode.getAttribute('aria-describedby'));
+    mode.after(editor);
+    pair.editor = editor;
+    editor.onchange = () => {
+      const choice = editor.selectedOptions[0];
+      if (!choice) return;
+      mode.value = choice.dataset.mode;
+      if (choice.dataset.raw !== undefined) {
+        const s = pair.member;
+        const raw = Number(choice.dataset.raw);
+        controls.get(s.cmd).value = String(raw / (s.scale_div || 1));
+        pair.edit = raw === s.value ? null : {member:s, raw};
+        if (!pair.edit) for (const member of pair.members) {
+          const input = controls.get(member.cmd);
+          if (input) input.value = input.dataset.orig;
+        }
+      }
+    };
+  }
+  function refresh() {
+    for (const s of settings) {
+      const row = rows.get(s.cmd);
+      if (!row) continue;
+      const allowed = visible(s);
+      row.hidden = !allowed || !!s.combine;
+      const control = controls.get(s.cmd);
+      if (control) control.toggleAttribute('data-inactive', !allowed ||
+        (!!s.combine && Number(controls.get(s.combine.switch)?.value) !== s.combine.manual));
+    }
+    for (const [key, pair] of pairs) {
+      const editor = pair.editor;
+      if (!editor) continue;
+      const mode = controls.get(key);
+      const member = pair.members.find(visible);
+      if (member !== pair.member || !editor.options.length) {
+        pair.member = member;
+        editor.replaceChildren();
+        const caption = rows.get(key).querySelector('label');
+        const title = member || settings.find(s => s.cmd === key);
+        uiText(caption, uiMessage('clinical.label.' + title.cmd, {}, title.label));
+        rows.get(key).querySelector('.clinical-caption small').textContent =
+          '#' + key + (member ? ' + #' + member.cmd : '');
+        for (const opt of mode.options) {
+          if (member && Number(opt.value) === member.combine.manual) {
+            const {manual,min,max,step,per_c,zero_c} = member.combine;
+            const input = controls.get(member.cmd);
+            if (!input || input.value === '') continue;
+            if (pair.edit && per_c) {
+              const from = pair.edit.member.combine;
+              const converted = (pair.edit.raw - from.zero_c) / from.per_c * per_c + zero_c;
+              input.value = String(Math.max(min, Math.min(max, min + Math.round((converted-min)/step)*step)) / (member.scale_div || 1));
+            }
+            for (let raw=min; raw<=max; raw+=step) {
+              const option = new Option(String(raw / (member.scale_div || 1)), 'n'+raw);
+              option.dataset.mode = String(manual);
+              option.dataset.raw = String(raw);
+              editor.add(option);
+            }
+          } else {
+            const option = opt.cloneNode(true);
+            option.dataset.mode = opt.value;
+            editor.add(option);
+          }
+        }
+      }
+      editor.disabled = mode.disabled || !editor.options.length;
+      const numeric = member && mode.value !== '' && Number(mode.value) === member.combine.manual;
+      editor.value = numeric ? 'n' + Math.round(Number(controls.get(member.cmd)?.value) * (member.scale_div || 1)) : mode.value;
+    }
+  }
+  document.getElementById('p-clinical').onchange = refresh;
+  refresh();
+}
+
 function clinicalDirty(except) {
   return Array.from(document.querySelectorAll('#p-clinical [data-cmd]')).some(
-    inp => inp.dataset.cmd !== except && inp.value !== inp.dataset.orig);
+    inp => !inp.hasAttribute('data-inactive') && inp.dataset.cmd !== except && inp.value !== inp.dataset.orig);
 }
 
 function loadSettings(force = false) {
@@ -3993,6 +4119,7 @@ function loadSettings(force = false) {
     const containers = {therapy:'therapyFields',comfort:'comfortFields',accessories:'accessoriesFields',options:'optionsFields',configuration:'configurationFields'};
     for (const c in containers) { const el = document.getElementById(containers[c]); if (el) el.innerHTML = ''; }
     const groups = new Map();
+    const rows = new Map();
     settings.forEach(s => {
       const target = containers[s.group];
       const el = document.getElementById(target);
@@ -4015,6 +4142,7 @@ function loadSettings(force = false) {
           parent = section;
         });
         const field = renderField(s);
+        rows.set(s.cmd, field);
         parent.appendChild(field);
         if (s.cmd === 'MOP') {
           const select = field.querySelector('select');
@@ -4037,6 +4165,7 @@ function loadSettings(force = false) {
         }
       }
     });
+    bindClinicalDraft(rows);
     return true;
   } catch(e) { showMsg(msgEl, uiMessage('common.error', {detail:uiError(e)}), 'err'); return false; }
   finally { if (spinner && generation === clinicalGeneration) spinner.style.display = 'none'; }
@@ -4074,9 +4203,10 @@ async function saveSettings() {
   Object.keys(containers).forEach(g => {
     const el = document.getElementById(containers[g]); if (!el) return;
     el.querySelectorAll('[data-cmd]').forEach(inp => {
-      if (inp.disabled) return;
+      if (inp.disabled || inp.hasAttribute('data-inactive')) return;
       const s = settings.find(x => x.cmd === inp.dataset.cmd); if (!s) return;
       const newVal = inp.value;
+      if (newVal === inp.dataset.orig) return;
       if (s.type !== 'enum') {
         if (newVal === '' && s.value < 0) return;
         if (newVal.trim() === '' || !Number.isFinite(Number(newVal)) || !inp.checkValidity()) {
@@ -4105,7 +4235,10 @@ async function saveSettings() {
   }
   if (!Object.keys(changes).length) { showMsg(msgEl, uiMessage('common.noChanges'), 'ok'); return; }
   try {
-    const d = await writeClinical(changes);
+    const ordered = {};
+    for (const key of settings.map(s => s.write_after).concat(settings.map(s => s.combine?.switch)))
+      if (key && key in changes) ordered[key] = changes[key];
+    const d = await writeClinical(Object.assign(ordered, changes));
     if (d.errors && d.errors.length) showMsg(msgEl, uiMessage('common.errors', {detail:{items:d.errors.map(uiError),separator:', '}}), 'err');
     else showMsg(msgEl, uiMessage('clinical.saved', {count:Object.keys(changes).length}), 'ok');
   } catch(e) { showMsg(msgEl, uiMessage('common.error', {detail:uiError(e)}), 'err'); }

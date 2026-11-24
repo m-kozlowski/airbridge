@@ -5,6 +5,8 @@
 
 namespace CustomSettings {
 
+constexpr uint8_t FLAG_EDITABLE = 0x04;
+
 enum kind_t : uint8_t {
     KIND_NUMERIC,
     KIND_ENUM,

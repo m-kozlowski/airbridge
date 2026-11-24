@@ -19,7 +19,6 @@
 namespace CustomSettings {
 namespace {
 
-constexpr uint8_t FLAG_EDITABLE = 0x04;
 constexpr uint8_t MAX_ENUM_OPTIONS = 32;
 constexpr uint32_t RETRY_DELAY_MS = 5000;
 constexpr uint16_t INVALID_OFFSET = 0xffff;
