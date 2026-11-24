@@ -4184,7 +4184,7 @@ function loadSettings(force = false) {
       return false;
     }
     clinicalForm = {active:data.active_mode, selected:data.active_mode, layouts:data.layouts,
-      fields:new Map(data.fields.map(s => [s.cmd,s])), rows:new Map(), pairs:new Map(), pending:false, preview:0};
+      fields:new Map(data.fields.map(s => [s.cmd,s])), rows:new Map(), pairs:new Map(), pending:false};
     renderClinicalProfile(data.fields);
     document.getElementById('clinicalSave').disabled = false;
     return true;
@@ -4245,39 +4245,44 @@ function renderClinicalProfile(fields) {
 
 async function previewClinicalProfile(mode) {
   const form = clinicalForm, layout = form.layouts[mode];
-  const spinner = document.getElementById('clinicalSpinner');
-  const previous = form.selected;
   if (!layout?.length) return;
-  const generation = ++form.preview;
-  const save = document.getElementById('clinicalSave');
+  form.requested = mode;
   const missing = layout.filter(cmd => !form.fields.has(cmd)).sort();
-  try {
-    if (missing.length) {
-      form.pending = true;
-      save.disabled = true;
-      spinner.style.display = 'block';
-      renderClinicalProfile(layout.filter(cmd => form.fields.has(cmd)).map(cmd => form.fields.get(cmd)));
-      const query = '?modes=1&profile_mode=' + mode + '&fields=' + encodeURIComponent(missing.join(','));
-      const values = await settingsRequest(undefined, '/api/settings', query);
-      if (generation !== form.preview || clinicalForm !== form) return;
-      if (values.length !== missing.length || missing.some(cmd => !values.some(s => s.cmd === cmd)))
-        throw new Error('invalid_profile_fields');
-      for (const s of values) form.fields.set(s.cmd, s);
-    }
+  renderClinicalProfile(layout.map(cmd => form.fields.get(cmd)).filter(Boolean));
+  if (!missing.length) {
     form.selected = mode;
-    renderClinicalProfile(layout.map(cmd => form.fields.get(cmd)));
+    return;
+  }
+  if (form.pending) return;
+  const spinner = document.getElementById('clinicalSpinner');
+  const save = document.getElementById('clinicalSave');
+  form.pending = true;
+  save.disabled = true;
+  spinner.style.display = 'block';
+  try {
+    const query = '?modes=1&profile_mode=' + mode + '&fields=' + encodeURIComponent(missing.join(','));
+    const values = await settingsRequest(undefined, '/api/settings', query);
+    if (clinicalForm !== form) return;
+    if (values.length !== missing.length || missing.some(cmd => !values.some(s => s.cmd === cmd)))
+      throw new Error('invalid_profile_fields');
+    for (const s of values) form.fields.set(s.cmd, s);
   } catch (e) {
-    if (generation !== form.preview || form !== clinicalForm) return;
-    form.rows.get('MOP').querySelector('select').value = String(previous);
-    renderClinicalProfile(form.layouts[previous].map(cmd => form.fields.get(cmd)));
-    showMsg(document.getElementById('clinicalMsg'), uiError(e), 'err');
+    if (clinicalForm !== form) return;
+    if (form.requested === mode) {
+      form.requested = form.selected;
+      form.rows.get('MOP').querySelector('select').value = String(form.selected);
+      renderClinicalProfile(form.layouts[form.selected].map(cmd => form.fields.get(cmd)));
+      showMsg(document.getElementById('clinicalMsg'), uiError(e), 'err');
+      return;
+    }
   } finally {
-    if (generation === form.preview && form === clinicalForm) {
+    if (form === clinicalForm) {
       form.pending = false;
       save.disabled = false;
       if (!clinicalRead) spinner.style.display = 'none';
     }
   }
+  if (form.requested !== form.selected) return previewClinicalProfile(form.requested);
 }
 
 async function writeClinical(changes) {
