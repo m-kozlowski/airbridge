@@ -110,6 +110,11 @@ input::file-selector-button{font:inherit}
 .row label{flex:1;font-size:14px}
 .row select,.row input[type=number],.row input[type=date]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;min-width:140px;font-size:14px}
 #p-clinical{max-width:980px}
+#p-clinical h3{position:relative;padding-inline-end:24px}
+#clinicalSpinner{position:absolute;inset-inline-end:0;top:0;width:16px;height:16px;border-width:2px}
+#clinicalFields{border:0;padding:0;margin:0;min-inline-size:0}
+#clinicalFields:not(:has(.row)) .btn-row{display:none}
+.clinical-section .row[inert]{opacity:.65}
 .clinical-section:has(>div:empty){display:none}
 .clinical-section{margin-top:20px}
 .clinical-section>h4{font-size:12px;font-weight:500;color:var(--blue);text-transform:uppercase;margin-bottom:6px}
@@ -677,15 +682,16 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 
       <!-- CLINICAL -->
       <div class="pane" id="p-clinical">
-        <div class="spinner" id="clinicalSpinner"></div>
         <div class="card">
-          <h3 data-i18n="clinical.title"></h3>
-          <section class="clinical-section"><h4 data-i18n="common.therapy"></h4><div id="therapyFields"></div></section>
-          <section class="clinical-section"><h4 data-i18n="clinical.comfort"></h4><div id="comfortFields"></div></section>
-          <section class="clinical-section"><h4 data-i18n="clinical.accessories"></h4><div id="accessoriesFields"></div></section>
-          <section class="clinical-section"><h4 data-i18n="clinical.options"></h4><div id="optionsFields"></div></section>
-          <section class="clinical-section"><h4 data-i18n="clinical.configuration"></h4><div id="configurationFields"></div></section>
-          <div class="btn-row"><button class="btn btn-accent" id="clinicalSave" onclick="saveSettings()"><span data-i18n="clinical.saveAll"></span></button></div>
+          <h3><span data-i18n="clinical.title"></span><span class="spinner" id="clinicalSpinner" aria-hidden="true"></span></h3>
+          <fieldset id="clinicalFields" disabled>
+            <section class="clinical-section"><h4 data-i18n="common.therapy"></h4><div id="therapyFields"></div></section>
+            <section class="clinical-section"><h4 data-i18n="clinical.comfort"></h4><div id="comfortFields"></div></section>
+            <section class="clinical-section"><h4 data-i18n="clinical.accessories"></h4><div id="accessoriesFields"></div></section>
+            <section class="clinical-section"><h4 data-i18n="clinical.options"></h4><div id="optionsFields"></div></section>
+            <section class="clinical-section"><h4 data-i18n="clinical.configuration"></h4><div id="configurationFields"></div></section>
+            <div class="btn-row"><button class="btn btn-accent" id="clinicalSave" onclick="saveSettings()"><span data-i18n="clinical.saveAll"></span></button></div>
+          </fieldset>
           <div class="msg" id="clinicalMsg"></div>
         </div>
       </div>
@@ -4170,8 +4176,9 @@ function loadSettings(force = false) {
   if (!force && clinicalDirty() && !confirm(t('clinical.unsavedRefresh')))
     return Promise.resolve(false);
   const generation = ++clinicalGeneration;
-  const fields = Array.from(document.querySelectorAll('#p-clinical [data-cmd]'));
-  const values = fields.map(inp => inp.value);
+  const fieldset = document.getElementById('clinicalFields');
+  fieldset.disabled = true;
+  fieldset.setAttribute('aria-busy', 'true');
   clinicalRead = (async () => {
   const spinner = document.getElementById('clinicalSpinner');
   const msgEl = document.getElementById('clinicalMsg');
@@ -4179,17 +4186,19 @@ function loadSettings(force = false) {
   try {
     const data = await settingsRequest(undefined, '/api/settings', '?modes=1');
     if (generation !== clinicalGeneration) return false;
-    if (fields.some((inp, i) => inp.value !== values[i])) {
-      showMsg(msgEl, uiMessage('clinical.keptDrafts'), 'ok');
-      return false;
-    }
     clinicalForm = {active:data.active_mode, selected:data.active_mode, layouts:data.layouts,
       fields:new Map(data.fields.map(s => [s.cmd,s])), rows:new Map(), pairs:new Map(), pending:false};
     renderClinicalProfile(data.fields);
+    fieldset.disabled = false;
     document.getElementById('clinicalSave').disabled = false;
     return true;
   } catch(e) { showMsg(msgEl, uiMessage('common.error', {detail:uiError(e)}), 'err'); return false; }
-  finally { if (spinner && generation === clinicalGeneration) spinner.style.display = 'none'; }
+  finally {
+    if (generation === clinicalGeneration) {
+      fieldset.removeAttribute('aria-busy');
+      spinner.style.display = 'none';
+    }
+  }
   })();
   const pending = clinicalRead;
   pending.finally(() => { if (clinicalRead === pending) clinicalRead = null; });
@@ -4197,6 +4206,7 @@ function loadSettings(force = false) {
 }
 
 function renderClinicalProfile(fields) {
+  const restoreModeFocus = document.activeElement?.id === 'clinical-MOP';
   settings = fields;
   const containers = {therapy:'therapyFields',comfort:'comfortFields',accessories:'accessoriesFields',options:'optionsFields',configuration:'configurationFields'};
   for (const c in containers) { const el = document.getElementById(containers[c]); if (el) el.innerHTML = ''; }
@@ -4224,6 +4234,7 @@ function renderClinicalProfile(fields) {
         parent = section;
       });
       const field = rows.get(s.cmd) || renderField(s);
+      field.inert = false;
       rows.set(s.cmd, field);
       parent.appendChild(field);
       if (s.cmd === 'MOP') {
@@ -4241,6 +4252,7 @@ function renderClinicalProfile(fields) {
     }
   });
   bindClinicalDraft(rows);
+  if (restoreModeFocus) rows.get('MOP')?.querySelector('select')?.focus({preventScroll:true});
 }
 
 async function previewClinicalProfile(mode) {
@@ -4248,12 +4260,17 @@ async function previewClinicalProfile(mode) {
   if (!layout?.length) return;
   form.requested = mode;
   const missing = layout.filter(cmd => !form.fields.has(cmd)).sort();
-  renderClinicalProfile(layout.map(cmd => form.fields.get(cmd)).filter(Boolean));
   if (!missing.length) {
     form.selected = mode;
+    renderClinicalProfile(layout.map(cmd => form.fields.get(cmd)));
     return;
   }
+  const modeRow = form.rows.get('MOP');
+  const shown = Array.from(modeRow.querySelector('select').options).find(opt => Number(opt.value) === form.selected);
+  uiText(modeRow.querySelector('.clinical-caption small'), uiMessage('clinical.showingMode', {mode:shown?.textContent ?? String(form.selected)}));
+  for (const row of form.rows.values()) row.inert = row !== modeRow;
   if (form.pending) return;
+  const generation = clinicalGeneration;
   const spinner = document.getElementById('clinicalSpinner');
   const save = document.getElementById('clinicalSave');
   form.pending = true;
@@ -4262,12 +4279,12 @@ async function previewClinicalProfile(mode) {
   try {
     const query = '?modes=1&profile_mode=' + mode + '&fields=' + encodeURIComponent(missing.join(','));
     const values = await settingsRequest(undefined, '/api/settings', query);
-    if (clinicalForm !== form) return;
+    if (clinicalForm !== form || clinicalGeneration !== generation) return;
     if (values.length !== missing.length || missing.some(cmd => !values.some(s => s.cmd === cmd)))
       throw new Error('invalid_profile_fields');
     for (const s of values) form.fields.set(s.cmd, s);
   } catch (e) {
-    if (clinicalForm !== form) return;
+    if (clinicalForm !== form || clinicalGeneration !== generation) return;
     if (form.requested === mode) {
       form.requested = form.selected;
       form.rows.get('MOP').querySelector('select').value = String(form.selected);
