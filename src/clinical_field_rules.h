@@ -10,6 +10,7 @@ enum DeviceFact : uint16_t {
     InternalHumidifier = 1 << 2, TubeKnown = 1 << 3,
     HeatedTube = 1 << 4, UnheatedTube = 1 << 5,
     NoAlarmAccessory = 1 << 6, ExternalAlarm = 1 << 7, LocalAlertWithoutAct = 1 << 8,
+    HeightSelector = 1 << 9,
 };
 
 constexpr uint16_t AnyMode = 0xffff;
@@ -33,6 +34,8 @@ constexpr DraftCondition EprOn{"EPA", Comparison::NotEqual, 0, WriteOrder::Switc
 constexpr DraftCondition ManualClimate{"CCO", Comparison::Equal, 1, WriteOrder::SwitchFirst, HeatedTube};
 constexpr DraftCondition Celsius{"TMU", Comparison::Equal, 0};
 constexpr DraftCondition Fahrenheit{"TMU", Comparison::Equal, 1};
+constexpr DraftCondition Centimetres{"IHU", Comparison::Equal, 0, WriteOrder::SwitchFirst, HeightSelector};
+constexpr DraftCondition Inches{"IHU", Comparison::Equal, 1, WriteOrder::SwitchFirst, HeightSelector};
 
 struct CombinedControl {
     const char *selector;
@@ -59,8 +62,8 @@ struct FieldRule {
 // Unlisted fields use row zero. Mode/facts govern collection; 'when' governs the draft.
 constexpr FieldRule FIELD_RULES[] = {
     {""},
-    {"PHT", IVaps, {HeightCm}},
-    {"PHI", IVaps, {HeightInches}, nullptr, {}, nullptr, 2},
+    {"PHT", IVaps, {HeightCm}, &Centimetres, {}, nullptr, 5},
+    {"PHI", IVaps, {HeightInches}, &Inches, {}, nullptr, 2},
     {"ZMV", IVaps, {}, nullptr, {}, "mv"},
     {"ZTV", IVaps, {}, nullptr, {}, "vt"},
     {"ZVK", IVaps, {}, nullptr, {}, "vt_per_kg"},
@@ -95,9 +98,10 @@ constexpr FieldRule FIELD_RULES[] = {
 
 // SX567 callback 13: dead space in mL, ideal body weight in grams.
 constexpr char IVAPS_CALCULATION[] =
-    R"(,"va":"WMV","rate":"IBR","cm":"PHT","inches":"PHI","cm_per_inch":2.5)"
+    R"(,"va":"WMV","rate":"IBR")"
     R"(,"ref_cm":175,"ref_ml":120,"exponent":2.363,"vd_step_ml":2)"
-    R"(,"ibw_g_per_cm":910,"ibw_offset_g":90684})";
+    R"(,"ibw_g_per_cm":910,"ibw_offset_g":90684,)";
+constexpr char HEIGHT_INPUTS[] = R"("cm":"PHT","inches":"PHI","cm_per_inch":2.5})";
 
 inline uint8_t field_rule_index(const char *tag) {
     constexpr size_t count = sizeof(FIELD_RULES) / sizeof(FIELD_RULES[0]);

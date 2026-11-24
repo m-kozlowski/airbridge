@@ -4122,23 +4122,37 @@ function bindClinicalDraft(rows) {
   }
   function draftNumber(cmd) {
     const input = controls.get(cmd);
-    if (input) return input.validity.rangeOverflow || input.validity.rangeUnderflow ? NaN : input.valueAsNumber;
+    if (input) {
+      if (input.validity.rangeOverflow || input.validity.rangeUnderflow) return NaN;
+      const value = input.valueAsNumber;
+      return clinicalForm.fields.get(cmd)?.snap_down ? Math.floor(value / input.step) * input.step : value;
+    }
     const field = settings.find(s => s.cmd === cmd);
     return field?.value >= 0 ? Number(field.display ?? field.value) : NaN;
   }
+  const unitField = settings.find(s => s.height_units);
+  const units = unitField?.height_units;
+  const cm = controls.get(units?.cm), inches = controls.get(units?.inches);
+  function syncHeight(input) {
+    if (!cm || !inches || (input !== cm && input !== inches)) return;
+    const peer = input === cm ? inches : cm;
+    const value = draftNumber(input.dataset.cmd);
+    peer.value = Number.isFinite(value) ? String(input === cm ? value / units.cm_per_inch : value * units.cm_per_inch) : '';
+  }
   function updateCalculated() {
     for (const [output, rule] of calculated) {
-      let height = draftNumber(rule.cm);
-      if (!controls.has(rule.cm)) {
-        const step = clinicalForm.fields.get(rule.inches)?.step;
-        height = Math.floor(draftNumber(rule.inches) / step) * step * rule.cm_per_inch;
-      }
+      const height = controls.has(rule.cm) && !rows.get(rule.cm).hidden
+        ? draftNumber(rule.cm) : draftNumber(rule.inches) * rule.cm_per_inch;
       output.textContent = ivapsDraftValue(rule, draftNumber(rule.va), draftNumber(rule.rate), height);
     }
   }
   const pane = document.getElementById('p-clinical');
-  pane.oninput = updateCalculated;
-  pane.onchange = () => { refresh(); updateCalculated(); };
+  pane.oninput = e => { syncHeight(e.target); updateCalculated(); };
+  pane.onchange = e => { syncHeight(e.target); refresh(); updateCalculated(); };
+  if (cm && inches) {
+    const cmUnit = clinicalForm.fields.get(units.cm).visible_if[2];
+    syncHeight(unitField.value === cmUnit ? cm : inches);
+  }
   refresh();
   updateCalculated();
 }

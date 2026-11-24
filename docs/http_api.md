@@ -307,9 +307,11 @@ scaling metadata. For `MOP`, `options` contains objects such as
 The descriptor's `value` is the active index even if absent from `options`.
 If stock mode discovery fails, `options` is empty and `editable` is false.
 An unknown active mode returns only the read-only MOP descriptor.
-In iVAPS the height descriptor uses the selected unit (`PHT` for cm,
-`PHI` for inches). With `snap_down:true`, use the lower multiple of `step`
-(`PHI`: 2 inches).
+With an editable height unit selector, the iVAPS layout includes both
+`PHT` (cm) and `PHI` (inches). Their `visible_if` selects the active field;
+`IHU.height_units` gives the two tags and the device conversion (2.5 cm per
+inch). Without a selector the layout contains only the current unit.
+With `snap_down:true`, use the lower multiple of `step` (5 cm or 2 inches).
 The read-only `ZMV`, `ZTV` and `ZVK` fields advertised by custom firmware
 include an `ivaps` rule: result (`mv`, `vt`, `vt_per_kg`), input tags,
 height conversion, dead-space and ideal-weight coefficients. Their raw

@@ -20,7 +20,7 @@ const char *const GROUPS[] = {"therapy", "comfort", "accessories", "options", "c
 
 enum Stage : uint8_t {
     ARRAY_START, ENTRY_START, LABEL, GROUP, GROUP_PATH_START, GROUP_PATH_ITEM,
-    VALUE, EDITABLE, SOURCE, IVAPS_RESULT, IVAPS_INPUTS, SNAP_DOWN,
+    VALUE, EDITABLE, SOURCE, IVAPS_RESULT, IVAPS_INPUTS, HEIGHT_INPUTS_STAGE, SNAP_DOWN,
     VISIBLE_TAG, VISIBLE_OP, VISIBLE_VALUE, VISIBLE_END,
     PAIR_SWITCH, PAIR_MANUAL, PAIR_MIN, PAIR_MAX, PAIR_STEP,
     PAIR_PER_C, PAIR_ZERO_C, PAIR_END, TYPE,
@@ -77,27 +77,27 @@ void for_each_profile_field(const CustomSettings::MetadataLease &metadata, int m
                             uint16_t facts, Visit visit) {
     const bool known = mode >= 0 && mode < MODE_COUNT;
     const unsigned bit = known ? 1u << mode : 0;
-    int height_row = -1;
-    auto stock = [&](const char *tag, uint8_t group, bool height = false) {
+    int cm_row = -1, inches_row = -1;
+    auto stock = [&](const char *tag, uint8_t group, int *placed = nullptr) {
         const uint8_t rule = field_rule_index(tag);
         if (!FIELD_RULES[rule].available(bit, facts)) return;
         const int index = known ? metadata.find(tag) : -1;
         if (index < 0) {
             if (const auto *v = var_lookup(tag)) visit(tag, ~(v - VAR_CATALOG), group, rule);
-        } else if (height) {
+        } else if (placed) {
             CustomSettings::entry_view_t entry;
             metadata.entry(index, entry);
             if (entry.category == group && (entry.mop_mask & bit)) {
                 visit(tag, index, group, rule);
-                height_row = index;
+                *placed = index;
             }
         }
     };
     auto list = [&](const char *const *tags, uint8_t group) {
         for (; *tags; ++tags) {
             const bool height = !strcmp(*tags, "PHT");
-            stock(*tags, group, height);
-            if (height) stock("PHI", group, true);
+            stock(*tags, group, height ? &cm_row : nullptr);
+            if (height) stock("PHI", group, &inches_row);
         }
     };
     if (!known) { stock("MOP", 0); return; }
@@ -110,7 +110,7 @@ void for_each_profile_field(const CustomSettings::MetadataLease &metadata, int m
             case 4: list(CONFIGURATION_VARS, 4); break;
         }
         for (uint16_t i = 0; i < metadata.count(); ++i) {
-            if (i == height_row) continue;
+            if (i == cm_row || i == inches_row) continue;
             CustomSettings::entry_view_t entry;
             metadata.entry(i, entry);
             if (entry.category != group || (!(entry.mop_mask & bit) && strcmp(entry.name, "MOP"))) continue;
@@ -236,6 +236,13 @@ int collect(Snapshot &snapshot, int profile, const char *fields) {
     uint16_t facts = 0;
     if (ihu == 0) facts |= HeightCm;
     if (ihu == 1) facts |= HeightInches;
+    if (facts & (HeightCm | HeightInches)) {
+        CustomSettings::entry_view_t units;
+        const int index = snapshot.metadata_.find("IHU");
+        if (index >= 0 && snapshot.metadata_.entry(index, units) && (units.mop_mask & IVaps) &&
+            units.kind == CustomSettings::KIND_ENUM && (units.flags & CustomSettings::FLAG_EDITABLE))
+            facts |= HeightSelector | HeightCm | HeightInches;
+    }
     if (hum == 1) facts |= InternalHumidifier;
     if (htb >= 0) facts |= TubeKnown | (htb ? HeatedTube : UnheatedTube);
     if (aoa == 0) {
@@ -382,9 +389,13 @@ bool Cursor::next(const Snapshot &snapshot) {
             }
             case SOURCE: if (custom) { field(",\"source\":", "custom"); return true; } break;
             case IVAPS_RESULT:
-                if (!rule.ivaps_result) { stage_ = SNAP_DOWN; break; }
-                field(",\"ivaps\":{\"result\":", rule.ivaps_result); return true;
+                if (rule.ivaps_result) { field(",\"ivaps\":{\"result\":", rule.ivaps_result); return true; }
+                if (custom && !strcmp(entry.name, "IHU")) {
+                    token(",\"height_units\":{"); stage_ = HEIGHT_INPUTS_STAGE; return true;
+                }
+                stage_ = SNAP_DOWN; break;
             case IVAPS_INPUTS: token(IVAPS_CALCULATION); return true;
+            case HEIGHT_INPUTS_STAGE: token(HEIGHT_INPUTS); return true;
             case SNAP_DOWN: if (rule.floor_step) { token(",\"snap_down\":true"); return true; } break;
             case VISIBLE_TAG:
                 if (!(value.flags & HAS_CONDITION)) { stage_ = PAIR_SWITCH; break; }
