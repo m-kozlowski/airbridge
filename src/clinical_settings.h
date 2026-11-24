@@ -33,6 +33,7 @@ private:
     CustomSettings::MetadataLease metadata_;
     Value *values_ = nullptr;
     uint16_t count_ = 0;
+    uint16_t stock_modes_ = 0;
     size_t length_ = 0;
     const char *error_ = nullptr;
 };

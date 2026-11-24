@@ -3886,6 +3886,13 @@ function renderField(s) {
       else uiText(option, uiMessage('clinical.option.' + s.cmd + '.' + option.value, {}, typeof o === 'object' ? o.label : o));
       select.appendChild(option);
     });
+    if (s.cmd === 'MOP' && !options.some((o, i) => (typeof o === 'object' ? o.value : i) === s.value)) {
+      const active = document.createElement('option');
+      active.value = String(s.value);
+      active.disabled = true;
+      uiText(active, uiMessage('clinical.option.MOP.' + s.value, {}, active.value));
+      select.appendChild(active);
+    }
     select.value = String(s.value);
     select.dataset.orig = select.value;
     select.disabled = s.editable === false || options.length === 0;

@@ -23,6 +23,35 @@ enum Stage : uint8_t {
     MAXIMUM, STEP, ENTRY_END, DONE
 };
 
+static_assert(MODE_COUNT <= 16, "Stock mode mask must cover every supported layout");
+
+uint16_t read_stock_modes(int active) {
+    uint16_t modes = 0;
+    int advertised = -1;
+    // The active option usually gives the bound immediately. A denied
+    // index (6033) tells us nothing about the indices after it.
+    for (int i = -1; i < MODE_COUNT && (advertised < 0 || i < advertised); ++i) {
+        if (i == active) continue;
+        const int index = i < 0 ? active : i;
+        char command[16], response[QFRAME_MAX_PAYLOAD + 1] = {};
+        snprintf(command, sizeof(command), "G C #MOP %02X", unsigned(index));
+        uint16_t length = sizeof(response);
+        const uint16_t remaining = ClinicalJobs::remaining_ms();
+        if (!remaining) return 0;
+        const bool ok = Arbiter::send_cmd(command, CMD_SRC_TCP, CMD_PRIO_NORMAL,
+                                          response, &length, 0, remaining);
+        const char *value = length < sizeof(response) ? qframe_response_value(response) : nullptr;
+        if (!ok && ((value && !strcmp(value, "6033")) ||
+                    (length == 4 && !memcmp(response, "6033", 4)))) continue;
+        CustomSettingsProtocol::enum_option_t option;
+        if (!ok || !CustomSettingsProtocol::parse_enum_option(value, option) ||
+            index >= option.count || (advertised >= 0 && advertised != option.count)) return 0;
+        advertised = option.count;
+        modes |= 1u << index;
+    }
+    return modes;
+}
+
 }
 
 Snapshot::~Snapshot() { reset(); }
@@ -31,6 +60,7 @@ void Snapshot::reset() {
     aircannect::Memory::free(values_);
     values_ = nullptr;
     count_ = 0;
+    stock_modes_ = 0;
     length_ = 0;
     error_ = nullptr;
     metadata_.reset();
@@ -64,13 +94,15 @@ int collect(Snapshot &snapshot) {
         return fail("{\"error\":\"settings_metadata_unavailable\"}");
     int mop = 0;
     if (!read_raw("MOP", mop)) return fail("{\"error\":\"settings_mode_unavailable\"}");
-    if (mop < 0 || mop >= MODE_COUNT) mop = 0;
+    const bool known_mode = mop >= 0 && mop < MODE_COUNT;
+    if (known_mode && snapshot.metadata_.find("MOP") < 0)
+        snapshot.stock_modes_ = read_stock_modes(mop);
 
     int tmu = -1;
-    read_raw("TMU", tmu);
+    if (known_mode) read_raw("TMU", tmu);
 
     int aoa = -1;
-    read_raw("AOA", aoa);
+    if (known_mode) read_raw("AOA", aoa);
     bool leak_alert_active = false;
     if (aoa == 0) {
         char response[32] = {};
@@ -98,7 +130,7 @@ int collect(Snapshot &snapshot) {
     auto layout = [&](bool read) {
         uint16_t count = 0;
         auto stock = [&](const char *name, uint8_t group) {
-            if (!visible(name) || snapshot.metadata_.find(name) >= 0) return;
+            if (!visible(name) || (known_mode && snapshot.metadata_.find(name) >= 0)) return;
             const var_def_t *v = var_lookup(name);
             if (!v) return;
             if (read) {
@@ -115,6 +147,10 @@ int collect(Snapshot &snapshot) {
         auto list = [&](const char *const *names, uint8_t group) {
             for (; *names; names++) stock(*names, group);
         };
+        if (!known_mode) {
+            stock("MOP", 0);
+            return count;
+        }
         for (uint8_t group = 0; group < 5; group++) {
             switch (group) {
                 case 0: stock("MOP", 0); list(MODE_LAYOUT[mop], 0); break;
@@ -126,12 +162,14 @@ int collect(Snapshot &snapshot) {
             for (uint16_t i = 0; i < snapshot.metadata_.count(); i++) {
                 CustomSettings::entry_view_t entry;
                 snapshot.metadata_.entry(i, entry);
-                if (entry.category != group || !(entry.mop_mask & (1u << mop)) ||
+                const bool mode_field = !strcmp(entry.name, "MOP");
+                if (entry.category != group || (!mode_field && !(entry.mop_mask & (1u << mop))) ||
                     !visible(entry.name)) continue;
                 if (read) {
                     uint32_t raw = 0;
                     bool ok;
-                    if (!strcmp(entry.name, "TMU")) { raw = (uint32_t)tmu; ok = tmu >= 0; }
+                    if (mode_field) { raw = mop; ok = true; }
+                    else if (!strcmp(entry.name, "TMU")) { raw = (uint32_t)tmu; ok = tmu >= 0; }
                     else ok = snapshot.metadata_.read_raw(i, raw);
                     snapshot.values_[count] = {raw, i, group, (uint8_t)(CUSTOM | (ok ? VALID : 0))};
                 }
@@ -171,6 +209,8 @@ bool Cursor::next(const Snapshot &snapshot) {
     const var_def_t *stock = nullptr;
     if (custom) snapshot.metadata_.entry(value.descriptor, entry);
     else stock = &VAR_CATALOG[value.descriptor];
+    const bool stock_mode = stock && !strcmp(stock->cmd, "MOP");
+    const bool indexed = custom || stock_mode;
     bool enumerated = custom ? entry.kind == CustomSettings::KIND_ENUM : stock->type == SET_ENUM;
     bool scaled = !custom && stock->type == SET_SCALED && stock->scale_div > 1;
     uint8_t decimals = custom ? entry.decimals : stock->decimals;
@@ -194,7 +234,10 @@ bool Cursor::next(const Snapshot &snapshot) {
                 stage_ = GROUP_PATH_ITEM;
                 return true;
             case VALUE: integer(",\"value\":", valid ? (int64_t)value.raw : -1); return true;
-            case EDITABLE: field(",\"editable\":", !custom || (entry.flags & 0x04) ? "true" : "false", false); return true;
+            case EDITABLE: {
+                bool editable = custom ? (entry.flags & 0x04) != 0 : !stock_mode || snapshot.stock_modes_ != 0;
+                field(",\"editable\":", editable ? "true" : "false", false); return true;
+            }
             case SOURCE: if (custom) { field(",\"source\":", "custom"); return true; } break;
             case TYPE:
                 field(",\"type\":", enumerated ? "enum" : custom ? "numeric" : scaled ? "scaled" : "int"); return true;
@@ -208,12 +251,20 @@ bool Cursor::next(const Snapshot &snapshot) {
                 stage_ = custom || scaled ? SCALE : ENTRY_END;
                 break;
             case OPTION_START:
-                if ((custom && option_ == entry.option_count) || (!custom && option_offset_ == SIZE_MAX)) {
+                if (stock_mode) {
+                    while (option_ < MODE_COUNT && !(snapshot.stock_modes_ & (1u << option_))) ++option_;
+                }
+                if ((stock_mode && option_ == MODE_COUNT) || (custom && option_ == entry.option_count) ||
+                    (!indexed && option_offset_ == SIZE_MAX)) {
                     stage_ = ENTRY_END; token("]"); return true;
                 }
-                token(option_ ? (custom ? ",{" : ",") : (custom ? "{" : "")); return true;
+                if (indexed) token(option_offset_++ ? ",{" : "{");
+                else token(option_ ? "," : "");
+                return true;
             case OPTION_VALUE:
-                if (custom) {
+                if (stock_mode) {
+                    integer("\"value\":", option_); return true;
+                } else if (custom) {
                     CustomSettings::option_view_t option;
                     snapshot.metadata_.option(value.descriptor, option_, option);
                     integer("\"value\":", option.value); return true;
@@ -224,13 +275,17 @@ bool Cursor::next(const Snapshot &snapshot) {
                     token(start, true, length); stage_ = OPTION_END; return true;
                 }
             case OPTION_LABEL: {
+                if (stock_mode) {
+                    mode_label(option_, number_, sizeof(number_));
+                    field(",\"label\":", number_); return true;
+                }
                 CustomSettings::option_view_t option;
                 snapshot.metadata_.option(value.descriptor, option_, option);
                 field(",\"label\":", option.label); return true;
             }
             case OPTION_END:
                 option_++; stage_ = OPTION_START;
-                if (custom) { token("}"); return true; }
+                if (indexed) { token("}"); return true; }
                 break;
             case SCALE: integer(custom ? ",\"scale\":" : ",\"scale_div\":", custom ? entry.scale : stock->scale_div); return true;
             case RAW_STEP: if (custom) { integer(",\"raw_step\":", entry.step); return true; } break;

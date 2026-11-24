@@ -300,7 +300,12 @@ curl --anyauth -u "$AUTH" -X POST "$BASE/api/export/sleephq"
 | `DELETE /api/report` | `job=edf:N` | `204`; device jobs cannot be cancelled (`405`) |
 
 Settings descriptors include `cmd`, raw `value`, `editable` and type/range/
-scaling metadata. Writes use raw integers encoded as strings. A timed-out
+scaling metadata. For `MOP`, `options` contains objects such as
+`{"value":9,"label":"iVAPS"}`: use the device index, not the array position.
+The descriptor's `value` is the active index even if absent from `options`.
+If stock mode discovery fails, `options` is empty and `editable` is false.
+An unknown active mode returns only the read-only MOP descriptor.
+Writes use raw integers encoded as strings. A timed-out
 POST may have saved some values; read the settings back before retrying.
 
 Report defaults: `action=summary`, `view=day`; default source is `edf` on SD
