@@ -131,18 +131,20 @@ static bool parseJsonObject(const String &body, JsonDocument &doc) {
     return !deserializeJson(doc, body) && doc.is<JsonObject>();
 }
 
-static bool json_foreach_kv(const String &body, json_kv_fn fn, void *ctx) {
-    aircannect::JsonAllocator allocator;
-    JsonDocument doc(&allocator);
-    if (!parseJsonObject(body, doc)) return false;
+static bool visitStringPairs(JsonObjectConst object, json_kv_fn fn, void *ctx) {
     // Validate the whole object before a callback can mutate configuration.
-    for (JsonPairConst pair : doc.as<JsonObjectConst>())
+    for (JsonPairConst pair : object)
         if (!pair.value().is<const char *>()) return false;
-    for (JsonPairConst pair : doc.as<JsonObjectConst>())
+    for (JsonPairConst pair : object)
         fn(pair.key().c_str(), pair.value().as<const char *>(), ctx);
     return true;
 }
 
+static bool json_foreach_kv(const String &body, json_kv_fn fn, void *ctx) {
+    aircannect::JsonAllocator allocator;
+    JsonDocument doc(&allocator);
+    return parseJsonObject(body, doc) && visitStringPairs(doc.as<JsonObjectConst>(), fn, ctx);
+}
 
 static bool writeSetting(const char *cmd, int value) {
     uint16_t remaining = ClinicalJobs::remaining_ms();
@@ -730,9 +732,46 @@ static int saveSettings(const String &body, String &json) {
         return 503;
     }
 
-    struct { int count; String errors; bool lan_changed; } ctx = {0, "", false};
-    bool parsed = json_foreach_kv(body, [](const char *key, const char *val, void *p) {
+    aircannect::JsonAllocator allocator;
+    JsonDocument doc(&allocator);
+    if (!parseJsonObject(body, doc)) { json = "{\"error\":\"bad_json\"}"; return 400; }
+    auto edits = doc.as<JsonObjectConst>();
+    if (edits["changes"].is<JsonObjectConst>() || edits["base"].is<JsonObjectConst>()) {
+        const auto base = edits["base"].as<JsonObjectConst>();
+        edits = edits["changes"].as<JsonObjectConst>();
+        if (!edits.size() || !base["MOP"].is<uint32_t>()) {
+            json = "{\"error\":\"bad_json\"}"; return 400;
+        }
+        for (JsonPairConst change : edits) {
+            if (!base[change.key()].is<uint32_t>() || !change.value().is<const char *>()) {
+                json = "{\"error\":\"bad_json\"}"; return 400;
+            }
+        }
+        CustomSettings::MetadataLease metadata;
+        if (!metadata.acquire()) { json = "{\"error\":\"settings_metadata_unavailable\"}"; return 503; }
+        JsonDocument conflicts(&allocator);
+        for (JsonPairConst pair : base) {
+            const char *tag = pair.key().c_str();
+            uint32_t raw = 0;
+            if ((!edits[tag].is<const char *>() && strcmp(tag, "MOP")) || !pair.value().is<uint32_t>()) {
+                json = "{\"error\":\"bad_json\"}"; return 400;
+            }
+            if (!ClinicalSettings::read_for_save(metadata, tag, raw)) {
+                json = "{\"error\":\"settings_baseline_unavailable\"}"; return 503;
+            }
+            if (raw != pair.value().as<uint32_t>()) conflicts["current"][tag] = raw;
+        }
+        if (conflicts.size()) conflicts["error"] = "settings_changed";
+        if (conflicts.overflowed()) { json = "{\"error\":\"settings_allocation_failed\"}"; return 503; }
+        if (conflicts.size()) {
+            serializeJson(conflicts, json);
+            return 409;
+        }
+    }
+    struct { int count; String errors; bool lan_changed, mode_failed; } ctx = {0, "", false, false};
+    bool parsed = visitStringPairs(edits, [](const char *key, const char *val, void *p) {
         auto *c = (decltype(ctx)*)p;
+        if (c->mode_failed) return;
         char *end = nullptr;
         errno = 0;
         int64_t raw = strtoll(val, &end, 10);
@@ -746,6 +785,7 @@ static int saveSettings(const String &body, String &json) {
             if (CustomSettings::write_raw(key, (uint32_t)raw)) {
                 c->count++;
             } else {
+                if (!strcmp(key, "MOP")) c->mode_failed = true;
                 c->errors += key;
                 c->errors += ":fail,";
                 Log::logf(CAT_CONFIG, LOG_DEBUG, "AirSense: Custom write #%.3s failed\n", key);
@@ -766,6 +806,7 @@ static int saveSettings(const String &body, String &json) {
             c->count++;
             if (strcmp(key, "LAN") == 0) c->lan_changed = true;
         } else {
+            if (!strcmp(key, "MOP")) c->mode_failed = true;
             c->errors += key;
             c->errors += ":fail,";
             Log::logf(CAT_CONFIG, LOG_DEBUG, "AirSense: Stock write #%.3s failed\n", key);
@@ -957,7 +998,24 @@ static void handleClinicalJob(AsyncWebServerRequest *request, ClinicalJobs::Kind
     uint32_t id = 0;
     String body;
     if (write && !getBody(request, body)) return;
-    if (!ClinicalJobs::submit(kind, std::move(body), id, report)) {
+    int profile = ClinicalSettings::CurrentFields;
+    if (kind == ClinicalJobs::Kind::Read && (request->hasArg("modes") ||
+        request->hasArg("profile_mode") || request->hasArg("fields"))) {
+        bool valid = request->arg("modes") == "1";
+        profile = ClinicalSettings::OpenProfiles;
+        if (request->hasArg("profile_mode") || request->hasArg("fields")) {
+            const String mode = request->arg("profile_mode");
+            body = request->arg("fields");
+            valid = valid && mode.length() && mode.length() <= 2 &&
+                strspn(mode.c_str(), "0123456789") == mode.length() &&
+                body.length() && body.length() <= ClinicalJobs::MAX_BODY_SIZE && body.length() % 4 == 3;
+            if (valid) profile = atoi(mode.c_str());
+            for (size_t i = 0; valid && i < body.length(); ++i)
+                valid = i % 4 == 3 ? body[i] == ',' : isalnum(static_cast<unsigned char>(body[i]));
+        }
+        if (!valid) { request->send(400, "application/json", "{\"error\":\"invalid_profile_fields\"}"); return; }
+    }
+    if (!ClinicalJobs::submit(kind, std::move(body), id, report, profile)) {
         request->send(503, "application/json", "{\"error\":\"settings_busy\"}");
         return;
     }

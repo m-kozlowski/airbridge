@@ -17,6 +17,7 @@ enum State : uint8_t { Free, Queued, Running, Complete };
 struct Job {
     State state = Free;
     Kind kind = Kind::Read;
+    int profile = ClinicalSettings::CurrentFields;
     bool delivered = false;
     uint16_t readers = 0;
     uint32_t id = 0, queued_ms = 0, completed_ms = 0;
@@ -66,7 +67,7 @@ void worker(void *) {
         }
         job->state = Running;
         active_since = job->queued_ms;
-        body = std::move(job->body);
+        if (job->kind == Kind::Write) body = std::move(job->body);
         xSemaphoreGive(mutex);
         String result;
         int code = 504;
@@ -86,7 +87,7 @@ void worker(void *) {
                         result = String("{\"error\":\"") + job->report_snapshot->error + "\"}";
                 }
             } else {
-                code = ClinicalSettings::collect(job->snapshot);
+                code = ClinicalSettings::collect(job->snapshot, job->profile, job->body.c_str());
                 if (code != 200) result = job->snapshot.error();
             }
         }
@@ -201,7 +202,7 @@ size_t Result::read(Cursor &cursor, size_t offset,
     return count;
 }
 
-bool submit(Kind kind, String &&body, uint32_t &id, SleepReport::Request report) {
+bool submit(Kind kind, String &&body, uint32_t &id, SleepReport::Request report, int profile) {
     if (!mutex || body.length() > MAX_BODY_SIZE || xSemaphoreTake(mutex, 0) != pdTRUE)
         return false;
     Job *available = nullptr;
@@ -214,6 +215,7 @@ bool submit(Kind kind, String &&body, uint32_t &id, SleepReport::Request report)
     if (kind != Kind::Write && !mutation_pending) {
         for (Job &job : jobs) {
             if (job.kind == kind && (kind != Kind::Report || job.report == report) &&
+                (kind != Kind::Read || (job.profile == profile && job.body == body)) &&
                 (job.state == Queued || job.state == Running)) {
                 id = job.id;
                 xSemaphoreGive(mutex);
@@ -227,6 +229,7 @@ bool submit(Kind kind, String &&body, uint32_t &id, SleepReport::Request report)
     }
     reset_job(*available);
     available->kind = kind;
+    available->profile = profile;
     available->report = report;
     available->body = std::move(body);
     available->id = next_id++;

@@ -11,10 +11,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <string_view>
 
 namespace ClinicalSettings {
 namespace {
-constexpr uint8_t VALID = 1, CUSTOM = 2, HAS_CONDITION = 4, HAS_PAIR = 8;
+constexpr uint8_t VALID = 1, CUSTOM = 2, HAS_CONDITION = 4, HAS_PAIR = 8, UNREADABLE = 16;
 const char *const GROUPS[] = {"therapy", "comfort", "accessories", "options", "configuration"};
 
 enum Stage : uint8_t {
@@ -24,7 +25,7 @@ enum Stage : uint8_t {
     PAIR_PER_C, PAIR_ZERO_C, PAIR_END, TYPE,
     OPTIONS_START, OPTION_START, OPTION_VALUE, OPTION_LABEL, OPTION_END,
     SCALE, RAW_STEP, DECIMALS, RAW_MIN, RAW_MAX, UNITS, DISPLAY_VALUE, MINIMUM,
-    MAXIMUM, STEP, ENTRY_END, DONE
+    MAXIMUM, STEP, ENTRY_END, PROFILE_FIELDS, PROFILE_START, PROFILE_TAG, DONE
 };
 
 static_assert(MODE_COUNT <= 16, "Stock mode mask must cover every supported layout");
@@ -35,6 +36,12 @@ struct {
     uint32_t device, metadata;
     uint16_t mask;
 } stock_mode_cache{};
+
+// Layout facts, not editable values. Replaced on each successful form open.
+struct {
+    uint32_t device, metadata;
+    uint16_t modes, facts;
+} profile_schema{};
 
 uint16_t read_stock_modes(int first) {
     uint16_t modes = 0;
@@ -63,12 +70,68 @@ uint16_t read_stock_modes(int first) {
     return modes;
 }
 
+// Signed indices distinguish the custom registry from the stock catalog.
+template <typename Visit>
+void for_each_profile_field(const CustomSettings::MetadataLease &metadata, int mode,
+                            uint16_t facts, Visit visit) {
+    const bool known = mode >= 0 && mode < MODE_COUNT;
+    const unsigned bit = known ? 1u << mode : 0;
+    int height_row = -1;
+    auto stock = [&](const char *tag, uint8_t group, bool height = false) {
+        const uint8_t rule = field_rule_index(tag);
+        if (!FIELD_RULES[rule].available(bit, facts)) return;
+        const int index = known ? metadata.find(tag) : -1;
+        if (index < 0) {
+            if (const auto *v = var_lookup(tag)) visit(tag, ~(v - VAR_CATALOG), group, rule);
+        } else if (height) {
+            CustomSettings::entry_view_t entry;
+            metadata.entry(index, entry);
+            if (entry.category == group && (entry.mop_mask & bit)) {
+                visit(tag, index, group, rule);
+                height_row = index;
+            }
+        }
+    };
+    auto list = [&](const char *const *tags, uint8_t group) {
+        for (; *tags; ++tags) {
+            const bool height = !strcmp(*tags, "PHT");
+            stock(*tags, group, height);
+            if (height) stock("PHI", group, true);
+        }
+    };
+    if (!known) { stock("MOP", 0); return; }
+    for (uint8_t group = 0; group < 5; ++group) {
+        switch (group) {
+            case 0: stock("MOP", 0); list(MODE_LAYOUT[mode], 0); break;
+            case 1: list(COMFORT_LAYOUT[mode], 1); list(EPR_VARS, 1); break;
+            case 2: list(ACCESSORY_VARS, 2); break;
+            case 3: list(OPTION_VARS, 3); break;
+            case 4: list(CONFIGURATION_VARS, 4); break;
+        }
+        for (uint16_t i = 0; i < metadata.count(); ++i) {
+            if (i == height_row) continue;
+            CustomSettings::entry_view_t entry;
+            metadata.entry(i, entry);
+            if (entry.category != group || (!(entry.mop_mask & bit) && strcmp(entry.name, "MOP"))) continue;
+            const uint8_t rule = field_rule_index(entry.name);
+            if (FIELD_RULES[rule].available(bit, facts)) visit(entry.name, i, group, rule);
+        }
+    }
 }
+
+}
+
+struct Snapshot::Layouts {
+    uint16_t ends[MODE_COUNT];
+    int16_t tags[];  // Custom metadata index, or bitwise complement of stock index.
+};
 
 Snapshot::~Snapshot() { reset(); }
 
 void Snapshot::reset() {
     aircannect::Memory::free(values_);
+    aircannect::Memory::free(layouts_);
+    layouts_ = nullptr;
     values_ = nullptr;
     count_ = 0;
     stock_modes_ = 0;
@@ -90,47 +153,72 @@ static Arbiter::VarResult read_raw(const char *cmd, int &value) {
 
 bool known_stock(const char *cmd) { return var_lookup(cmd) != nullptr; }
 
+bool read_for_save(const CustomSettings::MetadataLease &metadata, const char *cmd, uint32_t &raw) {
+    const int index = metadata.find(cmd);
+    if (index >= 0) return metadata.read_raw(index, raw);
+    int value = 0;
+    if (!known_stock(cmd) || read_raw(cmd, value) != Arbiter::VarResult::Ok) return false;
+    raw = value;
+    return true;
+}
+
 void mode_label(int mode, char *out, size_t capacity) {
     if (capacity && !setting_enum_label(var_lookup("MOP"), mode, out, capacity)) out[0] = 0;
 }
 
-int collect(Snapshot &snapshot) {
+int collect(Snapshot &snapshot, int profile, const char *fields) {
     snapshot.reset();
-    auto fail = [&](const char *error) {
+    auto fail = [&](const char *error, int code = 503) {
         snapshot.reset();
         snapshot.error_ = error;
-        return 503;
+        return code;
     };
     const uint32_t device = AirSenseState::identity_generation();
     if (!snapshot.metadata_.acquire())
         return fail("{\"error\":\"settings_metadata_unavailable\"}");
     const uint32_t metadata = snapshot.metadata_.generation();
-    int mop = 0;
-    if (read_raw("MOP", mop) != Arbiter::VarResult::Ok)
+    const bool subset = profile >= 0;
+    int mop = profile;
+    if (subset && (profile >= MODE_COUNT || profile_schema.device != device ||
+        profile_schema.metadata != metadata || !(profile_schema.modes & (1u << profile))))
+        return fail("{\"error\":\"settings_profile_unavailable\"}", 409);
+    if (!subset && read_raw("MOP", mop) != Arbiter::VarResult::Ok)
         return fail("{\"error\":\"settings_mode_unavailable\"}");
+    snapshot.active_mode_ = mop;
     const bool known_mode = mop >= 0 && mop < MODE_COUNT;
     const uint16_t mode_bit = known_mode ? 1u << mop : 0;
-    if (known_mode && snapshot.metadata_.find("MOP") < 0) {
+    const int custom_mode = snapshot.metadata_.find("MOP");
+    if (!subset && known_mode && custom_mode < 0) {
         snapshot.stock_modes_ = stock_mode_cache.mask && stock_mode_cache.device == device &&
             stock_mode_cache.metadata == metadata ? stock_mode_cache.mask :
             read_stock_modes(mop);
     }
+    uint16_t modes = subset ? profile_schema.modes : snapshot.stock_modes_;
+    if (profile == OpenProfiles && known_mode && custom_mode >= 0) {
+        CustomSettings::entry_view_t entry;
+        snapshot.metadata_.entry(custom_mode, entry);
+        for (unsigned i = 0; i < entry.option_count; ++i) {
+            CustomSettings::option_view_t option;
+            if (snapshot.metadata_.option(custom_mode, i, option) && option.value < MODE_COUNT)
+                modes |= 1u << option.value;
+        }
+    }
 
     int tmu = -1;
     int hum = -1, htb = -1;
-    if (known_mode) {
+    if (known_mode && !subset) {
         read_raw("TMU", tmu);
         read_raw("HUM", hum);
         read_raw("HTB", htb);
     }
 
-    const bool ivaps = mode_bit == IVaps;
+    const bool need_height = !subset && (mode_bit == IVaps || (profile == OpenProfiles && (modes & IVaps)));
     int ihu = -1;
-    if (ivaps && read_raw("IHU", ihu) == Arbiter::VarResult::Missing &&
+    if (need_height && read_raw("IHU", ihu) == Arbiter::VarResult::Missing &&
         snapshot.metadata_.find("IHU") < 0) ihu = 0; // Stock without a unit selector: PHT only.
 
     int aoa = -1;
-    if (known_mode) read_raw("AOA", aoa);
+    if (known_mode && !subset) read_raw("AOA", aoa);
     bool leak_alert_active = false;
     if (aoa == 0) {
         char response[32] = {};
@@ -154,99 +242,75 @@ int collect(Snapshot &snapshot) {
         if (!leak_alert_active) facts |= LocalAlertWithoutAct;
     }
     if (aoa == 1) facts |= ExternalAlarm;
+    if (subset) facts = profile_schema.facts;
 
-    // Count the selected layout first, then allocate exactly its compact values.
-    auto layout = [&](bool read) {
+    const std::string_view requested(fields ? fields : "");
+    auto include = [&](const char *name) {
+        if (!subset) return true;
+        for (size_t i = 0; i < requested.size(); i += 4)
+            if (requested.substr(i, 3) == name) return true;
+        return false;
+    };
+    auto layout = [&](int mode, bool read, int16_t *tags = nullptr) {
         uint16_t count = 0;
-        int height_row = -1;
-        auto publish = [&](uint32_t raw, uint16_t descriptor, uint8_t group, uint8_t flags, uint8_t rule_id) {
-            const auto &rule = FIELD_RULES[rule_id];
-            if (rule.when && (facts & rule.when->required_facts) == rule.when->required_facts)
-                flags |= HAS_CONDITION;
-            if (!(flags & CUSTOM) && rule.pair.selector && snapshot.metadata_.find(rule.pair.selector) < 0)
-                flags |= HAS_PAIR;
-            snapshot.values_[count] = {raw, descriptor, group, flags, rule_id};
-        };
-        auto custom = [&](uint16_t index, const CustomSettings::entry_view_t &entry, uint8_t group, uint8_t rule_id) {
-            if (read) {
+        for_each_profile_field(snapshot.metadata_, mode, facts,
+            [&](const char *tag, int16_t index, uint8_t group, uint8_t rule_id) {
+                if (!include(tag)) return;
+                const uint16_t row = count++;
+                if (tags) tags[row] = index;
+                if (!read) return;
+
+                const bool custom = index >= 0;
+                int scalar = 0;
                 uint32_t raw = 0;
-                bool ok;
-                if (!strcmp(entry.name, "MOP")) { raw = mop; ok = true; }
-                else if (ivaps && !strcmp(entry.name, "IHU")) { raw = (uint32_t)ihu; ok = ihu >= 0; }
-                else if (!strcmp(entry.name, "TMU")) { raw = (uint32_t)tmu; ok = tmu >= 0; }
-                else ok = snapshot.metadata_.read_raw(index, raw);
-                publish(raw, index, group, CUSTOM | (ok ? VALID : 0), rule_id);
-            }
-            count++;
-        };
-        auto stock = [&](const char *name, uint8_t group, bool height = false) {
-            const uint8_t rule_id = field_rule_index(name);
-            if (!FIELD_RULES[rule_id].available(mode_bit, facts)) return;
-            const int index = known_mode ? snapshot.metadata_.find(name) : -1;
-            if (index >= 0) {
-                if (height) {
-                    CustomSettings::entry_view_t entry;
-                    snapshot.metadata_.entry(index, entry);
-                    if (entry.category == group && (entry.mop_mask & (1u << mop))) {
-                        custom(index, entry, group, rule_id);
-                        height_row = index;
-                    }
-                }
-                return;
-            }
-            const var_def_t *v = var_lookup(name);
-            if (!v) return;
-            if (read) {
-                int raw = 0;
                 bool ok = true;
-                if (!strcmp(name, "MOP")) raw = mop;
-                else if (!strcmp(name, "TMU")) { raw = tmu; ok = tmu >= 0; }
-                else ok = read_raw(name, raw) == Arbiter::VarResult::Ok;
-                publish(raw, v - VAR_CATALOG, group, ok ? VALID : 0, rule_id);
-            }
-            count++;
-        };
-        auto list = [&](const char *const *names, uint8_t group) {
-            for (; *names; names++) {
-                const bool height_slot = !strcmp(*names, "PHT");
-                stock(*names, group, height_slot);
-                if (height_slot) stock("PHI", group, true);
-            }
-        };
-        if (!known_mode) {
-            stock("MOP", 0);
-            return count;
-        }
-        for (uint8_t group = 0; group < 5; group++) {
-            switch (group) {
-                case 0: stock("MOP", 0); list(MODE_LAYOUT[mop], 0); break;
-                case 1: list(COMFORT_LAYOUT[mop], 1); list(EPR_VARS, 1); break;
-                case 2: list(ACCESSORY_VARS, 2); break;
-                case 3: list(OPTION_VARS, 3); break;
-                case 4: list(CONFIGURATION_VARS, 4); break;
-            }
-            for (uint16_t i = 0; i < snapshot.metadata_.count(); i++) {
-                if (i == height_row) continue;
-                CustomSettings::entry_view_t entry;
-                snapshot.metadata_.entry(i, entry);
-                const bool mode_field = !strcmp(entry.name, "MOP");
-                if (entry.category != group || (!mode_field && !(entry.mop_mask & mode_bit))) continue;
-                const uint8_t rule_id = field_rule_index(entry.name);
-                if (FIELD_RULES[rule_id].available(mode_bit, facts)) custom(i, entry, group, rule_id);
-            }
-        }
+                if (!strcmp(tag, "MOP")) raw = mop;
+                else if (need_height && !strcmp(tag, "IHU")) { raw = ihu; ok = ihu >= 0; }
+                else if (!subset && !strcmp(tag, "TMU")) { raw = tmu; ok = tmu >= 0; }
+                else if (custom) ok = snapshot.metadata_.read_raw(index, raw);
+                else { ok = read_raw(tag, scalar) == Arbiter::VarResult::Ok; raw = scalar; }
+
+                uint8_t flags = custom ? CUSTOM : 0;
+                if (ok) flags |= VALID;
+                else if (profile != CurrentFields) flags |= UNREADABLE;
+                const auto &rule = FIELD_RULES[rule_id];
+                if (rule.when && (facts & rule.when->required_facts) == rule.when->required_facts)
+                    flags |= HAS_CONDITION;
+                if (!custom && rule.pair.selector && snapshot.metadata_.find(rule.pair.selector) < 0)
+                    flags |= HAS_PAIR;
+                snapshot.values_[row] = {raw, uint16_t(custom ? index : ~index), group, flags, rule_id};
+            });
         return count;
     };
-    snapshot.count_ = layout(false);
+    snapshot.count_ = layout(mop, false);
+    if (subset && (!snapshot.count_ || requested.size() != size_t(snapshot.count_) * 4 - 1 ||
+        include("MOP"))) return fail("{\"error\":\"invalid_profile_fields\"}", 400);
+    if (profile == OpenProfiles) {
+        uint16_t total = 0, ends[MODE_COUNT];
+        for (int i = 0; i < MODE_COUNT; ++i) {
+            if ((modes | mode_bit) & (1u << i)) total += layout(i, false);
+            ends[i] = total;
+        }
+        const size_t bytes = sizeof(Snapshot::Layouts) + total * sizeof(int16_t);
+        auto *layouts = static_cast<Snapshot::Layouts *>(aircannect::Memory::alloc_large(bytes, bytes <= 4096));
+        if (!layouts) return fail("{\"error\":\"settings_allocation_failed\"}");
+        memcpy(layouts->ends, ends, sizeof(ends));
+        for (int i = 0; i < MODE_COUNT; ++i) {
+            if ((modes | mode_bit) & (1u << i))
+                layout(i, false, layouts->tags + (i ? ends[i-1] : 0));
+        }
+        snapshot.layouts_ = layouts;
+    }
     size_t bytes = snapshot.storage_bytes();
     if (bytes) {
         snapshot.values_ = static_cast<Value *>(aircannect::Memory::alloc_large(bytes));
         if (!snapshot.values_) return fail("{\"error\":\"settings_allocation_failed\"}");
     }
-    layout(true);
+    layout(mop, true);
     if (device != AirSenseState::identity_generation() || metadata != CustomSettings::generation())
         return fail("{\"error\":\"settings_invalidated\"}");
     if (snapshot.stock_modes_) stock_mode_cache = {device, metadata, snapshot.stock_modes_};
+    if (profile == OpenProfiles) profile_schema = {device, metadata, modes, facts};
 
     Cursor counter;
     size_t count;
@@ -256,10 +320,25 @@ int collect(Snapshot &snapshot) {
 
 bool Cursor::next(const Snapshot &snapshot) {
     if (stage_ == ARRAY_START) {
+        if (snapshot.layouts_) { integer("{\"active_mode\":", snapshot.active_mode_); stage_ = PROFILE_FIELDS; return true; }
         stage_ = ENTRY_START; token("["); return true;
     }
+    if (stage_ == PROFILE_FIELDS) { stage_ = ENTRY_START; token(",\"fields\":["); return true; }
     if (row_ == snapshot.count_) {
         if (stage_ == DONE) return false;
+        if (snapshot.layouts_) {
+            if (stage_ == ENTRY_START) { stage_ = PROFILE_START; token("],\"layouts\":["); return true; }
+            if (profile_ == MODE_COUNT) { stage_ = DONE; token("]}"); return true; }
+            if (stage_ == PROFILE_START) { stage_ = PROFILE_TAG; token(profile_ ? ",[" : "["); return true; }
+            if (layout_tag_ == snapshot.layouts_->ends[profile_]) {
+                ++profile_; stage_ = PROFILE_START; token("]"); return true;
+            }
+            bool first = layout_tag_ == (profile_ ? snapshot.layouts_->ends[profile_-1] : 0);
+            const int index = snapshot.layouts_->tags[layout_tag_++];
+            CustomSettings::entry_view_t entry;
+            if (index >= 0) snapshot.metadata_.entry(index, entry);
+            field(first ? "" : ",", index < 0 ? VAR_CATALOG[~index].cmd : entry.name); return true;
+        }
         stage_ = DONE; token("]"); return true;
     }
 
@@ -298,7 +377,7 @@ bool Cursor::next(const Snapshot &snapshot) {
             case EDITABLE: {
                 bool editable = custom ? (entry.flags & CustomSettings::FLAG_EDITABLE) != 0 :
                     !stock_mode || snapshot.stock_modes_ != 0;
-                field(",\"editable\":", editable ? "true" : "false", false); return true;
+                field(",\"editable\":", editable && !(value.flags & UNREADABLE) ? "true" : "false", false); return true;
             }
             case SOURCE: if (custom) { field(",\"source\":", "custom"); return true; } break;
             case VISIBLE_TAG:

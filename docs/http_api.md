@@ -290,6 +290,8 @@ curl --anyauth -u "$AUTH" -X POST "$BASE/api/export/sleephq"
 | Method and path | Request | Response |
 |---|---|---|
 | `GET /api/settings` | None | `202 {"job":N}`; completed result is an array of setting descriptors |
+| `GET /api/settings` | `modes=1` | `202 {"job":N}`; result has `active_mode`, its `fields`, and `layouts` (ordered tag arrays indexed by mode; empty when unavailable) |
+| `GET /api/settings` | `modes=1&profile_mode=9&fields=EPI,IBR` | Descriptors for the requested fields via the same job protocol. Does not change the active mode. |
 | `POST /api/settings` | **JSON string values**, e.g. `{"LAN":"0"}` | `202 {"job":N}`; completed result is `{"saved":N}` with optional `errors` |
 | `GET /api/settings` | `job=N` | `202 {"pending":true}` or the completed result; `410` if expired/unavailable |
 | `GET /api/report` | `source=device&view=day&day=0` | Native AirSense daily report job |
@@ -325,6 +327,18 @@ for a Fahrenheit value, not both. Neither write depends on `TMU`.
 
 Writes use raw integers encoded as strings. A timed-out
 POST may have saved some values; read the settings back before retrying.
+
+After opening with `modes=1`, request only missing tags from the
+selected layout. Use comma-separated, distinct three-character tags,
+excluding MOP. An invalid field list returns 400; an unavailable profile
+returns 409. Open the form again to obtain fresh layouts and values.
+
+To detect intervening edits, POST e.g.
+`{"base":{"MOP":0,"IPC":375},"changes":{"IPC":"400"}}`.
+`base` contains the last observed raw value of MOP and of each changed tag.
+A mismatch returns 409 with `{"error":"settings_changed","current":{...}}`
+and no writes. An unreadable baseline also stops the write. After a successful
+save, read the active settings again. The flat POST format remains supported.
 
 Report defaults: `action=summary`, `view=day`; default source is `edf` on SD
 builds, otherwise `device`. EDF actions: `days`, `summary`, `history`,

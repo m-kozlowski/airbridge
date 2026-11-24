@@ -16,7 +16,7 @@ uint32_t revision();  // Changes after a completed result becomes available.
 // Results outlive HTTP requests: 30 s unread, at least 2 s after completion
 // once delivered. Callers must not resubmit writes after a retrieval failure.
 bool submit(Kind kind, String &&body, uint32_t &id,
-            SleepReport::Request report = {});
+            SleepReport::Request report = {}, int profile = ClinicalSettings::CurrentFields);
 
 using Cursor = std::variant<ClinicalSettings::Cursor, SleepReport::Cursor>;
 

@@ -685,7 +685,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <section class="clinical-section"><h4 data-i18n="clinical.accessories"></h4><div id="accessoriesFields"></div></section>
           <section class="clinical-section"><h4 data-i18n="clinical.options"></h4><div id="optionsFields"></div></section>
           <section class="clinical-section"><h4 data-i18n="clinical.configuration"></h4><div id="configurationFields"></div></section>
-          <div class="btn-row"><button class="btn btn-accent" onclick="saveSettings()"><span data-i18n="clinical.saveAll"></span></button></div>
+          <div class="btn-row"><button class="btn btn-accent" id="clinicalSave" onclick="saveSettings()"><span data-i18n="clinical.saveAll"></span></button></div>
           <div class="msg" id="clinicalMsg"></div>
         </div>
       </div>
@@ -1098,7 +1098,7 @@ function applyUiLanguage(override) {
 }
 
 const G = {};
-let settings = [], curMode = 0;
+let settings = [];
 
 const themeCatalog = /* UI_THEMES */ [];
 const uiThemeMedia = window.matchMedia('(prefers-color-scheme: dark)');
@@ -3980,7 +3980,11 @@ async function settingsRequest(options, endpoint = '/api/settings', query = '') 
       data = await r.json();
     }
     signal.throwIfAborted();
-    if (!r.ok) throw new Error(data.error || 'settings_request_failed');
+    if (!r.ok) {
+      const error = new Error(data.error || 'settings_request_failed');
+      if (r.status === 409 && data.error === 'settings_changed') error.current = data.current;
+      throw error;
+    }
     return data;
   } finally {
     clearTimeout(timer);
@@ -3990,6 +3994,7 @@ async function settingsRequest(options, endpoint = '/api/settings', query = '') 
 }
 
 let clinicalRead = null, clinicalGeneration = 0, clinicalSaving = false;
+let clinicalForm = null;
 function bindClinicalDraft(rows) {
   const controls = new Map();
   const pairs = new Map();
@@ -3999,7 +4004,12 @@ function bindClinicalDraft(rows) {
     controls.set(s.cmd, row.querySelector('[data-cmd]'));
     if (s.combine) {
       const key = s.combine.switch;
-      if (!pairs.has(key)) pairs.set(key, {members:[]});
+      if (!pairs.has(key)) {
+        const pair = clinicalForm.pairs.get(key) || {};
+        clinicalForm.pairs.set(key, pair);
+        pair.members = [];
+        pairs.set(key, pair);
+      }
       pairs.get(key).members.push(s);
     }
   }
@@ -4013,13 +4023,15 @@ function bindClinicalDraft(rows) {
   for (const [key, pair] of pairs) {
     const mode = controls.get(key);
     if (!mode || mode.tagName !== 'SELECT') continue;
-    const editor = document.createElement('select');
-    editor.id = mode.id;
-    mode.id += '-raw';
-    mode.hidden = true;
-    editor.setAttribute('aria-describedby', mode.getAttribute('aria-describedby'));
-    mode.after(editor);
-    pair.editor = editor;
+    const editor = pair.editor || document.createElement('select');
+    if (!pair.editor) {
+      editor.id = mode.id;
+      mode.id += '-raw';
+      mode.hidden = true;
+      editor.setAttribute('aria-describedby', mode.getAttribute('aria-describedby'));
+      mode.after(editor);
+      pair.editor = editor;
+    }
     editor.onchange = () => {
       const choice = editor.selectedOptions[0];
       if (!choice) return;
@@ -4091,9 +4103,11 @@ function bindClinicalDraft(rows) {
   refresh();
 }
 
-function clinicalDirty(except) {
-  return Array.from(document.querySelectorAll('#p-clinical [data-cmd]')).some(
-    inp => !inp.hasAttribute('data-inactive') && inp.dataset.cmd !== except && inp.value !== inp.dataset.orig);
+function clinicalDirty() {
+  return clinicalForm && Array.from(clinicalForm.rows.values()).some(row => {
+    const inp = row.querySelector('[data-cmd]');
+    return inp && !inp.hasAttribute('data-inactive') && inp.value !== inp.dataset.orig;
+  });
 }
 
 function loadSettings(force = false) {
@@ -4109,63 +4123,16 @@ function loadSettings(force = false) {
   const msgEl = document.getElementById('clinicalMsg');
   if (spinner) spinner.style.display = 'block';
   try {
-    const data = await settingsRequest();
+    const data = await settingsRequest(undefined, '/api/settings', '?modes=1');
     if (generation !== clinicalGeneration) return false;
     if (fields.some((inp, i) => inp.value !== values[i])) {
       showMsg(msgEl, uiMessage('clinical.keptDrafts'), 'ok');
       return false;
     }
-    settings = data;
-    const containers = {therapy:'therapyFields',comfort:'comfortFields',accessories:'accessoriesFields',options:'optionsFields',configuration:'configurationFields'};
-    for (const c in containers) { const el = document.getElementById(containers[c]); if (el) el.innerHTML = ''; }
-    const groups = new Map();
-    const rows = new Map();
-    settings.forEach(s => {
-      const target = containers[s.group];
-      const el = document.getElementById(target);
-      if (el) {
-        let parent = el;
-        const path = [s.group];
-        (s.groups || []).forEach(name => {
-          path.push(name);
-          const key = JSON.stringify(path);
-          let section = groups.get(key);
-          if (!section) {
-            section = document.createElement('section');
-            section.className = 'setting-group';
-            const heading = document.createElement('h4');
-            heading.textContent = name;
-            section.appendChild(heading);
-            parent.appendChild(section);
-            groups.set(key, section);
-          }
-          parent = section;
-        });
-        const field = renderField(s);
-        rows.set(s.cmd, field);
-        parent.appendChild(field);
-        if (s.cmd === 'MOP') {
-          const select = field.querySelector('select');
-          if (select) select.addEventListener('change', async e => {
-            const previous = select.dataset.orig;
-            if (clinicalSaving || (clinicalDirty('MOP') &&
-                !confirm(t('clinical.unsavedMode')))) {
-              select.value = previous;
-              return;
-            }
-            try {
-              const saved = await writeClinical({MOP:String(e.target.value)});
-              if (saved.errors) throw new Error(saved.errors.join(', '));
-            } catch (error) {
-              select.value = previous;
-              showMsg(msgEl, uiError(error), 'err');
-            }
-          });
-          curMode = parseInt(s.value) || 0;
-        }
-      }
-    });
-    bindClinicalDraft(rows);
+    clinicalForm = {active:data.active_mode, selected:data.active_mode, layouts:data.layouts,
+      fields:new Map(data.fields.map(s => [s.cmd,s])), rows:new Map(), pairs:new Map(), pending:false, preview:0};
+    renderClinicalProfile(data.fields);
+    document.getElementById('clinicalSave').disabled = false;
     return true;
   } catch(e) { showMsg(msgEl, uiMessage('common.error', {detail:uiError(e)}), 'err'); return false; }
   finally { if (spinner && generation === clinicalGeneration) spinner.style.display = 'none'; }
@@ -4173,6 +4140,90 @@ function loadSettings(force = false) {
   const pending = clinicalRead;
   pending.finally(() => { if (clinicalRead === pending) clinicalRead = null; });
   return pending;
+}
+
+function renderClinicalProfile(fields) {
+  settings = fields;
+  const containers = {therapy:'therapyFields',comfort:'comfortFields',accessories:'accessoriesFields',options:'optionsFields',configuration:'configurationFields'};
+  for (const c in containers) { const el = document.getElementById(containers[c]); if (el) el.innerHTML = ''; }
+  const groups = new Map();
+  const rows = clinicalForm.rows;
+  settings.forEach(s => {
+    const target = containers[s.group];
+    const el = document.getElementById(target);
+    if (el) {
+      let parent = el;
+      const path = [s.group];
+      (s.groups || []).forEach(name => {
+        path.push(name);
+        const key = JSON.stringify(path);
+        let section = groups.get(key);
+        if (!section) {
+          section = document.createElement('section');
+          section.className = 'setting-group';
+          const heading = document.createElement('h4');
+          heading.textContent = name;
+          section.appendChild(heading);
+          parent.appendChild(section);
+          groups.set(key, section);
+        }
+        parent = section;
+      });
+      const field = rows.get(s.cmd) || renderField(s);
+      rows.set(s.cmd, field);
+      parent.appendChild(field);
+      if (s.cmd === 'MOP') {
+        const select = field.querySelector('select');
+        if (select) {
+          for (const option of select.options)
+            if (!clinicalForm.layouts[Number(option.value)]?.length) option.disabled = true;
+          const tag = field.querySelector('.clinical-caption small');
+          const active = Array.from(select.options).find(opt => Number(opt.value) === clinicalForm.active);
+          uiText(tag, Number(select.value) === clinicalForm.active ? '#MOP' :
+            uiMessage('clinical.activeMode', {mode:active?.textContent ?? String(clinicalForm.active)}));
+          select.onchange = () => previewClinicalProfile(Number(select.value));
+        }
+      }
+    }
+  });
+  bindClinicalDraft(rows);
+}
+
+async function previewClinicalProfile(mode) {
+  const form = clinicalForm, layout = form.layouts[mode];
+  const spinner = document.getElementById('clinicalSpinner');
+  const previous = form.selected;
+  if (!layout?.length) return;
+  const generation = ++form.preview;
+  const save = document.getElementById('clinicalSave');
+  const missing = layout.filter(cmd => !form.fields.has(cmd)).sort();
+  try {
+    if (missing.length) {
+      form.pending = true;
+      save.disabled = true;
+      spinner.style.display = 'block';
+      renderClinicalProfile(layout.filter(cmd => form.fields.has(cmd)).map(cmd => form.fields.get(cmd)));
+      const query = '?modes=1&profile_mode=' + mode + '&fields=' + encodeURIComponent(missing.join(','));
+      const values = await settingsRequest(undefined, '/api/settings', query);
+      if (generation !== form.preview || clinicalForm !== form) return;
+      if (values.length !== missing.length || missing.some(cmd => !values.some(s => s.cmd === cmd)))
+        throw new Error('invalid_profile_fields');
+      for (const s of values) form.fields.set(s.cmd, s);
+    }
+    form.selected = mode;
+    renderClinicalProfile(layout.map(cmd => form.fields.get(cmd)));
+  } catch (e) {
+    if (generation !== form.preview || form !== clinicalForm) return;
+    form.rows.get('MOP').querySelector('select').value = String(previous);
+    renderClinicalProfile(form.layouts[previous].map(cmd => form.fields.get(cmd)));
+    showMsg(document.getElementById('clinicalMsg'), uiError(e), 'err');
+  } finally {
+    if (generation === form.preview && form === clinicalForm) {
+      form.pending = false;
+      save.disabled = false;
+      if (!clinicalRead) spinner.style.display = 'none';
+    }
+  }
 }
 
 async function writeClinical(changes) {
@@ -4183,11 +4234,40 @@ async function writeClinical(changes) {
     '#p-clinical input:enabled, #p-clinical select:enabled, #p-clinical button:enabled'));
   controls.forEach(control => { control.disabled = true; });
   try {
+    const base = {MOP:clinicalForm.active};
+    for (const cmd of Object.keys(changes)) base[cmd] = clinicalForm.fields.get(cmd).value;
     const result = await settingsRequest({method:'POST',headers:{'Content-Type':'application/json'},
-      body:JSON.stringify(changes)});
-    if (!result.errors && !await loadSettings(true))
+      body:JSON.stringify({changes,base})});
+    if (!await loadSettings(true))
       throw new Error('settings_readback_failed');
     return result;
+  } catch (e) {
+    if (!e.current) throw e;
+    const differences = [];
+    for (const [cmd, raw] of Object.entries(e.current)) {
+      const s = clinicalForm.fields.get(cmd);
+      const input = clinicalForm.rows.get(cmd)?.querySelector('[data-cmd]');
+      if (!s || !input) continue;
+      const updated = {...s, value:raw};
+      if (s.type === 'numeric' || s.type === 'scaled') {
+        const scale = s.scale ?? s.scale_div;
+        updated.display = (scale < 0 ? raw * -scale : raw / (scale || 1)).toFixed(s.decimals || 0);
+      }
+      const fresh = renderField(updated).querySelector('[data-cmd]');
+      input.dataset.orig = fresh.value;
+      Object.assign(s, updated);
+      if (cmd === 'MOP') {
+        clinicalForm.active = raw;
+        clinicalForm.externalModeChange = true;
+        if (Number(input.value) !== raw)
+          uiText(clinicalForm.rows.get(cmd).querySelector('.clinical-caption small'),
+            uiMessage('clinical.activeMode', {mode:fresh.selectedOptions?.[0]?.textContent ?? String(raw)}));
+      }
+      differences.push('#' + cmd + ': ' + (fresh.selectedOptions?.[0]?.textContent ?? fresh.value));
+    }
+    showMsg(document.getElementById('clinicalMsg'),
+      uiMessage('clinical.conflict', {values:differences.join(', ')}), 'err');
+    return {conflict:true};
   } finally {
     clinicalSaving = false;
     controls.forEach(control => { control.disabled = false; });
@@ -4196,7 +4276,7 @@ async function writeClinical(changes) {
 }
 
 async function saveSettings() {
-  if (clinicalSaving) return;
+  if (clinicalSaving || clinicalRead || clinicalForm?.pending) return;
   const changes = {};
   let invalid = null;
   const containers = {therapy:'therapyFields',comfort:'comfortFields',accessories:'accessoriesFields',options:'optionsFields',configuration:'configurationFields'};
@@ -4234,11 +4314,14 @@ async function saveSettings() {
     return;
   }
   if (!Object.keys(changes).length) { showMsg(msgEl, uiMessage('common.noChanges'), 'ok'); return; }
+  if (clinicalForm?.externalModeChange && 'MOP' in changes && !confirm(t('clinical.confirmModeChange'))) return;
   try {
     const ordered = {};
+    if ('MOP' in changes) ordered.MOP = changes.MOP;
     for (const key of settings.map(s => s.write_after).concat(settings.map(s => s.combine?.switch)))
       if (key && key in changes) ordered[key] = changes[key];
     const d = await writeClinical(Object.assign(ordered, changes));
+    if (d.conflict) return;
     if (d.errors && d.errors.length) showMsg(msgEl, uiMessage('common.errors', {detail:{items:d.errors.map(uiError),separator:', '}}), 'err');
     else showMsg(msgEl, uiMessage('clinical.saved', {count:Object.keys(changes).length}), 'ok');
   } catch(e) { showMsg(msgEl, uiMessage('common.error', {detail:uiError(e)}), 'err'); }
