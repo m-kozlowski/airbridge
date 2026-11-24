@@ -263,6 +263,7 @@
   "clinical.option.VTS.3": "Wysoka",
   "clinical.option.VTS.4": "Bardzo wysoka",
   "clinical.options": "Opcje",
+  "clinical.title": "Ustawienia terapii",
   "clinical.saveAll": "Zapisz wszystko",
   "clinical.saved": {
     "few": "Zapisano {count} ustawienia",

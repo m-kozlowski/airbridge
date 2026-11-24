@@ -263,6 +263,7 @@
   "clinical.option.VTS.3": "High",
   "clinical.option.VTS.4": "Very High",
   "clinical.options": "Options",
+  "clinical.title": "Clinical settings",
   "clinical.saveAll": "Save All",
   "clinical.saved": {
     "one": "Saved {count} setting",

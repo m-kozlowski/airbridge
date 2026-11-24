@@ -109,6 +109,14 @@ input::file-selector-button{font:inherit}
 .setting-group h4{font-size:13px;color:var(--text);margin-bottom:4px}
 .row label{flex:1;font-size:14px}
 .row select,.row input[type=number],.row input[type=date]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;min-width:140px;font-size:14px}
+.clinical-section:has(>div:empty){display:none}
+.clinical-section{margin-top:20px}
+.clinical-section>h4{font-size:12px;font-weight:600;color:var(--text-dim);text-transform:uppercase;letter-spacing:.04em;border-bottom:1px solid var(--border);padding-bottom:6px}
+.clinical-section .row{flex-wrap:wrap;gap:6px 16px}
+.clinical-section .row label{flex:1 1 max-content;max-width:100%;overflow-wrap:anywhere}
+.clinical-value{display:flex;align-items:center;gap:6px;width:12rem;max-width:100%;margin-left:auto}
+.clinical-value small{color:var(--text-dim);overflow-wrap:anywhere}
+.clinical-value select,.clinical-value input[type=number]{flex:1 1 0;width:0;min-width:0;font:inherit;font-size:14px}
 #p-report .row{gap:12px;flex-wrap:wrap}
 #p-report .btn-row{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .report-controls{display:flex;align-items:flex-end;gap:10px 16px;flex-wrap:wrap}
@@ -391,6 +399,9 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
   .icon-button{width:44px;height:44px}
 }
 @media(max-width:768px){
+  .clinical-value{width:9rem}
+  .clinical-value:has(select){width:max-content;min-width:min(9rem,100%)}
+  .clinical-value select{flex:auto;width:auto;max-width:100%}
   [data-config-form] .row{flex-direction:column;align-items:stretch;gap:8px}
   [data-config-form] .row input,[data-config-form] .row select{width:100%}
   #p-setup .row{flex-direction:column;align-items:stretch;gap:8px}
@@ -665,13 +676,16 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
       <!-- CLINICAL -->
       <div class="pane" id="p-clinical">
         <div class="spinner" id="clinicalSpinner"></div>
-        <div class="card"><h3><span data-i18n="common.therapy"></span></h3><div id="therapyFields"></div></div>
-        <div class="card"><h3><span data-i18n="clinical.comfort"></span></h3><div id="comfortFields"></div></div>
-        <div class="card"><h3><span data-i18n="clinical.accessories"></span></h3><div id="accessoriesFields"></div></div>
-        <div class="card"><h3><span data-i18n="clinical.options"></span></h3><div id="optionsFields"></div></div>
-        <div class="card"><h3><span data-i18n="clinical.configuration"></span></h3><div id="configurationFields"></div></div>
-        <div class="btn-row"><button class="btn btn-accent" onclick="saveSettings()"><span data-i18n="clinical.saveAll"></span></button></div>
-        <div class="msg" id="clinicalMsg"></div>
+        <div class="card">
+          <h3 data-i18n="clinical.title"></h3>
+          <section class="clinical-section"><h4 data-i18n="common.therapy"></h4><div id="therapyFields"></div></section>
+          <section class="clinical-section"><h4 data-i18n="clinical.comfort"></h4><div id="comfortFields"></div></section>
+          <section class="clinical-section"><h4 data-i18n="clinical.accessories"></h4><div id="accessoriesFields"></div></section>
+          <section class="clinical-section"><h4 data-i18n="clinical.options"></h4><div id="optionsFields"></div></section>
+          <section class="clinical-section"><h4 data-i18n="clinical.configuration"></h4><div id="configurationFields"></div></section>
+          <div class="btn-row"><button class="btn btn-accent" onclick="saveSettings()"><span data-i18n="clinical.saveAll"></span></button></div>
+          <div class="msg" id="clinicalMsg"></div>
+        </div>
       </div>
 
       <!-- BLUETOOTH / OXIMETRY -->
@@ -3853,13 +3867,16 @@ function renderField(s) {
   const div = document.createElement('div');
   div.className = 'row';
   const label = document.createElement('label');
-  if (s.source === 'custom') label.textContent = s.label + (s.units ? ' (' + s.units + ')' : '');
-  else uiText(label, uiMessage('common.value', {value:{items:[
-    uiMessage('clinical.label.' + s.cmd, {}, s.label), s.units ? '(' + s.units + ')' : null
-  ].filter(Boolean),separator:' '}}));
+  label.htmlFor = 'clinical-' + s.cmd;
+  if (s.source === 'custom') label.textContent = s.label;
+  else uiText(label, uiMessage('clinical.label.' + s.cmd, {}, s.label));
   div.appendChild(label);
+  const value = document.createElement('div');
+  value.className = 'clinical-value';
+  div.appendChild(value);
   if (s.type === 'enum') {
     const select = document.createElement('select');
+    select.id = label.htmlFor;
     select.dataset.cmd = s.cmd;
     const options = s.options || [];
     options.forEach((o, i) => {
@@ -3872,9 +3889,10 @@ function renderField(s) {
     select.value = String(s.value);
     select.dataset.orig = select.value;
     select.disabled = s.editable === false || options.length === 0;
-    div.appendChild(select);
+    value.appendChild(select);
   } else {
     const input = document.createElement('input');
+    input.id = label.htmlFor;
     input.type = 'number';
     input.dataset.cmd = s.cmd;
     input.value = s.display !== undefined ? s.display : (s.value >= 0 ? s.value : '');
@@ -3883,7 +3901,14 @@ function renderField(s) {
     if (s.min !== undefined) input.min = s.min;
     if (s.max !== undefined) input.max = s.max;
     input.disabled = s.editable === false;
-    div.appendChild(input);
+    value.appendChild(input);
+  }
+  if (s.units) {
+    const unit = document.createElement('small');
+    unit.id = label.htmlFor + '-unit';
+    unit.textContent = s.units;
+    value.children[0].setAttribute('aria-describedby', unit.id);
+    value.appendChild(unit);
   }
   return div;
 }
