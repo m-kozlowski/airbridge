@@ -1,5 +1,6 @@
 #include "large_text_buffer.h"
 
+#include <algorithm>
 #include <stdint.h>
 #include <string.h>
 
@@ -20,6 +21,10 @@ void LargeTextBuffer::clear() {
     length_ = 0;
     overflowed_ = false;
     if (data_) data_[0] = 0;
+}
+
+void LargeTextBuffer::reverse_suffix(size_t start) {
+    if (start < length_) std::reverse(data_ + start, data_ + length_);
 }
 
 void LargeTextBuffer::swap(LargeTextBuffer &other) {

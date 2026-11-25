@@ -379,7 +379,6 @@ void Parts::swap_storage(Parts &other) {
     };
     swap_items(*this, other);
     swap_items(recordings, other.recordings);
-    swap_items(by_id, other.by_id);
 }
 
 bool release_indexes() {
@@ -398,13 +397,6 @@ static bool outside(const Recording &rec, const SdStorage::OximetryFolder &folde
     if (strcasecmp(folder.source, rec.source)) return true;
     const auto *day = rec.path + sizeof(OximetryCsv::Root) + strlen(rec.source) + 1;
     return *folder.day && strncmp(folder.day, day, 8);
-}
-
-const Extent *Parts::find(uint32_t id) const {
-    if (!by_id.count) return nullptr;
-    const auto end = by_id.p + by_id.count;
-    auto pos = std::lower_bound(by_id.p, end, id, [&](uint32_t i, uint32_t key) { return p[i].id < key; });
-    return pos != end && p[*pos].id == id ? &p[*pos] : nullptr;
 }
 
 bool retain_other_folders(bool live, Parts &out, SdStorage::OximetryFolder &changed) {
@@ -468,7 +460,6 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
         size_t k = 0;
         for (size_t i = 0; i < src.count; ++i) {
             auto &p = src.p[i];
-            if (!src.by_id.push(i, src.capacity_failed)) return false;
             if (p.local_id) continue; // Outside the changed directory.
             if (before == after || outside(src.recordings.p[p.recording], folder)) {
                 while (k < dst.count && order(dst, dst.p[k], src, p)) ++k;
@@ -560,11 +551,6 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     const auto result = cursor.step(sd, generation, ring_index, live_index, ring_files, live_files);
     if (result == RegistryTurn::Done) {
         std::lock_guard<std::mutex> lock(index_mutex);
-        for (auto *parts : {&ring_index, &live_index}) {
-            if (parts->count > 1)
-                std::sort(parts->by_id.p, parts->by_id.p + parts->count,
-                          [&](auto a, auto b) { return parts->p[a].id < parts->p[b].id; });
-        }
         std::lock_guard<std::mutex> state(identity_mutex);
         published_epoch = cursor.epoch;
         published_rings = ring_files;
@@ -607,88 +593,125 @@ bool originals(Items<Original> &out, bool &ready) {
     return true;
 }
 
-bool days(aircannect::LargeTextBuffer &out, Identity &archive) {
-    std::lock_guard<std::mutex> lock(index_mutex);
+bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive) {
     archive = identity();
     if (!archive.id) return true;
-    OxiArchive::Items<uint16_t> dates;
-    for (auto *list : {&ring_index, &live_index})
-        for (size_t i = 0; i < list->count; ++i) {
-            const auto &part = list->p[i];
-            auto first = Air10Clock::therapy_day(part.start / 1000);
-            auto last = Air10Clock::therapy_day((part.end - 1) / 1000);
-            for (unsigned d = first; d <= last; ++d)
-                if ((!dates.count || dates.p[dates.count - 1] != d) && !dates.push(d)) return false;
-        }
-    if (dates.count) std::sort(dates.p, dates.p + dates.count);
+    OxiDayRegistry::View view;
+    uint8_t groups[32], dates[32];
+    if (!view.open(sd, archive) || !view.groups(sd, groups)) return sd.valid();
+    const auto prefix = out.length();
     char text[96];
     snprintf(text, sizeof(text), ",\"archive_id\":\"%llu\",\"archive\":%u,\"oximetry_days\":[",
              (unsigned long long)archive.id, unsigned(archive.version));
     out += text;
-    for (size_t i = 0; i < dates.count; ++i)
-        if (!i || dates.p[i] != dates.p[i - 1]) {
-            snprintf(text, sizeof(text), "%s%u", i ? "," : "", unsigned(dates.p[i]));
-            out += text;
+    bool comma = false;
+    for (unsigned g = 0; g < 256; ++g) {
+        if (!(groups[g / 8] & (1u << (g % 8)))) continue;
+        if (!view.dates(sd, g, dates)) {
+            // Never send dates from a partial archive or discard the CPAP calendar.
+            out.truncate(prefix);
+            return sd.valid() && !out.overflowed();
         }
+        for (unsigned d = 0; d < 256; ++d) {
+            if (!(dates[d / 8] & (1u << (d % 8)))) continue;
+            const int n = snprintf(text, sizeof(text), "%s%u", comma ? "," : "", g * 256 + d);
+            if (!out.append(text, n)) return false;
+            comma = true;
+        }
+    }
     return out.append("]");
+}
+
+// Visit backwards in bank order. Zero continues the walk; a nonzero result stops it.
+template<class Visit>
+static int visit_day(const SdStorage::Session &sd, Identity archive, uint16_t day, Visit visit) {
+    OxiDayRegistry::View view;
+    auto failed = [&]() {
+        const auto now = identity();
+        return now.id == archive.id && now.version == archive.version ? 503 : 409;
+    };
+    if (!view.open(sd, archive)) return failed();
+    using Page = OxiDayRegistry::Page;
+    static_assert(sizeof(Page) <= 3 * 1024);
+    void *memory = aircannect::Memory::alloc_large(sizeof(Page));
+    if (!memory) return 503;
+    static_assert(std::is_trivially_destructible_v<Page>);
+    std::unique_ptr<Page, decltype(&aircannect::Memory::free)> page(new (memory) Page{}, aircannect::Memory::free);
+    do {
+        if (!view.page(sd, day, page->previous, *page)) return failed();
+        for (unsigned i = page->count; i--;) {
+            const int code = visit(page->rows[i]);
+            if (code) return code;
+        }
+    } while (page->previous);
+    return 0;
+}
+
+static int select_block(const SdStorage::Session &sd, Identity archive, uint16_t day, uint32_t id,
+                        uint32_t version, Part &chosen) {
+    const int code = visit_day(sd, archive, day, [&](const Part &p) {
+        if (p.id != id) return 0;
+        if (version != archive.version && version != p.version) return 409;
+        chosen = p;
+        return 200;
+    });
+    return code ? code : (version == archive.version ? 404 : 409);
+}
+
+static int manifest(const SdStorage::Session &sd, Identity archive, uint16_t day,
+                    aircannect::LargeTextBuffer &out) {
+    if (!out.append("{\"parts\":[")) return 503;
+    const auto begin = out.length();
+    const int code = visit_day(sd, archive, day, [&](const Part &p) {
+        char entry[272];
+        const char *file = strrchr(p.path, '/');
+        if (!file) return 503;
+        const int n = snprintf(entry, sizeof(entry),
+            "{\"id\":%u,\"version\":%u,\"device\":\"%s\",\"recording\":\"%s/%s\","
+            "\"start\":%lld,\"end\":%lld,\"step\":%u,\"hold_ms\":%u}",
+            unsigned(p.id), unsigned(p.version), p.stride ? p.device : p.source, p.source, file + 1,
+            (long long)p.start, (long long)p.end, unsigned(p.step), unsigned(p.hold_ms));
+        if (n < 0 || size_t(n) >= sizeof(entry)) return 503;
+        // The bank links pages backwards. Two in-place reversals preserve wire
+        // order with one SD pass and without storing a list of page offsets.
+        std::reverse(entry, entry + n);
+        return (out.length() == begin || out.append(",")) && out.append(entry, n) ? 0 : 503;
+    });
+    if (code) return code;
+    out.reverse_suffix(begin);
+    return out.append("]}") ? 200 : 503;
 }
 
 int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
          aircannect::LargeTextBuffer &out, uint64_t archive_id) {
-    const int64_t noon = (int64_t(day) * 86400 + 43200) * 1000;
     Part chosen;
-    uint32_t files = 0, seen = 0;
+    uint32_t rfiles = 0, lfiles = 0;
+    Identity seen;
     out.clear();
     {
         std::lock_guard<std::mutex> lock(index_mutex);
-        const auto archive = identity();
-        if (!archive.id || archive.id != archive_id) return 409;
-        if (part) {
-            seen = archive.version;
-            for (const auto *list : {&ring_index, &live_index}) {
-                if (auto p = list->find(part)) { chosen = list->at(p - list->p); break; }
-            }
-            if (version != seen && version != chosen.version) return 409;
-            if (!chosen.id) return 404;
-            if (chosen.start >= noon + 86400000 || chosen.end <= noon) return 404;
-            files = chosen.stride ? ring_files : live_files;
-        } else {
-            if (version != archive.version) return 409;
-            out += "{\"parts\":[";
-            bool comma = false;
-            for (auto *list : {&ring_index, &live_index})
-                for (size_t i = 0; i < list->count; ++i) {
-                    const auto &p = list->p[i];
-                    if (p.start >= noon + 86400000 || p.end <= noon) continue;
-                    char entry[272];
-                    const auto &rec = list->recordings.p[p.recording];
-                    const auto *file = strrchr(rec.path, '/') + 1;
-                    const int n = snprintf(entry, sizeof(entry),
-                                           "%s{\"id\":%u,\"version\":%u,\"device\":\"%s\",\"recording\":\"%s/"
-                                           "%s\",\"start\":%lld,\"end\":%lld,\"step\":%u,\"hold_ms\":%u}",
-                                           comma ? "," : "", unsigned(p.id), unsigned(p.version),
-                                           rec.stride ? rec.device : rec.source, rec.source, file,
-                                           (long long)p.start, (long long)p.end, unsigned(rec.step), unsigned(rec.hold_ms));
-                    if (n < 0 || size_t(n) >= sizeof(entry) || !out.append(entry, n)) return 503;
-                    comma = true;
-                }
-            return out.append("]}") ? 200 : 503;
-        }
+        seen = identity();
+        if (!seen.id || seen.id != archive_id || (!part && version != seen.version)) return 409;
+        rfiles = ring_files;
+        lfiles = live_files;
     }
+    if (!part) return manifest(sd, seen, day, out);
+    const int code = select_block(sd, seen, day, part, version, chosen);
+    if (code != 200) return code;
     const auto current = [&]() {
         const auto scope = chosen.stride ? FileScope::Oximetry : FileScope::LiveOximetry;
+        const auto files = chosen.stride ? rfiles : lfiles;
         return files == files_revision(scope) || outside(chosen, SdStorage::oximetry_changes(scope, files));
     };
     if (!current()) return 409;
     if (!samples(sd, chosen, raw, out)) return 422;
     if (!sd.valid() || !current()) return 409;
-    std::lock_guard<std::mutex> lock(index_mutex);
     const auto archive = identity();
     if (archive.id != archive_id) return 409;
-    if (seen == archive.version) return 200;
-    const auto &list = chosen.stride ? ring_index : live_index;
-    const auto *found = list.find(chosen.id);
-    return found && found->version == chosen.version ? 200 : 409;
+    if (seen.version == archive.version) return 200;
+    const auto original = chosen.version;
+    return select_block(sd, archive, day, part, original, chosen) == 200 &&
+        chosen.version == original ? 200 : 409;
 }
 }
 #endif

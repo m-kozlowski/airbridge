@@ -30,6 +30,10 @@ public:
 
     bool append(const char *text);
     bool append(const char *text, size_t len);
+    void reverse_suffix(size_t start);
+    void truncate(size_t length) {
+        if (length < length_) data_[length_ = length] = 0;
+    }
     bool remove_suffix(char suffix) {
         if (!length_ || data_[length_ - 1] != suffix) return false;
         data_[--length_] = 0;

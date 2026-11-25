@@ -2409,7 +2409,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     }
     job.body.print("]");
     aircannect::Memory::free(days);
-    if (include_archive && !ReportOximetry::days(job.body, job.archive)) return false;
+    if (include_archive && !ReportOximetry::days(session, job.body, job.archive)) return false;
     return job.body.print("}") && job.body.good();
 }
 
@@ -4314,7 +4314,7 @@ bool work_once() {
                 parsed["data_revision"] = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
                 const size_t written = serializeJson(parsed, job->body);
                 recovered_index = job->body.good() && written == measureJson(parsed) &&
-                    job->body.remove_suffix('}') && ReportOximetry::days(job->body, job->archive) &&
+                    job->body.remove_suffix('}') && ReportOximetry::days(session, job->body, job->archive) &&
                     job->body.append("}");
             }
             if (!recovered_index) job->body.clear();

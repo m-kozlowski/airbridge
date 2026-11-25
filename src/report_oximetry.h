@@ -22,11 +22,9 @@ struct Extent {
 struct Part : Recording, Extent {};
 struct Parts : OxiArchive::Items<Extent> {
     OxiArchive::Items<Recording> recordings;
-    OxiArchive::Items<uint32_t> by_id;
     bool *capacity_failed = nullptr; // Set only on the scan worker's temporary lists.
     bool push(const Part &part);
     void swap_storage(Parts &other);
-    const Extent *find(uint32_t id) const;
     Part at(size_t i) const { return {recordings.p[p[i].recording], p[i]}; }
 };
 bool retain_other_folders(bool live, Parts &out, SdStorage::OximetryFolder &changed);
@@ -48,7 +46,7 @@ struct Original {
     bool live = false;
 };
 bool originals(OxiArchive::Items<Original> &out, bool &ready);
-bool days(aircannect::LargeTextBuffer &out, Identity &archive);
+bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive);
 int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
          aircannect::LargeTextBuffer &out, uint64_t archive_id);
 }
