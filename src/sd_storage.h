@@ -182,7 +182,11 @@ public:
     // readers finish their whole transfer; recording and USB still revoke them.
     // A waiting background peer requests handoff after a 100 ms grant. A pending
     // maintenance reservation takes precedence even during that useful turn.
-    bool yield_requested() const;
+    struct YieldReason {
+        const char *reason = nullptr;
+        char client[16] = {};
+    };
+    bool yield_requested(YieldReason *observed = nullptr) const;
     // Change the current protected file without releasing reader admission.
     // Close the old Reader first. Null clears the scope for directory metadata.
     // False while an existing Writer owns the new path; the caller may retry.

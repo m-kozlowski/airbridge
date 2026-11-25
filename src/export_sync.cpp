@@ -101,6 +101,7 @@ struct RunContext {
     const SleepHqSync::Progress *sleephq_progress;
     const Request *request;
     bool defer_storage_yield;
+    uint64_t network_sd_us;
 };
 
 enum class RunResult : uint8_t { Finished, Yielded };
@@ -484,7 +485,10 @@ static bool yield_sleephq_storage(void *context) {
 struct SmbRequestScope {
     RunContext &run;
     bool previous;
-    explicit SmbRequestScope(RunContext &context) : run(context), previous(run.defer_storage_yield) {
+    Log::ScopedMicros network_time;
+    explicit SmbRequestScope(RunContext &context) : run(context), previous(run.defer_storage_yield),
+        network_time(run.network_sd_us, !run.network_only &&
+            Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG && storage.valid()) {
         run.defer_storage_yield = true;
     }
     ~SmbRequestScope() { run.defer_storage_yield = previous; }
@@ -633,6 +637,8 @@ static void disconnect(StorageSmbClient &client, RunContext &run) {
     // Cleanup may be interrupted too, but cannot change the transfer's outcome.
     RunContext cleanup = run;
     cleanup.operation.ctx = &cleanup;
+    Log::ScopedMicros network_time(run.network_sd_us, !run.network_only &&
+        Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG && storage.valid());
     for (uint16_t i = 0; i < 200; i++) {
         const StorageSmbOperationResult result =
             client.step_disconnect(&cleanup.operation);
@@ -1384,6 +1390,8 @@ static bool run_sleephq(const Request &request, RunContext &run) {
 
     SleepHqSync::Progress progress = {};
     run.sleephq_progress = &progress;
+    if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG && storage.valid())
+        progress.network_sd_us = &run.network_sd_us;
     SleepHqSync::Run sync(config, yield_sleephq_storage, &run);
     SleepHqSync::BacklogChanges changes = {};
     auto step = [&](auto &&action) {
@@ -1874,6 +1882,9 @@ static RunResult run_logged(const Request &request,
     note_export_progress(*context.progress, "admission", "working");
     storage.set_io_observer(export_storage_wait, &context);
     const bool success = run(request, context);
+    if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG)
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] network with SD=%llums attempt=%lums\n",
+            name, (unsigned long long)(context.network_sd_us / 1000), (unsigned long)(millis() - started));
     storage.set_io_observer(nullptr, nullptr);
     check_export_progress(context);
     T result;

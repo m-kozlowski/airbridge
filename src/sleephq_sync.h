@@ -28,6 +28,10 @@ struct Progress {
     uint64_t checkpoint_units = 0;
     // A bounded response must finish; hard cancellation is never deferred.
     bool network_request = false;
+    // Worker diagnostics, never exported. Exclude file reads and SD handoffs
+    // inside streamed HTTP bodies from the transport's elapsed time.
+    uint64_t *network_sd_us = nullptr;
+    uint64_t source_us = 0;
 };
 
 using ProgressCallback = void (*)(void *context, const Progress &progress);

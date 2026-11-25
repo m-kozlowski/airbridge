@@ -220,10 +220,10 @@ struct BackgroundWaiter {
     uint32_t requested_ms = 0;
     Session::AdmissionNotify notify = nullptr;
     void *context = nullptr;
+    char client[16] = {};
 };
-// Only the export and report workers request background admission. Other
-// session copies borrow their owner's lease instead of joining this queue.
 BackgroundWaiter background_waiters[2];
+char first_background_client[16] = {};
 uint32_t first_background_waiter = 0;
 uint32_t first_background_waiter_at = 0;
 uint32_t background_turn_at = 0;
@@ -341,8 +341,11 @@ void refresh_background_waiters(uint32_t remove = 0) {
             background_waiters[next++] = waiting;
     }
     while (next < 2) background_waiters[next++] = {};
+    portENTER_CRITICAL(&status_mux);
+    memcpy(first_background_client, background_waiters[0].client, sizeof(first_background_client));
     __atomic_store_n(&first_background_waiter_at, background_waiters[0].requested_ms, __ATOMIC_RELEASE);
     __atomic_store_n(&first_background_waiter, background_waiters[0].token, __ATOMIC_RELEASE);
+    portEXIT_CRITICAL(&status_mux);
 }
 
 bool request_background_turn(Request &request) {
@@ -351,6 +354,7 @@ bool request_background_turn(Request &request) {
         if (!waiting.token) {
             if (++generation == 0) ++generation;
             waiting.token = request.generation = generation;
+            snprintf(waiting.client, sizeof(waiting.client), "%s", pcTaskGetName(request.caller));
         }
         waiting.requested_ms = millis();
         waiting.notify = request.admission_notify;
@@ -1687,16 +1691,29 @@ bool Session::valid() const {
 #endif
 }
 
-bool Session::yield_requested() const {
+bool Session::yield_requested(YieldReason *observed) const {
 #if AB_STORAGE_HAS_SDCARD
-    const bool peer_waiting = __atomic_load_n(&first_background_waiter, __ATOMIC_ACQUIRE) &&
-        uint32_t(millis() - __atomic_load_n(&first_background_waiter_at, __ATOMIC_ACQUIRE)) < BACKGROUND_RESUME_MS;
-    const bool turn_complete = uint32_t(millis() - __atomic_load_n(&background_turn_at, __ATOMIC_ACQUIRE)) >= BACKGROUND_TURN_MS;
-    return background_slot(access_) && valid() && (maintenance_pending() ||
-        (peer_waiting && turn_complete) ||
-        (__atomic_load_n(&exclusive_waiter, __ATOMIC_ACQUIRE) &&
-         generation_ != __atomic_load_n(&protected_background, __ATOMIC_ACQUIRE)));
+    if (!background_slot(access_) || !valid()) return false;
+    if (observed) portENTER_CRITICAL(&status_mux);
+    const auto now = millis();
+    const bool peer = __atomic_load_n(&first_background_waiter, __ATOMIC_ACQUIRE) &&
+        uint32_t(now - __atomic_load_n(&first_background_waiter_at, __ATOMIC_ACQUIRE)) < BACKGROUND_RESUME_MS &&
+        uint32_t(now - __atomic_load_n(&background_turn_at, __ATOMIC_ACQUIRE)) >= BACKGROUND_TURN_MS;
+    const bool maintenance = maintenance_pending();
+    const char *reason = maintenance ? "recorder_maintenance" : peer ? "background" :
+        __atomic_load_n(&exclusive_waiter, __ATOMIC_ACQUIRE) &&
+        generation_ != __atomic_load_n(&protected_background, __ATOMIC_ACQUIRE) ? "exclusive" : nullptr;
+    if (observed) {
+        if (reason) {
+            observed->reason = reason;
+            memcpy(observed->client, first_background_client, sizeof(observed->client));
+            if (!peer || maintenance) observed->client[0] = 0;
+        }
+        portEXIT_CRITICAL(&status_mux);
+    }
+    return reason != nullptr;
 #else
+    (void)observed;
     return false;
 #endif
 }

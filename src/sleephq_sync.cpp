@@ -89,18 +89,19 @@ struct FileSpec {
 };
 
 struct FileReader {
+    explicit FileReader(Progress &p) : progress(p) {}
     SdStorage::Session *storage;
     SdStorage::Reader file;
     char path[128];
     uint64_t size;
-    Progress *progress = nullptr;
+    Progress &progress;
     uint64_t offset = 0;
     StorageYieldCallback checkpoint = nullptr;
     void *checkpoint_context = nullptr;
 
     bool open() {
         offset = 0;
-        if (progress) progress->checkpoint_units = 0;
+        progress.checkpoint_units = 0;
         if (file) file.close();
         if (!storage) return false;
         if (!file.open(*storage, path) || file.size() != size) {
@@ -115,6 +116,8 @@ struct FileReader {
         FileReader *reader = static_cast<FileReader *>(context);
         read_size = 0;
         if (!reader || !reader->file || !out) return false;
+        auto &progress = reader->progress;
+        Log::ScopedMicros source(progress.source_us, progress.network_sd_us && progress.network_request);
         if (reader->storage->yield_requested() && reader->checkpoint) {
             reader->file.close();
             if (!reader->checkpoint(reader->checkpoint_context) ||
@@ -125,14 +128,17 @@ struct FileReader {
         read_size = reader->file.read(out, length);
         if (read_size == length) {
             reader->offset += read_size;
-            if (reader->progress) reader->progress->checkpoint_units = reader->offset;
+            progress.checkpoint_units = reader->offset;
         }
         return read_size == length;
     }
 
     static bool reset(void *context) {
         FileReader *reader = static_cast<FileReader *>(context);
-        return reader && reader->open();
+        if (!reader) return false;
+        auto &progress = reader->progress;
+        Log::ScopedMicros source(progress.source_us, progress.network_sd_us && progress.network_request);
+        return reader->open();
     }
 };
 
@@ -159,7 +165,11 @@ static bool network_request(Progress &progress, BackgroundOperationControl &oper
     progress.network_request = true;
     // A rejected preflight cannot leave an unknown remote write to reconcile.
     if (uncertain && stop == BackgroundOperationStop::None) *uncertain = true;
+    const bool measure = progress.network_sd_us && !previous;
+    const auto started = measure ? micros() : 0;
+    const auto local_before = progress.source_us;
     const bool ok = request();
+    if (measure) *progress.network_sd_us += uint32_t(micros() - started) - (progress.source_us - local_before);
     progress.network_request = previous;
     return ok;
 }
@@ -1281,10 +1291,9 @@ bool Run::sync_csv(SdStorage::Session &storage, const char *path, uint64_t size,
         }
     }
     if (!match.found) {
-        FileReader reader;
+        FileReader reader(progress);
         reader.storage = &storage;
         reader.size = size;
-        reader.progress = &progress;
         struct Yield {
             Run &run;
             uint32_t revision;
@@ -1620,10 +1629,9 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                     SdStorage::Session token;
                     bool root;
                 } yielding{this, &storage, storage, f.root};
-                FileReader reader;
+                FileReader reader(progress);
                 reader.storage = &storage;
                 reader.size = f.size;
-                reader.progress = &progress;
                 if (yield_) {
                     reader.checkpoint_context = &yielding;
                     reader.checkpoint = [](void *context) {
