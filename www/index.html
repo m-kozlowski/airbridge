@@ -1366,6 +1366,7 @@ function initSSE() {
     if (setupActive() && setupStep === 'network') loadSetupWifi();
   });
   evtSrc.onerror = () => {
+    reportArchiveId = null;
     resmedDisconnected();
     if (themeTarget === null) applyUiTheme('auto');
     exportsFresh = false;
@@ -1799,7 +1800,7 @@ function renderStatus(d) {
       d.vpn_default_route !== undefined || d.vpn_handshake_age !== undefined || d.vpn_connects !== undefined)
     renderWireguardStatus();
   if (d.resmed !== undefined || d.file_upload !== undefined || d.firmware_repository_revision !== undefined) applyResmedStatus(d);
-  if (d.report_ready_jobs !== undefined || d.report_source !== undefined || d.report_revision !== undefined || d.report_data_revision !== undefined || d.report_state !== undefined || d.report_error !== undefined || d.report_available !== undefined) applyReportStatus(d);
+  if (d.report_archive_id !== undefined || d.report_ready_jobs !== undefined || d.report_source !== undefined || d.report_revision !== undefined || d.report_data_revision !== undefined || d.report_state !== undefined || d.report_error !== undefined || d.report_available !== undefined) applyReportStatus(d);
   if (d.system !== undefined || d.rop !== undefined) renderReportAvailability();
   if (d.sd !== undefined) {
     configStorageSupported = d.sd !== 'unsupported';
@@ -1922,7 +1923,7 @@ let reportGeneration = 0;
 let reportController = null, reportJobs = null, reportPublishedSource = null;
 let reportDataRevision = null, reportArtifactRevision = null, reportDataEpoch = 0, reportLoading = false, reportDirty = false, reportRefreshQueued = false;
 const reportReads = {};
-let reportArchiveRevision = 0;
+let reportArchiveRevision = 0, reportArchiveId = null;
 const reportCalendar = {days:[], month:null, cache:null, epoch:0};
 const reportPeriodDays = [1,7,30,90,180,365];
 // Origin-local therapy data. Failure/denial of IndexedDB only loses persistence,
@@ -2414,12 +2415,20 @@ function applyReportStatus(d) {
   const source = reportSource();
   const changed = source !== reportPublishedSource;
   reportPublishedSource = source;
-  if (d.report_oximetry_revision !== undefined && d.report_oximetry_revision !== reportArchiveRevision) {
-    reportArchiveRevision = d.report_oximetry_revision;
+  const newArchive = d.report_archive_id !== undefined && d.report_archive_id !== reportArchiveId;
+  if (newArchive || (d.report_oximetry_revision !== undefined && d.report_oximetry_revision !== reportArchiveRevision)) {
+    const previous = reportPlot.summary?.archiveIndex;
+    if (newArchive) {
+      reportArchiveId = d.report_archive_id;
+      invalidateReportDays();
+      if (previous && !currentReportArchive(previous)) reportPlot.summary.archiveIndex = null;
+      if (reportPlot.oxi && !currentReportArchive(reportPlot.oxi)) configureReportOximetry(null);
+    }
+    reportArchiveRevision = d.report_oximetry_revision ?? reportArchiveRevision;
     reportCalendar.cache = null;
     if (source === 'edf' && document.getElementById('p-report').classList.contains('active')) {
       if (reportLoading) { reportDataEpoch++; reportDirty = true; }
-      else if (reportPlot.summary?.view === 'period') queueReportRefresh();
+      else if ((newArchive && previous && !currentReportArchive(previous)) || reportPlot.summary?.view === 'period') queueReportRefresh();
       else if (reportPlot.summary?.view === 'day') refreshReportOximetry().catch(reportOxiError);
       else if (!changed && !reportPlot.summary && document.getElementById('reportView').value === 'day') loadReport();
     }
@@ -2461,7 +2470,8 @@ function queueReportRefresh() {
 }
 
 function reportReconnect() {
-  // Dataset revisions are boot-local. Reconnect cannot prove the device did not restart.
+  // Wait for the new connection's status before trusting cached oximetry.
+  reportArchiveId = null;
   reportDataEpoch++;
   invalidateReportDays();
   if (reportLoading) reportDirty = true;
@@ -2475,7 +2485,8 @@ function invalidateReportDays() {
   reportCalendar.days = [];
 }
 
-function edfReportRequest(slot, query, generation, signal) {
+function edfReportRequest(slot, query, generation, signal, archiveId = null) {
+  const scope = archiveId ? '&archive_id='+encodeURIComponent(archiveId) : '';
   if (reportReads[slot]) reportReads[slot].cancel();
   return new Promise((resolve, reject) => {
     const controller = new AbortController();
@@ -2492,7 +2503,7 @@ function edfReportRequest(slot, query, generation, signal) {
     function cancelJob(job) {
       if (!job || cancelSent) return;
       cancelSent = true;
-      api('/api/report?source=edf&job=' + encodeURIComponent(job), {method:'DELETE',keepalive:true,signal:AbortSignal.timeout(5000)}).catch(() => {});
+      api('/api/report?source=edf&job=' + encodeURIComponent(job) + scope, {method:'DELETE',keepalive:true,signal:AbortSignal.timeout(5000)}).catch(() => {});
     }
 
     function finish(error, data) {
@@ -2529,14 +2540,14 @@ function edfReportRequest(slot, query, generation, signal) {
       read.busy = true;
       try {
         const requestSignal = AbortSignal.any([combined, AbortSignal.timeout(15000)]);
-        const r = await api('/api/report?source=edf&' + (read.job ? 'job=' + encodeURIComponent(read.job) : query), {signal:requestSignal});
+        const r = await api('/api/report?source=edf&' + (read.job ? 'job=' + encodeURIComponent(read.job) : query) + scope, {signal:requestSignal});
         if (!r) throw new Error('request_cancelled');
         const data = await r.json();
         if (combined.aborted || generation !== reportGeneration) {
           if (r.status === 202) cancelJob(data.job);
           return;
         }
-        if (r.status === 409 && data.error === 'report_inputs_changed') { inputsChanged(); return; }
+        if (r.status === 409 && (data.error === 'report_inputs_changed' || (scope && data.error === 'stale_revision'))) { inputsChanged(); return; }
         if (r.status !== 202) {
           if (!r.ok) throw new Error(data.error || 'edf_request_failed');
           finish(null, data);
@@ -2941,22 +2952,26 @@ function reportDuration(seconds, compact = false) {
   return uiValue(reportDurationMessage(seconds, compact));
 }
 
+function currentReportArchive(index) {
+  return !!reportArchiveId && index?.archive_id === reportArchiveId;
+}
+
 function reportArchiveDates(index) {
   const days = new Map((index.days || []).filter(d => Number.isInteger(d.day) && d.day > 0).map(d => [d.day,d]));
-  for (const day of index.oximetry_days || []) days.set(day,{day,session_count:0,...days.get(day),oximetry:true});
+  for (const day of (currentReportArchive(index) && index.oximetry_days) || []) days.set(day,{day,session_count:0,...days.get(day),oximetry:true});
   return [...days.values()].sort((a,b)=>a.day-b.day);
 }
 
 async function reportOxiIndex(index, day, generation, signal, offline) {
-  const suffix = index.dataset+':'+index.archive+':'+day, key = 'oxi-index:2:'+suffix;
+  if (!currentReportArchive(index)) throw new Error('report_range_not_cached');
+  const key = 'oxi-index:3:'+index.dataset+':'+index.archive_id+':'+index.archive+':'+day;
   let data = await reportCachedBinary(key);
-  if (!data && offline) data = await reportCachedBinary('oxi-index:'+suffix);
   if (!data && !offline) {
-    data = await edfReportRequest('oxi-index','action=oximetry&day='+day+'&archive='+index.archive,generation,signal);
+    data = await edfReportRequest('oxi-index','action=oximetry&day='+day+'&archive='+index.archive,generation,signal,index.archive_id);
     await reportStoreBinary(key,data);
   }
   if (!data) throw new Error('report_range_not_cached');
-  return {parts:data.parts,version:index.archive,dataset:index.dataset,day};
+  return {parts:data.parts,version:index.archive,archive_id:index.archive_id,dataset:index.dataset,day};
 }
 
 async function refreshReportOximetry() {
@@ -2966,7 +2981,7 @@ async function refreshReportOximetry() {
   try { index = await edfReportRequest('oxi-days','action=days',gen,signal); }
   catch(e) { if (gen === reportGeneration && summary === reportPlot.summary) reportOxiError(e); return; }
   if (gen !== reportGeneration || summary !== reportPlot.summary || index.dataset !== summary.artifact_manifest?.dataset ||
-      index.archive !== reportArchiveRevision) return;
+      !currentReportArchive(index) || index.archive !== reportArchiveRevision) return;
   reportCalendar.cache = index;
   reportCalendar.days = reportArchiveDates(index);
   await reportStoreBinary('current-index',index);
@@ -2982,7 +2997,7 @@ async function refreshReportOximetry() {
 async function attachReportOximetry(summary,index) {
   const gen = reportGeneration, signal = reportController.signal, day = summary.day;
   const revision = reportArchiveRevision;
-  const current = () => gen === reportGeneration && revision === reportArchiveRevision && !signal.aborted && summary === reportPlot.summary &&
+  const current = () => gen === reportGeneration && currentReportArchive(index) && revision === reportArchiveRevision && !signal.aborted && summary === reportPlot.summary &&
     day === reportPlot.summary.day && summary.artifact_manifest.dataset === index.dataset &&
     summary.archiveIndex === index;
   reportOxiNotice(uiMessage('report.oxiLoading'));
@@ -2992,7 +3007,7 @@ async function attachReportOximetry(summary,index) {
   if (!current()) return;
   reportOxiNotice('');
   const open = reportPlot.oxi;
-  if (open && next && open.dataset===next.dataset && open.day===next.day &&
+  if (open && next && open.archive_id===next.archive_id && open.dataset===next.dataset && open.day===next.day &&
       next.parts.length===open.parts.length && next.parts.every((p,i)=>{
         const old=open.parts[i];
         return p.version && p.version===old.version && p.id===old.id && p.device===old.device;
@@ -3076,7 +3091,7 @@ function chooseReportOximetry(device) {
 
 async function loadReportOxiPlots(request, px, signal) {
   const state=reportPlot.oxi;
-  if (!state?.device) return [];
+  if (!state?.device || !currentReportArchive(state)) return [];
   const noon=state.day*86400000+43200000;
   const night=[[noon,noon+86400000]];
   const selected=reportSessions().filter(s=>reportHasChart(s) && !reportPlot.hiddenSessions.has(s.id))
@@ -3092,7 +3107,7 @@ async function loadReportOxiPlots(request, px, signal) {
     let raw=fine || overlap || p.start<noon || p.end>noon+86400000 ||
       (needSubset && intersects(selected,p) && !selected.some(([a,b])=>a<=p.start && b>=p.end));
     const version=p.version || state.version;
-    const prefix=(p.version?'oxi-part:':'oxi:')+state.dataset+':'+version+':'+p.id+':';
+    const prefix='oxi-block:3:'+state.dataset+':'+state.archive_id+':'+version+':'+p.id+':';
     const key=prefix+(raw?'raw':p.hold_ms>1200?'overview:'+p.hold_ms:'overview');
     let data=await reportCachedBinary(key);
     if (!data && !raw) {
@@ -3102,12 +3117,12 @@ async function loadReportOxiPlots(request, px, signal) {
     if (!data) {
       if (lastStatus.report_available!==true) throw new Error('report_range_not_cached');
       data=await edfReportRequest('oxi-block','action=oximetry&day='+state.day+'&archive='+version+
-        '&part='+p.id+'&level='+(raw?'raw':'overview'),request.generation,signal);
+        '&part='+p.id+'&level='+(raw?'raw':'overview'),request.generation,signal,state.archive_id);
       await reportStoreBinary(key,data);
     }
     if (raw) blocks.push({...p,rows:data.rows}); else summaries.push({...p,...data});
   }
-  if (state!==reportPlot.oxi || signal.aborted) throw new DOMException('Aborted','AbortError');
+  if (!currentReportArchive(state) || state!==reportPlot.oxi || signal.aborted) throw new DOMException('Aborted','AbortError');
   const tracks=reportOxiTracks(blocks);
   const whole=reportOxiSelection(tracks,night,summaries);
   const selectedParts=needSubset ? summaries.filter(p=>intersects(selected,p)) : [];
@@ -3529,7 +3544,8 @@ function renderEdfReport(data) {
   const hidden = sameNight ? new Set(reportSessions().filter(s=>reportPlot.hiddenSessions.has(s.id)).map(s=>s.prefix)) : null;
   const view = sameNight && reportPlot.view && reportPlot.full &&
     reportPlot.view.some((v,i)=>v!==reportPlot.full[i]) ? [...reportPlot.view] : null;
-  const archive = sameNight && data.archiveIndex?.archive === reportPlot.oxi?.version ? reportPlot.oxi : null;
+  const archive = sameNight && currentReportArchive(data.archiveIndex) && currentReportArchive(reportPlot.oxi) &&
+    data.archiveIndex.archive === reportPlot.oxi.version ? reportPlot.oxi : null;
   const preferred = sameNight ? reportPlot.oxi?.device : null;
   const subset=sameNight && reportPlot.subset;
   clearReportPlots();

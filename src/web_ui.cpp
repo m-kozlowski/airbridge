@@ -539,6 +539,9 @@ static void appendStatusFields(Output &json, const DeviceStatus::Snapshot &statu
         jsonAddUInt32(json, "report_revision", status.report_revision);
 #if AB_STORAGE_HAS_SDCARD
         const auto &jobs = status.report_jobs;
+        char archive_id[21];
+        snprintf(archive_id, sizeof(archive_id), "%llu", (unsigned long long)status.report_archive_id);
+        jsonAddString(json, "report_archive_id", archive_id);
         jsonAddUInt32(json, "report_last_job", jobs.last_admitted);
         const struct { const char *key; uint32_t slots; } groups[] = {
             {",\"report_ready_jobs\":[", jobs.ready}, {",\"report_pending_jobs\":[", jobs.pending()},
@@ -1066,7 +1069,7 @@ private:
 
 static bool reportQueryKeys(AsyncWebServerRequest *request) {
     const char *keys[] = {"source", "action", "view", "day", "period", "job",
-                          "revision", "archive", "part", "level"};
+                          "revision", "archive_id", "archive", "part", "level"};
     const size_t count = request->params();
     if (count > sizeof(keys) / sizeof(keys[0])) return false;
     for (size_t i = 0; i < count; i++) {
@@ -1144,12 +1147,26 @@ static void handleReport(AsyncWebServerRequest *request) {
         else { invalid(); return; }
     }
 
+    const bool scoped = request->hasParam("archive_id");
+    uint64_t archive_id = 0;
+    if (scoped && (!reportNumber(request, "archive_id", UINT64_MAX, archive_id) || !archive_id)) {
+        invalid(); return;
+    }
     if (request->hasParam("job")) {
         uint32_t id = 0;
         bool qualified = false;
         if (!reportJob(request, source, id, qualified) ||
-            request->params() != (request->hasParam("source") ? 2u : 1u)) {
+            request->params() != (request->hasParam("source") ? 2u : 1u) + scoped ||
+            (scoped && source != SleepReport::Source::Edf)) {
             invalid(); return;
+        }
+        if (scoped) {
+            SleepReport::Publication publication;
+            SleepReport::get_publication(publication);
+            if (archive_id != publication.local.archive_id) {
+                request->send(409, "application/json", "{\"error\":\"report_inputs_changed\"}");
+                return;
+            }
         }
         if (request->method() == HTTP_DELETE) {
             if (source == SleepReport::Source::Device) {
@@ -1199,11 +1216,12 @@ static void handleReport(AsyncWebServerRequest *request) {
     local.day = static_cast<uint16_t>(day);
     local.period = SleepReport::period_days(static_cast<uint16_t>(period));
     local.revision = static_cast<uint32_t>(revision);
-    if (request->hasParam("archive") || request->hasParam("part")) {
+    if (scoped || request->hasParam("archive") || request->hasParam("part")) {
         uint64_t archive = 0, part = 0;
         if (local.action != EdfReport::Action::Oximetry || !reportNumber(request, "archive", UINT32_MAX, archive) ||
             !reportNumber(request, "part", UINT32_MAX, part)) { invalid(); return; }
         local.archive = archive;
+        local.archive_id = archive_id;
         local.part = part;
     }
     if (const auto *level = request->getParam("level")) {
@@ -3091,6 +3109,7 @@ static uint16_t statusChanges(const DeviceStatus::Snapshot &a,
         a.report_oximetry_revision != b.report_oximetry_revision ||
         a.report_state != b.report_state || strcmp(a.report_error, b.report_error) ||
 #if AB_STORAGE_HAS_SDCARD
+        a.report_archive_id != b.report_archive_id ||
         memcmp(&a.report_jobs, &b.report_jobs, sizeof(a.report_jobs)) ||
 #endif
         a.report_available != b.report_available)

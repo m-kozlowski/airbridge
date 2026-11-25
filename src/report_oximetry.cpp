@@ -521,6 +521,16 @@ uint32_t revision() {
     return generation.load();
 }
 
+uint64_t archive_id() {
+    // Until source replacements have durable markers, each boot is a new namespace.
+    static const uint64_t id = [] {
+        uint64_t value;
+        do { esp_fill_random(&value, sizeof(value)); } while (!value);
+        return value;
+    }();
+    return id;
+}
+
 RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     static OxiDayRegistry::Build cursor;
     // No lock across SD I/O: only the caller, ring_csv, can replace either
@@ -575,8 +585,9 @@ bool days(aircannect::LargeTextBuffer &out, uint32_t &version) {
                 if ((!dates.count || dates.p[dates.count - 1] != d) && !dates.push(d)) return false;
         }
     if (dates.count) std::sort(dates.p, dates.p + dates.count);
-    char text[48];
-    snprintf(text, sizeof(text), ",\"archive\":%u,\"oximetry_days\":[", unsigned(version));
+    char text[96];
+    snprintf(text, sizeof(text), ",\"archive_id\":\"%llu\",\"archive\":%u,\"oximetry_days\":[",
+             (unsigned long long)archive_id(), unsigned(version));
     out += text;
     for (size_t i = 0; i < dates.count; ++i)
         if (!i || dates.p[i] != dates.p[i - 1]) {

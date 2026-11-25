@@ -32,6 +32,7 @@ bool live_parts(Parts &out, const SdStorage::OximetryFolder &changed = {});
 bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, uint32_t ring_files,
              uint32_t live_files);
 uint32_t revision();
+uint64_t archive_id();
 // Called only by ring_csv, the sole writer of the published part tables.
 enum class RegistryTurn { Done, More, Failed };
 RegistryTurn rebuild_days(const SdStorage::Session &sd);

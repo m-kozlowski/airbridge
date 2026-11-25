@@ -23,6 +23,7 @@ struct Request {
     uint32_t revision = 0;  // Dataset revision, NOT status.revision; zero accepts latest.
     uint32_t archive = 0, part = 0;
     bool raw = false;
+    uint64_t archive_id = 0;
     bool operator==(const Request &other) const;
 };
 
@@ -44,6 +45,7 @@ struct Status {
     State state = State::Blocked;
     uint32_t revision = 0, data_revision = 0, artifact_revision = 0;
     uint32_t oximetry_revision = 0;
+    uint64_t archive_id = 0;
     uint32_t catalog_generation = 0, files_revision = 0;
     uint32_t sessions = 0;
     char error[48] = {};

@@ -85,6 +85,7 @@ before retrying.
 | `sd`, `sd_error`, `sd_bus`, `sd_bus_clock_khz` | Storage state; all except `sd` require an SD build |
 | `edf`, `edf_prefix`, `edf_errors` | Recording state; non-SD builds return only `edf: "unsupported"` |
 | `clinical_revision`, `report_revision`, `config_revision` | Change counters; see below |
+| `report_archive_id` | SD builds: current oximetry archive namespace as an opaque decimal string; changes on ESP restart. |
 | `report_ready_jobs`, `report_pending_jobs`, `report_stale_jobs`, `report_last_job` | SD builds: retained EDF job IDs (numeric, at most 32 in total) by state, and the last ID admitted this boot (0 before the first job) |
 | `file_upload`, `resmed` | Upload and AirSense firmware operation objects |
 
@@ -377,16 +378,28 @@ compatible `leak_scale` (digital min/max, physical min/max in L/min).
 Older day publications may omit session fields. Do not infer missing
 measurements from chart bounds. Period summaries are unchanged.
 
-When archived oximetry is available, `days` also returns `archive` and
-`oximetry_days` (including dates without CPAP sessions). Request
-`action=oximetry&day=D&archive=V` for that day's parts and device IDs.
+When archived oximetry is available, `days` returns `archive_id`, `archive`
+and `oximetry_days` (including nights without CPAP sessions). Request
+`action=oximetry&day=D&archive_id=ID&archive=V` for that day's parts and
+device IDs. Copy `archive_id` verbatim: it is a decimal **string**, not a
+JavaScript number. Both the day index and individual parts require it;
+a missing or malformed ID returns `400`, a previous boot's ID returns
+`409` when reports are available.
 Add `part=N` for 5-second min/max cells and duration-weighted histograms,
 or `part=N&level=raw` for individual samples. Times are EDF milliseconds;
 raw row offsets are relative to the part start. For live parts, `hold_ms`
 limits how long a reading covers before the next row or the part end.
 For a part request, its own `version` can be used as `archive`. This remains
 valid across changes to other nights. A stale version returns `409`; use
-the current index after `report_oximetry_revision` changes.
+the current index after `report_oximetry_revision` changes. If the request
+returns a job, pass the same `archive_id` when fetching or cancelling it
+(e.g. `?source=edf&job=edf:7&archive_id=ID`). A mismatched ID returns
+`409` without fetching or cancelling the job.
+
+Scope cached oximetry to the EDF dataset **and** `archive_id`. After
+reconnection, confirm the ID against `report_archive_id` in status
+before using cached oximetry, even when the SD card is unavailable.
+Cached EDF artifacts themselves are not scoped to the oximetry archive.
 
 ```sh
 curl --anyauth -u "$AUTH" "$BASE/api/settings"

@@ -15,14 +15,16 @@ namespace EdfReport {
 
 bool Request::operator==(const Request &other) const {
     return action == other.action && view == other.view && day == other.day &&
-        period == other.period && revision == other.revision && archive == other.archive && part == other.part && raw == other.raw;
+        period == other.period && revision == other.revision && archive_id == other.archive_id &&
+        archive == other.archive && part == other.part && raw == other.raw;
 }
 
 bool valid(const Request &request) {
     if (request.action > Action::Oximetry || uint8_t(request.action) == 2 || request.view > View::Period ||
         request.day == UINT16_MAX) return false;
-    if (request.action == Action::Oximetry) return request.day && request.archive && request.view == View::Day && (!request.raw || request.part);
-    if (request.archive || request.part || request.raw) return false;
+    if (request.action == Action::Oximetry)
+        return request.day && request.archive_id && request.archive && request.view == View::Day && (!request.raw || request.part);
+    if (request.archive_id || request.archive || request.part || request.raw) return false;
     if (request.action == Action::History && request.view != View::Day) return false;
     if (request.action == Action::Reindex && (request.view != View::Day || request.revision)) return false;
     if (request.view == View::Period && request.period != 1 && request.period != 7 &&
@@ -4568,7 +4570,9 @@ void init() {
     }
     mutex = xSemaphoreCreateMutex();
     wake = xSemaphoreCreateBinary();
+    const auto archive_id = ReportOximetry::archive_id();
     portENTER_CRITICAL(&status_mux);
+    status.archive_id = archive_id;
     status.supported = true;
     status.data_revision = data_revision;
     ++status.revision;
@@ -4669,7 +4673,8 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     if (!publication.mounted) return reject("no_sd");
     if (!publication.available) return reject("not_idle");
     if (request.revision && request.revision != publication.data_revision) return reject("stale_revision");
-    if (request.action == Action::Oximetry && !request.part && request.archive != ReportOximetry::revision())
+    if (request.action == Action::Oximetry && (request.archive_id != publication.archive_id ||
+        (!request.part && request.archive != ReportOximetry::revision())))
         return reject("stale_revision");
     const bool locked = mutex && xSemaphoreTake(mutex, 0) == pdTRUE;
     bool full = false;

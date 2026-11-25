@@ -38,6 +38,7 @@ struct Snapshot {
     uint32_t report_oximetry_revision = 0;
 #if AB_STORAGE_HAS_SDCARD
     EdfReport::JobList report_jobs;
+    uint64_t report_archive_id = 0;
 #endif
     EdfReport::State report_state = EdfReport::State::Blocked;
     char report_error[48] = {};
@@ -77,6 +78,7 @@ inline Snapshot snapshot() {
     out.report_oximetry_revision = report.local.oximetry_revision;
 #if AB_STORAGE_HAS_SDCARD
     out.report_jobs = report.local.jobs;
+    out.report_archive_id = report.local.archive_id;
 #endif
     out.report_state = report.local.state;
     memcpy(out.report_error, report.local.error, sizeof(out.report_error));
