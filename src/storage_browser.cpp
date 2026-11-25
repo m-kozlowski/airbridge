@@ -412,7 +412,7 @@ const char *mutate(Job &job, uint32_t &changed) {
         const bool renamed = job.session.mutate(job.request.path, destination, [&](fs::FS &fs) {
             if (!check(fs)) return false;
             error = "rename_failed";
-            if (!fs.rename(job.request.path, destination)) return false;
+            if (!SdStorage::before_remove(fs, job.request.path) || !fs.rename(job.request.path, destination)) return false;
             SdStorage::notify_files_changed(job.request.path, destination);
             return true;
         });
@@ -429,7 +429,8 @@ const char *mutate(Job &job, uint32_t &changed) {
         const ZipEntry &entry = job.entries[i - 1];
         const bool removed = job.session.mutate(entry.path, [&](fs::FS &fs) {
             if (job.cancelled.load()) return false;
-            if (!(entry.directory ? fs.rmdir(entry.path) : fs.remove(entry.path))) return false;
+            if (!SdStorage::before_remove(fs, entry.path) ||
+                !(entry.directory ? fs.rmdir(entry.path) : fs.remove(entry.path))) return false;
             SdStorage::notify_files_changed(entry.path);
             return true;
         });

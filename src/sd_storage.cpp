@@ -35,6 +35,7 @@
 #endif
 #include <esp_heap_caps.h>
 #include "sd_card_epoch.h"
+#include "oxi_day_registry.h"
 #include "memory_manager.h"
 #include "uart_arbiter.h"
 #include "airsense_state.h"
@@ -93,6 +94,8 @@ uint32_t file_scope_mask(const char *path) {
         {"/airbridge/resmed-firmware", firmware},
     };
     uint32_t mask = 1u << unsigned(FileScope::All);
+    // FAT may expose a long root (including /airbridge) under a short alias.
+    if (memchr(path + 1, '~', strcspn(path + 1, "/"))) return all;
     for (const auto &root : roots)
         if (paths_overlap(path, root.path)) mask |= root.scopes;
     if (paths_overlap(path, "/airbridge/oximetry")) {
@@ -1502,7 +1505,7 @@ static OximetryFolder oximetry_folder(const char *path) {
     if (!path || strncasecmp(path, prefix, sizeof(prefix) - 1)) return folder;
     const char *source = path + sizeof(prefix) - 1;
     const auto n = strcspn(source, "/");
-    if (!n || n >= sizeof(folder.source)) return folder;
+    if (!n || n >= sizeof(folder.source) || memchr(source, '~', n)) return folder;
     memcpy(folder.source, source, n);
     if (source[n]) {
         const auto *day = source + n + 1;
@@ -1813,6 +1816,16 @@ bool valid_write_path(const char *path) {
     return true;
 }
 
+bool before_remove(fs::FS &fs, const char *path) {
+#if AB_STORAGE_HAS_SDCARD
+    constexpr auto inputs = (1u << unsigned(FileScope::Oximetry)) | (1u << unsigned(FileScope::LiveOximetry));
+    return !(file_scope_mask(path) & inputs) || OxiDayRegistry::discard_seal(fs);
+#else
+    (void)fs; (void)path;
+    return true;
+#endif
+}
+
 const char *Session::publish_file(const char *temporary, const char *path,
                                   bool overwrite, const char *backup) const {
 #if AB_STORAGE_HAS_SDCARD
@@ -1825,6 +1838,7 @@ const char *Session::publish_file(const char *temporary, const char *path,
             file.close();
             if (!overwrite) { error = "file_exists"; return false; }
             if (fs.exists(backup)) { error = "backup_exists"; return false; }
+            if (!before_remove(fs, path)) return false;
         }
         if (!OxiExport::before_publish(fs, path)) { error = "day_revision_write"; return false; }
         if (exists && !fs.rename(path, backup)) return false;

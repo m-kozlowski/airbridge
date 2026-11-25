@@ -85,7 +85,7 @@ before retrying.
 | `sd`, `sd_error`, `sd_bus`, `sd_bus_clock_khz` | Storage state; all except `sd` require an SD build |
 | `edf`, `edf_prefix`, `edf_errors` | Recording state; non-SD builds return only `edf: "unsupported"` |
 | `clinical_revision`, `report_revision`, `config_revision` | Change counters; see below |
-| `report_archive_id` | SD builds: current oximetry archive namespace as an opaque decimal string; changes on ESP restart. |
+| `report_archive_id` | SD builds: verified oximetry archive ID as a decimal string, or `"0"` until verified. An unchanged archive retains its ID and version across ESP restarts. |
 | `report_ready_jobs`, `report_pending_jobs`, `report_stale_jobs`, `report_last_job` | SD builds: retained EDF job IDs (numeric, at most 32 in total) by state, and the last ID admitted this boot (0 before the first job) |
 | `file_upload`, `resmed` | Upload and AirSense firmware operation objects |
 
@@ -383,7 +383,7 @@ and `oximetry_days` (including nights without CPAP sessions). Request
 `action=oximetry&day=D&archive_id=ID&archive=V` for that day's parts and
 device IDs. Copy `archive_id` verbatim: it is a decimal **string**, not a
 JavaScript number. Both the day index and individual parts require it;
-a missing or malformed ID returns `400`, a previous boot's ID returns
+a missing or malformed ID returns `400`, a mismatched ID returns
 `409` when reports are available.
 Add `part=N` for 5-second min/max cells and duration-weighted histograms,
 or `part=N&level=raw` for individual samples. Times are EDF milliseconds;
@@ -397,8 +397,10 @@ returns a job, pass the same `archive_id` when fetching or cancelling it
 `409` without fetching or cancelling the job.
 
 Scope cached oximetry to the EDF dataset **and** `archive_id`. After
-reconnection, confirm the ID against `report_archive_id` in status
-before using cached oximetry, even when the SD card is unavailable.
+reconnection, confirm the nonzero ID and index version against
+`report_archive_id` and `report_oximetry_revision` in status before using
+cached oximetry. Replacing an existing BIN invalidates the namespace even
+when its path and byte length do not change.
 Cached EDF artifacts themselves are not scoped to the oximetry archive.
 
 ```sh

@@ -370,15 +370,12 @@ bool archive_source(const char *source, const char *day, ReportOximetry::Parts *
 }
 
 bool scan(bool rings = true, bool live = true, bool incremental = false) {
-    static uint32_t published_clocks;
-    static bool ring_complete = false;
     ReportOximetry::Parts memory, streams;
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
     const auto old_clocks = EdfCatalog::revision();
     if (rings) {
         OximetryFolder folder;
-        if (incremental && ring_complete && old_clocks == published_clocks &&
-            !ReportOximetry::retain_other_folders(false, memory, folder)) return false;
+        if (incremental && !ReportOximetry::retain_other_folders(false, memory, folder)) return false;
         Items<Name> sources;
         if (!names(Root, sources, true, valid_source)) return false;
         for (size_t i = 0; i < sources.count; ++i)
@@ -392,12 +389,7 @@ bool scan(bool rings = true, bool live = true, bool incremental = false) {
     }
     if ((rings && (old_files != files_revision(FileScope::Oximetry) || old_clocks != EdfCatalog::revision())) ||
         (live && old_live != files_revision(FileScope::LiveOximetry))) return false;
-    if (!ReportOximetry::publish(memory, rings, streams, live, old_files, old_live)) return false;
-    if (rings) {
-        published_clocks = old_clocks;
-        ring_complete = true;
-    }
-    return true;
+    return ReportOximetry::publish(memory, rings, streams, live, old_files, old_live, old_clocks);
 }
 
 void finish_attempt(unsigned pending, bool yielded = false) {
@@ -409,7 +401,6 @@ void finish_attempt(unsigned pending, bool yielded = false) {
 
 void archive_work(unsigned work) {
     unsigned remaining = 0;
-    const auto previous = ReportOximetry::revision();
     const auto clocks = EdfCatalog::revision();
     if ((work & (ScanRings | ScanLive)) && !scan(work & ScanRings, work & ScanLive, true))
         remaining = work & (ScanRings | ScanLive);
@@ -427,7 +418,7 @@ void archive_work(unsigned work) {
         }
     }
     bool yielded = false;
-    if ((work & BuildDays) || previous != ReportOximetry::revision()) {
+    if (work & (BuildDays | ScanRings | ScanLive)) {
         remaining |= BuildDays;
         if (!(remaining & (ScanLive | ScanRings)) && clocks == EdfCatalog::revision()) {
             Turn sd;

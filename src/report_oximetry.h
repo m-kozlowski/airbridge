@@ -17,7 +17,7 @@ struct Recording {
 struct Extent {
     int64_t start = 0, end = 0;
     uint32_t first = 0, bytes = 0, recording = 0;
-    uint32_t id = 0, version = 0;
+    uint32_t id = 0, version = 0, local_id = 0;
 };
 struct Part : Recording, Extent {};
 struct Parts : OxiArchive::Items<Extent> {
@@ -30,9 +30,10 @@ struct Parts : OxiArchive::Items<Extent> {
 bool retain_other_folders(bool live, Parts &out, SdStorage::OximetryFolder &changed);
 bool live_parts(Parts &out, const SdStorage::OximetryFolder &changed = {});
 bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, uint32_t ring_files,
-             uint32_t live_files);
+             uint32_t live_files, uint32_t clock_revision);
 uint32_t revision();
-uint64_t archive_id();
+struct Identity { uint64_t id = 0; uint32_t version = 0; };
+Identity identity();
 // Called only by ring_csv, the sole writer of the published part tables.
 enum class RegistryTurn { Done, More, Failed };
 RegistryTurn rebuild_days(const SdStorage::Session &sd);
@@ -44,7 +45,7 @@ struct Original {
     bool live = false;
 };
 bool originals(OxiArchive::Items<Original> &out, bool &ready);
-bool days(aircannect::LargeTextBuffer &out, uint32_t &version);
+bool days(aircannect::LargeTextBuffer &out, Identity &archive);
 int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
-         aircannect::LargeTextBuffer &out);
+         aircannect::LargeTextBuffer &out, uint64_t archive_id);
 }

@@ -2,17 +2,16 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "report_oximetry.h"
 #include "oxi_day_registry.h"
+#include "edf_catalog.h"
 #include "oxi_sources.h"
 #include "oximetry_csv.h"
 #include "oxi_ble_measurement.h"
 #include "ring_bin_layout.h"
 #include <algorithm>
-#include <atomic>
 #include <charconv>
 #include <cmath>
 #include <mutex>
 #include <memory>
-#include <esp_random.h>
 
 namespace ReportOximetry {
 namespace {
@@ -20,10 +19,16 @@ using namespace OxiArchive;
 constexpr uint16_t JitterMs = 200, DefaultHold = 1000 + JitterMs;
 constexpr uint32_t LiveBlock = 96 * 1024;
 Parts ring_index, live_index;
-uint32_t ring_files = 0, live_files = 0;
+uint32_t ring_files = 0, live_files = 0, ring_clocks = 0;
 bool rings_loaded = false, live_loaded = false;
 std::mutex index_mutex;
-std::atomic<uint32_t> generation{0};
+uint32_t generation = 0; // ring_csv's scan revision, independent of the public archive version.
+std::mutex identity_mutex;
+Identity published;
+uint64_t published_epoch = 0;
+uint32_t published_rings = 0, published_live = 0;
+uint32_t published_clocks = 0;
+bool uses_ring_clock = false;
 uint32_t last_part_id = 0;
 
 struct Row {
@@ -383,6 +388,7 @@ const Extent *Parts::find(uint32_t id) const {
 bool retain_other_folders(bool live, Parts &out, SdStorage::OximetryFolder &changed) {
     std::lock_guard<std::mutex> lock(index_mutex);
     if (!(live ? live_loaded : rings_loaded)) return true;
+    if (!live && ring_clocks != EdfCatalog::revision()) return true;
     changed = SdStorage::oximetry_changes(live ? FileScope::LiveOximetry : FileScope::Oximetry,
                                           live ? live_files : ring_files);
     if (!*changed.source) return true;
@@ -423,12 +429,9 @@ bool live_parts(Parts &out, const SdStorage::OximetryFolder &changed) {
 }
 
 bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, uint32_t rfiles,
-             uint32_t lfiles) {
+             uint32_t lfiles, uint32_t clocks) {
     if (replace_rings && !resolve(rings)) return false;
     std::lock_guard<std::mutex> lock(index_mutex);
-    uint32_t version = generation.load();
-    if (!version) version = esp_random();
-    version = version == UINT32_MAX ? 1 : version + 1;
     auto order = [](const Parts &a, const Extent &p, const Parts &b, const Extent &q) {
         int cmp = strcmp(a.recordings.p[p.recording].path, b.recordings.p[q.recording].path);
         return cmp ? cmp < 0 : p.first < q.first;
@@ -444,7 +447,7 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
         for (size_t i = 0; i < src.count; ++i) {
             auto &p = src.p[i];
             if (!src.by_id.push(i)) return false;
-            if (p.id) continue; // Outside the changed directory.
+            if (p.local_id) continue; // Outside the changed directory.
             if (before == after || outside(src.recordings.p[p.recording], folder)) {
                 while (k < dst.count && order(dst, dst.p[k], src, p)) ++k;
                 if (k < dst.count && !order(src, p, dst, dst.p[k])) {
@@ -453,18 +456,14 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
                     if (p.start == q.start && p.end == q.end && p.bytes == q.bytes && a.offset == b.offset &&
                         a.step == b.step && a.hold_ms == b.hold_ms && a.stride == b.stride &&
                         a.utc_start_ms == b.utc_start_ms && a.size == b.size) {
-                        p.id = q.id;
-                        p.version = q.version;
+                        p.local_id = q.local_id;
                         continue;
                     }
                 }
             }
             if (!++last_part_id) ++last_part_id;
-            p.id = last_part_id;
-            p.version = version;
+            p.local_id = last_part_id;
         }
-        if (src.count > 1)
-            std::sort(src.by_id.p, src.by_id.p + src.count, [&](auto a, auto b) { return src.p[a].id < src.p[b].id; });
         return true;
     };
     if ((replace_rings && !index_ids(ring_index, rings, FileScope::Oximetry, ring_files, rfiles)) ||
@@ -484,7 +483,7 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
         if (a.count != b.count || a.recordings.count != b.recordings.count) return true;
         for (size_t i = 0; i < a.count; ++i) {
             const auto &p = a.p[i], &q = b.p[i];
-            if (p.id != q.id) return true;
+            if (p.local_id != q.local_id) return true;
             const auto &r = a.recordings.p[p.recording], &s = b.recordings.p[q.recording];
             if (strcmp(r.device, s.device) || strcmp(r.peer, s.peer) || strcmp(r.serial, s.serial))
                 return true;
@@ -494,6 +493,16 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
     const bool changed =
         (replace_rings && (!rings_loaded || different(ring_index, rings) || ring_files != rfiles)) ||
         (replace_live && (!live_loaded || different(live_index, live) || live_files != lfiles));
+    if (replace_rings) ring_clocks = clocks;
+    if (!changed) {
+        std::lock_guard<std::mutex> state(identity_mutex);
+        published_clocks = ring_clocks;
+        return true;
+    }
+    {
+        std::lock_guard<std::mutex> state(identity_mutex);
+        published = {};
+    }
     if (replace_rings) {
         replace(ring_index, rings);
         ring_files = rfiles;
@@ -504,40 +513,56 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
         live_files = lfiles;
         live_loaded = true;
     }
-    if (changed) {
-        OxiSources::ArchiveUpdate sources;
-        for (auto *list : {&ring_index, &live_index}) {
-            for (size_t i = 0; i < list->recordings.count; ++i) {
-                const auto &r = list->recordings.p[i];
-                sources.recording(r.stride ? r.device : r.source, r.serial, r.utc_start_ms);
-            }
+    OxiSources::ArchiveUpdate sources;
+    for (auto *list : {&ring_index, &live_index}) {
+        for (size_t i = 0; i < list->recordings.count; ++i) {
+            const auto &r = list->recordings.p[i];
+            sources.recording(r.stride ? r.device : r.source, r.serial, r.utc_start_ms);
         }
-        generation.store(version);
     }
+    if (!++generation) ++generation;
     return true;
 }
 
-uint32_t revision() {
-    return generation.load();
+Identity identity() {
+    std::lock_guard<std::mutex> lock(identity_mutex);
+    return published.id && (!uses_ring_clock || published_clocks == EdfCatalog::revision()) &&
+        published_epoch == card_epoch() && published_rings == files_revision(FileScope::Oximetry) &&
+        published_live == files_revision(FileScope::LiveOximetry) ? published : Identity{};
 }
 
-uint64_t archive_id() {
-    // Until source replacements have durable markers, each boot is a new namespace.
-    static const uint64_t id = [] {
-        uint64_t value;
-        do { esp_fill_random(&value, sizeof(value)); } while (!value);
-        return value;
-    }();
-    return id;
-}
+uint32_t revision() { return identity().version; }
 
 RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     static OxiDayRegistry::Build cursor;
     // No lock across SD I/O: only the caller, ring_csv, can replace either
     // table. HTTP and export only read them. Never commit a partial scan.
-    if (!rings_loaded || !live_loaded || ring_files != files_revision(FileScope::Oximetry) ||
+    if (!rings_loaded || !live_loaded || (ring_index.count && ring_clocks != EdfCatalog::revision()) ||
+        ring_files != files_revision(FileScope::Oximetry) ||
         live_files != files_revision(FileScope::LiveOximetry)) return RegistryTurn::Failed;
-    return cursor.step(sd, revision(), ring_index, live_index);
+    {
+        std::lock_guard<std::mutex> lock(index_mutex);
+        if (identity().id) return RegistryTurn::Done;
+        std::lock_guard<std::mutex> state(identity_mutex);
+        published = {};
+    }
+    const auto result = cursor.step(sd, generation, ring_index, live_index, ring_files, live_files);
+    if (result == RegistryTurn::Done) {
+        std::lock_guard<std::mutex> lock(index_mutex);
+        for (auto *parts : {&ring_index, &live_index}) {
+            if (parts->count > 1)
+                std::sort(parts->by_id.p, parts->by_id.p + parts->count,
+                          [&](auto a, auto b) { return parts->p[a].id < parts->p[b].id; });
+        }
+        std::lock_guard<std::mutex> state(identity_mutex);
+        published_epoch = cursor.epoch;
+        published_rings = ring_files;
+        published_live = live_files;
+        published_clocks = ring_clocks;
+        uses_ring_clock = ring_index.count != 0;
+        published = {cursor.archive_id, cursor.archive_version};
+    }
+    return result;
 }
 
 bool originals(Items<Original> &out, bool &ready) {
@@ -571,10 +596,10 @@ bool originals(Items<Original> &out, bool &ready) {
     return true;
 }
 
-bool days(aircannect::LargeTextBuffer &out, uint32_t &version) {
+bool days(aircannect::LargeTextBuffer &out, Identity &archive) {
     std::lock_guard<std::mutex> lock(index_mutex);
-    version = revision();
-    if (!version) return true;
+    archive = identity();
+    if (!archive.id) return true;
     OxiArchive::Items<uint16_t> dates;
     for (auto *list : {&ring_index, &live_index})
         for (size_t i = 0; i < list->count; ++i) {
@@ -587,7 +612,7 @@ bool days(aircannect::LargeTextBuffer &out, uint32_t &version) {
     if (dates.count) std::sort(dates.p, dates.p + dates.count);
     char text[96];
     snprintf(text, sizeof(text), ",\"archive_id\":\"%llu\",\"archive\":%u,\"oximetry_days\":[",
-             (unsigned long long)archive_id(), unsigned(version));
+             (unsigned long long)archive.id, unsigned(archive.version));
     out += text;
     for (size_t i = 0; i < dates.count; ++i)
         if (!i || dates.p[i] != dates.p[i - 1]) {
@@ -598,24 +623,26 @@ bool days(aircannect::LargeTextBuffer &out, uint32_t &version) {
 }
 
 int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
-         aircannect::LargeTextBuffer &out) {
+         aircannect::LargeTextBuffer &out, uint64_t archive_id) {
     const int64_t noon = (int64_t(day) * 86400 + 43200) * 1000;
     Part chosen;
     uint32_t files = 0, seen = 0;
     out.clear();
     {
         std::lock_guard<std::mutex> lock(index_mutex);
+        const auto archive = identity();
+        if (!archive.id || archive.id != archive_id) return 409;
         if (part) {
-            seen = revision();
+            seen = archive.version;
             for (const auto *list : {&ring_index, &live_index}) {
                 if (auto p = list->find(part)) { chosen = list->at(p - list->p); break; }
             }
-            if (version != revision() && version != chosen.version) return 409;
+            if (version != seen && version != chosen.version) return 409;
             if (!chosen.id) return 404;
             if (chosen.start >= noon + 86400000 || chosen.end <= noon) return 404;
             files = chosen.stride ? ring_files : live_files;
         } else {
-            if (version != revision()) return 409;
+            if (version != archive.version) return 409;
             out += "{\"parts\":[";
             bool comma = false;
             for (auto *list : {&ring_index, &live_index})
@@ -645,7 +672,9 @@ int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t 
     if (!samples(sd, chosen, raw, out)) return 422;
     if (!sd.valid() || !current()) return 409;
     std::lock_guard<std::mutex> lock(index_mutex);
-    if (seen == revision()) return 200;
+    const auto archive = identity();
+    if (archive.id != archive_id) return 409;
+    if (seen == archive.version) return 200;
     const auto &list = chosen.stride ? ring_index : live_index;
     const auto *found = list.find(chosen.id);
     return found && found->version == chosen.version ? 200 : 409;

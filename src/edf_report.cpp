@@ -328,7 +328,8 @@ struct Job {
     Request request;
     JobState state = JobState::Free;
     uint32_t id = 0, completed_ms = 0, data_revision = 0, cache_generation = 0;
-    uint32_t artifact_revision = 0, files_revision = 0, archive_revision = 0, result_catalog = 0;
+    uint32_t artifact_revision = 0, files_revision = 0, result_catalog = 0;
+    ReportOximetry::Identity archive;
     std::atomic<uint16_t> readers{0};
     std::atomic<uint16_t> consumers{1}, deliveries{0};
     bool cancelled = false, shared = false;
@@ -710,7 +711,7 @@ bool reset_job(Job &job) {
 struct ResultInputs {
     EdfCatalog::Status catalog;
     const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Reports);
-    const uint32_t archive = ReportOximetry::revision();
+    const ReportOximetry::Identity archive = ReportOximetry::identity();
     const bool readable = SdStorage::mounted() && SdStorage::local_access_allowed();
 
     ResultInputs() { EdfCatalog::get_status(catalog); }
@@ -721,7 +722,8 @@ struct ResultInputs {
         const auto action = job.request.action;
         return !readable || job.files_revision != files || job.data_revision != data ||
             (!job.recovered_index && job.result_catalog != catalog.generation) ||
-            ((action == Action::Days || action == Action::Oximetry) && job.archive_revision != archive);
+            ((action == Action::Days || action == Action::Oximetry) &&
+             (job.archive.id != archive.id || job.archive.version != archive.version));
     }
 };
 
@@ -2407,7 +2409,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     }
     job.body.print("]");
     aircannect::Memory::free(days);
-    if (include_archive && !ReportOximetry::days(job.body, job.archive_revision)) return false;
+    if (include_archive && !ReportOximetry::days(job.body, job.archive)) return false;
     return job.body.print("}") && job.body.good();
 }
 
@@ -4268,7 +4270,7 @@ bool work_once() {
         job->wait_reason = "working";
         job->indexing = true;
         job->files_revision = SdStorage::files_revision(SdStorage::FileScope::Reports);
-        job->archive_revision = ReportOximetry::revision();
+        job->archive = ReportOximetry::identity();
         job->recovered_index = false;
     }
     JobTiming timing(job);
@@ -4302,7 +4304,7 @@ bool work_once() {
                 parsed["data_revision"] = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
                 const size_t written = serializeJson(parsed, job->body);
                 recovered_index = job->body.good() && written == measureJson(parsed) &&
-                    job->body.remove_suffix('}') && ReportOximetry::days(job->body, job->archive_revision) &&
+                    job->body.remove_suffix('}') && ReportOximetry::days(job->body, job->archive) &&
                     job->body.append("}");
             }
             if (!recovered_index) job->body.clear();
@@ -4449,7 +4451,7 @@ bool work_once() {
         else if (job->request.action == Action::Reindex) success = reindex(session, *job);
         else if (job->request.action == Action::Oximetry) {
             const int code = ReportOximetry::read(session, job->request.day, job->request.archive,
-                                                  job->request.part, job->request.raw, job->body);
+                                                  job->request.part, job->request.raw, job->body, job->request.archive_id);
             success = code == 200;
             if (!success) error_body(*job, code, code == 409 ? "stale_archive" : "oximetry_unavailable");
         }
@@ -4572,9 +4574,7 @@ void init() {
     }
     mutex = xSemaphoreCreateMutex();
     wake = xSemaphoreCreateBinary();
-    const auto archive_id = ReportOximetry::archive_id();
     portENTER_CRITICAL(&status_mux);
-    status.archive_id = archive_id;
     status.supported = true;
     status.data_revision = data_revision;
     ++status.revision;
@@ -4608,9 +4608,13 @@ void tick() {
     const bool available = local && mounted && worker_task && AirSenseState::local_background_allowed();
     const uint32_t catalog = EdfCatalog::revision(), files = SdStorage::files_revision(SdStorage::FileScope::Reports);
     bool changed = false, invalidated = false;
-    const auto archive = ReportOximetry::revision();
+    const auto archive = ReportOximetry::identity();
     portENTER_CRITICAL(&status_mux);
-    if (status.oximetry_revision != archive) { status.oximetry_revision = archive; changed = true; }
+    if (status.archive_id != archive.id || status.oximetry_revision != archive.version) {
+        status.archive_id = archive.id;
+        status.oximetry_revision = archive.version;
+        changed = true;
+    }
     // A deliberate USB unmount pauses reports, not a request to rebuild metadata.
     if (local && status.mounted != mounted) {
         status.mounted = mounted;
@@ -4675,9 +4679,11 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     if (!publication.mounted) return reject("no_sd");
     if (!publication.available) return reject("not_idle");
     if (request.revision && request.revision != publication.data_revision) return reject("stale_revision");
-    if (request.action == Action::Oximetry && (request.archive_id != publication.archive_id ||
-        (!request.part && request.archive != ReportOximetry::revision())))
-        return reject("stale_revision");
+    if (request.action == Action::Oximetry) {
+        const auto archive = ReportOximetry::identity();
+        if (request.archive_id != archive.id || (!request.part && request.archive != archive.version))
+            return reject("stale_revision");
+    }
     const bool locked = mutex && xSemaphoreTake(mutex, 0) == pdTRUE;
     bool full = false;
     if (join_active(request, id, full)) {

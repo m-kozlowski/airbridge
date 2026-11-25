@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <fcntl.h>
+#include <esp_random.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -15,23 +16,48 @@ namespace {
 using namespace SdStorage;
 using namespace ReportOximetry;
 constexpr char Banks[][28] = {"/airbridge/oxi-index/a.bin", "/airbridge/oxi-index/b.bin"};
+constexpr char Seal[] = "/airbridge/oxi-index/seal";
 constexpr size_t Head = 56, Directory = 256 * 4, Entry = 336, PageHeader = 8, Batch = 6;
 struct BankInfo {
-    uint64_t epoch = 0;
+    uint64_t epoch = 0, id = 0;
     uint32_t seq = 0, count = 0, high_id = 0, version = 0;
 };
 constexpr size_t BlockId = 16, BlockVersion = 20, Axis = 24, Path = 60, BootPart = 328, RowCheck = 332;
 constexpr uint32_t FirstRow = Head + Directory;
 constexpr uint8_t zeroes[FirstRow] = {};
 
-int bank(fs::FS &fs, unsigned slot, int flags) {
-    char path[64];
+bool native(fs::FS &fs, const char *file, char (&path)[64]) {
     const auto *mount = fs.mountpoint();
-    if (!mount || !*mount || snprintf(path, sizeof(path), "%s%s", mount, Banks[slot]) >= int(sizeof(path))) {
+    if (!mount || !*mount || snprintf(path, sizeof(path), "%s%s", mount, file) >= int(sizeof(path))) {
         errno = EINVAL;
-        return -1;
+        return false;
     }
-    return ::open(path, flags, 0666);
+    return true;
+}
+int open_file(fs::FS &fs, const char *file, int flags) {
+    char path[64];
+    return native(fs, file, path) ? ::open(path, flags, 0666) : -1;
+}
+// A seal identifies one fully committed bank. Missing or torn is a cache miss;
+// an I/O error is retried rather than mistaken for an empty archive.
+bool read_seal(fs::FS &fs, uint32_t seq, uint64_t id, bool &matches) {
+    matches = false;
+    int fd = open_file(fs, Seal, O_RDONLY);
+    if (fd < 0) return errno == ENOENT;
+    uint8_t s[17];
+    const auto n = ::read(fd, s, sizeof(s));
+    matches = n == 16 && id && get_le32(s) == seq && get_le32(s + 4) == uint32_t(id) &&
+        get_le32(s + 8) == uint32_t(id >> 32) && get_le32(s + 12) == crc32_ieee(s, 12);
+    return !::close(fd) && n >= 0;
+}
+bool seal(fs::FS &fs, uint32_t seq, uint64_t id) {
+    uint8_t s[16];
+    put_le32(s, seq); put_le32(s + 4, uint32_t(id)); put_le32(s + 8, uint32_t(id >> 32));
+    put_le32(s + 12, crc32_ieee(s, 12));
+    int fd = open_file(fs, Seal, O_WRONLY | O_CREAT | O_TRUNC);
+    if (fd < 0) return false;
+    const bool ok = ::write(fd, s, sizeof(s)) == sizeof(s) && !::fsync(fd);
+    return !::close(fd) && ok;
 }
 bool at(int fd, uint32_t pos) { return ::lseek(fd, pos, SEEK_SET) == off_t(pos); }
 bool write_at(int fd, uint32_t pos, const uint8_t *p, size_t n) {
@@ -51,7 +77,7 @@ bool link(int fd, uint32_t pos, uint32_t value) {
 // A short/torn header is an uncommitted bank. An I/O error is not evidence
 // that a bank is free: never truncate the other bank on that basis.
 bool committed(fs::FS &fs, unsigned slot, BankInfo &info) {
-    int fd = bank(fs, slot, O_RDONLY);
+    int fd = open_file(fs, Banks[slot], O_RDONLY);
     if (fd < 0) return errno == ENOENT;
     uint8_t h[Head];
     struct stat st{};
@@ -68,6 +94,7 @@ bool committed(fs::FS &fs, unsigned slot, BankInfo &info) {
                 info.version = get_le32(h + 24);
                 info.count = get_le32(h + 36);
                 info.high_id = get_le32(h + 40);
+                info.id = get_le32(h + 44) | (uint64_t(get_le32(h + 48)) << 32);
             }
         }
     }
@@ -80,7 +107,7 @@ void word64(uint8_t *p, uint64_t value) {
 void encode(uint8_t *p, const Extent &e, const Recording &r) {
     put_le32(p, e.first); put_le32(p + 4, e.bytes);
     put_le32(p + 8, r.size); put_le32(p + 12, r.step);
-    put_le32(p + BootPart, e.id); // Only compared when this process wrote the previous bank.
+    put_le32(p + BootPart, e.local_id);
     word64(p + 24, e.start); word64(p + 32, e.end);
     word64(p + 40, r.offset); word64(p + 48, r.utc_start_ms);
     put_le16(p + 56, r.hold_ms); p[58] = r.stride;
@@ -106,7 +133,7 @@ bool merge_rows(fs::FS &fs, int fd, Build &n, uint8_t *rows, unsigned count, uin
     const auto prior = n.sequence - 1;
     int reader = -1;
     if (n.previous_part < n.previous_count) {
-        reader = bank(fs, prior & 1, O_RDONLY);
+        reader = open_file(fs, Banks[prior & 1], O_RDONLY);
         if (reader < 0) return false;
     }
     unsigned used = 0, reads = 0;
@@ -155,8 +182,13 @@ bool merge_rows(fs::FS &fs, int fd, Build &n, uint8_t *rows, unsigned count, uin
 }
 }
 
+bool discard_seal(fs::FS &fs) {
+    char path[64];
+    return native(fs, Seal, path) && (!::unlink(path) || errno == ENOENT);
+}
+
 ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t version,
-                                         const Parts &rings, const Parts &live) {
+                                         Parts &rings, Parts &live, uint32_t rfiles, uint32_t lfiles) {
     using T = RegistryTurn;
     const auto media = card_epoch();
     if (!media || !version) return T::Failed;
@@ -177,7 +209,8 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         const auto &prev = slots[slots[1].seq > slots[0].seq];
         const auto seq = prev.seq + 1;
         if (!seq || !sd.mutate(Banks[seq & 1], [&](fs::FS &fs) {
-            int fd = bank(fs, seq & 1, O_RDWR | O_CREAT | O_TRUNC);
+            if (!read_seal(fs, prev.seq, prev.id, sealed_base)) return false;
+            int fd = open_file(fs, Banks[seq & 1], O_RDWR | O_CREAT | O_TRUNC);
             if (fd < 0) return false;
             const bool ok = write_at(fd, 0, zeroes, FirstRow);
             return !::close(fd) && ok;
@@ -185,7 +218,10 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         sequence = seq;
         length = FirstRow;
         high_id = prev.high_id;
-        changed = prev.epoch != media || !prev.version || damaged == prev.seq;
+        changed = !sealed_base || prev.epoch != media || !prev.version || damaged == prev.seq;
+        sealed_base = !changed;
+        archive_id = sealed_base ? prev.id : 0;
+        while (!archive_id) esp_fill_random(&archive_id, sizeof(archive_id));
         if (!changed) {
             previous_count = prev.count;
             archive_version = prev.version;
@@ -223,7 +259,7 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
     }
     bool touched = false, corrupt = false;
     const bool ok = sd.mutate(Banks[sequence & 1], [&](fs::FS &fs) {
-        int fd = bank(fs, sequence & 1, O_RDWR);
+        int fd = open_file(fs, Banks[sequence & 1], O_RDWR);
         if (fd < 0) {
             touched = errno == ENOENT;
             return false;
@@ -233,13 +269,19 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
             if (::lseek(fd, 0, SEEK_END) != off_t(length)) return false;
             if (merging) return merge_rows(fs, fd, next, page, count, old, corrupt);
             if (!count) {
+                if (card_epoch() != epoch || files_revision(FileScope::Oximetry) != rfiles ||
+                    files_revision(FileScope::LiveOximetry) != lfiles) return false;
+                bool trusted;
+                if (sealed_base && (!read_seal(fs, sequence - 1, archive_id, trusted) || !trusted)) return false;
                 uint8_t h[Head] = {'A','B','O','X','D','A','Y','2'};
                 put_le32(h + 8, sequence); put_le32(h + 12, length);
                 word64(h + 16, epoch); put_le32(h + 24, changed ? sequence : archive_version);
                 put_le32(h + 28, days); put_le32(h + 32, refs);
                 put_le32(h + 36, written); put_le32(h + 40, high_id);
+                word64(h + 44, archive_id);
                 put_le32(h + 52, crc32_ieee(h, 52));
-                return !::fsync(fd) && write_at(fd, 0, h, sizeof(h)) && !::fsync(fd);
+                return !::fsync(fd) && write_at(fd, 0, h, sizeof(h)) && !::fsync(fd) &&
+                    seal(fs, sequence, archive_id);
             }
             const auto bytes = PageHeader + count * 4 + 4;
             if (length > INT32_MAX - Directory - bytes) return false;
@@ -275,9 +317,19 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         }
         return T::Failed;
     }
+    // These tables are private to the builder until the identity is published.
+    for (size_t i = written; i < next.written; ++i) {
+        auto &e = i < rings.count ? rings.p[i] : live.p[i - rings.count];
+        const auto *row = page + (i - written) * Entry;
+        e.id = get_le32(row + BlockId);
+        e.version = get_le32(row + BlockVersion);
+    }
     *this = next;
     complete = !count;
-    if (complete) local_commit = sequence;
+    if (complete) {
+        local_commit = sequence;
+        if (changed) archive_version = sequence;
+    }
     return complete ? T::Done : T::More;
 }
 }
