@@ -135,6 +135,8 @@ input::file-selector-button{font:inherit}
 .report-date-controls .btn{padding:7px 9px}
 .report-note{font-size:12px;color:var(--text-dim);margin:12px 0;line-height:1.5}
 .report-note:empty{display:none}
+.report-inline-status{display:flex;align-items:center;gap:8px;color:var(--text-dim);font-size:12px}
+.report-inline-status:has(span:empty):has(button[hidden]){display:none}
 #reportAvailability{display:block;min-height:1.5em}
 #reportGrid .stat{gap:12px;align-items:baseline}
 .report-result-head{position:relative;display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
@@ -673,6 +675,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
         <div class="card report-plots" id="reportChartsCard" hidden>
           <div class="report-chart-toolbar"><h3><span data-i18n="report.charts"></span></h3><fieldset class="report-chart-actions" id="reportZoom"><span id="reportCursor" aria-live="off"></span><button class="btn" aria-label="" data-i18n-aria-label="report.zoomIn" onclick="zoomReportViewport(0.5)">+</button><button class="btn" aria-label="" data-i18n-aria-label="report.zoomOut" onclick="zoomReportViewport(2)">-</button><button class="btn" onclick="resetReportViewport()" title="" data-i18n-title="report.resetZoom"><span data-i18n="common.reset"></span></button></fieldset></div>
           <div class="report-sessions" id="reportSessions" role="group" aria-label="" data-i18n-aria-label="report.sessions"></div>
+          <div class="report-inline-status"><span id="reportOxiNote" role="status"></span><button class="btn" id="reportOxiRetry" hidden onclick="retryReportOximetry()" data-i18n="report.retry"></button></div>
           <p class="report-note" id="reportSeriesNote" role="status"></p>
           <div class="report-channel-options" id="reportChannelOptions"></div>
           <div class="chart-card" id="reportEventCard"><div class="report-chart-head"><span data-i18n="report.events"></span></div><canvas id="reportEventStrip" height="76" aria-label="" data-i18n-aria-label="report.respiratoryEvents" tabindex="0"></canvas></div>
@@ -2227,7 +2230,7 @@ async function reportArtifactSeries(request, px, signal, publish) {
   const manifest = reportPlot.summary.artifact_manifest;
   const data = {from_ms:request.view[0],to_ms:request.view[1],requested_from_ms:request.view[0],requested_to_ms:request.view[1],
     channels:[],events:[],partial:!!reportPlot.summary.partial,events_truncated:false,excluded:request.excluded,data_revision:reportPlot.summary.data_revision};
-  const channels = new Map(), sources = [];
+  const channels = new Map();
   for (const artifact of manifest.artifacts) {
     if (reportPlot.hiddenSessions.has(artifact.session)) continue;
     const tracks = (await reportArtifactTracks(manifest,artifact,signal)).filter(track =>
@@ -2236,26 +2239,29 @@ async function reportArtifactSeries(request, px, signal, publish) {
       if (!reportSignalIds.slice(0,12).includes(track.id)) continue;
       if (!channels.has(track.id)) channels.set(track.id,{id:track.id,label:track.label,unit:track.unit,segments:[]});
     }
-    sources.push({artifact,tracks:tracks.filter(track => reportSignalIds.slice(0,12).includes(track.id))});
+    data.channels = [...channels.values()]; publish(data);
+    if (signal.aborted) throw new DOMException('Aborted','AbortError');
+    const plans = await reportArtifactTrackBlocks(manifest,artifact,tracks.filter(track => channels.has(track.id) && !reportPlot.hiddenChannels.has(track.id)),request.view,px,signal);
+    for (const plan of plans) {
+      const segment = reportTrackSegment(plan);
+      if (segment) channels.get(plan.track.id).segments.push(segment);
+    }
+    publish(data);
   }
-  data.channels = [...channels.values()]; publish(data);
   for (const group of manifest.event_groups || []) {
     if (reportPlot.hiddenSessions.has(group.session)) continue;
     const events = JSON.parse(new TextDecoder().decode(await reportArtifactBytes(manifest.dataset,group,true,signal)));
     data.events.push(...events.events);
   }
-  publish(data);
-  for (const {artifact,tracks} of sources) {
-    if (signal.aborted) throw new DOMException('Aborted','AbortError');
-    const plans = await reportArtifactTrackBlocks(manifest,artifact,tracks.filter(track => !reportPlot.hiddenChannels.has(track.id)),request.view,px,signal);
-    for (const plan of plans) {
-      const segment = reportTrackSegment(plan);
-      if (segment) channels.get(plan.track.id).segments.push(segment);
-      publish(data);
-    }
-  }
   if (reportPlot.oxi?.device) {
-    data.channels.push(...await loadReportOxiPlots(request,px,signal));
+    reportOxiNotice(uiMessage('report.oxiLoading'));
+    try {
+      data.channels.push(...await loadReportOxiPlots(request,px,signal));
+      reportOxiNotice('');
+    } catch (e) {
+      if (signal.aborted || e.name === 'AbortError') throw e;
+      reportOxiError(e,'parts');
+    }
     publish(data);
   }
   return data;
@@ -2593,16 +2599,9 @@ async function loadArtifactReport(view, selection, generation, signal) {
   }
   const chosen = dates.find(d => d.day === (selection || dates.at(-1)?.day));
   const day = chosen?.day || selection || 0;
-  let oxi = null, oxiError = null;
-  if (chosen?.oximetry) {
-    try { oxi = await reportOxiIndex(days,day,generation,signal,offline); }
-    catch (e) {
-      if (!chosen.session_count || e.name === 'AbortError') throw e;
-      oxiError = e;
-    }
-  }
+  const archiveIndex = chosen?.oximetry ? days : null;
   if ((chosen?.oximetry && !chosen.session_count) || (!dates.length && !selection)) {
-    return {source:'edf',view:'day',day,present:!!chosen,oxi,oximetry_only:!!chosen,stale:offline,
+    return {source:'edf',view:'day',day,present:!!chosen,archiveIndex,oximetry_only:!!chosen,stale:offline,
       channels:[],sessions:[],data_revision:days.data_revision,
       artifact_manifest:{dataset:days.dataset,artifacts:[],event_groups:[]}};
   }
@@ -2630,7 +2629,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
   if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
   await reportStoreBinary('day:'+manifest.dataset+':'+manifest.day,manifest);
   reportPlot.selection = 'view=day&day='+manifest.day;
-  return {...manifest.summary,data_revision:days.data_revision,artifact_manifest:manifest,stale,oxi,oxiError};
+  return {...manifest.summary,data_revision:days.data_revision,artifact_manifest:manifest,stale,archiveIndex};
 }
 
 async function loadReport(latest = false, refresh = false) {
@@ -2688,6 +2687,7 @@ async function loadReport(latest = false, refresh = false) {
     if (source === 'edf' && day && lastStatus.report_available === true && reportArchiveRevision &&
         reportCalendar.cache && (reportCalendar.cache.archive || 0) !== reportArchiveRevision)
       refreshReportOximetry().catch(reportOxiError);
+    else if (data.archiveIndex && !reportPlot.oxi) attachReportOximetry(data,data.archiveIndex);
   } catch(e) {
     if (generation !== reportGeneration) return;
 
@@ -2746,17 +2746,35 @@ async function reportOxiIndex(index, day, generation, signal, offline) {
 async function refreshReportOximetry() {
   const summary = reportPlot.summary, gen = reportGeneration, signal = reportController.signal;
   if (!summary || lastStatus.report_available !== true) return;
-  const index = await edfReportRequest('oxi-days','action=days',gen,signal);
-  if (gen !== reportGeneration || index.archive !== reportArchiveRevision) return;
+  let index;
+  try { index = await edfReportRequest('oxi-days','action=days',gen,signal); }
+  catch(e) { if (gen === reportGeneration && summary === reportPlot.summary) reportOxiError(e); return; }
+  if (gen !== reportGeneration || summary !== reportPlot.summary || index.dataset !== summary.artifact_manifest?.dataset ||
+      index.archive !== reportArchiveRevision) return;
   reportCalendar.cache = index;
   reportCalendar.days = reportArchiveDates(index);
   await reportStoreBinary('current-index',index);
-  const next = index.oximetry_days?.includes(summary.day) ? await reportOxiIndex(index,summary.day,gen,signal,false) : null;
-  if (gen !== reportGeneration || index.archive !== reportArchiveRevision) return;
   renderReportAvailability();
   if (!summary.day && index.oximetry_days?.length) { loadReport(true); return; }
-  if (!next && !reportPlot.oxi) return;
-  if (!next && summary.oximetry_only) { loadReport(true); return; }
+  summary.archiveIndex = index.oximetry_days?.includes(summary.day) ? index : null;
+  if (summary.archiveIndex) return attachReportOximetry(summary,index);
+  if (summary.oximetry_only) { loadReport(true); return; }
+  if (reportPlot.oxi) configureReportOximetry(null);
+  reportOxiNotice('');
+}
+
+async function attachReportOximetry(summary,index) {
+  const gen = reportGeneration, signal = reportController.signal, day = summary.day;
+  const revision = reportArchiveRevision;
+  const current = () => gen === reportGeneration && revision === reportArchiveRevision && !signal.aborted && summary === reportPlot.summary &&
+    day === reportPlot.summary.day && summary.artifact_manifest.dataset === index.dataset &&
+    summary.archiveIndex === index;
+  reportOxiNotice(uiMessage('report.oxiLoading'));
+  let next;
+  try { next = await reportOxiIndex(index,summary.day,gen,signal,lastStatus.report_available !== true); }
+  catch (e) { if (current()) reportOxiError(e,'index'); return; }
+  if (!current()) return;
+  reportOxiNotice('');
   const open = reportPlot.oxi;
   if (open && next && open.dataset===next.dataset && open.day===next.day &&
       next.parts.length===open.parts.length && next.parts.every((p,i)=>{
@@ -2766,11 +2784,27 @@ async function refreshReportOximetry() {
     open.version=next.version;
     return;
   }
-  configureReportOximetry(next,reportPlot.oxi?.device);
+  const apply = () => { if (current()) configureReportOximetry(next,open?.device); };
+  if (!open && reportPlot.flight && !summary.oximetry_only) reportPlot.pendingOxi = apply;
+  else apply();
 }
 
-function reportOxiError(e) {
-  if (e.name !== 'AbortError') uiText(document.getElementById('reportSeriesNote'),uiMessage('report.chartFailed',{detail:uiError(e)}));
+function reportOxiNotice(message, retry = '') {
+  uiText(document.getElementById('reportOxiNote'),message);
+  const button=document.getElementById('reportOxiRetry');
+  button.dataset.retry=retry; button.hidden=!retry;
+}
+
+function reportOxiError(e, retry = 'refresh') {
+  if (e.name !== 'AbortError') reportOxiNotice(uiMessage('report.oxiFailed',{detail:uiError(e)}),retry);
+}
+
+function retryReportOximetry() {
+  const summary = reportPlot.summary;
+  const retry=document.getElementById('reportOxiRetry').dataset.retry;
+  if (retry==='parts') scheduleReportDraw(true);
+  else if (retry==='index' && summary.archiveIndex) attachReportOximetry(summary,summary.archiveIndex);
+  else refreshReportOximetry().catch(reportOxiError);
 }
 
 function configureReportOximetry(index, preferred) {
@@ -2789,8 +2823,10 @@ function configureReportOximetry(index, preferred) {
     const empty = document.createElement('option'); empty.value = ''; empty.textContent = '--';
     select.append(empty);
   }
+  const alreadyNative = index && reportPlot.full && !reportPlot.oxi?.device;
   reportPlot.oxi = index ? {...index,device:null,channels:[]} : null;
   select.value = devices.includes(preferred) ? preferred : native ? '' : devices[0] || '';
+  if (alreadyNative && !select.value) return;
   chooseReportOximetry(select.value);
 }
 
@@ -3122,7 +3158,6 @@ function renderEdfReport(data) {
   if (!day) { renderReportStats(data.channels); return; }
   document.getElementById('reportChartsCard').hidden = false;
   configureReportOximetry(data.oxi);
-  if (data.oxiError) showMsg(document.getElementById('reportMsg'),uiMessage('report.chartFailed',{detail:uiError(data.oxiError)}),'err');
   renderReportSessions();
 }
 
@@ -3180,6 +3215,9 @@ function toggleReportSession(id) {
 }
 
 function clearReportPlots() {
+  reportPlot.afterDraw = null;
+  reportPlot.pendingOxi = null;
+  reportOxiNotice('');
   reportPlot.oxi = null;
   reportPlot.resizeObserver?.disconnect(); reportPlot.resizeObserver = null;
   reportPlot.prefetch?.abort();
@@ -3255,7 +3293,15 @@ function scheduleReportDraw(request = false, redraw = true) {
     reportPlot.frame = null;
     if (!reportPlot.view || document.getElementById('reportChartsCard').hidden) return;
     const redraw = reportPlot.redraw; reportPlot.redraw = false;
-    if (redraw) drawReportPlots(); else drawReportInteraction();
+    if (redraw) {
+      drawReportPlots();
+      const next = reportPlot.afterDraw;
+      reportPlot.afterDraw = null;
+      if (!reportPlot.flight && reportPlot.pendingOxi) {
+        const apply = reportPlot.pendingOxi; reportPlot.pendingOxi = null; apply();
+      } else if (next && next.request.serial === reportPlot.serial && !reportPlot.request && !next.signal.aborted)
+        prefetchReportPublications(next.request,next.signal).catch(() => {});
+    } else drawReportInteraction();
     // Only interaction/release queues data; animation frames never form a loop.
     if (reportPlot.request) {
       reportPlot.request = false;
@@ -3297,7 +3343,7 @@ async function drainReportSeries() {
     uiText(note, allHidden ? uiMessage('report.noSessions') : uiMessage('common.value', {value:{items:
       [data.partial ? uiMessage('report.chartPartial') : null, data.events_truncated ? uiMessage('report.chartZoom') : null].filter(Boolean), separator:' '}}));
     presentReportChannels(data);
-    prefetchReportPublications(request,signal).catch(() => {});
+    if (data.channels.some(c=>c.segments.length)) reportPlot.afterDraw = {request,signal};
   } catch(e) {
     if (request.generation === reportGeneration && request.serial === reportPlot.serial && e.name !== 'AbortError') {
       reportPlot.pending = null;
@@ -3305,6 +3351,7 @@ async function drainReportSeries() {
     }
   } finally {
     if (reportPlot.flight === request) reportPlot.flight = null;
+    if (reportPlot.pendingOxi) scheduleReportDraw();
     drainReportSeries();
   }
 }
