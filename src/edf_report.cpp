@@ -1975,7 +1975,7 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
     Payload identity;
     const uint16_t last = last_day(request);
     const uint16_t first = request.view == View::Day ? (last > 13 ? last - 13 : 0) : first_day(request, last);
-    identity.print("publication-1:%s:%u:%u:%u:%lu", dataset_id, first, last, request.period,
+    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 2u : 1u, dataset_id, first, last, request.period,
                    static_cast<unsigned long>(rebuild_generation));
     for (size_t i = 0; i < index_count; ++i) {
         const auto &entry = index[i];
@@ -2678,9 +2678,23 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
         job.body.print("%s{\"id\":%u,\"day\":%u,\"prefix\":\"%s\",\"start_ms\":",
                        session_comma ? "," : "", static_cast<unsigned>(i), entry.day, entry.entry.file_prefix);
         if (entry.bounds_known)
-            job.body.print("%lld,\"end_ms\":%lld}", static_cast<long long>(entry.start_ms),
+            job.body.print("%lld,\"end_ms\":%lld", static_cast<long long>(entry.start_ms),
                            static_cast<long long>(entry.end_ms));
-        else job.body.print("null,\"end_ms\":null}");
+        else job.body.print("null,\"end_ms\":null");
+        if (job.request.view == View::Day && entry.bounds_known) {
+            const auto &h = data.header;
+            if (h.recorded && h.usage_known)
+                job.body.print(",\"used_seconds\":%.10g", h.used_seconds);
+            if (h.recorded && h.events_known)
+                job.body.print(",\"counts\":{\"oa\":%llu,\"ca\":%llu,\"ua\":%llu,\"h\":%llu,\"rera\":%llu}",
+                    static_cast<unsigned long long>(h.counts[0]), static_cast<unsigned long long>(h.counts[1]),
+                    static_cast<unsigned long long>(h.counts[2]), static_cast<unsigned long long>(h.counts[3]),
+                    static_cast<unsigned long long>(h.counts[4]));
+            if (h.csr_known) job.body.print(",\"csr_seconds\":%.10g", h.csr_seconds);
+            if (h.channels[3].coverage_seconds > 0)
+                job.body.print(",\"leak_high_seconds\":%.10g", h.leak_high_seconds);
+        }
+        job.body.print("}");
         session_comma = true;
         ++sessions;
     }

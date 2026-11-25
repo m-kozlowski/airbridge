@@ -356,6 +356,12 @@ by the report API. With `day=0`, EDF selects the latest date with a
 completed recording; device reports select the last day the device saved.
 Optional EDF `revision` takes the returned `data_revision`.
 
+In an EDF day summary, a session with chart data can also include
+`used_seconds`, event `counts` (`oa`, `ca`, `ua`, `h`, `rera`),
+`csr_seconds` and `leak_high_seconds`. Missing fields mean unknown, not
+zero. Older day publications may have only the session ID, date, prefix
+and chart bounds. The bounds are not a measure of therapy time.
+
 When archived oximetry is available, `days` also returns `archive` and
 `oximetry_days` (including dates without CPAP sessions). Request
 `action=oximetry&day=D&archive=V` for that day's parts and device IDs.
