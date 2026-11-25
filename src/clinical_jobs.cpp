@@ -3,6 +3,7 @@
 #include "debug_log.h"
 #include "memory_manager.h"
 #include <esp_heap_caps.h>
+#include <esp_random.h>
 #include <freertos/semphr.h>
 #include <utility>
 #include <new>
@@ -35,7 +36,7 @@ SemaphoreHandle_t mutex = nullptr;
 std::atomic<TaskHandle_t> task{nullptr};
 std::atomic<uint32_t> completed_revision{0};
 Handler handler = nullptr;
-uint32_t next_id = 1, active_since = 0;
+uint32_t next_id = 0, active_since = 0;
 
 bool reusable(const Job &job) {
     return job.state == Free || (job.state == Complete && !job.readers &&
@@ -140,6 +141,7 @@ bool start_worker() {
 
 void init(Handler callback) {
     if (mutex) return;
+    do { next_id = esp_random(); } while (!next_id);
     handler = callback;
     mutex = xSemaphoreCreateMutex();
     if (!mutex) Log::logf(CAT_WEB, LOG_ERROR, "Settings/report mutex allocation failed\n");

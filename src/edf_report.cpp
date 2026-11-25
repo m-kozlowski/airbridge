@@ -505,7 +505,7 @@ SemaphoreHandle_t mutex = nullptr, wake = nullptr;
 TaskHandle_t worker_task = nullptr;
 portMUX_TYPE status_mux = portMUX_INITIALIZER_UNLOCKED;
 Status status;
-uint32_t next_id = 1, data_revision = 1;
+uint32_t next_id = 0, data_revision = 1;
 uint32_t foreground_epoch = 0;
 uint32_t days_epoch = 0;
 uint8_t foreground_turns = 0;
@@ -716,6 +716,7 @@ struct ResultInputs {
     ResultInputs() { EdfCatalog::get_status(catalog); }
 
     bool stale(const Job &job, uint32_t data) const {
+        if (job.code == 409) return true; // Source revision changed before the worker could deliver it.
         if (job.code != 200) return false; // Terminal errors are still deliverable.
         const auto action = job.request.action;
         return !readable || job.files_revision != files || job.data_revision != data ||
@@ -4559,6 +4560,7 @@ void artifact_read_released() {
 
 void init() {
     if (mutex) return;
+    do { next_id = esp_random(); } while (!next_id);
     const auto memory = aircannect::Memory::status();
     if (memory.psram_available) {
         auto *storage = static_cast<Job *>(aircannect::Memory::alloc_large(RETAINED_SLOTS * sizeof(Job), false));
@@ -4832,21 +4834,6 @@ int poll(uint32_t id, Result &out) {
     out.data_ = job->body.c_str();
     out.length_ = job->body.length();
     code = job->code;
-    if (code == 200) {
-        const ResultInputs inputs;
-        const size_t slot = job - jobs.data;
-        portENTER_CRITICAL(&status_mux);
-        if (status.jobs.completed(slot) && inputs.stale(*job, status.data_revision)) {
-            withdraw_result(slot);
-            ++status.revision;
-        }
-        const bool stale = !status.jobs.completed(slot);
-        portEXIT_CRITICAL(&status_mux);
-        if (stale) {
-            out.reset();
-            return 409;
-        }
-    }
     if (!out.length_) { out.reset(); return 503; }
     portENTER_CRITICAL(&status_mux);
     if (job->deliveries < job->consumers) ++job->deliveries;

@@ -100,8 +100,7 @@ private:
 };
 
 // 202 only while queued or running. Completed bodies can be leased independently
-// of the work mutex. Stale sources return 409; unknown/expired IDs return 410.
-// 200 payload; 400/409/422/503 terminal error payload or unavailable owner.
+// of the work mutex. Withdrawn IDs return 409; unknown/expired IDs return 410.
 int poll(uint32_t id, Result &out);
 
 }  // namespace EdfReport

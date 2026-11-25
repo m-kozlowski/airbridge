@@ -413,11 +413,13 @@ Subscribe to `/events` before submitting: `clinical_revision` changes signal
 settings/native-report completion. For an EDF token such as `edf:7`, fetch the
 result when `7` appears in `report_ready_jobs` (success or terminal error).
 A full status on reconnect carries the same lists. A pending ID returns
-`202`; an announced ready result does not. A successful result whose inputs
-changed moves to `report_stale_jobs`. If inputs change between notification
-and GET, the response is `409 report_inputs_changed`. Request a fresh view,
-not the old ID. An expired ID still returns `410`. Job IDs are
-boot-local. Changes to `report_revision` alone do not signal job completion.
+`202`; a retained ID still on the ready list returns its completed response.
+If the worker cannot satisfy the requested revision, the ID goes directly to
+`report_stale_jobs`. A previously ready ID can also be withdrawn: a GET
+after withdrawal returns `409 report_inputs_changed`. Request a fresh view,
+not the old ID. An unknown or expired ID returns `410`. EDF and device job
+numbers start at a random nonzero value each boot, not a persistent unique
+ID. Changes to `report_revision` alone do not signal job completion.
 Reports can return `409` (`stale_revision`, `not_idle`) or `503` (`no_sd`,
 busy/unavailable worker).
 Preserve `partial`, `events_known` and null measurements in report results.
