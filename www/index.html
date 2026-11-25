@@ -256,9 +256,11 @@ input::file-selector-button{font:inherit}
 .report-chart-value{margin-left:auto;color:var(--text);white-space:nowrap}
 .report-chart-toolbar{color:var(--text-dim)}
 .report-chart-toolbar h3{margin:0}
+.report-chart-heading{display:flex;align-items:baseline;gap:12px}
 .report-chart-actions{display:flex;align-items:center;gap:8px;border:0;padding:0;min-width:0}
 #reportChartsCard[data-empty] #reportEventStrip,#reportChartsCard[data-empty] .report-plot-overlay{visibility:hidden}
-.report-chart-actions .btn{padding:8px 12px;min-width:36px}
+.report-chart-actions .btn{padding:8px 12px;min-width:36px;transition-property:color,background-color,border-color,opacity}
+@media(max-width:600px){.report-chart-actions{flex-wrap:wrap;gap:4px}.report-chart-actions .btn{min-width:44px;min-height:44px}}
 #reportSessions{margin:10px 0 0}
 #reportCursor{min-width:8ch;color:var(--text);font-variant-numeric:tabular-nums}
 .row input[type=number]{width:100px}
@@ -730,7 +732,14 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <div id="reportIntervals"></div>
         </div>
         <div class="card report-plots" id="reportChartsCard" hidden>
-          <div class="report-chart-toolbar"><h3><span data-i18n="report.charts"></span></h3><fieldset class="report-chart-actions" id="reportZoom"><span id="reportCursor" aria-live="off"></span><button class="btn" aria-label="" data-i18n-aria-label="report.zoomIn" onclick="zoomReportViewport(0.5)">+</button><button class="btn" aria-label="" data-i18n-aria-label="report.zoomOut" onclick="zoomReportViewport(2)">-</button><button class="btn" onclick="resetReportViewport()" title="" data-i18n-title="report.resetZoom"><span data-i18n="common.reset"></span></button></fieldset></div>
+          <div class="report-chart-toolbar">
+            <div class="report-chart-heading"><h3><span data-i18n="report.charts"></span></h3><span id="reportCursor" aria-live="off"></span></div>
+            <fieldset class="report-chart-actions" id="reportZoom">
+              <button class="btn" id="reportPanLeft" disabled data-i18n-aria-label="report.panEarlier" data-i18n-title="report.panEarlier" onclick="panReportViewport(-1)">&larr;</button>
+              <button class="btn" id="reportPanRight" disabled data-i18n-aria-label="report.panLater" data-i18n-title="report.panLater" onclick="panReportViewport(1)">&rarr;</button>
+              <button class="btn" data-i18n-aria-label="report.zoomIn" onclick="zoomReportViewport(0.5)">+</button><button class="btn" data-i18n-aria-label="report.zoomOut" onclick="zoomReportViewport(2)">-</button><button class="btn" onclick="resetReportViewport()" title="" data-i18n-title="report.resetZoom"><span data-i18n="common.reset"></span></button>
+            </fieldset>
+          </div>
           <div class="report-sessions" id="reportSessions" role="group" aria-label="" data-i18n-aria-label="report.sessions"></div>
           <div class="report-inline-status"><span id="reportOxiNote" role="status"></span><button class="btn" id="reportOxiRetry" hidden onclick="retryReportOximetry()" data-i18n="report.retry"></button></div>
           <p class="report-note" id="reportSeriesNote" role="status"></p>
@@ -3680,6 +3689,7 @@ function toggleReportSession(id) {
   if (reportPlot.hiddenSessions.has(id)) reportPlot.hiddenSessions.delete(id);
   else reportPlot.hiddenSessions.add(id);
   const full = reportSessionRange();
+  document.getElementById('reportZoom').disabled = !full;
   if (full && (wasEmpty || full[0] !== reportPlot.full[0] || full[1] !== reportPlot.full[1])) {
     reportPlot.full = full;
     reportPlot.view = [...full];
@@ -3766,6 +3776,14 @@ function zoomReportViewport(factor) {
   const center = (from+to)/2, serial = reportPlot.serial;
   setReportViewport(center-width/2,center+width/2);
   if (reportPlot.serial !== serial) scheduleReportDraw(true);
+}
+
+function panReportViewport(direction) {
+  if (reportLoading || reportPlot.gesture || !reportPlot.view || document.getElementById('reportZoom').disabled) return;
+  const [from,to]=reportPlot.view, shift=(to-from)*0.25*direction;
+  const serial=reportPlot.serial;
+  setReportViewport(from+shift,to+shift);
+  if (reportPlot.serial!==serial) scheduleReportDraw(true);
 }
 
 function resetReportViewport() {
@@ -4313,6 +4331,8 @@ function reportPlotData() {
 
 function drawReportPlots() {
   const data = reportPlotData(), view = reportPlot.view;
+  document.getElementById('reportPanLeft').disabled = !(view && reportPlot.full && view[0]>reportPlot.full[0]);
+  document.getElementById('reportPanRight').disabled = !(view && reportPlot.full && view[1]<reportPlot.full[1]);
   reportPlot.axes = reportAxes((data?.channels || []).filter(reportTrackVisible),view);
   if (!reportPlot.hiddenCharts.has('Events') && !reportPlot.folded.has('Events'))
     drawEdfChart(document.getElementById('reportEventStrip'),null,data,chartPalette.cyan);
@@ -4395,12 +4415,9 @@ function bindReportPlot(canvas) {
   canvas.addEventListener('dblclick', resetReportViewport);
   canvas.addEventListener('keydown', e => {
     if (!reportPlot.view) return;
-    const [from,to] = reportPlot.view, width = to-from;
     if (e.key === 'Home') resetReportViewport();
-    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-      const shift = width*0.1*(e.key === 'ArrowLeft' ? -1 : 1);
-      setReportViewport(from+shift,to+shift); scheduleReportDraw(true);
-    } else return;
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') panReportViewport(e.key === 'ArrowLeft' ? -1 : 1);
+    else return;
     e.preventDefault();
   });
   canvas.addEventListener('pointerdown', e => {

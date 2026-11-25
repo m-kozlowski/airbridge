@@ -947,6 +947,8 @@
   "report.waiting": "Waiting for report availability.",
   "report.waitingStorage": "Waiting for SD storage.",
   "report.zoomIn": "Zoom in",
+  "report.panEarlier": "Show earlier times",
+  "report.panLater": "Show later times",
   "report.zoomOut": "Zoom out",
   "setup.access.note": "Changes to the Web UI login apply only when you finish. Leave the password untouched to keep it.",
   "setup.access.title": "Access",

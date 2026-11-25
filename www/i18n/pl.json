@@ -957,6 +957,8 @@
   "report.waiting": "Oczekiwanie na dostępność raportu.",
   "report.waitingStorage": "Oczekiwanie na kartę SD.",
   "report.zoomIn": "Przybliż",
+  "report.panEarlier": "Pokaż wcześniejszy fragment",
+  "report.panLater": "Pokaż późniejszy fragment",
   "report.zoomOut": "Oddal",
   "setup.access.note": "Dane logowania do WWW zmienią się po zakończeniu. Nie zmieniaj hasła, aby zachować obecne.",
   "setup.access.title": "Dostęp",
