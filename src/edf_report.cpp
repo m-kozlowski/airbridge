@@ -1990,7 +1990,7 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
     Payload identity;
     const uint16_t last = last_day(request);
     const uint16_t first = request.view == View::Day ? (last > 13 ? last - 13 : 0) : first_day(request, last);
-    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 3u : 2u, dataset_id, first, last, request.period,
+    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 4u : 3u, dataset_id, first, last, request.period,
                    static_cast<unsigned long>(rebuild_generation));
     for (size_t i = 0; i < index_count; ++i) {
         const auto &entry = index[i];
@@ -2691,7 +2691,7 @@ struct SummaryWork : ReportWork {
         if (nights) nights->add(entry.day, h);
         const bool usage = h && h->usage_known;
         const bool events = usage && (!h->recorded || h->events_known);
-        const bool csr = h && h->csr_known;
+        const bool csr = usage && (!h->recorded || h->csr_known);
         const double used = h && h->recorded ? h->used_seconds : 0;
         static constexpr uint64_t no_events[5] = {};
         const auto *event_counts = h && h->recorded ? h->counts : no_events;

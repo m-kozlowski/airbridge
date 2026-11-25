@@ -368,7 +368,8 @@ An EDF day summary lists sessions even when their numeric files cannot
 be read or their chart bounds are null. Each session reports its
 `used_seconds`, event `counts` (`oa`, `ca`, `ua`, `h`, `rera`),
 `csr_seconds` and `leak_high_seconds`. A readable empty PLD contributes
-zero time; unavailable pressure coverage gives null, not zero. No positive
+zero time and zero CSR, even without CSL. Unavailable pressure coverage
+gives null, not zero. No positive
 therapy time means no displayed duration, event counts, AHI, RDI or CSR.
 Leak time is null without coverage; sum only measured values with
 compatible `leak_scale` (digital min/max, physical min/max in L/min).
