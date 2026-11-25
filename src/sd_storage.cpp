@@ -222,7 +222,9 @@ struct BackgroundWaiter {
     void *context = nullptr;
     char client[16] = {};
 };
-BackgroundWaiter background_waiters[2];
+// Report, export, ring archive, live CSV and recorder catalog audit can all
+// queue while an exclusive owner holds slot zero.
+BackgroundWaiter background_waiters[5];
 char first_background_client[16] = {};
 uint32_t first_background_waiter = 0;
 uint32_t first_background_waiter_at = 0;
@@ -340,7 +342,8 @@ void refresh_background_waiters(uint32_t remove = 0) {
             uint32_t(millis() - waiting.requested_ms) < BACKGROUND_RESUME_MS)
             background_waiters[next++] = waiting;
     }
-    while (next < 2) background_waiters[next++] = {};
+    while (next < sizeof(background_waiters) / sizeof(background_waiters[0]))
+        background_waiters[next++] = {};
     portENTER_CRITICAL(&status_mux);
     memcpy(first_background_client, background_waiters[0].client, sizeof(first_background_client));
     __atomic_store_n(&first_background_waiter_at, background_waiters[0].requested_ms, __ATOMIC_RELEASE);
