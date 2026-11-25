@@ -102,6 +102,9 @@ struct RunContext {
     const Request *request;
     bool defer_storage_yield;
     uint64_t network_sd_us;
+    bool trace_sd;
+    SdStorage::Session::YieldReason yield_reason;
+    const char *sd_phase, *yield_phase;
 };
 
 enum class RunResult : uint8_t { Finished, Yielded };
@@ -443,8 +446,11 @@ static bool run_aborted(void *context) {
     RunContext *run = static_cast<RunContext *>(context);
     if (!run) return true;
     const bool network_request = run->sleephq_progress && run->sleephq_progress->network_request;
-    if (!run->network_only && !run->defer_storage_yield && !network_request && storage.yield_requested())
+    if (!run->storage_yielded && !run->network_only && !run->defer_storage_yield && !network_request &&
+        storage.yield_requested(run->trace_sd ? &run->yield_reason : nullptr)) {
         run->storage_yielded = true;
+        run->yield_phase = run->sd_phase;
+    }
     check_export_progress(*run);
     return run_interrupted(*run);
 }
@@ -1124,6 +1130,7 @@ static bool run_smb(const Request &request, RunContext &run) {
     if (success) run.operation.note_progress(millis());
 
     uint32_t waiting_sessions = 0;
+    run.sd_phase = "sessions";
     if (success && request.kind != RequestKind::Oximetry) {
         for (uint32_t i = catalog.entries; success && i > 0; i--) {
             SmbSource checkpoint{nullptr, false};
@@ -1159,13 +1166,17 @@ static bool run_smb(const Request &request, RunContext &run) {
             }
         }
         if (success) {
+            run.sd_phase = "smb_roots";
             run.progress_step = uint64_t(catalog.entries + 1) << 32;
             success = sync_root_files(client, config, buffer, buffer_size, run,
                                       error, sizeof(error));
         }
     }
 
-    if (success) success = smb_oximetry(config, client, buffer, buffer_size, run, error, sizeof(error));
+    if (success) {
+        run.sd_phase = "smb_oximetry";
+        success = smb_oximetry(config, client, buffer, buffer_size, run, error, sizeof(error));
+    }
     if (client.connected()) disconnect(client, run);
     else client.abort_connection();
     heap_caps_free(buffer);
@@ -1678,6 +1689,17 @@ static void refresh_backlog() {
     run.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
     run.section = Config::Section::Smb;
     run.config_revision = smb_revision;
+    run.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
+    const uint32_t started = run.trace_sd ? millis() : 0;
+    run.sd_phase = "sessions";
+    const auto finish_turn = [&](const char *result) {
+        if (run.trace_sd)
+            Log::logf(CAT_EXPORT, LOG_DEBUG, "Backlog %s phase=%s reason=%s client=%s turn=%lums\n",
+                result, run.storage_yielded && run.yield_phase ? run.yield_phase : run.sd_phase,
+                run.storage_yielded && run.yield_reason.reason ? run.yield_reason.reason : "-",
+                run.storage_yielded && run.yield_reason.client[0] ? run.yield_reason.client : "-",
+                (unsigned long)(millis() - started));
+    };
     __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
     const bool files_changed = __atomic_exchange_n(&backlog_files_changed, false, __ATOMIC_ACQ_REL) ||
         files_revision != backlog_files_revision;
@@ -1729,6 +1751,7 @@ static void refresh_backlog() {
 
     for (uint32_t i = 0; i < catalog.entries && (smb.known || shq.known); ++i) {
         if (uxQueueMessagesWaiting(request_queue) || run_aborted(&run)) {
+            finish_turn(run.storage_yielded ? "yield" : run_interrupted(run) ? "interrupted" : "request_queued");
             storage.end();
             __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
             return;
@@ -1776,6 +1799,7 @@ static void refresh_backlog() {
         shq.sessions += (cached.flags & SHQ_PENDING) ? 1 : 0;
         if (run_aborted(&run)) {
             if (!storage.valid()) cached.flags = 0;
+            finish_turn(run.storage_yielded ? "yield" : "interrupted");
             storage.end();
             __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
             return;
@@ -1783,6 +1807,7 @@ static void refresh_backlog() {
     }
     if (smb.known && (!roots_cached || roots_endpoint != endpoint_hash(smb_config) ||
                       roots_catalog_generation != catalog.generation)) {
+        run.sd_phase = "smb_roots";
         uint8_t *buffer = static_cast<uint8_t *>(
             aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
         uint32_t pending = 0;
@@ -1804,9 +1829,15 @@ static void refresh_backlog() {
         }
     }
     if (smb.known) smb.files += roots_pending;
-    if (smb.known) count_oximetry(smb, Engine::Smb, endpoint_hash(smb_config), "auto", run);
-    if (shq.known) count_oximetry(shq, Engine::SleepHq, SleepHqSync::account_hash(shq_config),
-                                  shq_config.oximetry_source, run);
+    if (smb.known) {
+        run.sd_phase = "smb_oximetry";
+        count_oximetry(smb, Engine::Smb, endpoint_hash(smb_config), "auto", run);
+    }
+    if (shq.known) {
+        run.sd_phase = "sleephq_oximetry";
+        count_oximetry(shq, Engine::SleepHq, SleepHqSync::account_hash(shq_config),
+                       shq_config.oximetry_source, run);
+    }
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
     if (!storage.valid() || !current.ready || current.generation != catalog.generation ||
@@ -1817,11 +1848,13 @@ static void refresh_backlog() {
         for (uint32_t i = 0; i < backlog_entry_count; ++i)
             backlog_entries[i].flags = 0;
         roots_cached = false;
+        finish_turn("invalidated");
         storage.end();
         __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
         return;
     }
     if (run.storage_yielded) {
+        finish_turn("yield");
         storage.end();
         __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
         return;
@@ -1840,6 +1873,7 @@ static void refresh_backlog() {
     portEXIT_CRITICAL(&sleephq_status_mux);
     log_backlog_result("SMB", previous_smb, smb);
     log_backlog_result("SleepHQ", previous_shq, shq);
+    finish_turn("finished");
     publish_change();
 }
 
@@ -1873,6 +1907,7 @@ static RunResult run_logged(const Request &request,
               request.kind == RequestKind::Startup ? "startup" : "manual",
               (unsigned long)(started - request.queued_ms));
     RunContext context = {};
+    context.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
     context.generation = request.generation;
     context.request = &request;
     context.section = section;
@@ -1906,7 +1941,10 @@ static RunResult run_logged(const Request &request,
                   Config::revision(section) != config_revision ? "configuration changed" :
                   generation_aborted(request.generation) ? "therapy started" : "storage changed");
     } else if (!success && context.storage_yielded) {
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync paused for storage\n", name);
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Restarting sync attempt phase=%s reason=%s client=%s queued_ms=%lu\n",
+            name, context.yield_phase ? context.yield_phase : context.progress->phase,
+            context.yield_reason.reason ? context.yield_reason.reason : "-",
+            context.yield_reason.client[0] ? context.yield_reason.client : "-", (unsigned long)request.queued_ms);
     } else if (!success) {
         if (generic_error)
             Log::logf(CAT_EXPORT, LOG_ERROR, "[%s] Sync failed: %s\n", name, result.last_error);
