@@ -1081,14 +1081,43 @@ static std::string ox_account(bool smb, uint32_t hash) {
     return dir;
 }
 
+template<class Visit>
+static bool walk_smb_recordings(uint32_t endpoint, bool count_only, Visit visit, RunContext &run,
+                                char *error, size_t error_size, uint32_t &pending) {
+    const auto account = ox_account(true, endpoint);
+    for (;;) {
+        const auto scope = SdStorage::FileScope::OximetryExport;
+        const uint32_t files = SdStorage::files_revision(scope);
+        bool stale = false;
+        const auto current = [&] {
+            stale = files != SdStorage::files_revision(scope);
+            return !stale;
+        };
+        const auto stop = [&] {
+            SmbSource checkpoint{nullptr, false, scope};
+            bool changed;
+            return !checkpoint.checkpoint(run, nullptr, changed, error, error_size) || !current();
+        };
+        pending = 0;
+        if (OxiExport::walk_smb(storage, account, count_only, [&](const OxiExport::File &file) {
+            if (!visit(file) || !current()) return false;
+            ++pending;
+            return true;
+        }, stop)) return true;
+        if (!stale || !storage.valid() || run_interrupted(run)) return false;
+        // Re-list changed recordings, not the CPAP files or the NAS connection.
+    }
+}
+
 static bool smb_oximetry(const SmbConfig &config, StorageSmbClient &client, uint8_t *buffer,
                          size_t capacity, RunContext &run, char *error, size_t error_size) {
-    return OxiExport::walk_smb(storage, ox_account(true, endpoint_hash(config)), false,
+    uint32_t pending;
+    return walk_smb_recordings(endpoint_hash(config), false,
         [&](const OxiExport::File &f) {
             const auto remote = "/Oximetry/" + f.relative;
             return sync_smb_file(client, f.local.c_str(), nullptr, buffer, capacity, run,
                                  error, error_size, nullptr, remote.c_str());
-        }, [&] { return run_aborted(&run); });
+        }, run, error, error_size, pending);
 }
 
 static bool run_smb(const Request &request, RunContext &run) {
@@ -1656,8 +1685,8 @@ static void count_oximetry(Backlog &b, Engine engine, uint32_t account, const ch
     const bool smb = engine == Engine::Smb;
     uint32_t count = 0;
     auto pending = [&](const OxiExport::File &) { ++count; return true; };
-    b.known = smb ? OxiExport::walk_smb(storage, ox_account(true, account), true, pending,
-                                          [&] { return run_aborted(&run); }) :
+    b.known = smb ? walk_smb_recordings(account, true, [](const OxiExport::File &) { return true; },
+                                        run, b.error, sizeof(b.error), count) :
                     selected_csv(ox_account(false, account), preference, "", "", true, pending, run);
     ox_queue.pending[size_t(engine)] = b.known ? count : 0;
     if (!b.known) copy_text(b.error, sizeof(b.error), "oximetry_inventory");
