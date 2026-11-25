@@ -688,7 +688,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               <svg id="reportHistoryChart" role="img" aria-label="" data-i18n-aria-label="report.history"></svg>
             </div>
             <div class="report-events" id="reportTotals" aria-label="" data-i18n-aria-label="report.totals"></div>
-            <details class="report-statistics"><summary><span data-i18n="report.statistics"></span></summary><div class="report-table-wrap"><table class="report-table"><thead><tr><th><span data-i18n="report.channel"></span></th><th><span data-i18n="report.minimum"></span></th><th><span data-i18n="report.mean"></span></th><th><span data-i18n="report.median"></span></th><th>P95</th><th><span data-i18n="report.maximum"></span></th></tr></thead><tbody id="reportStats"></tbody></table></div></details>
+            <details class="report-statistics" id="reportStatistics" ontoggle="loadSelectedReportStats()"><summary><span data-i18n="report.statistics"></span> · <span id="reportStatsScope"></span></summary><div class="report-inline-status"><span role="status" id="reportStatsNote"></span><button class="btn" id="reportStatsRetry" hidden onclick="loadSelectedReportStats()" data-i18n="report.retry"></button></div><div class="report-table-wrap"><table class="report-table"><thead><tr><th><span data-i18n="report.channel"></span></th><th><span data-i18n="report.minimum"></span></th><th><span data-i18n="report.mean"></span></th><th><span data-i18n="report.median"></span></th><th>P95</th><th><span data-i18n="report.maximum"></span></th></tr></thead><tbody id="reportStats"></tbody></table></div></details>
             <details class="report-statistics report-settings" id="reportSettings" hidden><summary><span data-i18n="common.settings"></span></summary><div class="status-grid" id="reportSettingsFields"></div></details>
           </div>
         </div>
@@ -3061,8 +3061,88 @@ function reportOxiSelection(tracks, ranges, summaries=[]) {
 function presentReportOximetry() {
   const s=reportPlot.summary, ox=reportPlot.oxi;
   if (!s) return;
-  if (!ox?.device) { renderReportStats(s.channels); return; }
-  renderReportStats([...(s.channels || []).filter(c=>!['SpO2','Pulse'].includes(c.id)),...ox.channels]);
+  const selected = reportPlot.hiddenSessions.size > 0;
+  uiText(document.getElementById('reportStatsScope'),uiMessage(selected ? 'report.selectedSessions' : 'report.fullNight'));
+  const channels = (selected ? reportPlot.selectedStats : s.channels) || [];
+  renderReportStats(ox?.device ? [...channels.filter(c=>!['SpO2','Pulse'].includes(c.id)),...ox.channels] : channels);
+}
+
+// ABHIST01 stores exact digital-bin counts, interleaved with each track descriptor.
+function addReportHistogram(totals, buffer) {
+  const v = new DataView(buffer);
+  if (v.byteLength < 16 || new TextDecoder().decode(new Uint8Array(buffer,0,8)) !== 'ABHIST01' ||
+      v.getUint16(8,true) !== 1 || v.getUint32(12,true) !== v.byteLength) throw Error('Invalid histogram');
+  let at = 16;
+  const seen = new Set();
+  for (let i=0;i<v.getUint16(10,true);i++) {
+    if (at+72 > v.byteLength) throw Error('Incomplete histogram');
+    const id=reportSignalIds[v.getUint16(at,true)], bins=v.getUint32(at+4,true);
+    const lo=v.getInt32(at+8,true), hi=v.getInt32(at+12,true);
+    const min=v.getFloat64(at+16,true), max=v.getFloat64(at+24,true), sum=v.getFloat64(at+48,true);
+    const count=Number(v.getBigUint64(at+32,true)), cadence=v.getUint32(at+64,true);
+    at+=72;
+    if (!id || seen.has(id) || at+bins*8>v.byteLength || !Number.isSafeInteger(count)) throw Error('Invalid histogram channel');
+    seen.add(id);
+    if (!bins && !count) continue;
+    if (bins!==hi-lo+1 || hi<=lo || bins>65536 || !cadence || ![min,max,sum].every(Number.isFinite)) throw Error('Invalid histogram scale');
+    const t=totals.get(id) || {lo,hi,min,max,cadence,count:0,sum:0,bins:new Float64Array(bins)};
+    totals.set(id,t);
+    if (t.lo!==lo || t.hi!==hi || t.min!==min || t.max!==max || t.cadence!==cadence) t.incompatible=true;
+    let counted=0;
+    for (let j=0;j<bins;j++,at+=8) {
+      const n=Number(v.getBigUint64(at,true));
+      counted+=n;
+      if (!t.incompatible) t.bins[j]+=n;
+    }
+    if (counted!==count || !Number.isSafeInteger(t.count+count)) throw Error('Invalid histogram count');
+    t.count+=count; t.sum+=sum;
+  }
+  if (at!==v.byteLength) throw Error('Invalid histogram length');
+}
+
+function selectedReportChannels(labels,totals) {
+  return labels.map(({id,label,unit})=>{
+    const t=totals.get(id), c={id,label,unit};
+    if (!t?.count || t.incompatible) return c;
+    const targets=[1,Math.ceil(t.count/2),Math.ceil(t.count*0.95),t.count];
+    const values=[];
+    let n=0;
+    for (let j=0;j<t.bins.length && values.length<4;j++) {
+      const k=t.max<t.min?t.bins.length-1-j:j;
+      n+=t.bins[k];
+      while (values.length<4 && n>=targets[values.length])
+        values.push(t.min+k*(t.max-t.min)/(t.hi-t.lo));
+    }
+    return {...c,min:values[0],median:values[1],p95:values[2],max:values[3],mean:t.sum/t.count};
+  });
+}
+
+async function loadSelectedReportStats() {
+  reportPlot.statsRead?.abort();
+  const note=document.getElementById('reportStatsNote'), retry=document.getElementById('reportStatsRetry');
+  uiText(note,''); retry.hidden=true;
+  const s=reportPlot.summary;
+  if (!document.getElementById('reportStatistics').open || !reportPlot.hiddenSessions.size || reportPlot.selectedStats || !s) return;
+  const controller=new AbortController(); reportPlot.statsRead=controller;
+  const signal=AbortSignal.any([controller.signal,reportController.signal]), manifest=s.artifact_manifest;
+  uiText(note,uiMessage('common.loading'));
+  try {
+    const totals=new Map();
+    const groups=new Map(manifest.event_groups.map(g=>[g.session,g.histogram]));
+    for (const session of reportSessions()) {
+      if (reportPlot.hiddenSessions.has(session.id)) continue;
+      const hist=groups.get(session.id);
+      if (!hist) throw Error('report_histogram_missing');
+      const bytes=await reportArtifactBytes(manifest.dataset,hist,true,signal);
+      if (signal.aborted) return;
+      addReportHistogram(totals,bytes);
+    }
+    reportPlot.selectedStats=selectedReportChannels(s.channels,totals);
+    presentReportOximetry();
+    uiText(note,'');
+  } catch(e) {
+    if (!signal.aborted) { uiText(note,uiMessage('report.statsFailed')); retry.hidden=false; }
+  }
 }
 
 function reportOxiPlots(channels, view, px) {
@@ -3256,12 +3336,16 @@ function renderEdfReport(data) {
   document.getElementById('reportSettings').hidden = !day;
   document.getElementById('reportStatsCard').hidden = false;
   document.getElementById('reportMaskCard').hidden = true;
-  if (!day) { renderReportStats(data.channels); return; }
+  if (!day) {
+    uiText(document.getElementById('reportStatsScope'),uiMessage('report.period'));
+    renderReportStats(data.channels); return;
+  }
   document.getElementById('reportChartsCard').hidden = false;
   if (hidden) for (const s of reportSessions()) if (hidden.has(s.prefix)) reportPlot.hiddenSessions.add(s.id);
   reportPlot.excluded = [...reportPlot.hiddenSessions].sort((a,b)=>a-b).join(',');
   configureReportOximetry(data.oxi || archive,preferred);
   renderReportSessions();
+  loadSelectedReportStats();
 }
 
 function renderReportStats(channels) {
@@ -3314,11 +3398,17 @@ function toggleReportSession(id) {
   reportPlot.fullSeries = reportPlot.series = reportPlot.cursor = reportPlot.pending = null;
   reportPlot.flight?.controller?.abort();
   renderReportSessions(id);
+  reportPlot.selectedStats = null;
+  if (reportPlot.oxi) reportPlot.oxi.channels = [];
   presentReportOximetry();
+  loadSelectedReportStats();
   scheduleReportDraw(true);
 }
 
 function clearReportPlots() {
+  reportPlot.statsRead?.abort(); reportPlot.selectedStats = null;
+  uiText(document.getElementById('reportStatsNote'),'');
+  document.getElementById('reportStatsRetry').hidden=true;
   reportPlot.afterDraw = null;
   reportPlot.pendingOxi = null;
   reportPlot.restoreFocus = null;
