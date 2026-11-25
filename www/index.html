@@ -126,18 +126,31 @@ input::file-selector-button{font:inherit}
 .clinical-section .clinical-value select,.clinical-section .clinical-value input[type=number]{width:var(--field-width);min-width:0;max-width:100%;font-variant-numeric:tabular-nums}
 #p-report .row{gap:12px;flex-wrap:wrap}
 #p-report .btn-row{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
-.report-controls{display:flex;align-items:flex-end;gap:10px 16px;flex-wrap:wrap}
+.report-heading{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:12px}
+#p-report .report-heading h3{margin:0}
+.report-mode{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
+.report-mode button{padding:7px 14px;border:0;border-bottom:2px solid transparent;background:var(--bg);color:var(--text-dim);font:inherit;font-size:13px;cursor:pointer}
+.report-mode button[aria-pressed=true]{border-color:var(--accent);color:var(--text);background:var(--card)}
+.report-controls{display:flex;align-items:flex-end;gap:8px 16px;flex-wrap:wrap}
 #p-report .report-controls .row{display:flex;flex-direction:column;align-items:flex-start;gap:5px;padding:0;border:0}
 #p-report .report-controls label{font-size:12px;color:var(--text-dim)}
 #reportOxiSource{width:12rem;max-width:100%}
-#p-report .report-controls .btn-row{align-self:flex-end}
+#p-report .report-controls .btn-row{align-self:flex-end;margin-top:0}
 .report-date-controls{display:flex;gap:4px}
 .report-date-controls .btn{padding:7px 9px}
 .report-note{font-size:12px;color:var(--text-dim);margin:12px 0;line-height:1.5}
 .report-note:empty{display:none}
 .report-inline-status{display:flex;align-items:center;gap:8px;color:var(--text-dim);font-size:12px}
 .report-inline-status:has(span:empty):has(button[hidden]){display:none}
-#reportAvailability{display:block;min-height:1.5em}
+#reportAvailability{display:block;min-height:1.5em;margin:4px 0 0}
+@media(max-width:600px){
+  #p-report .report-controls{display:grid;grid-template-columns:minmax(5.25rem,.62fr) minmax(0,1.38fr);gap:8px}
+  #p-report .report-controls .row,#p-report .report-controls .row select{min-width:0;width:100%;max-width:100%}
+  #reportDayRow,#reportPeriodRow,#p-report .report-controls .btn-row{grid-column:1/-1}
+  #p-report .report-controls .btn-row{justify-content:flex-start}
+  .report-heading button,.report-controls button,.report-controls select{min-height:44px}
+  .report-date-controls button{min-width:44px}
+}
 #reportGrid .stat{gap:12px;align-items:baseline}
 .report-result-head{position:relative;display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
 .report-result-head h3{margin-bottom:16px}
@@ -170,9 +183,15 @@ input::file-selector-button{font:inherit}
 .report-statistics[open]>summary{margin-bottom:8px}
 .report-stat-source{margin-left:8px;color:var(--text-dim);font-size:10px}
 .report-settings{margin-top:16px}
-.report-channel-options,.report-sessions{display:flex;align-items:flex-start;height:35px;overflow-x:auto;scrollbar-width:thin}
+.report-sessions{display:flex;align-items:flex-start;height:35px;overflow-x:auto;scrollbar-width:thin}
+.report-chart-picker{font-size:13px;color:var(--text-dim)}
+.report-chart-picker summary{cursor:pointer;padding:6px 0}
+.report-fold{border:0;background:transparent;padding:4px 0;color:inherit;font:inherit;cursor:pointer}
+.report-fold::before{content:'▾';margin-inline-end:6px}
+.report-fold[aria-expanded=false]::before{content:'▸'}
+.report-chart-head label{display:inline-flex;align-items:center;gap:4px}
 .report-channel-options button,.report-session{flex:none;white-space:nowrap}
-.report-channel-options{gap:6px;margin:8px 0}
+.report-channel-options{display:flex;flex-wrap:wrap;gap:6px;margin:8px 0}
 .report-channel-options .btn{padding:4px 9px;font-weight:500}
 .report-channel-options .btn[aria-pressed=true]{background:var(--accent-dim);border-color:var(--accent)}
 .report-channel-options .btn[aria-pressed=false]{color:var(--text-dim)}
@@ -633,10 +652,14 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
       <!-- SLEEP REPORT -->
       <div class="pane" id="p-report">
         <div class="card">
-          <h3><span data-i18n="nav.report"></span></h3>
+          <div class="report-heading"><h3 data-i18n="nav.report"></h3>
+            <div class="report-mode" role="group" data-i18n-aria-label="report.view">
+              <button id="reportNightMode" aria-pressed="true" onclick="switchReportView(true)" data-i18n="report.night"></button>
+              <button id="reportPeriodMode" aria-pressed="false" onclick="switchReportView(false)" data-i18n="report.period"></button>
+            </div>
+          </div>
           <div class="report-controls">
-          <div class="row" id="reportSourceRow" hidden><label for="reportSourceChoice"><span data-i18n="common.source"></span></label><select id="reportSourceChoice" onchange="loadReport(true)"><option value="">EDF</option><option value="device">AirSense</option></select></div>
-          <div class="row"><label for="reportView"><span data-i18n="report.view"></span></label><select id="reportView" onchange="loadReport()"><option value="day" data-i18n="report.day"></option><option value="1" data-i18n="report.days7"></option><option value="2" data-i18n="report.days30"></option><option value="3" data-i18n="report.days90"></option><option value="4" data-i18n="report.days180"></option><option value="5" data-i18n="report.days365"></option></select></div>
+          <div class="row" id="reportPeriodRow" hidden><label for="reportView" data-i18n="report.period"></label><select id="reportView" onchange="loadReport()"><option value="day" hidden data-i18n="report.day"></option><option value="1" data-i18n="report.days7"></option><option value="2" data-i18n="report.days30"></option><option value="3" data-i18n="report.days90"></option><option value="4" data-i18n="report.days180"></option><option value="5" data-i18n="report.days365"></option></select></div>
           <div class="row" id="reportDayRow"><label id="reportDateLabel" for="reportDay"><span data-i18n="report.therapyDate"></span></label><input type="date" id="reportDay" onchange="loadReport()">
             <div class="report-picker" id="reportDatePicker" hidden>
               <div class="report-date-controls"><button class="btn" id="reportDayPrevious" aria-label="" data-i18n-aria-label="report.previousDay" onclick="stepReportDay(-1)">&lt;</button><button class="btn" id="reportDateButton" aria-expanded="false" aria-controls="reportCalendar" onclick="toggleReportCalendar()"><span data-i18n="report.latest"></span></button><button class="btn" id="reportDayNext" aria-label="" data-i18n-aria-label="report.nextDay" onclick="stepReportDay(1)">&gt;</button></div>
@@ -646,6 +669,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               </div>
             </div>
           </div>
+          <div class="row" id="reportSourceRow" hidden><label for="reportSourceChoice" data-i18n="common.source"></label><select id="reportSourceChoice" onchange="loadReport(true)"><option value="">EDF</option><option value="device">AirSense</option></select></div>
           <div class="row" id="reportOxiChoice" hidden><label for="reportOxiSource" data-i18n="report.oximetrySource"></label><select id="reportOxiSource" onchange="chooseReportOximetry(this.value)" disabled><option value="">--</option></select></div>
           <div class="btn-row"><button class="btn" id="reportLatest" onclick="loadReport(true)" title="" data-i18n-title="report.latest"><span data-i18n="common.latest"></span></button><button class="btn btn-accent" id="reportRefresh" onclick="loadReport(false,true)"><span data-i18n="common.refresh"></span></button></div>
           </div>
@@ -677,8 +701,9 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <div class="report-sessions" id="reportSessions" role="group" aria-label="" data-i18n-aria-label="report.sessions"></div>
           <div class="report-inline-status"><span id="reportOxiNote" role="status"></span><button class="btn" id="reportOxiRetry" hidden onclick="retryReportOximetry()" data-i18n="report.retry"></button></div>
           <p class="report-note" id="reportSeriesNote" role="status"></p>
-          <div class="report-channel-options" id="reportChannelOptions"></div>
-          <div class="chart-card" id="reportEventCard"><div class="report-chart-head"><span data-i18n="report.events"></span></div><canvas id="reportEventStrip" height="76" aria-label="" data-i18n-aria-label="report.respiratoryEvents" tabindex="0"></canvas></div>
+          <button class="btn" id="reportChartRetry" hidden onclick="scheduleReportDraw(true)" data-i18n="report.retry"></button>
+          <details class="report-chart-picker"><summary data-i18n="report.channels"></summary><div class="report-channel-options" id="reportChannelOptions"></div></details>
+          <div class="chart-card" id="reportEventCard"><div class="report-chart-head"><span data-i18n="report.events"></span><span id="reportEventsNote" role="status"></span><button class="btn" id="reportEventsRetry" hidden onclick="scheduleReportDraw(true,true,new Set(['Events']))" data-i18n="report.retry"></button></div><canvas id="reportEventStrip" height="76" aria-label="" data-i18n-aria-label="report.respiratoryEvents" tabindex="0"></canvas></div>
           <div id="reportPlots"></div>
         </div>
       </div>
@@ -2228,41 +2253,69 @@ function reportTrackSegment(plan) {
 
 async function reportArtifactSeries(request, px, signal, publish) {
   const manifest = reportPlot.summary.artifact_manifest;
+  const previous = request.retry && reportPlot.series;
+  const wanted = id => !previous || request.retry.has(id);
   const data = {from_ms:request.view[0],to_ms:request.view[1],requested_from_ms:request.view[0],requested_to_ms:request.view[1],
     channels:[],events:[],partial:!!reportPlot.summary.partial,events_truncated:false,excluded:request.excluded,data_revision:reportPlot.summary.data_revision};
   const channels = new Map();
+  if (previous) {
+    for (const c of previous.channels) {
+      if (reportPlot.oxi?.device && reportOxiFields.some(f=>f[0]===c.id)) continue;
+      channels.set(c.id,wanted(c.id) ? {id:c.id,label:c.label,unit:c.unit,segments:[],loading:true} : c);
+    }
+    data.events = previous.events;
+    data.eventError = previous.eventError;
+  }
+  data.eventsLoading = wanted('Events') && !!manifest.event_groups?.length;
   for (const artifact of manifest.artifacts) {
     if (reportPlot.hiddenSessions.has(artifact.session)) continue;
     const tracks = (await reportArtifactTracks(manifest,artifact,signal)).filter(track =>
       !reportPlot.oxi?.device || !['SpO2','Pulse'].includes(track.id));
     for (const track of tracks) {
       if (!reportSignalIds.slice(0,12).includes(track.id)) continue;
-      if (!channels.has(track.id)) channels.set(track.id,{id:track.id,label:track.label,unit:track.unit,segments:[]});
+      if (!channels.has(track.id)) channels.set(track.id,{id:track.id,label:track.label,unit:track.unit,segments:[],loading:true});
     }
     data.channels = [...channels.values()]; publish(data);
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
-    const plans = await reportArtifactTrackBlocks(manifest,artifact,tracks.filter(track => channels.has(track.id) && !reportPlot.hiddenChannels.has(track.id)),request.view,px,signal);
-    for (const plan of plans) {
-      const segment = reportTrackSegment(plan);
-      if (segment) channels.get(plan.track.id).segments.push(segment);
+    const visible = tracks.filter(track => channels.has(track.id) && wanted(track.id) && reportTrackVisible(track));
+    try {
+      const plans = await reportArtifactTrackBlocks(manifest,artifact,visible,request.view,px,signal);
+      for (const plan of plans) {
+        const segment = reportTrackSegment(plan);
+        if (segment) channels.get(plan.track.id).segments.push(segment);
+      }
+    } catch (e) {
+      if (signal.aborted || e.name === 'AbortError') throw e;
+      for (const track of visible) channels.get(track.id).error=e;
     }
     publish(data);
   }
-  for (const group of manifest.event_groups || []) {
-    if (reportPlot.hiddenSessions.has(group.session)) continue;
-    const events = JSON.parse(new TextDecoder().decode(await reportArtifactBytes(manifest.dataset,group,true,signal)));
-    data.events.push(...events.events);
+  if (wanted('Events')) {
+    data.events=[]; data.eventError=null;
+    try {
+      for (const group of manifest.event_groups || []) {
+        if (reportPlot.hiddenSessions.has(group.session)) continue;
+        const events = JSON.parse(new TextDecoder().decode(await reportArtifactBytes(manifest.dataset,group,true,signal)));
+        data.events.push(...events.events);
+      }
+    } catch(e) {
+      if (signal.aborted || e.name === 'AbortError') throw e;
+      data.eventError=e;
+    }
   }
-  if (reportPlot.oxi?.device) {
+  data.eventsLoading=false;
+  for (const c of channels.values()) if (wanted(c.id)) c.loading=false;
+  const retryOxi = previous && request.retry.size === 0;
+  if (previous && !retryOxi && reportPlot.oxi?.device) data.channels.push(...previous.channels.filter(c=>!channels.has(c.id)));
+  if ((!previous || retryOxi) && reportPlot.oxi?.device) {
     reportOxiNotice(uiMessage('report.oxiLoading'));
     try {
       data.channels.push(...await loadReportOxiPlots(request,px,signal));
-      reportOxiNotice('');
+      reportOxiNotice(''); publish(data);
     } catch (e) {
       if (signal.aborted || e.name === 'AbortError') throw e;
       reportOxiError(e,'parts');
     }
-    publish(data);
   }
   return data;
 }
@@ -2272,7 +2325,11 @@ const reportPlot = {summary:null, selection:null, full:null, view:null, fullSeri
   history:null, historyMetric:null, historyPending:false,
   pending:null, flight:null, serial:0, cursor:null, frame:null, request:false, redraw:false, rows:[], resizeObserver:null,
   axes:null, hiddenSessions:new Set(), excluded:'', pointers:new Map(), gesture:null,
-  hiddenChannels:new Set(), availableChannels:[]};
+  hiddenChannels:new Set(), folded:new Set(), noMarkers:new Set(), availableChannels:[]};
+
+function reportTrackVisible(track) {
+  return !reportPlot.hiddenChannels.has(track.id) && !reportPlot.folded.has(track.unit==='cmH2O'?'pressure':track.id);
+}
 
 function reportSource() {
   if (lastStatus.report_source === 'edf') return document.getElementById('reportSourceChoice').value === 'device' ? 'device' : 'edf';
@@ -2408,7 +2465,11 @@ function edfReportRequest(slot, query, generation, signal) {
 
 function renderReportAvailability() {
   const source = reportSource();
-  document.getElementById('reportOxiChoice').hidden = source !== 'edf' || document.getElementById('reportView').value !== 'day';
+  const night = document.getElementById('reportView').value === 'day';
+  document.getElementById('reportOxiChoice').hidden = source !== 'edf' || !night;
+  document.getElementById('reportPeriodRow').hidden = night;
+  document.getElementById('reportNightMode').setAttribute('aria-pressed',String(night));
+  document.getElementById('reportPeriodMode').setAttribute('aria-pressed',String(!night));
   document.getElementById('reportSourceRow').hidden = lastStatus.report_source !== 'edf';
   document.getElementById('reportDay').hidden = source === 'edf';
   document.getElementById('reportDatePicker').hidden = source !== 'edf';
@@ -2417,7 +2478,7 @@ function renderReportAvailability() {
     : lastStatus.system !== 'IDLE' || lastStatus.rop !== 0);
   const busy = document.getElementById('reportResult').getAttribute('aria-busy') === 'true';
   const navigationBlocked = blocked && source !== 'edf';
-  for (const id of ['reportView', 'reportDay', 'reportLatest', 'reportRefresh']) {
+  for (const id of ['reportNightMode','reportPeriodMode','reportView', 'reportDay', 'reportLatest', 'reportRefresh']) {
     document.getElementById(id).disabled = navigationBlocked || (id === 'reportRefresh' && busy);
   }
   document.getElementById('reportDateButton').disabled = navigationBlocked || !reportCalendar.days.length;
@@ -2432,6 +2493,14 @@ function renderReportAvailability() {
     : lastStatus.report_state === 'building' ? (blocked && !reportPlot.summary ? uiMessage('report.preparing') : '')
     : ({blocked:uiMessage('report.unavailable'), error:uiMessage('report.error')}[lastStatus.report_state] || ''));
   return blocked;
+}
+
+function switchReportView(night) {
+  const select = document.getElementById('reportView');
+  if ((select.value === 'day') === night) return;
+  if (night) select.dataset.period = select.value;
+  select.value = night ? 'day' : select.dataset.period || '1';
+  loadReport();
 }
 
 function reportDate(day) {
@@ -2633,6 +2702,10 @@ async function loadArtifactReport(view, selection, generation, signal) {
 }
 
 async function loadReport(latest = false, refresh = false) {
+  const active = document.activeElement?.closest?.('#p-report') && document.activeElement;
+  const focus = active?.id ? '#'+CSS.escape(active.id) : active?.dataset.reportFocus
+    ? '[data-report-focus="'+CSS.escape(active.dataset.reportFocus)+'"]' : null;
+  const priorDay = reportPlot.summary?.day, priorDataset = reportPlot.summary?.artifact_manifest?.dataset;
   const generation = ++reportGeneration;
   if (reportController) reportController.abort();
   reportController = new AbortController();
@@ -2684,6 +2757,8 @@ async function loadReport(latest = false, refresh = false) {
     }
     if (generation !== reportGeneration) return;
     renderReport(data);
+    if (focus && day && priorDay === data.day && priorDataset === data.artifact_manifest?.dataset)
+      reportPlot.restoreFocus = focus;
     if (source === 'edf' && day && lastStatus.report_available === true && reportArchiveRevision &&
         reportCalendar.cache && (reportCalendar.cache.archive || 0) !== reportArchiveRevision)
       refreshReportOximetry().catch(reportOxiError);
@@ -2701,9 +2776,20 @@ async function loadReport(latest = false, refresh = false) {
       document.getElementById('reportSpinner').style.display = 'none';
       document.getElementById('reportResult').setAttribute('aria-busy', 'false');
       renderReportAvailability();
+      restoreReportFocus();
       if (reportDirty) queueReportRefresh();
     }
   }
+}
+
+function restoreReportFocus() {
+  if (!reportPlot.restoreFocus || reportLoading) return;
+  if (document.activeElement === document.body) {
+    const field = document.getElementById('p-report').querySelector(reportPlot.restoreFocus);
+    if (!field) return;
+    field.focus({preventScroll:true});
+  }
+  reportPlot.restoreFocus = null;
 }
 
 function reportTime(ms) {
@@ -2784,7 +2870,7 @@ async function attachReportOximetry(summary,index) {
     open.version=next.version;
     return;
   }
-  const apply = () => { if (current()) configureReportOximetry(next,open?.device); };
+  const apply = () => { if (current()) configureReportOximetry(next,open?.device ?? reportPlot.preferredOxi); };
   if (!open && reportPlot.flight && !summary.oximetry_only) reportPlot.pendingOxi = apply;
   else apply();
 }
@@ -2802,7 +2888,7 @@ function reportOxiError(e, retry = 'refresh') {
 function retryReportOximetry() {
   const summary = reportPlot.summary;
   const retry=document.getElementById('reportOxiRetry').dataset.retry;
-  if (retry==='parts') scheduleReportDraw(true);
+  if (retry==='parts') scheduleReportDraw(true,true,new Set());
   else if (retry==='index' && summary.archiveIndex) attachReportOximetry(summary,summary.archiveIndex);
   else refreshReportOximetry().catch(reportOxiError);
 }
@@ -2838,6 +2924,10 @@ function chooseReportOximetry(device) {
   reportPlot.full = full;
   if (full) {
     if (!old || !reportPlot.view || (reportPlot.view[0]===old[0] && reportPlot.view[1]===old[1])) reportPlot.view = [...full];
+    if (reportPlot.restoreView && (!reportPlot.preferredOxi || state)) {
+      reportPlot.view = reportPlot.restoreView;
+      reportPlot.restoreView = null;
+    }
     setReportViewport(...reportPlot.view);
     bindReportPlot(document.getElementById('reportEventStrip'));
   } else reportPlot.view = null;
@@ -3025,6 +3115,7 @@ function renderReportMetrics(data) {
     const value = metric.field ? data[metric.field] : data.channels?.find(c => c.id === metric.channel)?.mean;
     const tile = document.createElement(data.view === 'day' ? 'button' : 'div'); tile.className = 'report-metric';
     tile.dataset.metric = metric.id;
+    tile.dataset.reportFocus = 'metric:'+metric.id;
     tile.style.cssText = '--metric-color:'+metric.color;
     tile.title = metric.name || (metric.labelKey ? t(metric.labelKey) : metric.label);
     if (data.view === 'day' && !data.oximetry_only && data.present) {
@@ -3110,7 +3201,17 @@ async function showReportHistory(id) {
 
 function renderEdfReport(data) {
   const selection = reportPlot.selection;
+  const prior = reportPlot.summary;
+  const sameNight = data.view === 'day' && prior?.view === 'day' && data.day === prior.day &&
+    data.artifact_manifest?.dataset && data.artifact_manifest.dataset === prior.artifact_manifest?.dataset;
+  const hidden = sameNight ? new Set(reportSessions().filter(s=>reportPlot.hiddenSessions.has(s.id)).map(s=>s.prefix)) : null;
+  const view = sameNight && reportPlot.view && reportPlot.full &&
+    reportPlot.view.some((v,i)=>v!==reportPlot.full[i]) ? [...reportPlot.view] : null;
+  const archive = sameNight && data.archiveIndex?.archive === reportPlot.oxi?.version ? reportPlot.oxi : null;
+  const preferred = sameNight ? reportPlot.oxi?.device : null;
   clearReportPlots();
+  reportPlot.restoreView = view;
+  reportPlot.preferredOxi = preferred;
   reportPlot.selection = selection;
   reportDisplayedSource = 'edf';
   uiText(document.getElementById('reportLoadState'), '');
@@ -3121,7 +3222,7 @@ function renderEdfReport(data) {
   const selectedDate = document.getElementById('reportDay').value;
   uiText(document.getElementById('reportDateButton'), selectedDate ? uiMessage('common.value',
     {value:{date:Date.parse(selectedDate + 'T00:00:00Z'), options:{dateStyle:'medium'}}}) : uiMessage(reportCalendar.days.length ? 'report.latest' : 'report.noRecordings'));
-  uiText(document.getElementById('reportTitle'), uiMessage('report.statistics'));
+  uiText(document.getElementById('reportTitle'), uiMessage(day ? 'report.nightSummary' : 'report.statistics'));
   uiText(document.getElementById('reportSelection'), day
     ? data.day > 0 ? uiMessage('common.value', {value:{date:data.day * 86400000, options:{dateStyle:'medium'}}}) : selectedDate
     : data.first_day > 0 && data.last_day > 0 ? uiMessage('report.dateRange',
@@ -3157,7 +3258,9 @@ function renderEdfReport(data) {
   document.getElementById('reportMaskCard').hidden = true;
   if (!day) { renderReportStats(data.channels); return; }
   document.getElementById('reportChartsCard').hidden = false;
-  configureReportOximetry(data.oxi);
+  if (hidden) for (const s of reportSessions()) if (hidden.has(s.prefix)) reportPlot.hiddenSessions.add(s.id);
+  reportPlot.excluded = [...reportPlot.hiddenSessions].sort((a,b)=>a-b).join(',');
+  configureReportOximetry(data.oxi || archive,preferred);
   renderReportSessions();
 }
 
@@ -3182,6 +3285,7 @@ function renderReportSessions(focusId = null) {
   const sessions = document.getElementById('reportSessions'); sessions.replaceChildren();
   for (const session of reportSessions()) {
     const button = document.createElement('button'); button.className = 'report-session';
+    button.dataset.reportFocus = 'session:'+session.prefix;
     uiText(button, uiMessage('report.session', {start:reportTime(session.start_ms).slice(11,16),
       end:reportTime(session.end_ms).slice(11,16), duration:reportDurationMessage((session.end_ms-session.start_ms)/1000)}));
     button.setAttribute('aria-pressed', String(!reportPlot.hiddenSessions.has(session.id)));
@@ -3217,7 +3321,10 @@ function toggleReportSession(id) {
 function clearReportPlots() {
   reportPlot.afterDraw = null;
   reportPlot.pendingOxi = null;
+  reportPlot.restoreFocus = null;
+  reportPlot.restoreView = reportPlot.preferredOxi = null;
   reportOxiNotice('');
+  document.getElementById('reportChartRetry').hidden = true;
   reportPlot.oxi = null;
   reportPlot.resizeObserver?.disconnect(); reportPlot.resizeObserver = null;
   reportPlot.prefetch?.abort();
@@ -3284,7 +3391,8 @@ function resetReportViewport() {
   scheduleReportDraw(true);
 }
 
-function scheduleReportDraw(request = false, redraw = true) {
+function scheduleReportDraw(request = false, redraw = true, retry = null) {
+  if (request) reportPlot.retry = retry;
   if (request) reportPlot.prefetch?.abort();
   reportPlot.request ||= request;
   reportPlot.redraw ||= redraw;
@@ -3305,7 +3413,7 @@ function scheduleReportDraw(request = false, redraw = true) {
     // Only interaction/release queues data; animation frames never form a loop.
     if (reportPlot.request) {
       reportPlot.request = false;
-      reportPlot.pending = {view:[...reportPlot.view], serial:reportPlot.serial, generation:reportGeneration, excluded:reportPlot.excluded};
+      reportPlot.pending = {view:[...reportPlot.view], serial:reportPlot.serial, generation:reportGeneration, excluded:reportPlot.excluded,retry:reportPlot.retry};
       drainReportSeries();
     }
   });
@@ -3317,6 +3425,7 @@ async function drainReportSeries() {
   const full = reportPlot.full;
   reportPlot.flight = request;
   const allHidden = !reportSessionRange();
+  document.getElementById('reportChartRetry').hidden = true;
   const note = document.getElementById('reportSeriesNote'); uiText(note, uiMessage(allHidden ? 'report.noSessions' : 'report.chartLoading'));
   try {
     request.controller = new AbortController();
@@ -3343,11 +3452,12 @@ async function drainReportSeries() {
     uiText(note, allHidden ? uiMessage('report.noSessions') : uiMessage('common.value', {value:{items:
       [data.partial ? uiMessage('report.chartPartial') : null, data.events_truncated ? uiMessage('report.chartZoom') : null].filter(Boolean), separator:' '}}));
     presentReportChannels(data);
-    if (data.channels.some(c=>c.segments.length)) reportPlot.afterDraw = {request,signal};
+    if (!data.channels.some(c=>c.error) && data.channels.some(c=>c.segments.length)) reportPlot.afterDraw = {request,signal};
   } catch(e) {
     if (request.generation === reportGeneration && request.serial === reportPlot.serial && e.name !== 'AbortError') {
       reportPlot.pending = null;
       uiText(note, uiMessage('report.chartFailed', {detail:uiError(e)}));
+      document.getElementById('reportChartRetry').hidden = false;
     }
   } finally {
     if (reportPlot.flight === request) reportPlot.flight = null;
@@ -3379,7 +3489,9 @@ function presentReportChannels(data) {
         const card = document.createElement('div'); card.className = 'chart-card';
         const head = document.createElement('div'); head.className = 'report-chart-head';
         const channel = group[0];
-        const title = document.createElement('span'), label = group.length > 1 ? 'Pressure' : channel.label;
+        const title = document.createElement('button'), label = group.length > 1 ? 'Pressure' : channel.label;
+        const key = channel.unit==='cmH2O' ? 'pressure' : channel.id;
+        title.className='report-fold'; title.dataset.reportFocus='fold:'+key;
         uiText(title, channel.unit ? label + ' (' + channel.unit + ')' : label);
         const value = document.createElement('span'); value.className = 'report-chart-value';
         head.append(title,value);
@@ -3395,13 +3507,46 @@ function presentReportChannels(data) {
           head.append(legend);
         }
         const canvas = document.createElement('canvas'); canvas.height = 220;
+        const markers=document.createElement('label'), checkbox=document.createElement('input'), caption=document.createElement('span');
+        checkbox.type='checkbox'; checkbox.checked=!reportPlot.noMarkers.has(key);
+        checkbox.dataset.reportFocus='markers:'+key;
+        checkbox.addEventListener('change',()=>{
+          if (checkbox.checked) reportPlot.noMarkers.delete(key); else reportPlot.noMarkers.add(key);
+          scheduleReportDraw();
+        });
+        uiText(caption,uiMessage('report.markers')); markers.append(checkbox,caption); head.append(markers);
+        canvas.dataset.reportFocus = 'plot:'+channel.id;
         uiText(canvas, uiMessage('report.channelPlot', {channels:{items:group.map(c => c.label),separator:', '}}), 'aria-label');
         canvas.tabIndex = 0;
-        card.append(head,canvas); plots.append(card);
+        const status = document.createElement('span'), retry = document.createElement('button');
+        status.className='report-note'; status.setAttribute('role','status');
+        retry.className='btn'; retry.hidden=true; uiText(retry,uiMessage('report.retry'));
+        retry.addEventListener('click',()=>scheduleReportDraw(true,true,new Set(members.map(m=>m.id))));
+        card.append(head,status,retry,canvas); plots.append(card);
         bindReportPlot(canvas);
-        reportPlot.rows.push({channel:channel.id,channels:members,card,canvas,title,value});
+        const surface=canvas.parentElement;
+        surface.hidden=reportPlot.folded.has(key); title.setAttribute('aria-expanded',String(!surface.hidden));
+        title.addEventListener('click',()=>{
+          surface.hidden=!surface.hidden;
+          if (surface.hidden) reportPlot.folded.add(key); else reportPlot.folded.delete(key);
+          title.setAttribute('aria-expanded',String(!surface.hidden));
+          const cached=reportPlotData()?.channels;
+          scheduleReportDraw(!surface.hidden && !members.some(m=>cached?.find(c=>c.id===m.id)?.segments.length));
+        });
+        reportPlot.rows.push({channel:channel.id,channels:members,card,canvas,title,value,status,retry});
       }
     }
+    for (const row of reportPlot.rows) {
+      const members = channels.filter(c=>row.channels.some(m=>m.id===c.id));
+      const failed = members.find(c=>c.error);
+      uiText(row.status, failed ? uiMessage('report.chartFailed',{detail:uiError(failed.error)})
+        : members.some(c=>c.loading && !c.segments.length) ? uiMessage('report.chartLoading') : '');
+      row.retry.hidden=!failed;
+    }
+    uiText(document.getElementById('reportEventsNote'),data.eventError ? uiMessage('report.chartFailed',{detail:uiError(data.eventError)})
+      : data.eventsLoading ? uiMessage('report.chartLoading') : '');
+    document.getElementById('reportEventsRetry').hidden = !data.eventError;
+    restoreReportFocus();
     scheduleReportDraw();
 }
 
@@ -3417,7 +3562,7 @@ async function prefetchReportPublications(request, parent) {
     if (reportPlot.hiddenSessions.has(artifact.session)) continue;
     if (signal.aborted || reportPlot.gesture || reportLoading) return;
     const tracks = (await reportArtifactTracks(current,artifact,signal))
-      .filter(track => reportSignalIds.slice(0,12).includes(track.id) && !reportPlot.hiddenChannels.has(track.id)
+      .filter(track => reportSignalIds.slice(0,12).includes(track.id) && reportTrackVisible(track)
         && (!reportPlot.oxi?.device || !['SpO2','Pulse'].includes(track.id)));
     await reportArtifactTrackBlocks(current,artifact,tracks,request.view,request.px || 800,signal,true);
   }
@@ -3439,7 +3584,7 @@ async function prefetchReportPublications(request, parent) {
     for (const artifact of manifest.artifacts) {
       if (signal.aborted || reportPlot.gesture) return;
       const tracks = (await reportArtifactTracks(manifest,artifact,signal))
-        .filter(track => reportSignalIds.slice(0,12).includes(track.id) && !reportPlot.hiddenChannels.has(track.id));
+        .filter(track => reportSignalIds.slice(0,12).includes(track.id) && reportTrackVisible(track));
       await reportArtifactTrackBlocks(manifest,artifact,tracks,range,800,signal);
     }
   }
@@ -3449,6 +3594,7 @@ function renderReportChannelOptions() {
   const options = document.getElementById('reportChannelOptions'); options.replaceChildren();
   for (const channel of reportPlot.availableChannels) {
     const button = document.createElement('button'); button.className = 'btn';
+    button.dataset.reportFocus='channel:'+channel.id;
     uiText(button, channel.label);
     button.setAttribute('aria-pressed',String(!reportPlot.hiddenChannels.has(channel.id)));
     button.addEventListener('click', () => {
@@ -3714,7 +3860,8 @@ function drawEdfChart(canvas, channel, data, color) {
     ctx.strokeStyle = memberColor; ctx.fillStyle = memberColor; ctx.lineWidth = 1.2;
     for (const segment of member.segments || []) drawArtifactSegment(ctx,segment,x,y,member.id === 'Flow');
   }
-  drawReportEventMarkers(ctx,data?.events,view,x,pad,gh,members.length > 0);
+  if (!firstChannel || !reportPlot.noMarkers.has(firstChannel.unit==='cmH2O'?'pressure':firstChannel.id))
+    drawReportEventMarkers(ctx,data?.events,view,x,pad,gh,members.length > 0);
   ctx.restore(); ctx.fillStyle = chartPalette['plot-text']; ctx.strokeStyle = chartPalette['plot-zero'];
   ctx.textAlign = 'center';
   let lastLabelRight = -Infinity;
@@ -3745,7 +3892,7 @@ function drawReportPlots() {
       member.title.hidden = !shown.includes(member);
       member.title.style.color = reportChannelColor(member.id);
     }
-    if (!shown.length) return;
+    if (!shown.length || row.canvas.parentElement?.hidden) return;
     const channels = shown.map(member => data?.channels?.find(c => c.id === member.id) || {id:member.id});
     drawEdfChart(row.canvas,channels,data,reportChannelColor(shown[0].id));
     row.title.style.color = members.length > 1 ? '' : reportChannelColor(shown[0].id);
