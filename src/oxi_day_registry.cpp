@@ -18,9 +18,10 @@ using namespace ReportOximetry;
 constexpr char Banks[][28] = {"/airbridge/oxi-index/a.bin", "/airbridge/oxi-index/b.bin"};
 constexpr char Seal[] = "/airbridge/oxi-index/seal";
 constexpr size_t Head = 56, Directory = 256 * 4, Entry = 336, PageHeader = 8, Batch = 6;
+static_assert(sizeof(Page::rows) / sizeof(Part) == Batch);
 struct BankInfo {
     uint64_t epoch = 0, id = 0;
-    uint32_t seq = 0, count = 0, high_id = 0, version = 0;
+    uint32_t seq = 0, count = 0, high_id = 0, version = 0, length = 0;
 };
 constexpr size_t BlockId = 16, BlockVersion = 20, Axis = 24, Path = 60, BootPart = 328, RowCheck = 332;
 constexpr uint32_t FirstRow = Head + Directory;
@@ -40,15 +41,28 @@ int open_file(fs::FS &fs, const char *file, int flags) {
 }
 // A seal identifies one fully committed bank. Missing or torn is a cache miss;
 // an I/O error is retried rather than mistaken for an empty archive.
-bool read_seal(fs::FS &fs, uint32_t seq, uint64_t id, bool &matches) {
-    matches = false;
+uint64_t word64(const uint8_t *p) {
+    return get_le32(p) | (uint64_t(get_le32(p + 4)) << 32);
+}
+bool load_seal(fs::FS &fs, uint32_t &seq, uint64_t &id) {
+    seq = 0;
+    id = 0;
     int fd = open_file(fs, Seal, O_RDONLY);
     if (fd < 0) return errno == ENOENT;
     uint8_t s[17];
     const auto n = ::read(fd, s, sizeof(s));
-    matches = n == 16 && id && get_le32(s) == seq && get_le32(s + 4) == uint32_t(id) &&
-        get_le32(s + 8) == uint32_t(id >> 32) && get_le32(s + 12) == crc32_ieee(s, 12);
+    if (n == 16 && get_le32(s + 12) == crc32_ieee(s, 12)) {
+        seq = get_le32(s);
+        id = word64(s + 4);
+    }
     return !::close(fd) && n >= 0;
+}
+bool read_seal(fs::FS &fs, uint32_t seq, uint64_t id, bool &matches) {
+    uint32_t sequence;
+    uint64_t archive;
+    const bool ok = load_seal(fs, sequence, archive);
+    matches = ok && id && seq == sequence && id == archive;
+    return ok;
 }
 bool seal(fs::FS &fs, uint32_t seq, uint64_t id) {
     uint8_t s[16];
@@ -67,6 +81,20 @@ bool pointer(int fd, uint32_t pos, uint32_t &value) {
     uint8_t bytes[4];
     if (!at(fd, pos) || ::read(fd, bytes, sizeof(bytes)) != sizeof(bytes)) return false;
     value = get_le32(bytes);
+    return true;
+}
+bool directory_mask(int fd, uint32_t pos, uint32_t first, uint32_t last, uint8_t (&mask)[32]) {
+    if (!at(fd, pos)) return false;
+    uint8_t slots[128];
+    for (unsigned i = 0; i < 256; i += sizeof(slots) / 4) {
+        if (::read(fd, slots, sizeof(slots)) != sizeof(slots)) return false;
+        for (unsigned j = 0; j < sizeof(slots) / 4; ++j) {
+            const uint32_t value = get_le32(slots + j * 4);
+            if (!value) continue;
+            if (value < first || value > last) return false;
+            mask[(i + j) / 8] |= 1u << ((i + j) % 8);
+        }
+    }
     return true;
 }
 bool link(int fd, uint32_t pos, uint32_t value) {
@@ -90,11 +118,12 @@ bool committed(fs::FS &fs, unsigned slot, BankInfo &info) {
             } else if (!memcmp(h, "ABOXDAY2", 8) && get_le32(h + 52) == crc32_ieee(h, 52) &&
                        uint64_t(FirstRow) + uint64_t(get_le32(h + 36)) * Entry <= uint64_t(st.st_size)) {
                 info.seq = get_le32(h + 8);
-                info.epoch = get_le32(h + 16) | (uint64_t(get_le32(h + 20)) << 32);
+                info.epoch = word64(h + 16);
+                info.length = get_le32(h + 12);
                 info.version = get_le32(h + 24);
                 info.count = get_le32(h + 36);
                 info.high_id = get_le32(h + 40);
-                info.id = get_le32(h + 44) | (uint64_t(get_le32(h + 48)) << 32);
+                info.id = word64(h + 44);
             }
         }
     }
@@ -119,6 +148,24 @@ void encode(uint8_t *p, const Extent &e, const Recording &r) {
         memcpy(p, s.data(), strnlen(s.data(), s.size()));
         p += s.size();
     }
+}
+
+bool decode(const uint8_t *row, Part &p) {
+    if (get_le32(row + RowCheck) != crc32_ieee(row, RowCheck)) return false;
+    p.first = get_le32(row); p.bytes = get_le32(row + 4);
+    p.size = get_le32(row + 8); p.step = get_le32(row + 12);
+    p.id = get_le32(row + BlockId); p.version = get_le32(row + BlockVersion);
+    p.start = int64_t(word64(row + Axis)); p.end = int64_t(word64(row + 32));
+    p.offset = int64_t(word64(row + 40)); p.utc_start_ms = int64_t(word64(row + 48));
+    p.hold_ms = get_le16(row + 56); p.stride = row[58]; p.local_id = get_le32(row + BootPart);
+    auto *s = row + Path;
+    auto field = [&](auto &dest) {
+        if (!memchr(s, 0, sizeof(dest))) return false;
+        memcpy(dest, s, sizeof(dest)); s += sizeof(dest);
+        return true;
+    };
+    return p.id && p.version && p.end > p.start &&
+        field(p.path) && field(p.source) && field(p.peer) && field(p.serial) && field(p.device);
 }
 
 // Both inputs use publish()'s ordering: BIN before live, then path and first byte.
@@ -185,6 +232,84 @@ bool merge_rows(fs::FS &fs, int fd, Build &n, uint8_t *rows, unsigned count, uin
 bool discard_seal(fs::FS &fs) {
     char path[64];
     return native(fs, Seal, path) && (!::unlink(path) || errno == ENOENT);
+}
+
+bool View::open(const Session &sd, Identity expected) {
+    *this = {};
+    BankInfo bank;
+    if (!expected.id || !expected.version || !sd.run([&](fs::FS &fs) {
+        uint32_t seq;
+        uint64_t id;
+        return load_seal(fs, seq, id) && seq && id == expected.id &&
+            committed(fs, seq & 1, bank) && bank.seq == seq && bank.id == id &&
+            bank.version == expected.version && bank.epoch && bank.epoch == card_epoch();
+    })) return false;
+    epoch_ = bank.epoch; id_ = bank.id; sequence_ = bank.seq;
+    length_ = bank.length; rows_ = bank.count;
+    return true;
+}
+
+template<class Operation> bool View::read(const Session &sd, Operation op) const {
+    return sequence_ && sd.run([&](fs::FS &fs) {
+        bool matches;
+        if (epoch_ != card_epoch() || !read_seal(fs, sequence_, id_, matches) || !matches) return false;
+        const int fd = open_file(fs, Banks[sequence_ & 1], O_RDONLY);
+        if (fd < 0) return false;
+        const bool ok = op(fd);
+        return !::close(fd) && ok;
+    });
+}
+bool View::directory(int fd, uint8_t group, uint32_t &pos) const {
+    return pointer(fd, Head + 4 * group, pos) && (!pos ||
+        (pos >= FirstRow + rows_ * Entry && pos <= length_ - Directory));
+}
+bool View::groups(const Session &sd, uint8_t (&mask)[32]) const {
+    memset(mask, 0, sizeof(mask));
+    return read(sd, [&](int fd) {
+        return directory_mask(fd, Head, FirstRow + rows_ * Entry, length_ - Directory, mask);
+    });
+}
+bool View::dates(const Session &sd, uint8_t group, uint8_t (&mask)[32]) const {
+    memset(mask, 0, sizeof(mask));
+    return read(sd, [&](int fd) {
+        uint32_t pos;
+        if (!directory(fd, group, pos)) return false;
+        return !pos || directory_mask(fd, pos, FirstRow + rows_ * Entry, length_ - PageHeader, mask);
+    });
+}
+bool View::page(const Session &sd, uint16_t day, uint32_t offset, Page &out) const {
+    out.count = out.previous = 0;
+    return read(sd, [&](int fd) {
+        if (!offset) {
+            uint32_t pos;
+            if (!directory(fd, day >> 8, pos)) return false;
+            if (!pos) return true;
+            if (!pointer(fd, pos + 4 * (day & 255), offset)) return false;
+            if (!offset) return true;
+        }
+        const uint32_t first = FirstRow + rows_ * Entry;
+        uint8_t block[PageHeader + Batch * 4 + 4];
+        if (offset < first || offset > length_ - PageHeader || !at(fd, offset) ||
+            ::read(fd, block, PageHeader) != PageHeader) return false;
+        const unsigned count = get_le16(block + 6);
+        const auto prev = get_le32(block);
+        if (!count || count > Batch || get_le16(block + 4) != day ||
+            (prev && (prev < first || prev >= offset))) return false;
+        const size_t tail = 4 * count + 4;
+        if (::read(fd, block + PageHeader, tail) != ssize_t(tail) ||
+            get_le32(block + PageHeader + tail - 4) != crc32_ieee(block, PageHeader + tail - 4)) return false;
+        for (unsigned i = 0; i < count; ++i) {
+            const uint32_t ordinal = get_le32(block + PageHeader + 4 * i);
+            uint8_t row[Entry];
+            if (ordinal >= rows_ || !at(fd, FirstRow + ordinal * Entry) ||
+                ::read(fd, row, sizeof(row)) != sizeof(row) || !decode(row, out.rows[i])) return false;
+            const auto &part = out.rows[i];
+            if (day < Air10Clock::therapy_day(part.start / 1000) ||
+                day > Air10Clock::therapy_day((part.end - 1) / 1000)) return false;
+        }
+        out.previous = prev; out.count = count;
+        return true;
+    });
 }
 
 ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t version,
