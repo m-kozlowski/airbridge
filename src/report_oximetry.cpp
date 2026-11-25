@@ -1,6 +1,7 @@
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "report_oximetry.h"
+#include "oxi_day_registry.h"
 #include "oxi_sources.h"
 #include "oximetry_csv.h"
 #include "oxi_ble_measurement.h"
@@ -518,6 +519,15 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
 
 uint32_t revision() {
     return generation.load();
+}
+
+RegistryTurn rebuild_days(const SdStorage::Session &sd) {
+    static OxiDayRegistry::Build cursor;
+    // No lock across SD I/O: only the caller, ring_csv, can replace either
+    // table. HTTP and export only read them. Never commit a partial scan.
+    if (!rings_loaded || !live_loaded || ring_files != files_revision(FileScope::Oximetry) ||
+        live_files != files_revision(FileScope::LiveOximetry)) return RegistryTurn::Failed;
+    return cursor.step(sd, revision(), ring_index, live_index);
 }
 
 bool originals(Items<Original> &out, bool &ready) {

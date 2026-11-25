@@ -32,6 +32,9 @@ bool live_parts(Parts &out, const SdStorage::OximetryFolder &changed = {});
 bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, uint32_t ring_files,
              uint32_t live_files);
 uint32_t revision();
+// Called only by ring_csv, the sole writer of the published part tables.
+enum class RegistryTurn { Done, More, Failed };
+RegistryTurn rebuild_days(const SdStorage::Session &sd);
 // One entry per original, not per chart block. Endpoints compare UTC ranges
 // even when a change of Air10 clock splits the EDF axis within a recording.
 struct Original {

@@ -18,7 +18,7 @@ using namespace SdStorage;
 using namespace OxiArchive;
 std::atomic<bool> working{false};
 Items<OximetryFolder> failed_folders;
-enum Work : unsigned { ScanRings = 1, ScanLive = 2, RetryCsv = 4 };
+enum Work : unsigned { ScanRings = 1, ScanLive = 2, RetryCsv = 4, BuildDays = 8 };
 unsigned pending_work = 0;
 uint32_t retry_delay = 0, retry_at = 0;
 
@@ -400,15 +400,17 @@ bool scan(bool rings = true, bool live = true, bool incremental = false) {
     return true;
 }
 
-void finish_attempt(unsigned pending) {
+void finish_attempt(unsigned pending, bool yielded = false) {
     pending_work = pending;
-    retry_delay = !pending ? 0 : retry_delay ? std::min<uint32_t>(300000, retry_delay * 2) : 5000;
+    retry_delay = !pending ? 0 : yielded ? 100 : std::clamp<uint32_t>(retry_delay * 2, 5000, 300000);
     retry_at = millis() + retry_delay;
     working.store(false);
 }
 
 void archive_work(unsigned work) {
     unsigned remaining = 0;
+    const auto previous = ReportOximetry::revision();
+    const auto clocks = EdfCatalog::revision();
     if ((work & (ScanRings | ScanLive)) && !scan(work & ScanRings, work & ScanLive, true))
         remaining = work & (ScanRings | ScanLive);
     if ((work & RetryCsv) && !(work & ScanRings)) {
@@ -424,7 +426,24 @@ void archive_work(unsigned work) {
             failed_folders.capacity = 0;
         }
     }
-    finish_attempt(remaining | (failed_folders.count ? RetryCsv : 0u));
+    bool yielded = false;
+    if ((work & BuildDays) || previous != ReportOximetry::revision()) {
+        remaining |= BuildDays;
+        if (!(remaining & (ScanLive | ScanRings)) && clocks == EdfCatalog::revision()) {
+            Turn sd;
+            if (sd.acquire()) {
+                using T = ReportOximetry::RegistryTurn;
+                do {
+                    const auto result = ReportOximetry::rebuild_days(sd);
+                    if (result == T::Done) remaining &= ~BuildDays;
+                    if (result != T::More) break;
+                    yielded = sd.yield_requested() || !sd.valid() || clocks != EdfCatalog::revision();
+                } while (!yielded);
+            }
+        }
+    }
+    remaining |= failed_folders.count ? RetryCsv : 0u;
+    finish_attempt(remaining, yielded && remaining == BuildDays);
 }
 }
 

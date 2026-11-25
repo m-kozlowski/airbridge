@@ -225,6 +225,7 @@ struct BackgroundWaiter {
 // Report, export, ring archive, live CSV and recorder catalog audit can all
 // queue while an exclusive owner holds slot zero.
 BackgroundWaiter background_waiters[5];
+bool background_queue_full = false;
 char first_background_client[16] = {};
 uint32_t first_background_waiter = 0;
 uint32_t first_background_waiter_at = 0;
@@ -331,6 +332,7 @@ void revoke_sessions() {
     __atomic_store_n(&protected_background, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&reader_blocked_write, false, __ATOMIC_RELEASE);
     for (auto &waiting : background_waiters) waiting = {};
+    background_queue_full = false;
     __atomic_store_n(&first_background_waiter, 0, __ATOMIC_RELEASE);
     background_resume_pending = false;
 }
@@ -342,6 +344,7 @@ void refresh_background_waiters(uint32_t remove = 0) {
             uint32_t(millis() - waiting.requested_ms) < BACKGROUND_RESUME_MS)
             background_waiters[next++] = waiting;
     }
+    if (next < sizeof(background_waiters) / sizeof(background_waiters[0])) background_queue_full = false;
     while (next < sizeof(background_waiters) / sizeof(background_waiters[0]))
         background_waiters[next++] = {};
     portENTER_CRITICAL(&status_mux);
@@ -364,6 +367,11 @@ bool request_background_turn(Request &request) {
         waiting.context = request.admission_context;
         refresh_background_waiters();
         return background_waiters[0].token == request.generation;
+    }
+    if (!background_queue_full) {
+        background_queue_full = true;
+        Log::logf(CAT_STORAGE, LOG_WARN, "SD background queue full; waiting client=%s\n",
+                  pcTaskGetName(request.caller));
     }
     return false;
 }
