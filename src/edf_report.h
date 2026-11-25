@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <atomic>
+#include "board.h"
 #include "storage_browser.h"
 
 // Local EDF ownership is independent of the UART/ClinicalJobs report path.
@@ -25,7 +26,19 @@ struct Request {
     bool operator==(const Request &other) const;
 };
 
+#if AB_STORAGE_HAS_SDCARD
+struct JobList {
+    static constexpr size_t Capacity = 32;
+    uint32_t ids[Capacity] = {};
+    uint32_t ready = 0, last_admitted = 0;
+    bool completed(size_t slot) const { return ready & (uint32_t(1) << slot); }
+};
+#endif
+
 struct Status {
+#if AB_STORAGE_HAS_SDCARD
+    JobList jobs;
+#endif
     bool supported = false, mounted = false, available = false;
     State state = State::Blocked;
     uint32_t revision = 0, data_revision = 0, artifact_revision = 0;
@@ -83,8 +96,8 @@ private:
     size_t length_ = 0;
 };
 
-// 202 pending, including retained jobs awaiting a contended result lock; the
-// owner republishes after that lock clears. Unknown/expired IDs return 410.
+// 202 only while queued or running. Completed bodies can be leased independently
+// of the work mutex. Stale sources return 409; unknown/expired IDs return 410.
 // 200 payload; 400/409/422/503 terminal error payload or unavailable owner.
 int poll(uint32_t id, Result &out);
 

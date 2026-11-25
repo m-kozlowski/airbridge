@@ -1799,7 +1799,7 @@ function renderStatus(d) {
       d.vpn_default_route !== undefined || d.vpn_handshake_age !== undefined || d.vpn_connects !== undefined)
     renderWireguardStatus();
   if (d.resmed !== undefined || d.file_upload !== undefined || d.firmware_repository_revision !== undefined) applyResmedStatus(d);
-  if (d.report_source !== undefined || d.report_revision !== undefined || d.report_data_revision !== undefined || d.report_state !== undefined || d.report_error !== undefined || d.report_available !== undefined) applyReportStatus(d);
+  if (d.report_ready_jobs !== undefined || d.report_source !== undefined || d.report_revision !== undefined || d.report_data_revision !== undefined || d.report_state !== undefined || d.report_error !== undefined || d.report_available !== undefined) applyReportStatus(d);
   if (d.system !== undefined || d.rop !== undefined) renderReportAvailability();
   if (d.sd !== undefined) {
     configStorageSupported = d.sd !== 'unsupported';
@@ -1919,7 +1919,7 @@ async function timeAction(action) {
 }
 
 let reportGeneration = 0;
-let reportController = null, reportRevision = null, reportEpoch = 0, reportPublishedSource = null;
+let reportController = null, reportJobs = null, reportPublishedSource = null;
 let reportDataRevision = null, reportArtifactRevision = null, reportDataEpoch = 0, reportLoading = false, reportDirty = false, reportRefreshQueued = false;
 const reportReads = {};
 let reportArchiveRevision = 0;
@@ -2434,10 +2434,9 @@ function applyReportStatus(d) {
     reportDataRevision = d.report_data_revision;
     if (reportCalendar.cache && reportCalendar.cache.data_revision !== reportDataRevision) invalidateReportDays();
   }
-  if (d.report_revision !== undefined && d.report_revision !== reportRevision) {
-    reportRevision = d.report_revision;
-    reportEpoch++;
-    Object.values(reportReads).forEach(read => read.wake());
+  if (Array.isArray(d.report_ready_jobs) && Array.isArray(d.report_pending_jobs)) {
+    reportJobs = {last:d.report_last_job, ready:d.report_ready_jobs, pending:d.report_pending_jobs};
+    Object.values(reportReads).forEach(read => read.observe());
   }
   if (d.report_artifact_revision !== undefined && d.report_artifact_revision !== reportArtifactRevision) {
     reportArtifactRevision = d.report_artifact_revision;
@@ -2464,12 +2463,9 @@ function reportReconnect() {
   // Dataset revisions are boot-local. Reconnect cannot prove the device did not restart.
   reportDataEpoch++;
   invalidateReportDays();
-  if (reportLoading) {
-    reportDirty = true;
-    if (reportReads.days) reportReads.days.cancel();
-  }
-  reportEpoch++;
-  Object.values(reportReads).forEach(read => read.wake());
+  if (reportLoading) reportDirty = true;
+  reportJobs = null;
+  for (const read of Object.values(reportReads)) if (read.job) read.seen = true;
 }
 
 function invalidateReportDays() {
@@ -2482,7 +2478,7 @@ function edfReportRequest(slot, query, generation, signal) {
   if (reportReads[slot]) reportReads[slot].cancel();
   return new Promise((resolve, reject) => {
     const controller = new AbortController();
-    const read = {job:null, busy:false, epoch:reportEpoch, wake:attempt, cancel:() => controller.abort()};
+    const read = {job:null, busy:false, seen:false, observe, cancel:() => controller.abort()};
     let done = false, cancelSent = false;
     const abort = () => {
       cancelJob(read.job);
@@ -2503,14 +2499,22 @@ function edfReportRequest(slot, query, generation, signal) {
       done = true;
       combined.removeEventListener('abort', abort);
       if (reportReads[slot] === read) delete reportReads[slot];
-      read.wake = () => {};
       if (error) reject(error); else resolve(data);
+    }
+
+    function observe() {
+      if (!read.job || !reportJobs || read.busy || done) return;
+      const id = Number(read.job.slice(4));
+      if (reportJobs.ready.includes(id)) attempt();
+      else if (reportJobs.pending.includes(id)) read.seen = true;
+      // The slot may have expired before the admission response arrived.
+      else if (read.seen || (reportJobs.last && ((reportJobs.last - id) | 0) >= 0))
+        finish(new Error('report_job_unavailable'));
     }
 
     async function attempt() {
       if (read.busy || combined.aborted || generation !== reportGeneration) return;
       read.busy = true;
-      const epoch = reportEpoch;
       try {
         const requestSignal = AbortSignal.any([combined, AbortSignal.timeout(15000)]);
         const r = await api('/api/report?source=edf&' + (read.job ? 'job=' + encodeURIComponent(read.job) : query), {signal:requestSignal});
@@ -2525,13 +2529,12 @@ function edfReportRequest(slot, query, generation, signal) {
           finish(null, data);
           return;
         }
-        if ((!read.job && !data.job) || (read.job && data.job && data.job !== read.job)) throw new Error('edf_invalid_job');
-        if (data.job) read.job = data.job;
-        read.epoch = epoch;
+        if (read.job || !data.job) throw new Error('edf_invalid_job');
+        read.job = data.job;
       } catch(e) { finish(e); return; }
       finally { read.busy = false; }
       // Completion can be pushed before the HTTP 202/body reaches the browser.
-      if (read.epoch !== reportEpoch) attempt();
+      observe();
     }
 
     if (combined.aborted) abort(); else attempt();

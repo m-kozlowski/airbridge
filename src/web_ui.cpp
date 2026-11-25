@@ -537,6 +537,22 @@ static void appendStatusFields(Output &json, const DeviceStatus::Snapshot &statu
     if (fields & STATUS_REPORT) {
         jsonAddString(json, "report_source", SleepReport::source_name(status.report_source));
         jsonAddUInt32(json, "report_revision", status.report_revision);
+#if AB_STORAGE_HAS_SDCARD
+        const auto &jobs = status.report_jobs;
+        jsonAddUInt32(json, "report_last_job", jobs.last_admitted);
+        for (bool ready : {true, false}) {
+            jsonAppend(json, ready ? ",\"report_ready_jobs\":[" : ",\"report_pending_jobs\":[");
+            bool first = true;
+            for (size_t i = 0; i < EdfReport::JobList::Capacity; ++i) {
+                if (!jobs.ids[i] || jobs.completed(i) != ready) continue;
+                char id[13];
+                snprintf(id, sizeof(id), "%s%lu", first ? "" : ",", (unsigned long)jobs.ids[i]);
+                jsonAppend(json, id);
+                first = false;
+            }
+            jsonAppend(json, "]");
+        }
+#endif
         jsonAddUInt32(json, "report_data_revision", status.report_data_revision);
         jsonAddUInt32(json, "report_artifact_revision", status.report_artifact_revision);
         jsonAddUInt32(json, "report_oximetry_revision", status.report_oximetry_revision);
@@ -3069,6 +3085,9 @@ static uint16_t statusChanges(const DeviceStatus::Snapshot &a,
         a.report_artifact_revision != b.report_artifact_revision ||
         a.report_oximetry_revision != b.report_oximetry_revision ||
         a.report_state != b.report_state || strcmp(a.report_error, b.report_error) ||
+#if AB_STORAGE_HAS_SDCARD
+        memcmp(&a.report_jobs, &b.report_jobs, sizeof(a.report_jobs)) ||
+#endif
         a.report_available != b.report_available)
         fields |= STATUS_REPORT;
     if (a.clinical_revision != b.clinical_revision) fields |= STATUS_CLINICAL;

@@ -98,7 +98,7 @@ constexpr uint32_t FOREGROUND_TURN_MS = 5000;
 constexpr uint32_t BACKGROUND_TURN_MS = 100;
 constexpr uint32_t DAYS_PROTECTED_TURN_MS = 1000;
 constexpr size_t SLOT_COUNT = 2;
-constexpr size_t RETAINED_SLOTS = 32;
+constexpr size_t RETAINED_SLOTS = JobList::Capacity;
 constexpr double LEAK_THRESHOLD = 24;
 constexpr const char *CACHE_DIR = "/airbridge/report";
 constexpr const char *SUFFIXES[] = {"BRP", "PLD", "SAD", "EVE", "CSL"};
@@ -328,8 +328,8 @@ struct Job {
     uint32_t id = 0, completed_ms = 0, data_revision = 0, cache_generation = 0;
     uint32_t artifact_revision = 0, files_revision = 0, archive_revision = 0;
     std::atomic<uint16_t> readers{0};
-    uint16_t consumers = 1, deliveries = 0;
-    bool delivered = false, cancelled = false, shared = false;
+    std::atomic<uint16_t> consumers{1}, deliveries{0};
+    bool cancelled = false, shared = false;
     bool background = false, recovered_index = false;
     bool card_invalidated = false;
     mutable bool storage_yielded = false;
@@ -496,10 +496,6 @@ struct JobPool {
     Job fallback[SLOT_COUNT + 1];
     Job *data = fallback;
     size_t count = SLOT_COUNT + 1;
-    // status_mux protects published lifetimes, active state transitions and
-    // joins. Remove the ID before destroying buffers under the work mutex.
-    uint32_t retained_ids[RETAINED_SLOTS] = {};
-    bool delivery_waiting = false;
     Job *begin() { return data; }
     Job *end() { return data + count; }
 } jobs;
@@ -695,19 +691,33 @@ bool reusable(const Job &job) {
         !job.readers && (job.cancelled || uint32_t(millis() - job.completed_ms) >=
             (job.code == 200 && !job.issue ? RETAIN_MS : DELIVERY_MS)));
 }
-void reset_job(Job &job) {
+bool reset_job(Job &job) {
+    const size_t slot = &job - jobs.data;
     portENTER_CRITICAL(&status_mux);
-    jobs.retained_ids[&job - jobs.data] = 0;
+    // A result GET can pin a candidate after the worker chose it for eviction.
+    if (job.readers) { portEXIT_CRITICAL(&status_mux); return false; }
+    status.jobs.ids[slot] = 0;
+    status.jobs.ready &= ~(uint32_t(1) << slot);
     portEXIT_CRITICAL(&status_mux);
     job.~Job();
     new (&job) Job;
+    return true;
+}
+
+void complete_job(Job &job) {
+    portENTER_CRITICAL(&status_mux);
+    job.state = JobState::Complete;
+    status.jobs.ready |= uint32_t(1) << (&job - jobs.data);
+    ++status.revision;
+    portEXIT_CRITICAL(&status_mux);
 }
 
 // Caller holds mutex; publish only fully admitted slots, before returning IDs.
 void admit_job(Job &job) {
     job.admitted_ms = millis();
     portENTER_CRITICAL(&status_mux);
-    jobs.retained_ids[&job - jobs.data] = job.id;
+    status.jobs.ids[&job - jobs.data] = job.id;
+    status.jobs.last_admitted = job.id;
     if (!job.background && job.request.action == Action::Days)
         __atomic_add_fetch(&days_epoch, 1, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
@@ -728,9 +738,9 @@ bool reclaim_result() {
         if (evictable(job) && job.body.capacity() &&
             (!oldest || int32_t(job.completed_ms - oldest->completed_ms) < 0)) oldest = &job;
     }
-    if (oldest) reset_job(*oldest);
+    const bool reclaimed = oldest && reset_job(*oldest);
     xSemaphoreGive(mutex);
-    return oldest != nullptr;
+    return reclaimed;
 }
 bool aborted(const Job *job, const SdStorage::Session &session, bool cooperative = true,
              SdStorage::Session::YieldReason *yield = nullptr) {
@@ -2391,7 +2401,7 @@ bool join_active(const Request &request, uint32_t &id, bool &full) {
     portENTER_CRITICAL(&status_mux);
     for (size_t i = 0; i < jobs.count; ++i) {
         // Unpublished slots may be allocating or destroying their Job.
-        if (!jobs.retained_ids[i]) continue;
+        if (!status.jobs.ids[i]) continue;
         auto &job = jobs.data[i];
         if ((job.state != JobState::Queued && job.state != JobState::Running) ||
             job.cancelled || !(job.request == request)) continue;
@@ -4084,8 +4094,8 @@ bool enqueue_backfill(const SdStorage::Session &session) {
         if (!slot && (reusable(candidate) || evictable(candidate))) slot = &candidate;
     }
     if (pending || active >= SLOT_COUNT) slot = nullptr;
+    if (slot && !reset_job(*slot)) slot = nullptr;
     if (slot) {
-        reset_job(*slot);
         slot->request = request;
         slot->id = next_id++;
         if (!next_id) next_id = 1;
@@ -4301,15 +4311,10 @@ bool work_once() {
                 job->data_revision = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
                 error_body(*job, job->cancelled ? 410 : 503, job->cancelled ? "cancelled" : "index_unavailable");
                 job->completed_ms = millis();
-                portENTER_CRITICAL(&status_mux);
-                job->state = JobState::Complete;
-                portEXIT_CRITICAL(&status_mux);
+                complete_job(*job);
                 log_result(*job);
                 timing.log();
                 xSemaphoreGive(mutex);
-                portENTER_CRITICAL(&status_mux);
-                ++status.revision;
-                portEXIT_CRITICAL(&status_mux);
             }
             publish(State::Error, "index_unavailable");
             return job != nullptr;
@@ -4487,15 +4492,10 @@ bool work_once() {
     job->completed_ms = millis();
     job->cache_generation = __atomic_load_n(&cache_generation, __ATOMIC_ACQUIRE);
     job->artifact_revision = status.artifact_revision;
-    portENTER_CRITICAL(&status_mux);
-    job->state = JobState::Complete;
-    portEXIT_CRITICAL(&status_mux);
+    complete_job(*job);
     log_result(*job);
     timing.log();
     xSemaphoreGive(mutex);
-    portENTER_CRITICAL(&status_mux);
-    ++status.revision;
-    portEXIT_CRITICAL(&status_mux);
     publish(State::Ready);
     return true;
 }
@@ -4599,15 +4599,6 @@ void tick() {
     if (!mutex || xSemaphoreTake(mutex, 0) != pdTRUE) return;
     for (auto &job : jobs) if (job.state != JobState::Free && reusable(job)) reset_job(job);
     xSemaphoreGive(mutex);
-    // Arm on every contended read, including one after the completion event.
-    // Publish only after taking and releasing the result mutex, so an SSE
-    // receiver cannot consume its final wake while the same lock is held.
-    portENTER_CRITICAL(&status_mux);
-    if (jobs.delivery_waiting) {
-        jobs.delivery_waiting = false;
-        ++status.revision;
-    }
-    portEXIT_CRITICAL(&status_mux);
 }
 
 void get_status(Status &out) {
@@ -4694,7 +4685,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     const bool calendar_slot = request.action == Action::Days && active == SLOT_COUNT &&
         background_active && !days_active;
     if (!slot || (active >= SLOT_COUNT && !calendar_slot)) { xSemaphoreGive(mutex); return reject("busy"); }
-    reset_job(*slot);
+    if (!reset_job(*slot)) { xSemaphoreGive(mutex); return reject("busy"); }
     slot->request = request;
     slot->id = next_id++;
     if (!next_id) next_id = 1;
@@ -4770,41 +4761,45 @@ StorageBrowser::StartResult open_artifact(const char *day, const char *digest,
 int poll(uint32_t id, Result &out) {
     out.reset();
     if (!mutex) return 503;
-    if (xSemaphoreTake(mutex, 0) != pdTRUE) {
-        bool retained = false;
-        portENTER_CRITICAL(&status_mux);
-        for (size_t i = 0; i < jobs.count; ++i) retained |= id && jobs.retained_ids[i] == id;
-        if (retained) jobs.delivery_waiting = true;
-        portEXIT_CRITICAL(&status_mux);
-        return retained ? 202 : 410;
-    }
+    Job *job = nullptr;
     int code = 410;
-    for (auto &job : jobs) {
-        if (job.id != id || job.state == JobState::Free) continue;
-        if (job.state != JobState::Complete) { code = 202; break; }
-        Status publication;
-        get_status(publication);
-        if (job.code == 200 && (!SdStorage::local_access_allowed() || !SdStorage::mounted() || !publication.mounted ||
-            job.data_revision != publication.data_revision ||
-            (job.request.action == Action::Days && job.archive_revision != ReportOximetry::revision()) ||
-            SdStorage::files_revision(SdStorage::FileScope::Reports) != job.files_revision)) { code = 409; break; }
-        EdfCatalog::Status catalog;
-        EdfCatalog::get_status(catalog);
-        // A saved index is explicitly stale, but usable before the RAM index
-        // exists. Validate its own read generation, not uninitialized metadata.
-        if (job.code == 200 && !job.recovered_index && catalog.generation != publication.catalog_generation) { code = 202; break; }
-        if (!job.body.length() || job.readers == UINT16_MAX) { code = 503; break; }
-        code = job.code;
-        ++job.readers;
-        if (job.deliveries < job.consumers) ++job.deliveries;
-        job.delivered = true;
-        out.id_ = job.id;
-        out.readers_ = &job.readers;
-        out.data_ = job.body.c_str();
-        out.length_ = job.body.length();
+    portENTER_CRITICAL(&status_mux);
+    for (size_t i = 0; id && i < jobs.count; ++i) {
+        if (status.jobs.ids[i] != id) continue;
+        if (!status.jobs.completed(i)) code = 202;
+        else if (jobs.data[i].readers == UINT16_MAX) code = 503;
+        else {
+            job = jobs.data + i;
+            ++job->readers;
+        }
         break;
     }
-    xSemaphoreGive(mutex);
+    portEXIT_CRITICAL(&status_mux);
+    if (!job) return code;
+
+    out.id_ = id;
+    out.readers_ = &job->readers;
+    out.data_ = job->body.c_str();
+    out.length_ = job->body.length();
+    code = job->code;
+    if (code == 200) {
+        Status publication;
+        get_status(publication);
+        EdfCatalog::Status catalog;
+        EdfCatalog::get_status(catalog);
+        if (!SdStorage::local_access_allowed() || !SdStorage::mounted() || !publication.mounted ||
+            job->data_revision != publication.data_revision ||
+            (job->request.action == Action::Days && job->archive_revision != ReportOximetry::revision()) ||
+            SdStorage::files_revision(SdStorage::FileScope::Reports) != job->files_revision ||
+            (!job->recovered_index && catalog.generation != publication.catalog_generation)) {
+            out.reset();
+            return 409;
+        }
+    }
+    if (!out.length_) { out.reset(); return 503; }
+    portENTER_CRITICAL(&status_mux);
+    if (job->deliveries < job->consumers) ++job->deliveries;
+    portEXIT_CRITICAL(&status_mux);
     return code;
 }
 
