@@ -20,6 +20,7 @@ std::atomic<bool> working{false};
 Items<OximetryFolder> failed_folders;
 enum Work : unsigned { ScanRings = 1, ScanLive = 2, RetryCsv = 4, BuildDays = 8 };
 unsigned pending_work = 0;
+bool waiting_for_archive_change = false;
 uint32_t retry_delay = 0, retry_at = 0;
 
 struct Bin : Recording {
@@ -32,7 +33,8 @@ struct SourceIdentity {
     char peer[18]{};
 };
 
-bool observe(Bin *bins, size_t count, const char *source, SourceIdentity &identity, const std::string &path) {
+bool observe(Bin *bins, size_t count, const char *source, SourceIdentity &identity, const std::string &path,
+             bool *capacity_failed) {
     Turn sd;
     Reader file;
     if (!sd.acquire() || !file.open(sd, path.c_str())) return false;
@@ -41,14 +43,15 @@ bool observe(Bin *bins, size_t count, const char *source, SourceIdentity &identi
     JsonDocument doc(&alloc);
     size_t n = file.size();
     auto *p = static_cast<uint8_t *>(aircannect::Memory::alloc_large(n, n <= 4096));
-    if (!p) return false;
+    if (!p) return no_capacity(capacity_failed);
     bool ok = file.read_at(0, p, n > READ_CHUNK_BYTES ? READ_CHUNK_BYTES : n);
     if (ok && n > READ_CHUNK_BYTES)
         ok = file.read_at(READ_CHUNK_BYTES, p + READ_CHUNK_BYTES, n - READ_CHUNK_BYTES);
     auto err =
         ok ? deserializeJson(doc, p, n) : DeserializationError(DeserializationError::IncompleteInput);
     aircannect::Memory::free(p);
-    if (!ok || err == DeserializationError::NoMemory) return false;
+    if (!ok) return false;
+    if (err == DeserializationError::NoMemory) return no_capacity(capacity_failed);
     if (err || !doc["utc_ms"].is<int64_t>() || !doc["ring_minus_utc_s"].is<int64_t>()) return true;
     const auto ids = doc["FileList"].as<JsonString>();
     if (ids.isNull()) return true;
@@ -81,7 +84,7 @@ struct Slice {
 
 using OximetryCsv::timezone_offset;
 
-bool slices(const Bin &b, Items<Slice> &out, Slice &csv) {
+bool slices(const Bin &b, Items<Slice> &out, Slice &csv, bool *capacity_failed) {
     uint32_t index = 0;
     while (index < b.samples) {
         const int64_t utc = b.utc + int64_t(index) * b.interval;
@@ -108,7 +111,7 @@ bool slices(const Bin &b, Items<Slice> &out, Slice &csv) {
         }
         if ((!out.count || out.p[out.count - 1].offset != w.offset ||
              out.p[out.count - 1].paired != w.paired) &&
-            !out.push({index, w.offset, w.paired}))
+            !out.push({index, w.offset, w.paired}, capacity_failed))
             return false;
         index += uint32_t((end - utc + b.interval - 1) / b.interval);
     }
@@ -159,7 +162,7 @@ bool check_published_csv(Reader &file, std::string_view signature, std::string_v
 
 bool export_csv(const std::string &base, const char *source, const Bin &b, Turn &sd, Reader &in,
                 const uint8_t *header, const Slice &clock, uint32_t input_revision,
-                uint32_t catalog_revision) {
+                uint32_t catalog_revision, bool *capacity_failed) {
     const auto bin = base + ".bin", csv = base + ".csv", part = csv + ".part", backup = csv + ".bak";
     const std::string signature = std::string("# Source=") + source + "/" + b.id + " Version=3 ";
     std::string meta =
@@ -208,7 +211,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
     size_t used = 0;
     uint64_t bytes = 0;
     auto *chunk = static_cast<uint8_t *>(aircannect::Memory::alloc_large(WRITE_CHUNK_BYTES));
-    if (!chunk) return false;
+    if (!chunk) return no_capacity(capacity_failed);
     struct Free {
         uint8_t *p;
         ~Free() {
@@ -257,7 +260,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
 }
 
 bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry::Parts *parts,
-             bool &converted) {
+             bool &converted, bool *capacity_failed) {
     const auto base = root + "/" + std::string(b.id, 8) + "/" + b.id;
     const auto bin = base + ".bin";
     Turn sd;
@@ -279,7 +282,7 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     }
     Items<Slice> axis;
     Slice clock{};
-    if (!slices(b, axis, clock)) return false;
+    if (!slices(b, axis, clock, capacity_failed)) return false;
     ReportOximetry::Part track;
     strlcpy(track.source, source, sizeof(track.source));
     if (b.serial) strlcpy(track.serial, source, sizeof(track.serial));
@@ -302,24 +305,24 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
             i += count;
         }
     }
-    if (!export_csv(base, source, b, sd, in, header, clock, input_revision, catalog_revision)) converted = false;
-    return true;
+    converted = export_csv(base, source, b, sd, in, header, clock, input_revision, catalog_revision, capacity_failed);
+    return !capacity_failed || !*capacity_failed;
 }
 
-bool archive_source(const char *source, const char *day, ReportOximetry::Parts *parts) {
+bool archive_source(const char *source, const char *day, ReportOximetry::Parts *parts, bool *capacity_failed = nullptr) {
     const auto root = std::string(Root) + "/" + source;
     Items<Name> days;
-    if (!recording_days(root, day, days)) return false;
+    if (!recording_days(root, day, days, capacity_failed)) return false;
     Items<Bin> bins;
     for (size_t d = 0; d < days.count; ++d) {
         Items<Name> files;
         if (!names(root + "/" + days.p[d].text, files, false, [&](auto n) {
                 return n.size() == 18 && n.substr(14) == ".bin" && n.substr(0, 8) == days.p[d].text;
-            }))
+            }, capacity_failed))
             return false;
         for (size_t f = 0; f < files.count; ++f) {
             Bin b;
-            if (b.identify({files.p[f].text, 14}) && !bins.push(b)) return false;
+            if (b.identify({files.p[f].text, 14}) && !bins.push(b, capacity_failed)) return false;
         }
     }
     if (!bins.count) return true;
@@ -327,20 +330,21 @@ bool archive_source(const char *source, const char *day, ReportOximetry::Parts *
     SourceIdentity identity{strlen(source) != 12 || strspn(source, "0123456789abcdefABCDEF") != 12};
     const auto clocks = root + "/clock";
     Items<Name> years;
-    if (!names(clocks, years, true, [](auto n) { return digits(n, 4); })) return false;
+    if (!names(clocks, years, true, [](auto n) { return digits(n, 4); }, capacity_failed)) return false;
     for (size_t y = 0; y < years.count; ++y) {
         const auto year = clocks + "/" + years.p[y].text;
         Items<Name> months;
-        if (!names(year, months, true, [](auto n) { return digits(n, 2); })) return false;
+        if (!names(year, months, true, [](auto n) { return digits(n, 2); }, capacity_failed)) return false;
         for (size_t m = 0; m < months.count; ++m) {
             const auto month = year + "/" + months.p[m].text;
             Items<Name> files;
             if (!names(month, files, false, [](auto n) {
                     return n.size() == 18 && digits(n.substr(0, 13), 13) && n.substr(13) == ".json";
-                }))
+                }, capacity_failed))
                 return false;
             for (size_t i = 0; i < files.count; ++i)
-                if (!observe(bins.p, bins.count, source, identity, month + "/" + files.p[i].text)) return false;
+                if (!observe(bins.p, bins.count, source, identity, month + "/" + files.p[i].text, capacity_failed))
+                    return false;
         }
     }
     for (size_t i = 0; i < bins.count; ++i) {
@@ -349,7 +353,7 @@ bool archive_source(const char *source, const char *day, ReportOximetry::Parts *
         if (!*bin.peer && !identity.conflicting_peers)
             strlcpy(bin.peer, identity.peer, sizeof(bin.peer));
         bool converted = true;
-        if (!convert(root, source, bin, parts, converted)) return false;
+        if (!convert(root, source, bin, parts, converted, capacity_failed)) return false;
         if (!converted) {
             if (!parts) return false;
             bool known = false;
@@ -362,25 +366,26 @@ bool archive_source(const char *source, const char *day, ReportOximetry::Parts *
                 OximetryFolder f{};
                 strlcpy(f.source, source, sizeof(f.source));
                 memcpy(f.day, bin.id, 8);
-                if (!failed_folders.push(f)) return false;
+                if (!failed_folders.push(f, capacity_failed)) return false;
             }
         }
     }
     return true;
 }
 
-bool scan(bool rings = true, bool live = true, bool incremental = false) {
+bool scan(bool rings = true, bool live = true, bool incremental = false, bool *capacity_failed = nullptr) {
     ReportOximetry::Parts memory, streams;
+    memory.capacity_failed = streams.capacity_failed = capacity_failed;
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
     const auto old_clocks = EdfCatalog::revision();
     if (rings) {
         OximetryFolder folder;
         if (incremental && !ReportOximetry::retain_other_folders(false, memory, folder)) return false;
         Items<Name> sources;
-        if (!names(Root, sources, true, valid_source)) return false;
+        if (!names(Root, sources, true, valid_source, capacity_failed)) return false;
         for (size_t i = 0; i < sources.count; ++i)
             if ((!*folder.source || !strcasecmp(folder.source, sources.p[i].text)) &&
-                !archive_source(sources.p[i].text, folder.day, &memory)) return false;
+                !archive_source(sources.p[i].text, folder.day, &memory, capacity_failed)) return false;
     }
     if (live) {
         OximetryFolder folder;
@@ -402,20 +407,29 @@ void finish_attempt(unsigned pending, bool yielded = false) {
 void archive_work(unsigned work) {
     unsigned remaining = 0;
     const auto clocks = EdfCatalog::revision();
-    if ((work & (ScanRings | ScanLive)) && !scan(work & ScanRings, work & ScanLive, true))
+    bool capacity_failed = false;
+    if ((work & (ScanRings | ScanLive)) && !scan(work & ScanRings, work & ScanLive, true, &capacity_failed))
         remaining = work & (ScanRings | ScanLive);
-    if ((work & RetryCsv) && !(work & ScanRings)) {
+    if ((work & RetryCsv) && !(work & ScanRings) && !capacity_failed) {
         size_t keep = 0;
         for (size_t i = 0; i < failed_folders.count; ++i) {
             const auto &f = failed_folders.p[i];
-            if (!archive_source(f.source, f.day, nullptr)) failed_folders.p[keep++] = f;
+            if (!archive_source(f.source, f.day, nullptr, &capacity_failed)) failed_folders.p[keep++] = f;
+            if (capacity_failed) break;
         }
         failed_folders.count = keep;
-        if (!keep) {
-            aircannect::Memory::free(failed_folders.p);
-            failed_folders.p = nullptr;
-            failed_folders.capacity = 0;
-        }
+        if (!keep) failed_folders.clear();
+    }
+    if (capacity_failed) {
+        // A replacement index may fit by itself but not beside the old one.
+        // Only retry if this attempt actually freed a published index.
+        const bool reclaimed = ReportOximetry::release_indexes();
+        waiting_for_archive_change = !reclaimed;
+        failed_folders.clear();
+        Log::logf(CAT_OXI, LOG_WARN, "Archive index out of memory; %s\n",
+                  reclaimed ? "rebuilding without the old index" : "waiting for changed archive files");
+        finish_attempt(reclaimed ? ScanRings | ScanLive : 0u);
+        return;
     }
     bool yielded = false;
     if (work & (BuildDays | ScanRings | ScanLive)) {
@@ -445,7 +459,12 @@ void start_archive() {
         return;
     const auto f = files_revision(FileScope::Oximetry), c = EdfCatalog::revision();
     const auto l = files_revision(FileScope::LiveOximetry);
-    const unsigned changed = (f != files || c != catalog ? ScanRings : 0u) | (l != csv ? ScanLive : 0u);
+    unsigned changed = (f != files || c != catalog ? ScanRings : 0u) | (l != csv ? ScanLive : 0u);
+    if (waiting_for_archive_change) {
+        if (f == files && l == csv) return;
+        changed = ScanRings | ScanLive;
+        waiting_for_archive_change = false;
+    }
     const unsigned work = changed | pending_work;
     if (!work || (!changed && int32_t(millis() - retry_at) < 0)) return;
     if (changed) retry_delay = 0;

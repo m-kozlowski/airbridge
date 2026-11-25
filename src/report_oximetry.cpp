@@ -363,12 +363,34 @@ bool samples(const SdStorage::Session &sd, const Part &part, bool raw, aircannec
 
 bool Parts::push(const Part &part) {
     if (!recordings.count || strcmp(recordings.p[recordings.count - 1].path, part.path)) {
-        if (!recordings.push(part)) return false;
+        if (!recordings.push(part, capacity_failed)) return false;
         if (!part.stride) recordings.p[recordings.count - 1].utc_start_ms = part.start - part.offset * 1000;
     }
     Extent extent = part;
     extent.recording = recordings.count - 1;
-    return Items<Extent>::push(extent);
+    return Items<Extent>::push(extent, capacity_failed);
+}
+
+void Parts::swap_storage(Parts &other) {
+    auto swap_items = [](auto &a, auto &b) {
+        std::swap(a.p, b.p);
+        std::swap(a.count, b.count);
+        std::swap(a.capacity, b.capacity);
+    };
+    swap_items(*this, other);
+    swap_items(recordings, other.recordings);
+    swap_items(by_id, other.by_id);
+}
+
+bool release_indexes() {
+    Parts old_rings, old_live;
+    std::lock_guard<std::mutex> lock(index_mutex);
+    ring_index.swap_storage(old_rings);
+    live_index.swap_storage(old_live);
+    rings_loaded = live_loaded = false;
+    std::lock_guard<std::mutex> state(identity_mutex);
+    published = {};
+    return old_rings.capacity || old_live.capacity || old_rings.recordings.capacity || old_live.recordings.capacity;
 }
 
 static bool outside(const Recording &rec, const SdStorage::OximetryFolder &folder) {
@@ -403,13 +425,13 @@ bool retain_other_folders(bool live, Parts &out, SdStorage::OximetryFolder &chan
 bool live_parts(Parts &out, const SdStorage::OximetryFolder &changed) {
     using namespace OxiArchive;
     Items<Name> sources;
-    if (!names(OximetryCsv::Root, sources, true, OximetryCsv::live_source)) return false;
+    if (!names(OximetryCsv::Root, sources, true, OximetryCsv::live_source, out.capacity_failed)) return false;
     for (size_t i = 0; i < sources.count; ++i) {
         const auto source = sources.p[i].text;
         if (*changed.source && strcasecmp(source, changed.source)) continue;
         const auto root = std::string(OximetryCsv::Root) + "/" + source;
         Items<Name> days;
-        if (!recording_days(root, changed.day, days)) return false;
+        if (!recording_days(root, changed.day, days, out.capacity_failed)) return false;
         for (size_t d = 0; d < days.count; ++d) {
             const auto directory = root + "/" + days.p[d].text;
             struct Filename {
@@ -418,7 +440,7 @@ bool live_parts(Parts &out, const SdStorage::OximetryFolder &changed) {
             Items<Filename> files;
             if (!names(directory, files, false, [&](auto n) {
                     return OximetryCsv::live_file(n) && n.substr(5, 8) == days.p[d].text;
-                }))
+                }, out.capacity_failed))
                 return false;
             for (size_t f = 0; f < files.count; ++f)
                 if (!live_file_parts(source, directory + "/" + files.p[f].text, files.p[f].text, out))
@@ -430,7 +452,7 @@ bool live_parts(Parts &out, const SdStorage::OximetryFolder &changed) {
 
 bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, uint32_t rfiles,
              uint32_t lfiles, uint32_t clocks) {
-    if (replace_rings && !resolve(rings)) return false;
+    if (replace_rings && !resolve(rings)) return OxiArchive::no_capacity(rings.capacity_failed);
     std::lock_guard<std::mutex> lock(index_mutex);
     auto order = [](const Parts &a, const Extent &p, const Parts &b, const Extent &q) {
         int cmp = strcmp(a.recordings.p[p.recording].path, b.recordings.p[q.recording].path);
@@ -446,7 +468,7 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
         size_t k = 0;
         for (size_t i = 0; i < src.count; ++i) {
             auto &p = src.p[i];
-            if (!src.by_id.push(i)) return false;
+            if (!src.by_id.push(i, src.capacity_failed)) return false;
             if (p.local_id) continue; // Outside the changed directory.
             if (before == after || outside(src.recordings.p[p.recording], folder)) {
                 while (k < dst.count && order(dst, dst.p[k], src, p)) ++k;
@@ -468,17 +490,6 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
     };
     if ((replace_rings && !index_ids(ring_index, rings, FileScope::Oximetry, ring_files, rfiles)) ||
         (replace_live && !index_ids(live_index, live, FileScope::LiveOximetry, live_files, lfiles))) return false;
-    auto replace = [](Parts &dst, Parts &src) {
-        std::swap(dst.by_id.p, src.by_id.p);
-        std::swap(dst.by_id.count, src.by_id.count);
-        std::swap(dst.by_id.capacity, src.by_id.capacity);
-        std::swap(dst.p, src.p);
-        std::swap(dst.count, src.count);
-        std::swap(dst.capacity, src.capacity);
-        std::swap(dst.recordings.p, src.recordings.p);
-        std::swap(dst.recordings.count, src.recordings.count);
-        std::swap(dst.recordings.capacity, src.recordings.capacity);
-    };
     auto different = [](const Parts &a, const Parts &b) {
         if (a.count != b.count || a.recordings.count != b.recordings.count) return true;
         for (size_t i = 0; i < a.count; ++i) {
@@ -504,12 +515,12 @@ bool publish(Parts &rings, bool replace_rings, Parts &live, bool replace_live, u
         published = {};
     }
     if (replace_rings) {
-        replace(ring_index, rings);
+        ring_index.swap_storage(rings);
         ring_files = rfiles;
         rings_loaded = true;
     }
     if (replace_live) {
-        replace(live_index, live);
+        live_index.swap_storage(live);
         live_files = lfiles;
         live_loaded = true;
     }

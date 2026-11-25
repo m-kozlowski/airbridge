@@ -26,22 +26,29 @@ struct Turn : Session {
     }
 };
 
+inline bool no_capacity(bool *failed) {
+    if (failed) *failed = true;
+    return false;
+}
+
 // FAT names are copied before descending: there are only two background
 // readers. Large directories stay in PSRAM, not on the BLE or recorder stack.
 template <class T> struct Items {
     static_assert(std::is_trivially_copyable_v<T>);
     T *p = nullptr;
     size_t count = 0, capacity = 0;
-    ~Items() {
+    ~Items() { clear(); }
+    void clear() {
         aircannect::Memory::free(p);
+        p = nullptr;
+        count = capacity = 0;
     }
-    bool push(const T &item) {
+    bool push(const T &item, bool *capacity_failed = nullptr) {
         if (count == capacity) {
             size_t next = capacity ? capacity * 2 : 8;
-            if (next > 65536) return false;
-            auto *q = static_cast<T *>(
+            auto *q = next > 65536 ? nullptr : static_cast<T *>(
                 aircannect::Memory::realloc_large(p, sizeof(T) * next, sizeof(T) * next <= 4096));
-            if (!q) return false;
+            if (!q) return no_capacity(capacity_failed);
             p = q;
             capacity = next;
         }
@@ -70,23 +77,24 @@ bool entries(const Session &sd, const std::string &path, Visit visit) {
     return false;
 }
 template <class T, class Accept>
-bool names(const Session &sd, const std::string &path, Items<T> &items, bool dirs, Accept accept) {
+bool names(const Session &sd, const std::string &path, Items<T> &items, bool dirs, Accept accept,
+           bool *capacity_failed = nullptr) {
     return entries(sd, path, [&](const Reader::Entry &e) {
         if (e.directory != dirs || !accept(std::string_view(e.name))) return true;
         T name;
-        return strlcpy(name.text, e.name, sizeof(name.text)) < sizeof(name.text) && items.push(name);
+        return strlcpy(name.text, e.name, sizeof(name.text)) < sizeof(name.text) && items.push(name, capacity_failed);
     });
 }
 template <class T, class Accept>
-bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept) {
+bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept, bool *capacity_failed = nullptr) {
     Turn sd;
-    return sd.acquire() && names(sd, path, items, dirs, accept);
+    return sd.acquire() && names(sd, path, items, dirs, accept, capacity_failed);
 }
 
-inline bool recording_days(const std::string &root, const char *day, Items<Name> &days) {
-    if (!*day) return names(root, days, true, [](auto n) { return digits(n, 8); });
+inline bool recording_days(const std::string &root, const char *day, Items<Name> &days, bool *capacity_failed = nullptr) {
+    if (!*day) return names(root, days, true, [](auto n) { return digits(n, 8); }, capacity_failed);
     Name selected{};
     memcpy(selected.text, day, 9);
-    return days.push(selected);
+    return days.push(selected, capacity_failed);
 }
 }
