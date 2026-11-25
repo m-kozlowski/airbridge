@@ -2435,7 +2435,8 @@ function applyReportStatus(d) {
     if (reportCalendar.cache && reportCalendar.cache.data_revision !== reportDataRevision) invalidateReportDays();
   }
   if (Array.isArray(d.report_ready_jobs) && Array.isArray(d.report_pending_jobs)) {
-    reportJobs = {last:d.report_last_job, ready:d.report_ready_jobs, pending:d.report_pending_jobs};
+    reportJobs = {last:d.report_last_job, ready:d.report_ready_jobs, pending:d.report_pending_jobs,
+                  stale:d.report_stale_jobs || []};
     Object.values(reportReads).forEach(read => read.observe());
   }
   if (d.report_artifact_revision !== undefined && d.report_artifact_revision !== reportArtifactRevision) {
@@ -2502,9 +2503,20 @@ function edfReportRequest(slot, query, generation, signal) {
       if (error) reject(error); else resolve(data);
     }
 
+    function inputsChanged() {
+      if (done) return;
+      finish(new DOMException('Report inputs changed', 'AbortError'));
+      if (generation !== reportGeneration || combined.aborted) return;
+      reportDataEpoch++;
+      invalidateReportDays();
+      queueReportRefresh();
+    }
+
     function observe() {
-      if (!read.job || !reportJobs || read.busy || done) return;
+      if (!read.job || !reportJobs || done) return;
       const id = Number(read.job.slice(4));
+      if (reportJobs.stale.includes(id)) { inputsChanged(); return; }
+      if (read.busy) return;
       if (reportJobs.ready.includes(id)) attempt();
       else if (reportJobs.pending.includes(id)) read.seen = true;
       // The slot may have expired before the admission response arrived.
@@ -2524,6 +2536,7 @@ function edfReportRequest(slot, query, generation, signal) {
           if (r.status === 202) cancelJob(data.job);
           return;
         }
+        if (r.status === 409 && data.error === 'report_inputs_changed') { inputsChanged(); return; }
         if (r.status !== 202) {
           if (!r.ok) throw new Error(data.error || 'edf_request_failed');
           finish(null, data);

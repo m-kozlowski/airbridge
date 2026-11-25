@@ -30,7 +30,8 @@ struct Request {
 struct JobList {
     static constexpr size_t Capacity = 32;
     uint32_t ids[Capacity] = {};
-    uint32_t ready = 0, last_admitted = 0;
+    uint32_t ready = 0, stale = 0, last_admitted = 0;
+    uint32_t pending() const { return ~(ready | stale); }
     bool completed(size_t slot) const { return ready & (uint32_t(1) << slot); }
 };
 #endif

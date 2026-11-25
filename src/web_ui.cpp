@@ -540,11 +540,15 @@ static void appendStatusFields(Output &json, const DeviceStatus::Snapshot &statu
 #if AB_STORAGE_HAS_SDCARD
         const auto &jobs = status.report_jobs;
         jsonAddUInt32(json, "report_last_job", jobs.last_admitted);
-        for (bool ready : {true, false}) {
-            jsonAppend(json, ready ? ",\"report_ready_jobs\":[" : ",\"report_pending_jobs\":[");
+        const struct { const char *key; uint32_t slots; } groups[] = {
+            {",\"report_ready_jobs\":[", jobs.ready}, {",\"report_pending_jobs\":[", jobs.pending()},
+            {",\"report_stale_jobs\":[", jobs.stale}
+        };
+        for (const auto &group : groups) {
+            jsonAppend(json, group.key);
             bool first = true;
             for (size_t i = 0; i < EdfReport::JobList::Capacity; ++i) {
-                if (!jobs.ids[i] || jobs.completed(i) != ready) continue;
+                if (!jobs.ids[i] || !(group.slots & (uint32_t(1) << i))) continue;
                 char id[13];
                 snprintf(id, sizeof(id), "%s%lu", first ? "" : ",", (unsigned long)jobs.ids[i]);
                 jsonAppend(json, id);
@@ -1121,7 +1125,8 @@ static void sendReportResult(AsyncWebServerRequest *request, SleepReport::Source
     } else if (code == 202) {
         sendReportJob(request, source, id, pending);
     } else {
-        request->send(code, "application/json", "{\"error\":\"report_job_unavailable\"}");
+        request->send(code, "application/json", code == 409 ? "{\"error\":\"report_inputs_changed\"}"
+                                                           : "{\"error\":\"report_job_unavailable\"}");
     }
 }
 

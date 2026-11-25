@@ -85,7 +85,7 @@ before retrying.
 | `sd`, `sd_error`, `sd_bus`, `sd_bus_clock_khz` | Storage state; all except `sd` require an SD build |
 | `edf`, `edf_prefix`, `edf_errors` | Recording state; non-SD builds return only `edf: "unsupported"` |
 | `clinical_revision`, `report_revision`, `config_revision` | Change counters; see below |
-| `report_ready_jobs`, `report_pending_jobs`, `report_last_job` | SD builds: retained EDF job IDs (numeric, at most 32 in total) by state, and the last ID admitted this boot (0 before the first job) |
+| `report_ready_jobs`, `report_pending_jobs`, `report_stale_jobs`, `report_last_job` | SD builds: retained EDF job IDs (numeric, at most 32 in total) by state, and the last ID admitted this boot (0 before the first job) |
 | `file_upload`, `resmed` | Upload and AirSense firmware operation objects |
 
 Use `/events` for subsequent updates rather than repeatedly fetching status.
@@ -400,8 +400,10 @@ Subscribe to `/events` before submitting: `clinical_revision` changes signal
 settings/native-report completion. For an EDF token such as `edf:7`, fetch the
 result when `7` appears in `report_ready_jobs` (success or terminal error).
 A full status on reconnect carries the same lists. A pending ID returns
-`202`; an announced ready result does not. An expired ID returns `410` and
-a result invalidated by a dataset change can return `409`. Job IDs are
+`202`; an announced ready result does not. A successful result whose inputs
+changed moves to `report_stale_jobs`. If inputs change between notification
+and GET, the response is `409 report_inputs_changed`. Request a fresh view,
+not the old ID. An expired ID still returns `410`. Job IDs are
 boot-local. Changes to `report_revision` alone do not signal job completion.
 Reports can return `409` (`stale_revision`, `not_idle`) or `503` (`no_sd`,
 busy/unavailable worker).

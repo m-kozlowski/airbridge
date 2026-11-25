@@ -326,7 +326,7 @@ struct Job {
     Request request;
     JobState state = JobState::Free;
     uint32_t id = 0, completed_ms = 0, data_revision = 0, cache_generation = 0;
-    uint32_t artifact_revision = 0, files_revision = 0, archive_revision = 0;
+    uint32_t artifact_revision = 0, files_revision = 0, archive_revision = 0, result_catalog = 0;
     std::atomic<uint16_t> readers{0};
     std::atomic<uint16_t> consumers{1}, deliveries{0};
     bool cancelled = false, shared = false;
@@ -698,16 +698,45 @@ bool reset_job(Job &job) {
     if (job.readers) { portEXIT_CRITICAL(&status_mux); return false; }
     status.jobs.ids[slot] = 0;
     status.jobs.ready &= ~(uint32_t(1) << slot);
+    status.jobs.stale &= ~(uint32_t(1) << slot);
     portEXIT_CRITICAL(&status_mux);
     job.~Job();
     new (&job) Job;
     return true;
 }
 
+struct ResultInputs {
+    EdfCatalog::Status catalog;
+    const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Reports);
+    const uint32_t archive = ReportOximetry::revision();
+    const bool readable = SdStorage::mounted() && SdStorage::local_access_allowed();
+
+    ResultInputs() { EdfCatalog::get_status(catalog); }
+
+    bool stale(const Job &job, uint32_t data) const {
+        if (job.code != 200) return false; // Terminal errors are still deliverable.
+        const auto action = job.request.action;
+        return !readable || job.files_revision != files || job.data_revision != data ||
+            (!job.recovered_index && job.result_catalog != catalog.generation) ||
+            ((action == Action::Days || action == Action::Oximetry) && job.archive_revision != archive);
+    }
+};
+
+// Called under status_mux; keep the ID and any outstanding body leases.
+void withdraw_result(size_t slot) {
+    const uint32_t bit = uint32_t(1) << slot;
+    status.jobs.ready &= ~bit;
+    status.jobs.stale |= bit;
+}
+
 void complete_job(Job &job) {
+    const ResultInputs inputs;
+    const size_t slot = &job - jobs.data;
+    job.result_catalog = catalog_generation;
     portENTER_CRITICAL(&status_mux);
     job.state = JobState::Complete;
-    status.jobs.ready |= uint32_t(1) << (&job - jobs.data);
+    if (inputs.stale(job, status.data_revision)) withdraw_result(slot);
+    else status.jobs.ready |= uint32_t(1) << slot;
     ++status.revision;
     portEXIT_CRITICAL(&status_mux);
 }
@@ -4566,7 +4595,8 @@ void init() {
 }
 
 void tick() {
-    static uint32_t observed_catalog = 0;
+    static uint32_t observed_catalog = 0, checked_results = 0;
+    static bool checked_access = false;
     const bool local = SdStorage::local_access_allowed();
     const bool mounted = SdStorage::mounted();
     const bool available = local && mounted && worker_task && AirSenseState::local_background_allowed();
@@ -4588,7 +4618,24 @@ void tick() {
         __atomic_add_fetch(&invalidation_generation, 1, __ATOMIC_RELEASE);
     }
     if (changed) ++status.revision;
+    const auto publication = status.revision;
+    const bool check = status.jobs.ready && (checked_results != publication ||
+        observed_catalog != catalog || checked_access != (local && mounted));
     portEXIT_CRITICAL(&status_mux);
+    if (check) {
+        const ResultInputs inputs;
+        portENTER_CRITICAL(&status_mux);
+        // Do not invalidate a job completed after we sampled the inputs.
+        if (status.revision == publication) {
+            const auto ready = status.jobs.ready;
+            for (size_t i = 0; i < jobs.count; ++i)
+                if (status.jobs.completed(i) && inputs.stale(jobs.data[i], status.data_revision)) withdraw_result(i);
+            if (ready != status.jobs.ready) ++status.revision;
+            checked_results = status.revision;
+            checked_access = inputs.readable;
+        }
+        portEXIT_CRITICAL(&status_mux);
+    }
     if (!local) publish(State::Blocked, "usb_storage");
     else if (!mounted) publish(State::Blocked, "no_sd");
     else if (!available && worker_task) publish(State::Blocked, "not_idle");
@@ -4634,21 +4681,18 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
         if (locked) xSemaphoreGive(mutex);
         return reject("busy");
     }
-    EdfCatalog::Status catalog;
-    EdfCatalog::get_status(catalog);
-    const bool current_index = catalog.ready &&
-        catalog.generation == publication.catalog_generation &&
-        SdStorage::files_revision(SdStorage::FileScope::Reports) == publication.files_revision;
+    const ResultInputs inputs;
+    const bool current_index = inputs.catalog.ready && inputs.catalog.generation == publication.catalog_generation &&
+        inputs.files == publication.files_revision;
     Job *slot = nullptr, *delivered = nullptr;
     size_t active = 0;
     bool background_active = false, days_active = false;
     for (auto &job : jobs) {
         if (request.action != Action::Reindex && current_index &&
             !job.recovered_index && !job.cancelled && !job.issue && job.state == JobState::Complete && job.code == 200 &&
-            job.data_revision == publication.data_revision && job.request == request &&
-            (request.action != Action::Oximetry || job.archive_revision == publication.oximetry_revision) &&
-            (request.action != Action::Days || (job.artifact_revision == publication.artifact_revision &&
-                                               job.archive_revision == publication.oximetry_revision)) &&
+            job.request == request && !inputs.stale(job, publication.data_revision) &&
+            !(publication.jobs.stale & (uint32_t(1) << (&job - jobs.data))) &&
+            (request.action != Action::Days || job.artifact_revision == publication.artifact_revision) &&
             ((request.action != Action::Summary && request.action != Action::History && request.action != Action::Days) ||
              job.cache_generation == __atomic_load_n(&cache_generation, __ATOMIC_ACQUIRE)) &&
             uint32_t(millis() - job.completed_ms) < RETAIN_MS) {
@@ -4672,10 +4716,10 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
             days_active |= job.request.action == Action::Days;
         }
         if (reusable(job)) slot = &job;
-        if (job.state == JobState::Complete && !job.readers && job.data_revision != publication.data_revision)
-            slot = &job;
-        if (evictable(job) && (!delivered ||
-            int32_t(job.completed_ms - delivered->completed_ms) < 0)) delivered = &job;
+        if (evictable(job)) {
+            if (job.data_revision != publication.data_revision) slot = &job;
+            if (!delivered || int32_t(job.completed_ms - delivered->completed_ms) < 0) delivered = &job;
+        }
     }
     // Retention is opportunistic: routine days->summary->series and repeated
     // zooms can reclaim delivered/unpinned slots without a browser delay timer.
@@ -4766,7 +4810,8 @@ int poll(uint32_t id, Result &out) {
     portENTER_CRITICAL(&status_mux);
     for (size_t i = 0; id && i < jobs.count; ++i) {
         if (status.jobs.ids[i] != id) continue;
-        if (!status.jobs.completed(i)) code = 202;
+        if (status.jobs.stale & (uint32_t(1) << i)) code = 409;
+        else if (!status.jobs.completed(i)) code = 202;
         else if (jobs.data[i].readers == UINT16_MAX) code = 503;
         else {
             job = jobs.data + i;
@@ -4783,15 +4828,16 @@ int poll(uint32_t id, Result &out) {
     out.length_ = job->body.length();
     code = job->code;
     if (code == 200) {
-        Status publication;
-        get_status(publication);
-        EdfCatalog::Status catalog;
-        EdfCatalog::get_status(catalog);
-        if (!SdStorage::local_access_allowed() || !SdStorage::mounted() || !publication.mounted ||
-            job->data_revision != publication.data_revision ||
-            (job->request.action == Action::Days && job->archive_revision != ReportOximetry::revision()) ||
-            SdStorage::files_revision(SdStorage::FileScope::Reports) != job->files_revision ||
-            (!job->recovered_index && catalog.generation != publication.catalog_generation)) {
+        const ResultInputs inputs;
+        const size_t slot = job - jobs.data;
+        portENTER_CRITICAL(&status_mux);
+        if (status.jobs.completed(slot) && inputs.stale(*job, status.data_revision)) {
+            withdraw_result(slot);
+            ++status.revision;
+        }
+        const bool stale = !status.jobs.completed(slot);
+        portEXIT_CRITICAL(&status_mux);
+        if (stale) {
             out.reset();
             return 409;
         }
