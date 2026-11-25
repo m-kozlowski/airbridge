@@ -4163,18 +4163,9 @@ function bindClinicalDraft(rows) {
   updateCalculated();
 }
 
-function clinicalDirty() {
-  return clinicalForm && Array.from(clinicalForm.rows.values()).some(row => {
-    const inp = row.querySelector('[data-cmd]');
-    return inp && !inp.hasAttribute('data-inactive') && inp.value !== inp.dataset.orig;
-  });
-}
-
 function loadSettings(force = false) {
   if (clinicalRead) return clinicalRead;
   if (clinicalSaving && !force) return Promise.resolve(false);
-  if (!force && clinicalDirty() && !confirm(t('clinical.unsavedRefresh')))
-    return Promise.resolve(false);
   const generation = ++clinicalGeneration;
   const fieldset = document.getElementById('clinicalFields');
   fieldset.disabled = true;

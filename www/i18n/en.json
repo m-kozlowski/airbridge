@@ -273,7 +273,6 @@
   "clinical.activeMode": "#MOP · Active: {mode}",
   "clinical.showingMode": "#MOP · Showing: {mode}",
   "clinical.confirmModeChange": "The device changed mode. Apply the selected mode instead?",
-  "clinical.unsavedRefresh": "Discard unsaved Clinical changes and refresh?",
   "common.accepted": "Request accepted",
   "common.back": "Back",
   "common.cancel": "Cancel",
