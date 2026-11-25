@@ -138,6 +138,10 @@ input::file-selector-button{font:inherit}
 #p-report .report-controls .btn-row{align-self:flex-end;margin-top:0}
 .report-date-controls{display:flex;gap:4px}
 .report-date-controls .btn{padding:7px 9px}
+.report-night-list{margin-top:18px}
+.report-night-list button{width:100%;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;min-height:44px;padding:8px 4px;border:0;border-top:1px solid var(--border);background:none;color:var(--text);font:inherit;text-align:start;cursor:pointer}
+.report-night-list button:hover,.report-night-list button:focus-visible{background:var(--bg)}
+.report-night-list small{color:var(--text-dim)}
 .report-note{font-size:12px;color:var(--text-dim);margin:12px 0;line-height:1.5}
 .report-note:empty{display:none}
 .report-inline-status{display:flex;align-items:center;gap:8px;color:var(--text-dim);font-size:12px}
@@ -666,7 +670,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           </div>
           <div class="report-controls">
           <div class="row" id="reportPeriodRow" hidden><label for="reportView" data-i18n="report.period"></label><select id="reportView" onchange="loadReport()"><option value="day" hidden data-i18n="report.day"></option><option value="1" data-i18n="report.days7"></option><option value="2" data-i18n="report.days30"></option><option value="3" data-i18n="report.days90"></option><option value="4" data-i18n="report.days180"></option><option value="5" data-i18n="report.days365"></option></select></div>
-          <div class="row" id="reportDayRow"><label id="reportDateLabel" for="reportDay"><span data-i18n="report.therapyDate"></span></label><input type="date" id="reportDay" onchange="loadReport()">
+          <div class="row" id="reportDayRow"><label id="reportDateLabel" for="reportDay" data-i18n="report.therapyDate"></label><input type="date" id="reportDay" onchange="loadReport()">
             <div class="report-picker" id="reportDatePicker" hidden>
               <div class="report-date-controls"><button class="btn" id="reportDayPrevious" aria-label="" data-i18n-aria-label="report.previousDay" onclick="stepReportDay(-1)">&lt;</button><button class="btn" id="reportDateButton" aria-expanded="false" aria-controls="reportCalendar" onclick="toggleReportCalendar()"><span data-i18n="report.latest"></span></button><button class="btn" id="reportDayNext" aria-label="" data-i18n-aria-label="report.nextDay" onclick="stepReportDay(1)">&gt;</button></div>
               <div class="report-calendar" id="reportCalendar" hidden>
@@ -701,6 +705,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
             <div class="report-inline-status"><span role="status" id="reportStatsNote"></span><button class="btn" id="reportStatsRetry" hidden onclick="loadSelectedReportStats()" data-i18n="report.retry"></button></div>
             <details class="report-statistics" id="reportStatistics"><summary><span data-i18n="report.statistics"></span> · <span id="reportStatsScope"></span></summary><div class="report-table-wrap"><table class="report-table"><thead><tr><th><span data-i18n="report.channel"></span></th><th><span data-i18n="report.minimum"></span></th><th><span data-i18n="report.mean"></span></th><th><span data-i18n="report.median"></span></th><th>P95</th><th><span data-i18n="report.maximum"></span></th></tr></thead><tbody id="reportStats"></tbody></table></div></details>
             <details class="report-statistics report-settings" id="reportSettings" hidden><summary><span data-i18n="common.settings"></span></summary><div class="status-grid" id="reportSettingsFields"></div></details>
+            <section class="report-night-list" id="reportNightList" hidden><h3 data-i18n="report.nights"></h3><div id="reportNightLinks"></div></section>
           </div>
         </div>
         <div class="card" id="reportMaskCard" hidden>
@@ -1893,6 +1898,7 @@ let reportDataRevision = null, reportArtifactRevision = null, reportDataEpoch = 
 const reportReads = {};
 let reportArchiveRevision = 0;
 const reportCalendar = {days:[], month:null, cache:null, epoch:0};
+const reportPeriodDays = [1,7,30,90,180,365];
 // Origin-local therapy data. Failure/denial of IndexedDB only loses persistence,
 // never access to the live API or the bounded RAM cache.
 const reportBinary = {ram:new Map(), bytes:0, db:null, opening:null, flights:new Map()};
@@ -2387,6 +2393,7 @@ function applyReportStatus(d) {
     reportCalendar.cache = null;
     if (source === 'edf' && document.getElementById('p-report').classList.contains('active')) {
       if (reportLoading) { reportDataEpoch++; reportDirty = true; }
+      else if (reportPlot.summary?.view === 'period') queueReportRefresh();
       else if (reportPlot.summary?.view === 'day') refreshReportOximetry().catch(reportOxiError);
       else if (!changed && !reportPlot.summary && document.getElementById('reportView').value === 'day') loadReport();
     }
@@ -2508,6 +2515,7 @@ function edfReportRequest(slot, query, generation, signal) {
 function renderReportAvailability() {
   const source = reportSource();
   const night = document.getElementById('reportView').value === 'day';
+  const edfPeriod=!night && source==='edf';
   document.getElementById('reportOxiChoice').hidden = source !== 'edf' || !night;
   document.getElementById('reportPeriodRow').hidden = night;
   document.getElementById('reportNightMode').setAttribute('aria-pressed',String(night));
@@ -2516,6 +2524,9 @@ function renderReportAvailability() {
   document.getElementById('reportDay').hidden = source === 'edf';
   document.getElementById('reportDatePicker').hidden = source !== 'edf';
   document.getElementById('reportDateLabel').setAttribute('for', source === 'edf' ? 'reportDateButton' : 'reportDay');
+  uiText(document.getElementById('reportDateLabel'),uiMessage(edfPeriod?'report.periodEnd':'report.therapyDate'));
+  document.getElementById('reportDayRow').hidden=!night && !edfPeriod;
+  document.getElementById('reportLatest').hidden=!night && !edfPeriod;
   const blocked = !source || (source === 'edf' ? lastStatus.report_available !== true
     : lastStatus.system !== 'IDLE' || lastStatus.rop !== 0);
   const busy = document.getElementById('reportResult').getAttribute('aria-busy') === 'true';
@@ -2525,8 +2536,12 @@ function renderReportAvailability() {
   }
   document.getElementById('reportDateButton').disabled = navigationBlocked || !reportCalendar.days.length;
   const selected = document.getElementById('reportDay').value;
-  document.getElementById('reportDayPrevious').disabled = navigationBlocked || !reportCalendar.days.some(d => reportDate(d.day) < selected);
-  document.getElementById('reportDayNext').disabled = navigationBlocked || !reportCalendar.days.some(d => reportDate(d.day) > selected);
+  const first=edfPeriod && selected ? reportDate(Date.parse(selected)/86400000-reportPeriodDays[document.getElementById('reportView').value]+1) : selected;
+  const prev=document.getElementById('reportDayPrevious'), next=document.getElementById('reportDayNext');
+  prev.disabled = navigationBlocked || !reportCalendar.days.some(d => reportDate(d.day) < first);
+  next.disabled = navigationBlocked || !reportCalendar.days.some(d => reportDate(d.day) > selected);
+  uiText(prev,uiMessage(edfPeriod?'report.previousPeriod':'report.previousDay'),'aria-label');
+  uiText(next,uiMessage(edfPeriod?'report.nextPeriod':'report.nextDay'),'aria-label');
   uiText(document.getElementById('reportAvailability'), !source ? uiMessage('report.waiting')
     : source === 'device' ? (blocked ? uiMessage('report.standby') : '')
     : lastStatus.report_error === 'usb_storage' ? uiMessage('report.usb')
@@ -2537,11 +2552,23 @@ function renderReportAvailability() {
   return blocked;
 }
 
-function switchReportView(night) {
+function switchReportView(night, targetDay) {
   const select = document.getElementById('reportView');
   if ((select.value === 'day') === night) return;
-  if (night) select.dataset.period = select.value;
+  const date=document.getElementById('reportDay');
+  if (night) {
+    select.dataset.period = select.value;
+    if (reportSource()==='edf') {
+      select.dataset.periodEnd=date.value;
+      const target=targetDay ?? reportCalendar.days.filter(d=>reportDate(d.day)<=date.value).at(-1)?.day;
+      if (target) date.value=reportDate(target);
+      select.dataset.returnNight=date.value;
+    }
+  } else if (reportSource()==='edf' && select.dataset.returnNight===date.value && select.dataset.periodEnd) {
+    date.value=select.dataset.periodEnd;
+  }
   select.value = night ? 'day' : select.dataset.period || '1';
+  if (targetDay) document.getElementById('reportNightMode').focus();
   loadReport();
 }
 
@@ -2575,6 +2602,12 @@ function stepReportMonth(delta) {
 
 function stepReportDay(delta) {
   const selected = document.getElementById('reportDay').value;
+  const span=reportPeriodDays[document.getElementById('reportView').value];
+  if (span && reportCalendar.days.length && selected) {
+    const end=Date.parse(selected)/86400000+delta*span;
+    document.getElementById('reportDay').value=reportDate(Math.min(reportCalendar.days.at(-1).day,Math.max(reportCalendar.days[0].day,end)));
+    loadReport(); return;
+  }
   const days = reportCalendar.days.filter(d => delta < 0 ? reportDate(d.day) < selected : reportDate(d.day) > selected);
   const next = delta < 0 ? days.at(-1) : days[0];
   if (!next) return;
@@ -2590,6 +2623,7 @@ function renderReportCalendar() {
   document.getElementById('reportMonthPrevious').disabled = !reportCalendar.days.some(d => d.day < from);
   document.getElementById('reportMonthNext').disabled = !reportCalendar.days.some(d => d.day >= to);
   const days = new Map(reportCalendar.days.map(d => [d.day,d.session_count]));
+  const period=document.getElementById('reportView').value!=='day';
   const selected = document.getElementById('reportDay').value;
   for (let weekday = 0; weekday < 7; weekday++) {
     const cell = document.createElement('span'); cell.textContent = uiDate(Date.UTC(2024,0,1+weekday), {weekday:'narrow'}); grid.append(cell);
@@ -2598,7 +2632,8 @@ function renderReportCalendar() {
   for (let day = from; day < to; day++) {
     const button = document.createElement('button'), value = reportDate(day);
     button.dataset.day = day;
-    button.textContent = String(day-from+1); button.disabled = !days.has(day);
+    button.textContent = String(day-from+1);
+    button.disabled = period ? !(day>=reportCalendar.days[0]?.day && day<=reportCalendar.days.at(-1)?.day) : !days.has(day);
     uiText(button, uiMessage('common.value', {value:{date:day*86400000,options:{dateStyle:'full'}}}), 'aria-label');
     button.setAttribute('aria-pressed', String(value === selected));
     if (days.has(day)) uiText(button, uiMessage('report.sessionCount', {count:days.get(day)}), 'title');
@@ -2694,19 +2729,32 @@ async function loadArtifactReport(view, selection, generation, signal) {
   date.max = dates.length ? reportDate(dates.at(-1).day) : '';
   renderReportAvailability();
   if (view !== 'day') {
-    const key = 'period:'+days.dataset+':'+selection;
+    const span=reportPeriodDays[selection];
+    const end=date.value ? Date.parse(date.value)/86400000 : dates.at(-1)?.day || 0;
+    const first=Math.max(0,end-span+1);
+    const base='period:'+days.dataset+':'+selection, key=base+':'+end;
+    const matches=data=>data?.view==='period' && data.first_day===first && data.last_day===end;
+    const cached=await reportCachedBinary(key);
+    if (signal.aborted || generation!==reportGeneration || epoch!==reportDataEpoch) throw new DOMException('Aborted','AbortError');
     if (offline) {
-      const saved = await reportCachedBinary(key);
-      if (!saved) throw new Error('report_period_not_cached');
+      const saved=cached?.summary ?? await reportCachedBinary(base);
+      if (!matches(saved)) throw new Error('report_period_not_cached');
       return {...saved,stale:true};
     }
-    const period = [1,7,30,90,180,365][selection];
-    const publication = days.periods?.find(p => p.period === period && !p.stale);
+    const publication = days.periods?.find(p => p.period === span && p.day===reportDate(end).replaceAll('-','') && !p.stale);
+    // A new, changed or unpublished EDF day invalidates a historical range.
+    // Archive-only changes affect the night list, not its CPAP summary.
+    const sources=(days.days || []).filter(d=>d.day>=first && d.day<=end);
+    const proof=publication?.digest || (sources.every(d=>d.identity && !d.stale)
+      ? sources.map(d=>d.day+':'+d.identity).join('|') : null);
+    if (proof!==null && cached?.proof===proof && matches(cached.summary)) return cached.summary;
     const data = publication
       ? JSON.parse(new TextDecoder().decode(await reportArtifactBytes(days.dataset,publication,true,signal)))
-      : await edfReportRequest('summary','action=prepare&view=period&period='+selection,generation,signal);
-    await reportStoreBinary(key,data);
-    return {...data,stale:!!days.stale};
+      : await edfReportRequest('summary','action=summary&view=period&period='+selection+'&day='+end,generation,signal);
+    if (signal.aborted || generation!==reportGeneration || epoch!==reportDataEpoch) throw new DOMException('Aborted','AbortError');
+    if (!matches(data)) throw new Error('edf_request_failed');
+    if (!data.partial) await reportStoreBinary(key,{summary:data,proof});
+    return data;
   }
   const chosen = dates.find(d => d.day === (selection || dates.at(-1)?.day));
   const day = chosen?.day || selection || 0;
@@ -2774,8 +2822,6 @@ async function loadReport(latest = false, refresh = false) {
   const view = day ? 'day' : 'period';
   const date = document.getElementById('reportDay');
   if (latest) date.value = '';
-  document.getElementById('reportDayRow').hidden = !day;
-  document.getElementById('reportLatest').hidden = !day;
   const prior = reportDisplayedSource !== null;
   uiText(document.getElementById('reportLoadState'), uiMessage(prior ? 'report.loadingPrevious' : 'common.loading'));
   for (const id of ['reportOxiChoice','reportMaskCard','reportChartsCard']) document.getElementById(id).inert = true;
@@ -3380,7 +3426,8 @@ function renderEdfReport(data) {
   reportPlot.subset=!!subset && reportSessions().length>0;
   reportPlot.history = data.history || null;
   const day = data.view === 'day';
-  if (day && data.day) document.getElementById('reportDay').value = reportDate(data.day);
+  const end=day ? data.day : data.last_day;
+  if (end) document.getElementById('reportDay').value = reportDate(end);
   const selectedDate = document.getElementById('reportDay').value;
   uiText(document.getElementById('reportDateButton'), selectedDate ? uiMessage('common.value',
     {value:{date:Date.parse(selectedDate + 'T00:00:00Z'), options:{dateStyle:'medium'}}}) : uiMessage(reportCalendar.days.length ? 'report.latest' : 'report.noRecordings'));
@@ -3412,7 +3459,9 @@ function renderEdfReport(data) {
   document.getElementById('reportSettings').hidden = !day;
   document.getElementById('reportStatsCard').hidden = false;
   document.getElementById('reportMaskCard').hidden = true;
+  document.getElementById('reportNightList').hidden=day;
   if (!day) {
+    renderReportNightLinks(data);
     uiText(document.getElementById('reportStatsScope'),uiMessage('report.period'));
     renderReportStats(data.channels); return;
   }
@@ -3421,6 +3470,26 @@ function renderEdfReport(data) {
   configureReportOximetry(data.oxi || archive,preferred);
   renderReportSessions();
   loadSelectedReportStats();
+}
+
+function renderReportNightLinks(data) {
+  const list=document.createDocumentFragment();
+  for (const d of reportCalendar.days.filter(d=>data.first_day<=d.day && d.day<=data.last_day).reverse()) {
+    const row=document.createElement('button'), date=document.createElement('span'), sources=document.createElement('small');
+    uiText(date,uiMessage('common.value',{value:{date:d.day*86400000,options:{dateStyle:'medium'}}}));
+    const tags=[];
+    if (d.session_count) tags.push(uiMessage('report.sessionCount',{count:d.session_count}));
+    if (d.oximetry) tags.push(uiMessage('nav.oximetry'));
+    uiText(sources,uiMessage('common.value',{value:{items:tags,separator:' · '}}));
+    row.append(date,sources); row.addEventListener('click',()=>switchReportView(true,d.day));
+    list.append(row);
+  }
+  const links=document.getElementById('reportNightLinks');
+  if (list.children.length) links.replaceChildren(list);
+  else {
+    const empty=document.createElement('p'); empty.className='report-note';
+    uiText(empty,uiMessage('report.noRecordings')); links.replaceChildren(empty);
+  }
 }
 
 function renderReportSummaryNumbers() {

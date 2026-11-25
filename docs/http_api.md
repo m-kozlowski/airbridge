@@ -354,6 +354,8 @@ support only `summary`. Query `period=0..5` selects 1, 7, 30, 90, 180 or 365
 days and requires `view=period`. `day` is a day number; use values returned
 by the report API. With `day=0`, EDF selects the latest date with a
 completed recording; device reports select the last day the device saved.
+For EDF, `action=summary&view=period&period=1&day=D` returns the seven
+days ending on D, inclusive. Device period requests do not accept `day`.
 Optional EDF `revision` takes the returned `data_revision`.
 
 In an EDF day summary, a session with chart data can also include
