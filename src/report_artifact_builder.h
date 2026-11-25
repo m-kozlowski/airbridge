@@ -45,7 +45,8 @@ Lookup document_slot(const SdStorage::Session &session, const char *prefix,
 bool document_read(const SdStorage::Session &session, const char *prefix,
                    Document &document, aircannect::LargeTextBuffer &out,
                    const uint8_t *key, bool fallback = true,
-                   bool (*cancelled)(void *) = nullptr, void *context = nullptr);
+                   bool (*cancelled)(void *) = nullptr, void *context = nullptr,
+                   bool resume = false); // Resume only the same immutable body, without fallback.
 bool document_publish(const SdStorage::Session &session, const char *prefix,
                       const uint8_t key[32], const uint8_t *data, size_t length,
                       Document &out);

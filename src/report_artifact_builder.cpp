@@ -112,26 +112,33 @@ bool document_path(const char *prefix, const uint8_t hash[32], char (&out)[PATH_
 
 bool document_content(const SdStorage::Session &session, const char *prefix,
                       const Document &document, aircannect::LargeTextBuffer &out,
-                      DocumentScratch &scratch, bool (*cancelled)(void *) = nullptr, void *context = nullptr) {
+                      DocumentScratch &scratch, bool (*cancelled)(void *) = nullptr, void *context = nullptr,
+                      bool resume = false) {
     auto &path = scratch.path;
     auto &bytes = scratch.block;
     SdStorage::Reader reader;
-    out.clear();
+    if (!resume) out.clear();
     if (!document_path(prefix, document.digest, path) || !reader.open(session, path) ||
-        reader.size() != document.bytes || !out.reserve(document.bytes)) return false;
+        reader.size() != document.bytes || out.length() > document.bytes || !out.reserve(document.bytes) ||
+        (out.length() && !reader.seek(out.length()))) return false;
     Digest digest;
     uint8_t hash[32];
-    for (size_t at = 0; at < document.bytes;) {
-        if (cancelled && cancelled(context)) { out.clear(); return false; }
+    for (size_t at = out.length(); at < document.bytes;) {
+        if (cancelled && cancelled(context)) {
+            if (!resume) out.clear();
+            return false;
+        }
         const size_t count = std::min(sizeof(bytes), size_t(document.bytes - at));
-        if (reader.read(bytes, count) != count || !digest.add(bytes, count) ||
+        if (reader.read(bytes, count) != count || (!resume && !digest.add(bytes, count)) ||
             !out.append(reinterpret_cast<const char *>(bytes), count)) {
             out.clear();
             return false;
         }
         at += count;
     }
-    const bool valid = digest.finish(hash) && !memcmp(hash, document.digest, 32);
+    const bool hashed = resume ? fingerprint(reinterpret_cast<const uint8_t *>(out.c_str()), out.length(), hash) :
+        digest.finish(hash);
+    const bool valid = hashed && !memcmp(hash, document.digest, 32);
     if (!valid) out.clear();
     return valid;
 }
@@ -193,14 +200,16 @@ Lookup document_slot(const SdStorage::Session &session, const char *prefix,
 
 bool document_read(const SdStorage::Session &session, const char *prefix,
                    Document &document, aircannect::LargeTextBuffer &out,
-                   const uint8_t *key, bool fallback, bool (*cancelled)(void *), void *context) {
-    out.clear();
+                   const uint8_t *key, bool fallback, bool (*cancelled)(void *), void *context,
+                   bool resume) {
+    if (resume && fallback) return false;
+    if (!resume) out.clear();
     if (key && memcmp(key, document.key, 32)) return false;
     void *memory = aircannect::Memory::alloc_large(sizeof(DocumentScratch));
     if (!memory) return false;
     std::unique_ptr<DocumentScratch, decltype(&aircannect::Memory::free)> scratch(
         new (memory) DocumentScratch, aircannect::Memory::free);
-    if (document_content(session, prefix, document, out, *scratch, cancelled, context)) return true;
+    if (document_content(session, prefix, document, out, *scratch, cancelled, context, resume)) return true;
     if (!fallback || !session.valid() || out.overflowed() || (cancelled && cancelled(context))) return false;
     Document previous;
     if (document_head(session, prefix, unsigned((document.generation & 1) ^ 1), previous, scratch->path) != Lookup::Ready ||
