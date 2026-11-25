@@ -142,6 +142,17 @@ input::file-selector-button{font:inherit}
 .report-night-list button{width:100%;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:4px 12px;min-height:44px;padding:8px 4px;border:0;border-top:1px solid var(--border);background:none;color:var(--text);font:inherit;text-align:start;cursor:pointer}
 .report-night-list button:hover,.report-night-list button:focus-visible{background:var(--bg)}
 .report-night-list small{color:var(--text-dim)}
+.report-night-list .night-values,.report-night-head{display:grid;grid-template-columns:minmax(7rem,1.4fr) minmax(5rem,1fr) repeat(6,minmax(0,1fr));align-items:center;gap:6px;padding-inline:4px;font-variant-numeric:tabular-nums}
+.report-night-head{font-size:12px;color:var(--text-dim);padding-block:6px}
+.report-night-head>span:first-child{grid-column:span 2}
+.night-value,.report-night-head>span:not(:first-child){text-align:end}
+@media(max-width:1000px){
+  .report-night-head{display:none}
+  .report-night-list .night-values{grid-template-columns:repeat(3,minmax(0,1fr));padding-block:10px}
+  .night-values small{grid-column:span 2;text-align:end}
+  .night-value{text-align:start}
+  .night-value::before{content:attr(title);display:block;font-size:11px;color:var(--text-dim)}
+}
 .report-note{font-size:12px;color:var(--text-dim);margin:12px 0;line-height:1.5}
 .report-note:empty{display:none}
 .report-inline-status{display:flex;align-items:center;gap:8px;color:var(--text-dim);font-size:12px}
@@ -699,13 +710,13 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
             <div class="report-history" id="reportHistory" hidden>
               <div class="report-history-head"><b id="reportHistoryTitle"></b><span id="reportHistoryBaseline"></span></div>
               <p class="report-note" id="reportHistoryNote" role="status"></p>
-              <svg id="reportHistoryChart" role="img" aria-label="" data-i18n-aria-label="report.history"></svg>
+              <svg id="reportHistoryChart" role="img" aria-labelledby="reportHistoryTitle"></svg>
             </div>
             <div class="report-events" id="reportTotals" aria-label="" data-i18n-aria-label="report.totals"></div>
             <div class="report-inline-status"><span role="status" id="reportStatsNote"></span><button class="btn" id="reportStatsRetry" hidden onclick="loadSelectedReportStats()" data-i18n="report.retry"></button></div>
             <details class="report-statistics" id="reportStatistics"><summary><span data-i18n="report.statistics"></span> · <span id="reportStatsScope"></span></summary><div class="report-table-wrap"><table class="report-table"><thead><tr><th><span data-i18n="report.channel"></span></th><th><span data-i18n="report.minimum"></span></th><th><span data-i18n="report.mean"></span></th><th><span data-i18n="report.median"></span></th><th>P95</th><th><span data-i18n="report.maximum"></span></th></tr></thead><tbody id="reportStats"></tbody></table></div></details>
             <details class="report-statistics report-settings" id="reportSettings" hidden><summary><span data-i18n="common.settings"></span></summary><div class="status-grid" id="reportSettingsFields"></div></details>
-            <section class="report-night-list" id="reportNightList" hidden><h3 data-i18n="report.nights"></h3><div id="reportNightLinks"></div></section>
+            <section class="report-night-list" id="reportNightList" hidden><h3 data-i18n="report.nights"></h3><div class="report-night-head" id="reportNightHead" hidden></div><div id="reportNightLinks"></div></section>
           </div>
         </div>
         <div class="card" id="reportMaskCard" hidden>
@@ -2747,7 +2758,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
     const sources=(days.days || []).filter(d=>d.day>=first && d.day<=end);
     const proof=publication?.digest || (sources.every(d=>d.identity && !d.stale)
       ? sources.map(d=>d.day+':'+d.identity).join('|') : null);
-    if (proof!==null && cached?.proof===proof && matches(cached.summary)) return cached.summary;
+    if (proof!==null && cached?.proof===proof && matches(cached.summary) && Array.isArray(cached.summary.nights)) return cached.summary;
     const data = publication
       ? JSON.parse(new TextDecoder().decode(await reportArtifactBytes(days.dataset,publication,true,signal)))
       : await edfReportRequest('summary','action=summary&view=period&period='+selection+'&day='+end,generation,signal);
@@ -3326,7 +3337,9 @@ function renderReportMetrics(data) {
     const format = value => !Number.isFinite(value) ? '--'
       : metric.id === 'usage' ? (value < 0 ? '-' : '') + reportDuration(Math.round(Math.abs(value)/60)*60,true) : uiNumber(value, metric.digits, metric.digits);
     const value = metric.field ? data[metric.field] : data.channels?.find(c => c.id === metric.channel)?.mean;
-    const interactive=data.view === 'day' && !reportPlot.subset;
+    const period=data.view==='period';
+    const trend=reportPlot.history?.metrics.find(m=>m.id===metric.id);
+    const interactive=period ? !!trend?.points.some(Number.isFinite) : data.view==='day' && !reportPlot.subset;
     const tile = document.createElement(interactive ? 'button' : 'div'); tile.className = 'report-metric';
     tile.dataset.metric = metric.id;
     tile.dataset.reportFocus = 'metric:'+metric.id;
@@ -3342,18 +3355,19 @@ function renderReportMetrics(data) {
       const item = document.createElement('span'); item.className = 'report-metric-' + className;
       item.textContent = text; tile.append(item);
     }
-    const trend = reportPlot.history?.metrics.find(m => m.id === metric.id);
     if (interactive && trend) {
-      tile.title += '; ' + t('report.baseline', {value:format(trend.baseline), unit:metric.unit, count:trend.baseline_count || 0});
+      if (!period) tile.title += '; ' + t('report.baseline', {value:format(trend.baseline), unit:metric.unit, count:trend.baseline_count || 0});
       if (trend.points.filter(Number.isFinite).length > 1) {
         const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
         svg.setAttribute('aria-hidden','true'); drawReportHistory(svg,metric,trend,false); tile.append(svg);
       }
-      const delta = document.createElement('span'); delta.className = 'report-metric-delta';
-      uiText(delta, uiMessage('report.delta'), 'title');
-      delta.textContent = Number.isFinite(trend.delta)
-        ? (trend.delta > 0 ? '+' : '') + format(trend.delta) : '--';
-      tile.append(delta);
+      if (!period) {
+        const delta = document.createElement('span'); delta.className = 'report-metric-delta';
+        uiText(delta, uiMessage('report.delta'), 'title');
+        delta.textContent = Number.isFinite(trend.delta)
+          ? (trend.delta > 0 ? '+' : '') + format(trend.delta) : '--';
+        tile.append(delta);
+      }
     }
     fragment.append(tile);
   }
@@ -3370,7 +3384,8 @@ function drawReportHistory(svg, metric, trend, expanded) {
   if (!values.length) return;
   if (Number.isFinite(trend.baseline)) values.push(trend.baseline);
   const low = Math.min(...values), high = Math.max(...values), pad = Math.max((high-low)*.1,.01);
-  const x = i => left + i/13*(width-left-right), y = value => top+(high+pad-value)/(high-low+2*pad)*(height-top-bottom);
+  const last=Math.max(1,points.length-1);
+  const x = i => left + i/last*(width-left-right), y = value => top+(high+pad-value)/(high-low+2*pad)*(height-top-bottom);
   const node = (tag,attributes,text) => {
     const el = document.createElementNS('http://www.w3.org/2000/svg',tag);
     for (const [name,value] of Object.entries(attributes)) el.setAttribute(name,String(value));
@@ -3385,6 +3400,7 @@ function drawReportHistory(svg, metric, trend, expanded) {
   node('path',{d:path,fill:'none',stroke:metric.color,'stroke-width':1.5});
   points.forEach((value,i) => {
     if (!Number.isFinite(value)) return;
+    if (!expanded && points.length>30 && (Number.isFinite(points[i-1]) || Number.isFinite(points[i+1]))) return;
     const dot = node('circle',{cx:x(i),cy:y(value),r:expanded ? 3 : 1.4,fill:metric.color});
     const title = document.createElementNS('http://www.w3.org/2000/svg','title');
     title.textContent = uiDate((reportPlot.history.first_day+i)*86400000,{dateStyle:'medium'})+': '+(metric.id === 'usage' ? reportDuration(value) : reportNumber(value)+' '+metric.unit);
@@ -3393,7 +3409,7 @@ function drawReportHistory(svg, metric, trend, expanded) {
   if (!expanded) return;
   if (Number.isFinite(trend.baseline)) node('line',{x1:left,x2:width-right,y1:y(trend.baseline),y2:y(trend.baseline),stroke:'currentColor','stroke-dasharray':'3 4'});
   for (const value of new Set([low,high])) node('text',{x:left-6,y:y(value)+4,'text-anchor':'end',fill:'currentColor','font-size':11},metric.id === 'usage' ? reportDuration(value) : reportNumber(value));
-  for (const i of [0,6,13]) node('text',{x:x(i),y:height-3,'text-anchor':i === 0 ? 'start' : i === 13 ? 'end' : 'middle',fill:'currentColor','font-size':11},uiDate((reportPlot.history.first_day+i)*86400000,{month:'2-digit',day:'2-digit'}));
+  for (const i of new Set([0,Math.floor((points.length-1)/2),points.length-1])) node('text',{x:x(i),y:height-3,'text-anchor':i === 0 ? 'start' : i === last ? 'end' : 'middle',fill:'currentColor','font-size':11},uiDate((reportPlot.history.first_day+i)*86400000,{month:'2-digit',day:'2-digit'}));
 }
 
 function renderReportHistory() {
@@ -3401,14 +3417,16 @@ function renderReportHistory() {
   document.getElementById('reportHistory').hidden = !metric;
   if (!metric) return;
   const trend = reportPlot.history?.metrics.find(m => m.id === metric.id);
-  uiText(document.getElementById('reportHistoryTitle'), uiMessage('report.historyTitle', {metric:metric.labelKey ? uiMessage(metric.labelKey) : metric.label}));
-  uiText(document.getElementById('reportHistoryBaseline'), uiMessage('report.baseline',
+  const title=uiMessage(reportPlot.summary?.view==='period' ? 'report.periodTrend' : 'report.historyTitle',
+    {metric:metric.labelKey ? uiMessage(metric.labelKey) : metric.label});
+  uiText(document.getElementById('reportHistoryTitle'),title);
+  uiText(document.getElementById('reportHistoryBaseline'), reportPlot.summary?.view==='period' ? '' : uiMessage('report.baseline',
     {value:metric.id === 'usage' ? reportDurationMessage(trend?.baseline) : {number:trend?.baseline}, unit:metric.unit, count:trend?.baseline_count || 0}));
   drawReportHistory(document.getElementById('reportHistoryChart'),metric,trend,true);
 }
 
 async function showReportHistory(id) {
-  if (reportLoading || reportPlot.subset || !reportPlot.summary || reportPlot.summary.view !== 'day') return;
+  if (reportLoading || reportPlot.subset || !reportPlot.summary || !reportPlot.history) return;
   reportPlot.historyMetric = reportPlot.historyMetric === id ? null : id;
   renderReportMetrics(reportPlot.summary); renderReportHistory();
 }
@@ -3424,6 +3442,7 @@ function renderEdfReport(data) {
   const archive = sameNight && data.archiveIndex?.archive === reportPlot.oxi?.version ? reportPlot.oxi : null;
   const preferred = sameNight ? reportPlot.oxi?.device : null;
   const subset=sameNight && reportPlot.subset;
+  const periodMetric=prior?.view==='period' ? reportPlot.historyMetric : null;
   clearReportPlots();
   reportPlot.restoreView = view;
   reportPlot.preferredOxi = preferred;
@@ -3433,6 +3452,14 @@ function renderEdfReport(data) {
   reportPlot.summary = data;
   reportPlot.subset=!!subset && reportSessions().length>0;
   reportPlot.history = data.history || null;
+  const nights=data.view==='period' && Array.isArray(data.nights) ? new Map(data.nights.map(n=>[n.day,n])) : null;
+  if (nights?.size) {
+    const span=data.last_day-data.first_day+1;
+    reportPlot.history={first_day:data.first_day,metrics:reportMetrics.map(({id})=>({id,
+      points:Array.from({length:span},(_,i)=>nights.get(data.first_day+i)?.[id] ?? null)}))};
+    if (reportPlot.history.metrics.some(m=>m.id===periodMetric && m.points.some(Number.isFinite)))
+      reportPlot.historyMetric=periodMetric;
+  }
   const day = data.view === 'day';
   const end=day ? data.day : data.last_day;
   if (end) document.getElementById('reportDay').value = reportDate(end);
@@ -3469,7 +3496,8 @@ function renderEdfReport(data) {
   document.getElementById('reportMaskCard').hidden = true;
   document.getElementById('reportNightList').hidden=day;
   if (!day) {
-    renderReportNightLinks(data);
+    renderReportHistory();
+    renderReportNightLinks(data,nights);
     uiText(document.getElementById('reportStatsScope'),uiMessage('report.period'));
     renderReportStats(data.channels); return;
   }
@@ -3480,8 +3508,18 @@ function renderEdfReport(data) {
   loadSelectedReportStats();
 }
 
-function renderReportNightLinks(data) {
+function renderReportNightLinks(data,nights) {
   const list=document.createDocumentFragment();
+  const head=document.getElementById('reportNightHead');
+  head.replaceChildren();head.hidden=!nights;
+  const labels=reportMetrics.map(m=>uiMessage('common.value',{value:{items:[
+    m.labelKey ? uiMessage(m.labelKey) : m.label,m.unit].filter(Boolean),separator:' · '}}));
+  if (nights) {
+    head.append(document.createElement('span'));
+    for (const label of labels) {
+      const col=document.createElement('span');uiText(col,label);head.append(col);
+    }
+  }
   for (const d of reportCalendar.days.filter(d=>data.first_day<=d.day && d.day<=data.last_day).reverse()) {
     const row=document.createElement('button'), date=document.createElement('span'), sources=document.createElement('small');
     uiText(date,uiMessage('common.value',{value:{date:d.day*86400000,options:{dateStyle:'medium'}}}));
@@ -3489,12 +3527,24 @@ function renderReportNightLinks(data) {
     if (d.session_count) tags.push(uiMessage('report.sessionCount',{count:d.session_count}));
     if (d.oximetry) tags.push(uiMessage('nav.oximetry'));
     uiText(sources,uiMessage('common.value',{value:{items:tags,separator:' · '}}));
-    row.append(date,sources); row.addEventListener('click',()=>switchReportView(true,d.day));
+    row.append(date,sources);
+    if (nights) {
+      row.className='night-values';
+      reportMetrics.forEach((m,i)=>{
+        const value=nights.get(d.day)?.[m.id], cell=document.createElement('span');
+        cell.className='night-value';uiText(cell,labels[i],'title');
+        uiText(cell,!Number.isFinite(value) ? '--' : m.id==='usage' ? reportDurationMessage(value)
+          : uiMessage('common.value',{value:{number:value,min:m.digits,max:m.digits}}));
+        row.append(cell);
+      });
+    }
+    row.addEventListener('click',()=>switchReportView(true,d.day));
     list.append(row);
   }
   const links=document.getElementById('reportNightLinks');
   if (list.children.length) links.replaceChildren(list);
   else {
+    head.hidden=true;
     const empty=document.createElement('p'); empty.className='report-note';
     uiText(empty,uiMessage('report.noRecordings')); links.replaceChildren(empty);
   }

@@ -895,8 +895,8 @@
   "report.field.XRD": "Łączny czas użytkowania",
   "report.field.ZAI": "Pressure: średnia dziennych P95",
   "report.gesture": "Przeciągnij, aby przybliżyć; dwuklik resetuje widok",
-  "report.history": "Historia 14 dni",
   "report.historyTitle": "{metric} / 14 dni",
+  "report.periodTrend": "{metric} w kolejnych nocach",
   "report.incomplete": "Niekompletny raport",
   "report.lastDays": {
     "few": "Ostatnie {count} dni",

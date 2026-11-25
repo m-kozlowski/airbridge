@@ -358,6 +358,12 @@ For EDF, `action=summary&view=period&period=1&day=D` returns the seven
 days ending on D, inclusive. Device period requests do not accept `day`.
 Optional EDF `revision` takes the returned `data_revision`.
 
+An EDF period response includes `nights`, ordered by therapy date. Each
+entry contains `day`, `usage` (seconds), `ahi` (events/h), and sample means
+`pressure` (cmH2O), `leak` (L/min), `vt` (mL) and `mv` (L/min). Unknown
+values are null. Dates without EDF sessions have no entry; the day index
+can still list oximetry for those dates. Older saved periods omit `nights`.
+
 An EDF day summary lists sessions even when their numeric files cannot
 be read or their chart bounds are null. Each session reports its
 `used_seconds`, event `counts` (`oa`, `ca`, `ua`, `h`, `rera`),

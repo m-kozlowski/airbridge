@@ -24,6 +24,7 @@ struct Signal {
     bool annotation = false, crc = false;
 
     bool valid(int32_t raw) const;
+    bool same_scale(const Signal &other) const;
     double physical(int32_t raw) const;
 };
 

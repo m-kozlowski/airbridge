@@ -193,9 +193,24 @@ struct SessionData : ReportWork {
 };
 
 struct DailyValues {
+    static constexpr size_t channels[] = {0, 3, 6, 4};
+    static constexpr const char *metrics[] = {"usage", "ahi", "pressure", "leak", "vt", "mv"};
+    static constexpr size_t metric_count = sizeof(metrics) / sizeof(metrics[0]);
     uint64_t count[4] = {}, events = 0;
     double sum[4] = {}, seconds = 0;
     bool present = false, ready = true, usage = true, event_count = true;
+
+    void add(const CacheHeader &header) {
+        present = true;
+        usage &= header.usage_known;
+        event_count &= header.events_known || !header.recorded;
+        seconds += header.used_seconds;
+        for (size_t c = 0; c < 4; ++c) {
+            events += header.counts[c];
+            count[c] += header.channels[channels[c]].count;
+            sum[c] += header.channels[channels[c]].sum;
+        }
+    }
 
     double value(size_t metric) const {
         if (!present || !ready) return NAN;
@@ -1975,7 +1990,7 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
     Payload identity;
     const uint16_t last = last_day(request);
     const uint16_t first = request.view == View::Day ? (last > 13 ? last - 13 : 0) : first_day(request, last);
-    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 3u : 1u, dataset_id, first, last, request.period,
+    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 3u : 2u, dataset_id, first, last, request.period,
                    static_cast<unsigned long>(rebuild_generation));
     for (size_t i = 0; i < index_count; ++i) {
         const auto &entry = index[i];
@@ -2599,8 +2614,71 @@ struct Aggregate {
 
 bool history_json(const SdStorage::Session &session, Job &job, bool build);
 
+// Group catalog IDs in RAM so the period needs just one night's scales and
+// totals, even for a year. Session IDs still refer to the original catalog.
+struct PeriodNights : ReportWork {
+    uint16_t *order = nullptr;
+    size_t count = 0;
+    uint16_t day = 0;
+    DailyValues values;
+    ReportEdf::Signal scales[4];
+    uint8_t incompatible = 0;
+    Payload rows;
+
+    ~PeriodNights() { aircannect::Memory::free(order); }
+    bool select(uint16_t first, uint16_t last) {
+        for (size_t i = 0; i < index_count; ++i)
+            if (selected(index[i], first, last)) ++count;
+        if (!count) return true;
+        const size_t bytes = count * sizeof(*order);
+        order = static_cast<uint16_t *>(aircannect::Memory::alloc_large(bytes, bytes <= INTERNAL_WORK));
+        if (!order) return false;
+        size_t n = 0;
+        for (size_t i = 0; i < index_count; ++i)
+            if (selected(index[i], first, last)) order[n++] = i;
+        std::sort(order, order + n, [](uint16_t a, uint16_t b) {
+            return index[a].day == index[b].day ? a < b : index[a].day < index[b].day;
+        });
+        return true;
+    }
+    void finish_night() {
+        if (!values.present) return;
+        rows.print("%s{\"day\":%u", rows.length() ? "," : "", day);
+        for (size_t m = 0; m < DailyValues::metric_count; ++m) {
+            const double value = values.value(m);
+            rows.print(",\"%s\":", DailyValues::metrics[m]);
+            if (std::isfinite(value) && !(m >= 2 && (incompatible & (1u << (m - 2)))))
+                rows.print("%.10g", value);
+            else rows.print("null");
+        }
+        rows.print("}");
+    }
+    void add(uint16_t next, const CacheHeader *header) {
+        if (next != day) {
+            finish_night();
+            values = {};
+            for (auto &scale : scales) scale = {};
+            incompatible = 0;
+            day = next;
+        }
+        if (!header) {
+            values.present = true;
+            values.usage = false;
+            return;
+        }
+        values.add(*header);
+        for (size_t c = 0; c < 4; ++c) {
+            const auto &channel = header->channels[DailyValues::channels[c]];
+            if (!channel.bins) continue;
+            if (!scales[c].label[0]) scales[c] = channel.signal;
+            else if (!scales[c].same_scale(channel.signal)) incompatible |= 1u << c;
+        }
+    }
+};
+
 struct SummaryWork : ReportWork {
     Aggregate aggregate;
+    std::unique_ptr<PeriodNights> nights;
     size_t next = 0;
     bool partial = false, session_comma = false;
     bool usage_known = true, events_known = true, csr_known = true;
@@ -2610,6 +2688,7 @@ struct SummaryWork : ReportWork {
     double seconds = 0, csr_seconds = 0, leak_high_seconds = 0;
 
     void add_session(Job &job, const IndexedSession &entry, unsigned id, const CacheHeader *h) {
+        if (nights) nights->add(entry.day, h);
         const bool usage = h && h->usage_known;
         const bool events = usage && (!h->recorded || h->events_known);
         const bool csr = h && h->csr_known;
@@ -2668,6 +2747,14 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
     if (!job.summary) {
         job.summary.reset(new (std::nothrow) SummaryWork);
         if (!job.summary) return note_issue(job, "aggregate_alloc");
+        if (job.request.view == View::Period) {
+            auto &nights = job.summary->nights;
+            nights.reset(new (std::nothrow) PeriodNights);
+            if (!nights || !nights->select(first, last)) {
+                job.summary.reset();
+                return note_issue(job, "aggregate_alloc");
+            }
+        }
         start_json(job.body, revision() + 1, job.data_revision);
         job.body.print("\"view\":\"%s\",\"day\":%u,\"first_day\":%u,\"last_day\":%u,\"sessions\":[",
                        job.request.view == View::Day ? "day" : "period", last, first, last);
@@ -2689,7 +2776,9 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
     auto &seconds = work.seconds;
     auto &csr_seconds = work.csr_seconds;
     auto &leak_high_seconds = work.leak_high_seconds;
-    for (size_t &i = work.next; i < index_count; ++i) {
+    const auto *nights = work.nights.get();
+    for (size_t &n = work.next; n < (nights ? nights->count : index_count); ++n) {
+        const size_t i = nights ? nights->order[n] : n;
         auto &entry = index[i];
         if (!selected(entry, first, last)) continue;
         if (aborted(&job, session)) return false;
@@ -2776,6 +2865,13 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
             job.body.print("\"source\":\"%s\"}", present ? "edf" : str_value ? "str" : "");
         }
         job.body.print("]");
+        if (work.nights) {
+            work.nights->finish_night();
+            auto &rows = work.nights->rows;
+            if (!rows.good() || !job.body.print(",\"nights\":[") ||
+                (rows.length() && !job.body.append(rows.c_str(), rows.length())) || !job.body.print("]"))
+                return note_issue(job, "period_rows");
+        }
         if (job.request.view == View::Day) str.settings_json(job.body, last);
         work.totals_written = true;
     }
@@ -3056,9 +3152,7 @@ void observe_report_io(void *context, SdStorage::IoEvent event, const char *path
 }
 
 bool history_json(const SdStorage::Session &session, Job &job, bool build) {
-    constexpr size_t DAYS = HistoryWork::DAYS, METRICS = 6;
-    constexpr size_t channels[] = {0, 3, 6, 4};
-    constexpr const char *names[] = {"usage", "ahi", "pressure", "leak", "vt", "mv"};
+    constexpr size_t DAYS = HistoryWork::DAYS, METRICS = DailyValues::metric_count;
     const uint16_t last = last_day(job.request), first = last > DAYS - 1 ? last - DAYS + 1 : 0;
     if (!job.history) {
         job.history.reset(new (std::nothrow) HistoryWork);
@@ -3085,14 +3179,7 @@ bool history_json(const SdStorage::Session &session, Job &job, bool build) {
             day.ready = complete = false;
             continue;
         }
-        day.usage &= header.usage_known;
-        day.event_count &= header.events_known || !header.recorded;
-        day.seconds += header.used_seconds;
-        for (size_t c = 0; c < 4; ++c) {
-            day.events += header.counts[c];
-            day.count[c] += header.channels[channels[c]].count;
-            day.sum[c] += header.channels[channels[c]].sum;
-        }
+        day.add(header);
     }
     if (aborted(&job, session, false)) return false;
     for (size_t d = 0; d < DAYS; ++d)
@@ -3107,7 +3194,7 @@ bool history_json(const SdStorage::Session &session, Job &job, bool build) {
             if (std::isfinite(value)) { sum += value; ++count; }
         }
         const double current = work->days[DAYS - 1].value(m);
-        job.body.print("%s{\"id\":\"%s\",\"baseline_count\":%u,\"baseline\":", m ? "," : "", names[m], count);
+        job.body.print("%s{\"id\":\"%s\",\"baseline_count\":%u,\"baseline\":", m ? "," : "", DailyValues::metrics[m], count);
         if (count) job.body.print("%.10g", sum / count); else job.body.print("null");
         job.body.print(",\"delta\":");
         if (count && std::isfinite(current)) job.body.print("%.10g", current - sum / count);
@@ -3533,7 +3620,8 @@ struct DayCleanup {
             if (root.size() == 1 && root["events"].is<JsonArrayConst>()) { file.discard = true; continue; }
             if (root["source"] != "edf" || !root["day"].is<uint16_t>() || root["day"].as<uint16_t>() != day) return Lookup::Invalid;
             if (!root["artifacts"].is<JsonArrayConst>()) {
-                if (root.size() == 20 && root["view"] == "period" && root["first_day"].is<uint16_t>() &&
+                const bool period_shape = root.size() == 20 || (root.size() == 21 && root["nights"].is<JsonArrayConst>());
+                if (period_shape && root["view"] == "period" && root["first_day"].is<uint16_t>() &&
                     root["last_day"].as<uint16_t>() == day && root["first_day"].as<uint16_t>() <= day) {
                     const unsigned period = day - root["first_day"].as<uint16_t>() + 1;
                     const bool complete = covered(root, true);

@@ -889,8 +889,8 @@
   "report.field.XRD": "Total usage",
   "report.field.ZAI": "Average daily pressure P95",
   "report.gesture": "Drag to zoom; double-click to reset",
-  "report.history": "14-day history",
   "report.historyTitle": "{metric} / 14 days",
+  "report.periodTrend": "{metric} by night",
   "report.incomplete": "Incomplete report",
   "report.lastDays": {
     "one": "Last {count} day",

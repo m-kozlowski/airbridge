@@ -69,12 +69,6 @@ bool start_time(const uint8_t *date, const uint8_t *time, int64_t &out) {
     return true;
 }
 
-bool same_scale(const Signal &a, const Signal &b) {
-    return !strcmp(a.label, b.label) && !strcmp(a.unit, b.unit) &&
-           a.digital_min == b.digital_min && a.digital_max == b.digital_max &&
-           a.physical_min == b.physical_min && a.physical_max == b.physical_max;
-}
-
 const Signal *paired_pressure(const Header &header, const Signal &signal) {
     const int index = !strcmp(signal.label, "Flow.40ms")
         ? find_signal(header, "Press.40ms") : -1;
@@ -136,6 +130,12 @@ bool record_has_valid(const Reader &reader, const Header &header, size_t signal,
 }
 
 }  // namespace
+
+bool Signal::same_scale(const Signal &other) const {
+    return !strcmp(label, other.label) && !strcmp(unit, other.unit) &&
+           digital_min == other.digital_min && digital_max == other.digital_max &&
+           physical_min == other.physical_min && physical_max == other.physical_max;
+}
 
 bool Signal::valid(int32_t raw) const {
     return !crc && !annotation && raw >= digital_min && raw <= digital_max;
@@ -477,7 +477,7 @@ bool add_sample(Histogram &histogram, int16_t raw, bool valid) {
 
 bool merge_histogram(Histogram &out, const Histogram &other) {
     if (!out.bins || !other.bins || out.bins == other.bins || !out.bin_count ||
-        out.bin_count != other.bin_count || !same_scale(out.signal, other.signal) ||
+        out.bin_count != other.bin_count || !out.signal.same_scale(other.signal) ||
         other.count > UINT64_MAX - out.count || other.missing > UINT64_MAX - out.missing)
         return false;
     for (size_t i = 0; i < out.bin_count; i++)
