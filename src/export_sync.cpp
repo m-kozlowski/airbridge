@@ -462,12 +462,17 @@ static void export_storage_wait(void *context, SdStorage::IoEvent event, const c
         path ? "sd_write_wait" : "sd_io_wait", &event);
 }
 
-static bool resume_export_storage(const Request &request, RunContext &run) {
-    if (!run.storage_yielded || !storage.valid() || request_aborted(request)) return false;
+static bool resume_export_storage(const Request *request, RunContext &run) {
+    const auto cancelled = [&] {
+        if (request) return request_aborted(*request);
+        return uxQueueMessagesWaiting(request_queue) || generation_aborted(run.generation) ||
+               Config::revision(run.section) != run.config_revision || !AirSenseState::device_standby();
+    };
+    if (!run.storage_yielded || !storage.valid() || cancelled()) return false;
     storage.end();
-    Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync paused for storage\n", engine_name(request.engine));
-    while (!request_aborted(request) && SdStorage::local_access_allowed()) {
-        const bool ready = WiFi.status() == WL_CONNECTED && AirSenseState::device_standby();
+    Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync paused for storage\n", request ? engine_name(request->engine) : "backlog");
+    while (!cancelled() && SdStorage::local_access_allowed()) {
+        const bool ready = (!request || WiFi.status() == WL_CONNECTED) && AirSenseState::device_standby();
         if (!ready) storage.end();
         check_export_progress(run);
         if (ready && storage.begin()) {
@@ -485,7 +490,7 @@ static bool resume_export_storage(const Request &request, RunContext &run) {
 static bool yield_sleephq_storage(void *context) {
     auto &run = *static_cast<RunContext *>(context);
     run.storage_yielded = true;
-    return run.request && resume_export_storage(*run.request, run);
+    return run.request && resume_export_storage(run.request, run);
 }
 
 struct SmbRequestScope {
@@ -516,22 +521,29 @@ struct SmbSource {
             return false;
         }
         if (!run_aborted(&run)) return true;
-        if (!run.storage_yielded || !storage.valid() || !run.request) {
+        if (!run.storage_yielded || !storage.valid()) {
             copy_text(error, error_size, "preempted");
             return false;
         }
         if (input) input->close();
-        if (!resume_export_storage(*run.request, run)) {
+        if (!resume_export_storage(run.request, run)) {
             copy_text(error, error_size, "preempted");
             return false;
         }
         changed = files != SdStorage::files_revision(scope) ||
             (root && catalog != EdfCatalog::revision());
         token = storage;
-        if (!changed && input && (!input->open(storage, path) ||
-            input->size() != size || !input->seek(offset))) {
-            copy_text(error, error_size, "source_changed");
-            return false;
+        if (!changed && input) {
+            if (!input->open(storage, path)) {
+                copy_text(error, error_size, "source_changed");
+                return false;
+            }
+            changed = input->size() != size;
+            if (changed) input->close();
+            else if (!input->seek(offset)) {
+                copy_text(error, error_size, "source_changed");
+                return false;
+            }
         }
         return true;
     }
@@ -778,6 +790,9 @@ static bool read_root_state(const SmbConfig &config, const char *path,
     advance_export(run, 0, "root_inventory", path);
     for (;;) {
         SmbSource source{path, true};
+        bool changed = false;
+        if (!source.checkpoint(run, nullptr, changed, error, error_size)) return false;
+        if (changed) continue;
         out.confirmed = false;
         if (!state_marker_path(config, path + 1, out.directory, sizeof(out.directory),
                                out.path, sizeof(out.path))) return false;
@@ -793,7 +808,6 @@ static bool read_root_state(const SmbConfig &config, const char *path,
         const uint64_t size = input.size();
         source.size = size;
         uint32_t crc = crc32_ieee_initial();
-        bool changed = false;
         for (uint64_t remaining = size; remaining;) {
             if (!source.checkpoint(run, &input, changed, error, error_size)) return false;
             if (changed) break;
@@ -838,17 +852,19 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
         return false;
     }
     RootFileState refreshed;
+    bool recheck_root = false;
     for (;;) {
         const auto scope = archive_path ? SdStorage::FileScope::OximetryExport : SdStorage::FileScope::Export;
         SmbSource source{local_path, root != nullptr, scope};
         bool changed = false;
         if (!source.checkpoint(run, nullptr, changed, error, error_size)) return false;
-        if (root && (root->files_revision != SdStorage::files_revision(SdStorage::FileScope::Export) ||
+        if (root && (recheck_root || root->files_revision != SdStorage::files_revision(SdStorage::FileScope::Export) ||
                      root->catalog_revision != EdfCatalog::revision())) {
             if (!config) { copy_text(error, error_size, "source_changed"); return false; }
             if (!read_root_state(*config, local_path, buffer, buffer_size, refreshed,
                                  error, error_size, run)) return false;
             root = &refreshed;
+            recheck_root = false;
             if (!root->exists) return true;
         }
         source = SmbSource{local_path, root != nullptr, scope};
@@ -930,6 +946,7 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
         input.close();
         if (changed && success) {
             if (!wait_close(client, run, error, error_size)) return false;
+            recheck_root = true;
             continue;
         }
         if (success) success = wait_close(client, run, error, error_size);
@@ -1414,7 +1431,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
                 continue;
             }
             if (!run.storage_yielded || !sync.pause_for_yield(storage) ||
-                !resume_export_storage(request, run)) return false;
+                !resume_export_storage(&request, run)) return false;
             error[0] = 0;
         }
     };
@@ -1814,7 +1831,7 @@ static void refresh_backlog() {
         smb.known = buffer != nullptr;
         if (!buffer) copy_text(smb.error, sizeof(smb.error), "backlog_alloc");
         for (const char *path : ROOT_FILES) {
-            if (!smb.known || run_aborted(&run)) break;
+            if (!smb.known) break;
             RootFileState state;
             smb.known = read_root_state(smb_config, path, buffer,
                 SdStorage::READ_CHUNK_BYTES, state, smb.error, sizeof(smb.error), run);
