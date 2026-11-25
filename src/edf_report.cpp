@@ -3414,7 +3414,7 @@ struct DayCleanup {
         uint32_t bytes = 0;
         bool keep = false, discard = false, leaf = false, legacy = false;
         uint16_t period = 0;
-        bool replacement = false;
+        bool replacement = false, empty_manifest = false;
     };
     enum Phase { Sources, Inventory, Heads, Documents, RemoveHeads, RemoveBodies, Shards };
     Phase phase = Sources;
@@ -3627,11 +3627,16 @@ struct DayCleanup {
         publication_prefix(day, prefix);
         Request request; request.day = day;
         if (phase == Sources) {
-            CleanupTrace::at("publication_lookup", prefix);
-            if (!publication_key(request, key) ||
-                ReportArtifact::document_lookup(session, prefix, key, current) != Lookup::Ready) return Lookup::Invalid;
-            // A complete replacement must already exist. Cleanup never builds one,
-            // scans EDF, or removes the only surviving legacy cache on speculation.
+            if (!current.bytes) {
+                while (cursor < index_count && !selected(index[cursor], day, day)) ++cursor;
+                const bool has_sources = cursor < index_count;
+                // Neighboring nights can stale both heads of an empty day. Verify
+                // its latest manifest; days with sources require a current key.
+                CleanupTrace::at("publication_lookup", prefix);
+                if ((has_sources && !publication_key(request, key)) ||
+                    ReportArtifact::document_lookup(session, prefix, has_sources ? key : nullptr, current) != Lookup::Ready)
+                    return Lookup::Invalid;
+            }
             std::unique_ptr<CacheHeader> header(new (std::nothrow) CacheHeader);
             if (!header) return Lookup::Failed;
             for (auto &i = cursor; i < index_count; ++i) if (selected(index[i], day, day)) {
@@ -3656,7 +3661,6 @@ struct DayCleanup {
                 source_kind = -1;
                 ++sources;
             }
-            if (!sources) return Lookup::Invalid;
             advance(Inventory);
         }
         if (phase == Inventory) {
@@ -3684,10 +3688,9 @@ struct DayCleanup {
             for (; cursor < count; ++cursor) {
                 if (!active()) return Lookup::Failed;
                 auto &file = files[cursor];
-                file.discard = obsolete(file);
-                file.discard |= !strcmp(file.name, "day.document.part") ||
+                file.discard = sources && (obsolete(file) || !strcmp(file.name, "day.document.part") ||
                     !strcmp(file.name, "day.refused.head0") || !strcmp(file.name, "day.refused.head1") ||
-                    !strcmp(file.name, "day.refused.document.part");
+                    !strcmp(file.name, "day.refused.document.part"));
                 const size_t n = strlen(file.name);
                 if (file.discard && n > 6 && (!strcmp(file.name + n - 6, ".stats") || !strcmp(file.name + n - 7, ".series"))) {
                     uint8_t header[20];
@@ -3816,9 +3819,13 @@ struct DayCleanup {
                 if (root.size() != 9 || !root["event_groups"].is<JsonArrayConst>() ||
                     !root["summary"].is<JsonObjectConst>() || root["dataset"] != dataset_id) return Lookup::Invalid;
                 const bool replacement = !memcmp(document.digest, current.digest, 32);
-                if (replacement && (!covered_manifest(root) || root["summary"]["sessions"].size() != sources)) return Lookup::Invalid;
+                const bool covered = covered_manifest(root);
+                file.empty_manifest = !sources && covered && !root["summary"]["sessions"].size() &&
+                    root["summary"]["session_count"] == 0 && !root["artifacts"].size() && !root["event_groups"].size();
+                if (replacement && (!covered || root["summary"]["sessions"].size() != sources ||
+                    (!sources && !file.empty_manifest))) return Lookup::Invalid;
                 current_checked |= replacement;
-                file.keep |= replacement || !covered_manifest(root);
+                file.keep |= replacement || !covered;
                 file.discard = true;
                 for (JsonObjectConst item : root["artifacts"].as<JsonArrayConst>())
                     if (!reference(item, false, file.keep)) return Lookup::Invalid;
@@ -3826,6 +3833,9 @@ struct DayCleanup {
                     if (!reference(item, true, file.keep) || !reference(item["histogram"], true, file.keep)) return Lookup::Invalid;
             }
             if (!current_checked) return Lookup::Invalid;
+            // Without source EDFs, an orphan tile or legacy file could be the
+            // last copy. Only a recognized, unreferenced empty manifest can go.
+            if (!sources) for (size_t i = 0; i < count; ++i) files[i].discard &= files[i].empty_manifest;
             for (size_t i = 0; i < count; ++i) if (files[i].period && files[i].discard) {
                 bool replacement = false;
                 for (size_t n = 0; n < count; ++n)
