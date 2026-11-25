@@ -3022,9 +3022,8 @@ function chooseReportOximetry(device) {
   const card = document.getElementById('reportChartsCard');
   if (full) card.removeAttribute('data-empty'); else card.setAttribute('data-empty','');
   document.getElementById('reportZoom').disabled = !full;
-  const sessionWithoutSamples = !reportPlot.summary?.partial && reportPlot.summary?.sessions?.length > 0 &&
-    !reportSessions().length && reportPlot.summary.channels?.every(c=>c.count===0);
-  uiText(document.getElementById('reportSeriesNote'), full ? '' : uiMessage(sessionWithoutSamples ? 'report.sessionNoSamples' : 'report.noChartData'));
+  const emptySessions=reportSessions().length && reportSessions().every(s=>s.used_seconds===0 && !reportHasChart(s));
+  uiText(document.getElementById('reportSeriesNote'), full || emptySessions ? '' : uiMessage('report.noChartData'));
   reportPlot.serial++;
   reportPlot.series = reportPlot.fullSeries = null;
   reportPlot.flight?.controller?.abort();
@@ -3038,9 +3037,9 @@ async function loadReportOxiPlots(request, px, signal) {
   if (!state?.device) return [];
   const noon=state.day*86400000+43200000;
   const night=[[noon,noon+86400000]];
-  const selected=reportSessions().filter(s=>!reportPlot.hiddenSessions.has(s.id))
+  const selected=reportSessions().filter(s=>reportHasChart(s) && !reportPlot.hiddenSessions.has(s.id))
     .map(s=>[Math.max(noon,s.start_ms),Math.min(noon+86400000,s.end_ms)]).filter(r=>r[0]<r[1]);
-  const needSubset=reportPlot.subset || reportPlot.hiddenSessions.size>0;
+  const needSubset=reportPlot.hiddenSessions.size>0;
   const intersects=(ranges,p)=>ranges.some(([a,b])=>a<p.end && b>p.start);
   const parts=state.parts.filter(p=>p.device===state.device && intersects(night,p));
   const blocks=[], summaries=[];
@@ -3160,8 +3159,8 @@ function reportOxiSelection(tracks, ranges, summaries=[]) {
 function presentReportOximetry() {
   const s=reportPlot.summary, ox=reportPlot.oxi;
   if (!s) return;
-  const selected = reportPlot.subset;
-  uiText(document.getElementById('reportStatsScope'),uiMessage(selected ? 'report.selectedSessions' : 'report.fullNight'));
+  const selected = reportPlot.subset && reportPlot.hiddenSessions.size>0;
+  uiText(document.getElementById('reportStatsScope'),uiMessage(reportPlot.subset ? 'report.selectedSessions' : 'report.fullNight'));
   const channels = (selected ? reportPlot.selectedStats : s.channels) || [];
   const oxygen = selected ? ox?.subsetChannels : ox?.channels;
   renderReportStats(ox?.device ? [...channels.filter(c=>!['SpO2','Pulse'].includes(c.id)),...(oxygen || [])] : channels);
@@ -3169,16 +3168,22 @@ function presentReportOximetry() {
 
 function reportScopedSummary() {
   const s=reportPlot.summary;
-  if (!reportPlot.subset) return s;
+  if (!reportPlot.subset || !reportPlot.hiddenSessions.size) return s;
   const sessions=reportSessions().filter(x=>!reportPlot.hiddenSessions.has(x.id));
   const sum=read=>sessions.length && sessions.every(x=>Number.isFinite(read(x)))
     ? sessions.reduce((n,x)=>n+read(x),0) : null;
-  const used_seconds=sum(x=>x.used_seconds);
-  const counts=Object.fromEntries(['oa','ca','ua','h','rera'].map(k=>[k,sum(x=>x.counts?.[k])]));
+  const hasTime=sessions.some(x=>x.used_seconds>0);
+  const used_seconds=hasTime ? sum(x=>x.used_seconds) : null;
+  const counts=Object.fromEntries(['oa','ca','ua','h','rera'].map(k=>[k,used_seconds>0 ? sum(x=>x.counts?.[k]) : null]));
   const rate=keys=>used_seconds>0 && keys.every(k=>Number.isFinite(counts[k]))
     ? keys.reduce((n,k)=>n+counts[k],0)*3600/used_seconds : null;
+  const leak=sessions.filter(x=>Number.isFinite(x.leak_high_seconds));
+  const scales=new Set(sessions.filter(x=>x.leak_scale).map(x=>x.leak_scale.join(',')));
+  const leakKnown=scales.size<=1 && leak.length>0 && sessions.every(x=>'leak_high_seconds' in x)
+    && (sessions.length===1 || leak.every(x=>x.leak_scale));
   return {...s,used_seconds,counts,ahi:rate(['oa','ca','ua','h']),rdi:rate(Object.keys(counts)),
-    csr_seconds:sum(x=>x.csr_seconds),leak_high_seconds:sum(x=>x.leak_high_seconds),channels:reportPlot.selectedStats};
+    csr_seconds:hasTime ? sum(x=>x.csr_seconds) : null,
+    leak_high_seconds:leakKnown ? leak.reduce((n,x)=>n+x.leak_high_seconds,0) : null,channels:reportPlot.selectedStats};
 }
 
 function setReportScope(subset) {
@@ -3188,7 +3193,7 @@ function setReportScope(subset) {
   renderReportSummaryNumbers();
   presentReportOximetry();
   loadSelectedReportStats();
-  if (subset && reportPlot.oxi?.device && !reportPlot.oxi.subsetChannels) scheduleReportDraw(true,true,new Set(['archive']));
+  if (subset && reportPlot.hiddenSessions.size && reportPlot.oxi?.device && !reportPlot.oxi.subsetChannels) scheduleReportDraw(true,true,new Set(['archive']));
 }
 
 // ABHIST01 stores exact digital-bin counts, interleaved with each track descriptor.
@@ -3246,7 +3251,7 @@ async function loadSelectedReportStats() {
   const note=document.getElementById('reportStatsNote'), retry=document.getElementById('reportStatsRetry');
   uiText(note,''); retry.hidden=true;
   const s=reportPlot.summary;
-  if (!reportPlot.subset || reportPlot.selectedStats || !s) return;
+  if (!reportPlot.subset || !reportPlot.hiddenSessions.size || reportPlot.selectedStats || !s) return;
   const controller=new AbortController(); reportPlot.statsRead=controller;
   const signal=AbortSignal.any([controller.signal,reportController.signal]), manifest=s.artifact_manifest;
   uiText(note,uiMessage('common.loading'));
@@ -3254,7 +3259,7 @@ async function loadSelectedReportStats() {
     const totals=new Map();
     const groups=new Map(manifest.event_groups.map(g=>[g.session,g.histogram]));
     for (const session of reportSessions()) {
-      if (reportPlot.hiddenSessions.has(session.id)) continue;
+      if (!reportHasChart(session) || reportPlot.hiddenSessions.has(session.id)) continue;
       const hist=groups.get(session.id);
       if (!hist) throw Error('report_histogram_missing');
       const bytes=await reportArtifactBytes(manifest.dataset,hist,true,signal);
@@ -3287,12 +3292,15 @@ function reportOxiPlots(channels, view, px) {
 }
 
 function reportSessions() {
-  return (reportPlot.summary?.sessions || []).filter(s => Number.isFinite(s.start_ms)
-    && Number.isFinite(s.end_ms) && s.end_ms > s.start_ms);
+  return reportPlot.summary?.sessions || [];
+}
+
+function reportHasChart(s) {
+  return Number.isFinite(s.start_ms) && Number.isFinite(s.end_ms) && s.end_ms>s.start_ms;
 }
 
 function reportSessionRange() {
-  const sessions = reportSessions().filter(s => !reportPlot.hiddenSessions.has(s.id));
+  const sessions = reportSessions().filter(s => reportHasChart(s) && !reportPlot.hiddenSessions.has(s.id));
   const ranges = sessions.map(s => [s.start_ms,s.end_ms]);
   if (reportPlot.oxi?.device && !reportPlot.hiddenSessions.size) {
     const noon = reportPlot.summary.day*86400000+43200000;
@@ -3530,11 +3538,17 @@ function renderReportSessions(focusId = null) {
   for (const session of reportSessions()) {
     const button = document.createElement('button'); button.className = 'report-session';
     button.dataset.reportFocus = 'session:'+session.prefix;
-    uiText(button, uiMessage('report.session', {start:reportTime(session.start_ms).slice(11,16),
-      end:reportTime(session.end_ms).slice(11,16), duration:reportDurationMessage((session.end_ms-session.start_ms)/1000)}));
+    if (reportHasChart(session)) {
+      uiText(button, uiMessage('report.session', {start:reportTime(session.start_ms).slice(11,16),
+        end:reportTime(session.end_ms).slice(11,16), duration:reportDurationMessage((session.end_ms-session.start_ms)/1000)}));
+      uiText(button, uiMessage('report.dateRange', {from:{date:session.start_ms,options:{dateStyle:'medium',timeStyle:'medium',hourCycle:'h23'}},
+        to:{date:session.end_ms,options:{dateStyle:'medium',timeStyle:'medium',hourCycle:'h23'}}}), 'title');
+    } else {
+      const clock=/^\d{8}_(\d{2})(\d{2})\d{2}$/.exec(session.prefix);
+      const value=clock ? clock[1]+':'+clock[2] : session.prefix;
+      uiText(button, uiMessage(session.used_seconds===0 ? 'report.sessionNoSamples' : 'common.value',{value}));
+    }
     button.setAttribute('aria-pressed', String(!reportPlot.hiddenSessions.has(session.id)));
-    uiText(button, uiMessage('report.dateRange', {from:{date:session.start_ms,options:{dateStyle:'medium',timeStyle:'medium',hourCycle:'h23'}},
-      to:{date:session.end_ms,options:{dateStyle:'medium',timeStyle:'medium',hourCycle:'h23'}}}), 'title');
     button.disabled = !Number.isInteger(session.id) || session.id < 0 || session.id >= 8192;
     button.addEventListener('click', () => toggleReportSession(session.id));
     sessions.append(button);

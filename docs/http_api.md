@@ -358,11 +358,16 @@ For EDF, `action=summary&view=period&period=1&day=D` returns the seven
 days ending on D, inclusive. Device period requests do not accept `day`.
 Optional EDF `revision` takes the returned `data_revision`.
 
-In an EDF day summary, a session with chart data can also include
+An EDF day summary lists sessions even when their numeric files cannot
+be read or their chart bounds are null. Each session reports its
 `used_seconds`, event `counts` (`oa`, `ca`, `ua`, `h`, `rera`),
-`csr_seconds` and `leak_high_seconds`. Missing fields mean unknown, not
-zero. Older day publications may have only the session ID, date, prefix
-and chart bounds. The bounds are not a measure of therapy time.
+`csr_seconds` and `leak_high_seconds`. A readable empty PLD contributes
+zero time; unavailable pressure coverage gives null, not zero. No positive
+therapy time means no displayed duration, event counts, AHI, RDI or CSR.
+Leak time is null without coverage; sum only measured values with
+compatible `leak_scale` (digital min/max, physical min/max in L/min).
+Older day publications may omit session fields. Do not infer missing
+measurements from chart bounds. Period summaries are unchanged.
 
 When archived oximetry is available, `days` also returns `archive` and
 `oximetry_days` (including dates without CPAP sessions). Request

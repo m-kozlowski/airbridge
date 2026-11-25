@@ -919,7 +919,7 @@
   "report.nights": "Noce w tym okresie",
   "report.nextMonth": "Następny miesiąc",
   "report.noChartData": "Brak danych do wykresów dla tego dnia.",
-  "report.sessionNoSamples": "Zapisano sesję, ale bez próbek.",
+  "report.sessionNoSamples": "{value} · bez próbek",
   "report.noDay": "Brak zapisanych danych dla tego dnia terapii.",
   "report.noEdf": "Brak zapisanych danych EDF dla tego wyboru.",
   "report.noIntervals": "Brak zapisanych przedziałów używania maski",

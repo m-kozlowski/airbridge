@@ -911,7 +911,7 @@
   "report.nights": "Nights in this period",
   "report.nextMonth": "Next month",
   "report.noChartData": "No chart data for this day.",
-  "report.sessionNoSamples": "Session recorded, but no samples were saved.",
+  "report.sessionNoSamples": "{value} · no samples",
   "report.noDay": "No saved data for this therapy day.",
   "report.noEdf": "No saved EDF data for this selection.",
   "report.noIntervals": "No recorded mask intervals",

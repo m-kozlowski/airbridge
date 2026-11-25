@@ -1975,7 +1975,7 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
     Payload identity;
     const uint16_t last = last_day(request);
     const uint16_t first = request.view == View::Day ? (last > 13 ? last - 13 : 0) : first_day(request, last);
-    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 2u : 1u, dataset_id, first, last, request.period,
+    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 3u : 1u, dataset_id, first, last, request.period,
                    static_cast<unsigned long>(rebuild_generation));
     for (size_t i = 0; i < index_count; ++i) {
         const auto &entry = index[i];
@@ -2608,6 +2608,59 @@ struct SummaryWork : ReportWork {
     uint32_t sessions = 0;
     uint64_t counts[5] = {};
     double seconds = 0, csr_seconds = 0, leak_high_seconds = 0;
+
+    void add_session(Job &job, const IndexedSession &entry, unsigned id, const CacheHeader *h) {
+        const bool usage = h && h->usage_known;
+        const bool events = usage && (!h->recorded || h->events_known);
+        const bool csr = h && h->csr_known;
+        const double used = h && h->recorded ? h->used_seconds : 0;
+        static constexpr uint64_t no_events[5] = {};
+        const auto *event_counts = h && h->recorded ? h->counts : no_events;
+        const auto *leak = h && h->channels[3].bins ? &h->channels[3] : nullptr;
+        usage_known &= usage;
+        events_known &= events;
+        csr_known &= csr;
+        seconds += used;
+        if (csr) csr_seconds += h->csr_seconds;
+        if (leak) leak_high_seconds += h->leak_high_seconds;
+        if (events)
+            for (unsigned c = 0; c < 5; ++c) counts[c] += event_counts[c];
+
+        const bool day = job.request.view == View::Day;
+        if (!h && !day) return;
+        auto &body = job.body;
+        body.print("%s{\"id\":%u,\"day\":%u,\"prefix\":\"%s\",\"start_ms\":",
+                   session_comma ? "," : "", id, entry.day, entry.entry.file_prefix);
+        if (h && entry.bounds_known)
+            body.print("%lld,\"end_ms\":%lld", static_cast<long long>(entry.start_ms),
+                       static_cast<long long>(entry.end_ms));
+        else body.print("null,\"end_ms\":null");
+        if (day) {
+            body.print(",\"used_seconds\":");
+            if (usage) body.print("%.10g", used); else body.print("null");
+            body.print(",\"counts\":");
+            if (events) {
+                constexpr const char *names[] = {"oa", "ca", "ua", "h", "rera"};
+                for (unsigned c = 0; c < 5; ++c)
+                    body.print("%s\"%s\":%llu", c ? "," : "{", names[c],
+                               static_cast<unsigned long long>(event_counts[c]));
+                body.print("}");
+            } else body.print("null");
+            body.print(",\"csr_seconds\":");
+            if (csr) body.print("%.10g", h->csr_seconds); else body.print("null");
+            body.print(",\"leak_high_seconds\":");
+            if (leak && leak->coverage_seconds > 0) body.print("%.10g", h->leak_high_seconds);
+            else body.print("null");
+            if (leak) {
+                const auto &s = leak->signal;
+                body.print(",\"leak_scale\":[%d,%d,%.17g,%.17g]", s.digital_min, s.digital_max,
+                           s.physical_min, s.physical_max);
+            }
+        }
+        body.print("}");
+        session_comma = true;
+        ++sessions;
+    }
 };
 
 bool summary_json(const SdStorage::Session &session, Job &job) {
@@ -2628,7 +2681,6 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
         return note_issue(job, "aggregate_alloc");
     }
     auto &partial = work.partial;
-    auto &session_comma = work.session_comma;
     auto &usage_known = work.usage_known;
     auto &events_known = work.events_known;
     auto &csr_known = work.csr_known;
@@ -2645,7 +2697,7 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
             note_issue(job, "numeric_files_missing", entry.entry.file_prefix);
             job.accepted_issue.capture(job);
             partial = true;
-            usage_known = events_known = csr_known = false;
+            work.add_session(job, entry, i, nullptr);
             continue;
         }
         std::unique_ptr<SessionData> storage(new (std::nothrow) SessionData);
@@ -2655,48 +2707,17 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
             if (aborted(&job, session)) return false;
             job.accepted_issue.capture(job);
             partial = true;
-            usage_known = events_known = csr_known = false;
+            work.add_session(job, entry, i, nullptr);
             continue;
         }
         if (!aggregate.merge(data, partial)) return false;
         partial |= data.header.partial;
-        usage_known &= data.header.usage_known;
-        events_known &= data.header.usage_known;
-        csr_known &= data.header.csr_known;
-        csr_seconds += data.header.csr_seconds;
-        leak_high_seconds += data.header.leak_high_seconds;
         entry.bounds_known = data.header.chart_end_ms > data.header.chart_start_ms;
         entry.start_ms = data.header.chart_start_ms;
         entry.end_ms = data.header.chart_end_ms;
         entry.event_from_ms = data.header.event_from_ms;
         entry.event_to_ms = data.header.event_to_ms;
-        if (data.header.recorded) {
-            seconds += data.header.used_seconds;
-            events_known &= data.header.events_known;
-            for (size_t c = 0; c < 5; ++c) counts[c] += data.header.counts[c];
-        }
-        job.body.print("%s{\"id\":%u,\"day\":%u,\"prefix\":\"%s\",\"start_ms\":",
-                       session_comma ? "," : "", static_cast<unsigned>(i), entry.day, entry.entry.file_prefix);
-        if (entry.bounds_known)
-            job.body.print("%lld,\"end_ms\":%lld", static_cast<long long>(entry.start_ms),
-                           static_cast<long long>(entry.end_ms));
-        else job.body.print("null,\"end_ms\":null");
-        if (job.request.view == View::Day && entry.bounds_known) {
-            const auto &h = data.header;
-            if (h.recorded && h.usage_known)
-                job.body.print(",\"used_seconds\":%.10g", h.used_seconds);
-            if (h.recorded && h.events_known)
-                job.body.print(",\"counts\":{\"oa\":%llu,\"ca\":%llu,\"ua\":%llu,\"h\":%llu,\"rera\":%llu}",
-                    static_cast<unsigned long long>(h.counts[0]), static_cast<unsigned long long>(h.counts[1]),
-                    static_cast<unsigned long long>(h.counts[2]), static_cast<unsigned long long>(h.counts[3]),
-                    static_cast<unsigned long long>(h.counts[4]));
-            if (h.csr_known) job.body.print(",\"csr_seconds\":%.10g", h.csr_seconds);
-            if (h.channels[3].coverage_seconds > 0)
-                job.body.print(",\"leak_high_seconds\":%.10g", h.leak_high_seconds);
-        }
-        job.body.print("}");
-        session_comma = true;
-        ++sessions;
+        work.add_session(job, entry, i, &data.header);
     }
     if (!work.totals_written) {
         HistoricalStr str(session, job);
