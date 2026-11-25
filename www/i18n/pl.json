@@ -917,6 +917,7 @@
   "report.previousPeriod": "Poprzedni okres",
   "report.periodEnd": "Koniec okresu",
   "report.nights": "Noce w tym okresie",
+  "report.metricCoverage": {"one":"{measured}/{count} noc","few":"{measured}/{count} noce","other":"{measured}/{count} nocy"},
   "report.nextMonth": "Następny miesiąc",
   "report.noChartData": "Brak danych do wykresów dla tego dnia.",
   "report.sessionNoSamples": "{value} · bez próbek",

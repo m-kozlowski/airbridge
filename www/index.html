@@ -188,7 +188,7 @@ input::file-selector-button{font:inherit}
 .report-metric svg{grid-area:spark;justify-self:end;width:48px;height:22px}
 .report-metric[data-metric=usage] .report-metric-value{grid-column:1/-1}
 .report-metric[data-metric=usage] svg{grid-area:unit;justify-self:start}
-.report-metric-delta{grid-area:delta;justify-self:end;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.report-metric-delta,.report-metric-coverage{grid-area:delta;justify-self:end;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .report-history{margin-bottom:16px;border-bottom:1px solid var(--border);padding-bottom:12px}
 .report-history svg{display:block;width:100%;height:auto;max-height:180px;color:var(--text-dim)}
 .report-history-head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;margin-bottom:6px}
@@ -3339,7 +3339,8 @@ function renderReportMetrics(data) {
     const value = metric.field ? data[metric.field] : data.channels?.find(c => c.id === metric.channel)?.mean;
     const period=data.view==='period';
     const trend=reportPlot.history?.metrics.find(m=>m.id===metric.id);
-    const interactive=period ? !!trend?.points.some(Number.isFinite) : data.view==='day' && !reportPlot.subset;
+    const measured=trend?.points.reduce((n,value)=>n+Number.isFinite(value),0) ?? 0;
+    const interactive=period ? measured>0 : data.view==='day' && !reportPlot.subset;
     const tile = document.createElement(interactive ? 'button' : 'div'); tile.className = 'report-metric';
     tile.dataset.metric = metric.id;
     tile.dataset.reportFocus = 'metric:'+metric.id;
@@ -3355,9 +3356,14 @@ function renderReportMetrics(data) {
       const item = document.createElement('span'); item.className = 'report-metric-' + className;
       item.textContent = text; tile.append(item);
     }
+    if (period && Array.isArray(data.nights)) {
+      const coverage=document.createElement('span'); coverage.className='report-metric-coverage';
+      uiText(coverage,uiMessage('report.metricCoverage',{measured,count:data.last_day-data.first_day+1}));
+      tile.append(coverage);
+    }
     if (interactive && trend) {
       if (!period) tile.title += '; ' + t('report.baseline', {value:format(trend.baseline), unit:metric.unit, count:trend.baseline_count || 0});
-      if (trend.points.filter(Number.isFinite).length > 1) {
+      if (measured > 1) {
         const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
         svg.setAttribute('aria-hidden','true'); drawReportHistory(svg,metric,trend,false); tile.append(svg);
       }

@@ -909,6 +909,7 @@
   "report.previousPeriod": "Previous period",
   "report.periodEnd": "Period ending",
   "report.nights": "Nights in this period",
+  "report.metricCoverage": {"one":"{measured}/{count} night","other":"{measured}/{count} nights"},
   "report.nextMonth": "Next month",
   "report.noChartData": "No chart data for this day.",
   "report.sessionNoSamples": "{value} · no samples",
