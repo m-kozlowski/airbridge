@@ -897,6 +897,8 @@
   "report.gesture": "Przeciągnij, aby przybliżyć; dwuklik resetuje widok",
   "report.historyTitle": "{metric} / 14 dni",
   "report.periodTrend": "{metric} w kolejnych nocach",
+  "report.openNight": "Otwórz noc",
+  "report.selectNight": "Wybierz noc",
   "report.incomplete": "Niekompletny raport",
   "report.lastDays": {
     "few": "Ostatnie {count} dni",

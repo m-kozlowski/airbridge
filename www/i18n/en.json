@@ -891,6 +891,8 @@
   "report.gesture": "Drag to zoom; double-click to reset",
   "report.historyTitle": "{metric} / 14 days",
   "report.periodTrend": "{metric} by night",
+  "report.openNight": "Open night",
+  "report.selectNight": "Select night",
   "report.incomplete": "Incomplete report",
   "report.lastDays": {
     "one": "Last {count} day",

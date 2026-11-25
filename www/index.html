@@ -108,7 +108,7 @@ input::file-selector-button{font:inherit}
 .setting-group .setting-group{margin-left:12px}
 .setting-group h4{font-size:13px;color:var(--text);margin-bottom:4px}
 .row label{flex:1;font-size:14px}
-.row select,.row input[type=number],.row input[type=date]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;min-width:140px;font-size:14px}
+.row select,.report-trend-action select,.row input[type=number],.row input[type=date]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;min-width:140px;font-size:14px}
 #p-clinical{max-width:980px}
 #p-clinical h3{position:relative;padding-inline-end:24px}
 #clinicalSpinner{position:absolute;inset-inline-end:0;top:0;width:16px;height:16px;border-width:2px}
@@ -163,7 +163,7 @@ input::file-selector-button{font:inherit}
   #p-report .report-controls .row,#p-report .report-controls .row select{min-width:0;width:100%;max-width:100%}
   #reportDayRow,#reportPeriodRow,#p-report .report-controls .btn-row{grid-column:1/-1}
   #p-report .report-controls .btn-row{justify-content:flex-start}
-  .report-heading button,.report-controls button,.report-controls select{min-height:44px}
+  .report-heading button,.report-controls button,.report-controls select,.report-trend-action :is(select,button){min-height:44px}
   .report-date-controls button{min-width:44px}
 }
 #reportGrid .stat{gap:12px;align-items:baseline}
@@ -192,6 +192,8 @@ input::file-selector-button{font:inherit}
 .report-history{margin-bottom:16px;border-bottom:1px solid var(--border);padding-bottom:12px}
 .report-history svg{display:block;width:100%;height:auto;max-height:180px;color:var(--text-dim)}
 .report-history-head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;margin-bottom:6px}
+.report-history circle[data-day]{cursor:pointer}
+.report-trend-action{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:8px;font-size:13px;font-variant-numeric:tabular-nums}
 .report-events{display:flex;flex-wrap:wrap;gap:8px 18px;margin:12px 0 18px;font-size:12px;font-variant-numeric:tabular-nums}
 .report-events span{white-space:nowrap}
 .report-events b{margin-left:6px}
@@ -711,6 +713,10 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               <div class="report-history-head"><b id="reportHistoryTitle"></b><span id="reportHistoryBaseline"></span></div>
               <p class="report-note" id="reportHistoryNote" role="status"></p>
               <svg id="reportHistoryChart" role="img" aria-labelledby="reportHistoryTitle"></svg>
+              <div class="report-trend-action" id="reportTrendAction" hidden>
+                <select id="reportTrendDay" data-i18n-aria-label="report.selectNight"></select>
+                <button class="btn" id="reportTrendOpen" type="button" onclick="switchReportView(true,reportPlot.periodTrend.day)" data-i18n="report.openNight" disabled></button>
+              </div>
             </div>
             <div class="report-events" id="reportTotals" aria-label="" data-i18n-aria-label="report.totals"></div>
             <div class="report-inline-status"><span role="status" id="reportStatsNote"></span><button class="btn" id="reportStatsRetry" hidden onclick="loadSelectedReportStats()" data-i18n="report.retry"></button></div>
@@ -2380,7 +2386,7 @@ function saveReportChartPrefs() {
 
 let reportDisplayedSource = null;
 const reportPlot = {summary:null, selection:null, full:null, view:null, fullSeries:null, series:null,
-  history:null, historyMetric:null, historyPending:false,
+  history:null, historyMetric:null, historyPending:false, periodTrend:{},
   pending:null, flight:null, serial:0, cursor:null, frame:null, request:false, redraw:false, rows:[], resizeObserver:null,
   axes:null, hiddenSessions:new Set(), excluded:'', pointers:new Map(), gesture:null,
   subset:false, ...readReportChartPrefs(), availableChannels:[]};
@@ -3383,6 +3389,8 @@ function renderReportMetrics(data) {
 
 function drawReportHistory(svg, metric, trend, expanded) {
   svg.replaceChildren();
+  const selectable=expanded && reportPlot.summary?.view==='period';
+  if (expanded) svg.onclick=null;
   const width = expanded ? 600 : 56, height = expanded ? 160 : 24;
   const left = expanded ? 58 : 2, right = expanded ? 18 : 2, top = expanded ? 12 : 2, bottom = expanded ? 24 : 2;
   svg.setAttribute('viewBox',`0 0 ${width} ${height}`);
@@ -3404,24 +3412,71 @@ function drawReportHistory(svg, metric, trend, expanded) {
     path += `${previous ? 'L' : 'M'}${x(i)} ${y(value)} `; previous = true;
   });
   node('path',{d:path,fill:'none',stroke:metric.color,'stroke-width':1.5});
+  const choices=selectable ? new Map() : null;
   points.forEach((value,i) => {
     if (!Number.isFinite(value)) return;
     if (!expanded && points.length>30 && (Number.isFinite(points[i-1]) || Number.isFinite(points[i+1]))) return;
     const dot = node('circle',{cx:x(i),cy:y(value),r:expanded ? 3 : 1.4,fill:metric.color});
     const title = document.createElementNS('http://www.w3.org/2000/svg','title');
-    title.textContent = uiDate((reportPlot.history.first_day+i)*86400000,{dateStyle:'medium'})+': '+(metric.id === 'usage' ? reportDuration(value) : reportNumber(value)+' '+metric.unit);
+    const day=reportPlot.history.first_day+i;
+    const caption=uiMessage('common.value',{value:{items:[{date:day*86400000,options:{dateStyle:'medium'}},
+      metric.id==='usage' ? reportDurationMessage(value) : {items:[{number:value,min:metric.digits,max:metric.digits},metric.unit],separator:' '}],separator:' · '}});
+    title.textContent=uiValue(caption);
     dot.append(title);
+    if (selectable) {
+      dot.dataset.day=day;
+      choices.set(day,{dot,caption});
+    }
   });
   if (!expanded) return;
   if (Number.isFinite(trend.baseline)) node('line',{x1:left,x2:width-right,y1:y(trend.baseline),y2:y(trend.baseline),stroke:'currentColor','stroke-dasharray':'3 4'});
   for (const value of new Set([low,high])) node('text',{x:left-6,y:y(value)+4,'text-anchor':'end',fill:'currentColor','font-size':11},metric.id === 'usage' ? reportDuration(value) : reportNumber(value));
   for (const i of new Set([0,Math.floor((points.length-1)/2),points.length-1])) node('text',{x:x(i),y:height-3,'text-anchor':i === 0 ? 'start' : i === last ? 'end' : 'middle',fill:'currentColor','font-size':11},uiDate((reportPlot.history.first_day+i)*86400000,{month:'2-digit',day:'2-digit'}));
+  if (!selectable) return;
+  const choose=renderReportTrendPicker(choices);
+  svg.onclick=e=>{
+    if (e.target.dataset.day) { choose(Number(e.target.dataset.day)); return; }
+    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+    if (p.y>=top && p.y<=height-bottom)
+      choose(reportPlot.history.first_day+Math.round((p.x-left)/(width-left-right)*last));
+  };
+}
+
+function renderReportTrendPicker(choices) {
+  const picker=document.getElementById('reportTrendDay'), options=document.createDocumentFragment();
+  const prompt=document.createElement('option'); prompt.value='';
+  uiText(prompt,uiMessage('report.selectNight')); options.append(prompt);
+  for (const [day,point] of choices) {
+    const option=document.createElement('option'); option.value=day;
+    uiText(option,point.caption); options.append(option);
+  }
+  picker.replaceChildren(options);
+  const choose=day=>{
+    choices.get(reportPlot.periodTrend.day)?.dot.setAttribute('r','3');
+    const point=choices.get(day);
+    reportPlot.periodTrend.day=point ? day : null;
+    point?.dot.setAttribute('r','6');
+    picker.value=point ? String(day) : '';
+    document.getElementById('reportTrendOpen').disabled=!point;
+  };
+  picker.onchange=()=>choose(picker.value ? Number(picker.value) : null);
+  choose(reportPlot.periodTrend.day);
+  document.getElementById('reportTrendAction').hidden=false;
+  return choose;
+}
+
+function clearReportHistory() {
+  document.getElementById('reportHistory').hidden=true;
+  const svg=document.getElementById('reportHistoryChart'), picker=document.getElementById('reportTrendDay');
+  svg.onclick=picker.onchange=null;
+  svg.replaceChildren(); picker.replaceChildren();
 }
 
 function renderReportHistory() {
   const metric = reportMetrics.find(m => m.id === reportPlot.historyMetric);
-  document.getElementById('reportHistory').hidden = !metric;
-  if (!metric) return;
+  if (!metric) { clearReportHistory(); return; }
+  document.getElementById('reportHistory').hidden=false;
+  document.getElementById('reportTrendAction').hidden=true;
   const trend = reportPlot.history?.metrics.find(m => m.id === metric.id);
   const title=uiMessage(reportPlot.summary?.view==='period' ? 'report.periodTrend' : 'report.historyTitle',
     {metric:metric.labelKey ? uiMessage(metric.labelKey) : metric.label});
@@ -3434,6 +3489,10 @@ function renderReportHistory() {
 async function showReportHistory(id) {
   if (reportLoading || reportPlot.subset || !reportPlot.summary || !reportPlot.history) return;
   reportPlot.historyMetric = reportPlot.historyMetric === id ? null : id;
+  if (reportPlot.summary.view==='period') {
+    reportPlot.periodTrend.metric=reportPlot.historyMetric;
+    reportPlot.periodTrend.day=null;
+  }
   renderReportMetrics(reportPlot.summary); renderReportHistory();
 }
 
@@ -3448,7 +3507,6 @@ function renderEdfReport(data) {
   const archive = sameNight && data.archiveIndex?.archive === reportPlot.oxi?.version ? reportPlot.oxi : null;
   const preferred = sameNight ? reportPlot.oxi?.device : null;
   const subset=sameNight && reportPlot.subset;
-  const periodMetric=prior?.view==='period' ? reportPlot.historyMetric : null;
   clearReportPlots();
   reportPlot.restoreView = view;
   reportPlot.preferredOxi = preferred;
@@ -3460,11 +3518,15 @@ function renderEdfReport(data) {
   reportPlot.history = data.history || null;
   const nights=data.view==='period' && Array.isArray(data.nights) ? new Map(data.nights.map(n=>[n.day,n])) : null;
   if (nights?.size) {
+    const saved=reportPlot.periodTrend, dataset=reportCalendar.cache?.dataset;
+    if (saved.dataset!==dataset) saved.metric=null;
+    if (saved.dataset!==dataset || saved.first!==data.first_day || saved.last!==data.last_day) saved.day=null;
+    Object.assign(saved,{dataset,first:data.first_day,last:data.last_day});
     const span=data.last_day-data.first_day+1;
     reportPlot.history={first_day:data.first_day,metrics:reportMetrics.map(({id})=>({id,
       points:Array.from({length:span},(_,i)=>nights.get(data.first_day+i)?.[id] ?? null)}))};
-    if (reportPlot.history.metrics.some(m=>m.id===periodMetric && m.points.some(Number.isFinite)))
-      reportPlot.historyMetric=periodMetric;
+    if (reportPlot.history.metrics.some(m=>m.id===saved.metric && m.points.some(Number.isFinite)))
+      reportPlot.historyMetric=saved.metric;
   }
   const day = data.view === 'day';
   const end=day ? data.day : data.last_day;
@@ -3652,7 +3714,7 @@ function clearReportPlots() {
   reportPlot.flight?.controller?.abort();
   reportPlot.serial++;
   reportPlot.history = reportPlot.historyMetric = null; reportPlot.historyPending = false;
-  document.getElementById('reportHistory').hidden = true;
+  clearReportHistory();
   uiText(document.getElementById('reportHistoryNote'), '');
   reportPlot.summary = reportPlot.selection = reportPlot.full = reportPlot.view = null;
   reportPlot.fullSeries = reportPlot.series = reportPlot.pending = reportPlot.cursor = reportPlot.gesture = null;
