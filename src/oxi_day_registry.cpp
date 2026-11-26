@@ -421,18 +421,27 @@ bool clear_count_scratch(const Session &sd) {
 }
 
 bool View::open(const Session &sd, Identity expected) {
+    return open_bank(sd, expected, false);
+}
+
+bool View::open_published(const Session &sd, Identity expected) {
+    return expected.sequence && open_bank(sd, expected, true);
+}
+
+bool View::open_bank(const Session &sd, Identity expected, bool published) {
     *this = {};
     BankInfo bank;
     if (!expected.id || !expected.version || !sd.run([&](fs::FS &fs) {
-        uint32_t seq;
-        uint64_t id;
-        return load_seal(fs, seq, id) && seq && id == expected.id &&
+        uint32_t seq = expected.sequence;
+        uint64_t id = expected.id;
+        return (published || load_seal(fs, seq, id)) && seq && id == expected.id &&
             committed(fs, seq & 1, bank) && bank.seq == seq && bank.id == id &&
             bank.version == expected.version && bank.epoch && bank.epoch == card_epoch();
     })) return false;
     epoch_ = bank.epoch; id_ = bank.id; sequence_ = bank.seq;
     length_ = bank.length; rows_ = bank.count; monthly_ = bank.monthly;
     mapped_ = bank.mapped; bindings_ = bank.bindings;
+    published_ = published;
     return true;
 }
 
@@ -462,10 +471,20 @@ bool View::device(int fd, Part &part, DeviceBinding &last) const {
 template<class Operation> bool View::read(const Session &sd, Operation op) const {
     return sequence_ && sd.run([&](fs::FS &fs) {
         bool matches;
-        if (epoch_ != card_epoch() || !read_seal(fs, sequence_, id_, matches) || !matches) return false;
+        if (epoch_ != card_epoch() || (!published_ &&
+            (!read_seal(fs, sequence_, id_, matches) || !matches))) return false;
         const int fd = open_file(fs, Banks[sequence_ & 1], O_RDONLY);
         if (fd < 0) return false;
-        const bool ok = op(fs, fd);
+        const bool ok = [&]() {
+            if (published_) {
+                // A later rebuild may have reused this slot since open_bank().
+                uint8_t h[Head];
+                if (::read(fd, h, sizeof(h)) != sizeof(h) || get_le32(h + 8) != sequence_ ||
+                    word64(h + 16) != epoch_ || word64(h + 44) != id_ ||
+                    get_le32(h + 52) != crc32_ieee(h, 52)) return false;
+            }
+            return op(fs, fd);
+        }();
         return !::close(fd) && ok;
     });
 }
@@ -597,7 +616,8 @@ bool View::originals(const Session &sd, uint32_t &ordinal, Original (&batch)[6],
 }
 
 ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t version,
-                                         const Input &input, uint32_t rfiles, uint32_t lfiles) {
+                                         const Input &input, uint32_t rfiles, uint32_t lfiles,
+                                         uint32_t active_sequence) {
     using T = RegistryTurn;
     const auto media = card_epoch();
     if (!media || !version) return T::Failed;
@@ -615,10 +635,14 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         if (!sd.ensure_parent(Banks[0], false) || !sd.run([&](fs::FS &fs) {
             return committed(fs, 0, slots[0]) && committed(fs, 1, slots[1]);
         })) return T::Failed;
-        const auto &prev = slots[slots[1].seq > slots[0].seq];
-        const auto seq = prev.seq + 1;
+        const auto &prev = slots[active_sequence ? active_sequence & 1 : slots[1].seq > slots[0].seq];
+        // A header can reach disk before its seal. Always write opposite the bank
+        // still published to readers, even if an unsealed header has a higher sequence.
+        const auto base = active_sequence ? active_sequence : prev.seq;
+        const auto seq = base + 1;
         if (!seq || !sd.mutate(Banks[seq & 1], [&](fs::FS &fs) {
             if (!read_seal(fs, prev.seq, prev.id, sealed_base)) return false;
+            sealed_base &= prev.seq == base;
             int fd = open_file(fs, Banks[seq & 1], O_RDWR | O_CREAT | O_TRUNC);
             if (fd < 0) return false;
             const bool ok = write_at(fd, 0, zeroes, FirstRow);

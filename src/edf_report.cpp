@@ -79,6 +79,7 @@ Result::Result(Result &&other) noexcept
 #include <esp_heap_caps.h>
 #include <esp_random.h>
 #include <freertos/semphr.h>
+#include <array>
 #include <cstdarg>
 #include <cstdio>
 #include <new>
@@ -312,6 +313,13 @@ struct Payload : aircannect::LargeTextBuffer {
 };
 
 enum class JobState : uint8_t { Free, Queued, Running, Complete };
+using OximetryInputs = std::array<uint32_t, 2>;
+
+OximetryInputs oximetry_inputs() {
+    return {SdStorage::files_revision(SdStorage::FileScope::RingSamples),
+            SdStorage::files_revision(SdStorage::FileScope::LiveOximetry)};
+}
+
 struct SessionBuild;
 struct SummaryWork;
 struct HistoryWork;
@@ -330,6 +338,7 @@ struct Job {
     uint32_t id = 0, completed_ms = 0, data_revision = 0, cache_generation = 0;
     uint32_t artifact_revision = 0, files_revision = 0, result_catalog = 0;
     ReportOximetry::Identity archive;
+    OximetryInputs oxi_inputs{};
     std::atomic<uint16_t> readers{0};
     std::atomic<uint16_t> consumers{1}, deliveries{0};
     bool cancelled = false, shared = false;
@@ -712,6 +721,7 @@ struct ResultInputs {
     EdfCatalog::Status catalog;
     const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Reports);
     const ReportOximetry::Identity archive = ReportOximetry::identity();
+    const OximetryInputs oxi_inputs = oximetry_inputs();
     const bool readable = SdStorage::mounted() && SdStorage::local_access_allowed();
 
     ResultInputs() { EdfCatalog::get_status(catalog); }
@@ -722,6 +732,7 @@ struct ResultInputs {
         const auto action = job.request.action;
         return !readable || job.files_revision != files || job.data_revision != data ||
             (!job.recovered_index && job.result_catalog != catalog.generation) ||
+            (action == Action::Oximetry && job.request.part && job.oxi_inputs != oxi_inputs) ||
             ((action == Action::Days || action == Action::Oximetry) &&
              (job.archive.id != archive.id || job.archive.version != archive.version));
     }
@@ -4460,6 +4471,7 @@ bool work_once() {
         else if (recovered_index) success = true;
         else if (job->request.action == Action::Reindex) success = reindex(session, *job);
         else if (job->request.action == Action::Oximetry) {
+            if (job->request.part) job->oxi_inputs = oximetry_inputs();
             const int code = ReportOximetry::read(session, job->request.day, job->request.archive,
                                                   job->request.part, job->request.raw, job->body, job->request.archive_id);
             success = code == 200;
@@ -4613,12 +4625,14 @@ void init() {
 void tick() {
     static uint32_t observed_catalog = 0, checked_results = 0;
     static bool checked_access = false;
+    static OximetryInputs checked_oxi_inputs{};
     const bool local = SdStorage::local_access_allowed();
     const bool mounted = SdStorage::mounted();
     const bool available = local && mounted && worker_task && AirSenseState::local_background_allowed();
     const uint32_t catalog = EdfCatalog::revision(), files = SdStorage::files_revision(SdStorage::FileScope::Reports);
     bool changed = false, invalidated = false;
     const auto archive = ReportOximetry::identity();
+    const auto oxi_inputs = oximetry_inputs();
     portENTER_CRITICAL(&status_mux);
     if (status.archive_id != archive.id || status.oximetry_revision != archive.version) {
         status.archive_id = archive.id;
@@ -4640,7 +4654,7 @@ void tick() {
     if (changed) ++status.revision;
     const auto publication = status.revision;
     const bool check = status.jobs.ready && (checked_results != publication ||
-        observed_catalog != catalog || checked_access != (local && mounted));
+        observed_catalog != catalog || checked_access != (local && mounted) || checked_oxi_inputs != oxi_inputs);
     portEXIT_CRITICAL(&status_mux);
     if (check) {
         const ResultInputs inputs;
@@ -4653,6 +4667,7 @@ void tick() {
             if (ready != status.jobs.ready) ++status.revision;
             checked_results = status.revision;
             checked_access = inputs.readable;
+            checked_oxi_inputs = inputs.oxi_inputs;
         }
         portEXIT_CRITICAL(&status_mux);
     }
@@ -4847,6 +4862,11 @@ int poll(uint32_t id, Result &out) {
 
     out.id_ = id;
     out.readers_ = &job->readers;
+    if (job->code == 200 && job->request.action == Action::Oximetry && job->request.part &&
+        job->oxi_inputs != oximetry_inputs()) {
+        out.reset();
+        return 409;
+    }
     out.data_ = job->body.c_str();
     out.length_ = job->body.length();
     code = job->code;

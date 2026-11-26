@@ -420,7 +420,7 @@ bool sync_pages(const Session &sd, const std::string &account, const ReadPage &r
 bool sync(const SdStorage::Session &sd, const std::string &account, std::string_view preference,
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
           const Downloads &downloads, time_t now, time_t &deadline, bool &ready) {
-    const auto archive = ReportOximetry::identity();
+    const auto archive = ReportOximetry::export_identity();
     ready = archive.id != 0;
     OxiDayRegistry::View view;
     if (!ready || !view.open(sd, archive)) return false;
@@ -428,7 +428,7 @@ bool sync(const SdStorage::Session &sd, const std::string &account, std::string_
     return sync_pages(sd, account, [&](auto &pos, auto &rows, auto &n) { return view.originals(sd, pos, rows, n); },
         preference, from, to, count_only, visit, [&] {
             if (stop()) return true;
-            const auto current = ReportOximetry::identity();
+            const auto current = ReportOximetry::export_identity();
             return current.id != archive.id || current.version != archive.version ||
                    files != SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
         }, downloads, now, deadline);

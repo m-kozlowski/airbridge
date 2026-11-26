@@ -1658,7 +1658,7 @@ struct OximetryQueue {
     uint32_t report = 0, devices = 0;
     bool sent[Count]{};
     bool changed() {
-        const auto archive = ReportOximetry::revision();
+        const auto archive = ReportOximetry::export_identity().version;
         const auto policies = OxiBle::recordings_revision();
         bool sources = archive != report || devices != policies;
         report = archive;

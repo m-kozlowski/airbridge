@@ -39,8 +39,9 @@ using VisitRecording = std::function<bool(const Parts &)>;
 bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, const VisitRecording &visit);
 void discard_scan();
 uint32_t revision();
-struct Identity { uint64_t id = 0; uint32_t version = 0; };
+struct Identity { uint64_t id = 0; uint32_t version = 0, sequence = 0; };
 Identity identity();
+Identity export_identity();
 // Called only by ring_csv, the sole writer of the published part tables.
 enum class RegistryTurn { Done, More, Failed, Rescan };
 RegistryTurn rebuild_days(const SdStorage::Session &sd);

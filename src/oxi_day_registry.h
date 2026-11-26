@@ -74,6 +74,7 @@ struct DeviceBinding {
 class View {
 public:
     bool open(const SdStorage::Session &sd, ReportOximetry::Identity expected);
+    bool open_published(const SdStorage::Session &sd, ReportOximetry::Identity expected);
     bool blocks(const SdStorage::Session &sd, uint32_t ordinal, Page &out) const;
     bool groups(const SdStorage::Session &sd, uint8_t (&mask)[32]) const;
     bool dates(const SdStorage::Session &sd, uint8_t group, uint8_t (&mask)[32]) const;
@@ -83,12 +84,14 @@ public:
                    ReportOximetry::Original (&batch)[6], unsigned &count) const;
 
 private:
+    bool open_bank(const SdStorage::Session &sd, ReportOximetry::Identity expected, bool published);
     template<class Operation> bool read(const SdStorage::Session &sd, Operation op) const;
     bool directory(int fd, uint8_t group, uint32_t &position) const;
     bool device(int fd, ReportOximetry::Part &part, DeviceBinding &last) const;
     uint64_t epoch_ = 0, id_ = 0;
     uint32_t sequence_ = 0, length_ = 0, rows_ = 0;
     bool monthly_ = false;
+    bool published_ = false;
     uint32_t bindings_ = 0;
     bool mapped_ = false;
 };
@@ -121,6 +124,6 @@ struct Build {
     unsigned span_month = 0;
 
     ReportOximetry::RegistryTurn step(const SdStorage::Session &sd, uint32_t version, const Input &input,
-                                      uint32_t ring_files, uint32_t live_files);
+                                      uint32_t ring_files, uint32_t live_files, uint32_t active_sequence);
 };
 }

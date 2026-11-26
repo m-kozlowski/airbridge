@@ -24,7 +24,7 @@ uint32_t generation = 0; // ring_csv's scan revision, independent of the public 
 std::mutex identity_mutex;
 Identity published;
 uint64_t published_epoch = 0;
-uint32_t published_rings = 0, published_live = 0;
+uint32_t published_rings = 0, published_live = 0, published_samples = 0;
 uint32_t published_clocks = 0;
 bool uses_ring_clock = false;
 uint32_t last_part_id = 0;
@@ -503,8 +503,6 @@ std::unique_ptr<Scan, FreeScan> staging;
 void discard_scan() {
     staging.reset();
     last_sealed = {};
-    std::lock_guard<std::mutex> lock(identity_mutex);
-    published = {};
 }
 
 bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryChange (&folders)[2],
@@ -613,8 +611,6 @@ bool finish_scan() {
         }
     }
     if (!++generation) ++generation;
-    std::lock_guard<std::mutex> lock(identity_mutex);
-    published = {};
     return true;
 }
 
@@ -648,14 +644,20 @@ bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, 
 }
 
 static Identity current_identity() {
-    return published.id && (!uses_ring_clock || published_clocks == EdfCatalog::revision()) &&
-        published_epoch == card_epoch() && published_rings == files_revision(FileScope::Oximetry) &&
-        published_live == files_revision(FileScope::LiveOximetry) ? published : Identity{};
+    return published_epoch == card_epoch() ? published : Identity{};
 }
 
 Identity identity() {
     std::lock_guard<std::mutex> lock(identity_mutex);
     return current_identity();
+}
+
+Identity export_identity() {
+    std::lock_guard<std::mutex> lock(identity_mutex);
+    const auto archive = current_identity();
+    return archive.id && (!uses_ring_clock || published_clocks == EdfCatalog::revision()) &&
+        published_rings == files_revision(FileScope::Oximetry) &&
+        published_live == files_revision(FileScope::LiveOximetry) ? archive : Identity{};
 }
 
 uint32_t revision() { return identity().version; }
@@ -676,7 +678,8 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
         }, s.ring_devices, [](void *ctx, size_t i) -> const OxiDayRegistry::DeviceBinding & {
             return static_cast<Read *>(ctx)->scan.devices.p[i];
         }};
-    const auto result = cursor.step(sd, generation, parts, s.files[0], s.files[1]);
+    const auto result = cursor.step(sd, generation, parts, s.files[0], s.files[1],
+                                    identity().sequence);
     if (reader.failed && sd.valid()) {
         staging.reset();
         Log::logf(CAT_OXI, LOG_WARN, "Archive scan page unreadable; rescanning originals\n");
@@ -685,7 +688,7 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     if (result == RegistryTurn::Done) {
         ring_files = s.files[0]; live_files = s.files[1]; ring_clocks = s.clocks; ring_samples = s.samples;
         ring_zone = std::move(s.zone);
-        last_sealed = {cursor.archive_id, cursor.archive_version};
+        last_sealed = {cursor.archive_id, cursor.archive_version, cursor.sequence};
         {
             OxiSources::ArchiveUpdate choices;
             for (size_t i = 0; i < s.devices.count; ++i) {
@@ -697,6 +700,7 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
             std::lock_guard<std::mutex> state(identity_mutex);
             published_epoch = cursor.epoch;
             published_rings = ring_files; published_live = live_files;
+            published_samples = ring_samples;
             published_clocks = ring_clocks; uses_ring_clock = s.rings;
             published = last_sealed;
         }
@@ -712,7 +716,7 @@ bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identi
     if (!archive.id) return true;
     OxiDayRegistry::View view;
     uint8_t groups[32], dates[32];
-    if (!view.open(sd, archive) || !view.groups(sd, groups)) return sd.valid();
+    if (!view.open_published(sd, archive) || !view.groups(sd, groups)) return sd.valid();
     const auto prefix = out.length();
     char text[96];
     snprintf(text, sizeof(text), ",\"archive_id\":\"%llu\",\"archive\":%u,\"oximetry_days\":[",
@@ -744,7 +748,7 @@ static int visit_day(const SdStorage::Session &sd, Identity archive, uint16_t da
         const auto now = identity();
         return now.id == archive.id && now.version == archive.version ? 503 : 409;
     };
-    if (!view.open(sd, archive)) return failed();
+    if (!view.open_published(sd, archive)) return failed();
     using Page = OxiDayRegistry::Page;
     static_assert(sizeof(Page) <= 3 * 1024);
     void *memory = aircannect::Memory::alloc_large(sizeof(Page));
@@ -799,33 +803,37 @@ static int manifest(const SdStorage::Session &sd, Identity archive, uint16_t day
 int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
          aircannect::LargeTextBuffer &out, uint64_t archive_id) {
     Part chosen;
-    uint32_t rfiles = 0, lfiles = 0;
+    uint32_t samples_revision = 0, lfiles = 0;
     Identity seen;
     out.clear();
     {
         std::lock_guard<std::mutex> lock(identity_mutex);
         seen = current_identity();
         if (!seen.id || seen.id != archive_id || (!part && version != seen.version)) return 409;
-        rfiles = published_rings;
+        samples_revision = published_samples;
         lfiles = published_live;
     }
     if (!part) return manifest(sd, seen, day, out);
     const int code = select_block(sd, seen, day, part, version, chosen);
     if (code != 200) return code;
     const auto current = [&]() {
-        const auto scope = chosen.stride ? FileScope::Oximetry : FileScope::LiveOximetry;
-        const auto files = chosen.stride ? rfiles : lfiles;
+        const auto scope = chosen.stride ? FileScope::RingSamples : FileScope::LiveOximetry;
+        const auto files = chosen.stride ? samples_revision : lfiles;
         return files == files_revision(scope) || outside(chosen, SdStorage::oximetry_changes(scope, files));
     };
     if (!current()) return 409;
-    if (!samples(sd, chosen, raw, out)) return 422;
-    if (!sd.valid() || !current()) return 409;
+    if (!samples(sd, chosen, raw, out)) {
+        out.clear();
+        return current() ? 422 : 409;
+    }
+    if (!sd.valid() || !current()) { out.clear(); return 409; }
     const auto archive = identity();
-    if (archive.id != archive_id) return 409;
+    if (archive.id != archive_id) { out.clear(); return 409; }
     if (seen.version == archive.version) return 200;
     const auto original = chosen.version;
-    return select_block(sd, archive, day, part, original, chosen) == 200 &&
-        chosen.version == original ? 200 : 409;
+    if (select_block(sd, archive, day, part, original, chosen) == 200 && chosen.version == original) return 200;
+    out.clear();
+    return 409;
 }
 }
 #endif
