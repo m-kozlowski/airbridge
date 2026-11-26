@@ -767,7 +767,11 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
             next.refs += count;
             return true;
         }();
-        return !::close(fd) && wrote;
+        const bool closed = !::close(fd) && wrote;
+#if AB_USB_MSC_ENABLED
+        if (closed && committed_header) oximetry_reconciled();
+#endif
+        return closed;
     });
     if (!ok) {
         // Revocation before the callback did not touch the cursor. A failed

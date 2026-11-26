@@ -124,6 +124,8 @@ ExclusiveBlock exclusive_block();
 bool usb_transfer(bool write, uint32_t sector, uint8_t *buffer, size_t size,
                   void (*done)(bool));
 void usb_ejected();
+// SD owner only, after reconciling the archive and syncing its new seal.
+void oximetry_reconciled();
 
 // External file changes are scoped to the owners that consume those paths.
 // Recorder/catalog commits and private cache writes retain their own revisions.

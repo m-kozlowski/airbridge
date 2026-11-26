@@ -10,5 +10,8 @@ enum class Source { Reused, Saved, Temporary };
 struct Result { uint64_t value; Source source; };
 Result mount(const Id &card, bool force);
 bool mark_uncertain();
+bool mark_usb_write();
+bool usb_write_pending();
+bool clear_usb_write();
 
 }  // namespace SdStorage::CardEpoch

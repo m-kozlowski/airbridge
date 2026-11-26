@@ -88,5 +88,46 @@ bool mark_uncertain() {
     });
     return ok;
 }
+
+bool mark_usb_write() {
+    bool ok = false;
+    on_nvs_stack([&] {
+        nvs_handle_t handle;
+        if (nvs_open("sd_storage", NVS_READWRITE, &handle) != ESP_OK) return;
+        const uint8_t pending = 1;
+        ok = nvs_set_blob(handle, "oxi_usb_v1", &pending, sizeof(pending)) == ESP_OK &&
+             save(handle, {});
+        nvs_close(handle);
+    });
+    return ok;
+}
+
+bool usb_write_pending() {
+    bool pending = true;
+    on_nvs_stack([&] {
+        nvs_handle_t handle;
+        if (nvs_open("sd_storage", NVS_READWRITE, &handle) != ESP_OK) return;
+        uint8_t value = 1;
+        size_t size = sizeof(value);
+        const auto result = nvs_get_blob(handle, "oxi_usb_v1", &value, &size);
+        pending = result != ESP_ERR_NVS_NOT_FOUND &&
+            (result != ESP_OK || size != sizeof(value) || value);
+        nvs_close(handle);
+    });
+    return pending;
+}
+
+bool clear_usb_write() {
+    bool ok = false;
+    on_nvs_stack([&] {
+        nvs_handle_t handle;
+        if (nvs_open("sd_storage", NVS_READWRITE, &handle) != ESP_OK) return;
+        const uint8_t clean = 0;
+        ok = nvs_set_blob(handle, "oxi_usb_v1", &clean, sizeof(clean)) == ESP_OK &&
+             nvs_commit(handle) == ESP_OK;
+        nvs_close(handle);
+    });
+    return ok;
+}
 }  // namespace SdStorage::CardEpoch
 #endif

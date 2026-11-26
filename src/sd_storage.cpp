@@ -205,7 +205,7 @@ struct Request {
     bool waiting_for_reader;
 };
 
-void mount_card();
+void mount_card(bool known_usb_return = false);
 void advance_usb();
 
 QueueHandle_t requests = nullptr;
@@ -259,6 +259,8 @@ sdmmc_card_t usb_card = {};
 #endif
 bool usb_host_started = false;
 bool usb_io_pending = false;
+bool usb_write_started = false;
+bool usb_media_uncertain = false;
 struct {
     Request request;
     bool write;
@@ -293,9 +295,15 @@ uint64_t local_epoch = 0;  // Protected by status_mux.
 uint64_t recorder_checked_epoch = 0;
 bool media_lost = false;
 bool loss_notified = false;
+#if AB_USB_MSC_ENABLED
+bool oxi_usb_pending = false; // Owned by the SD worker, including the registry seal operation.
+#endif
 
-void select_epoch(bool force) {
+bool select_epoch(bool force) {
     const auto result = CardEpoch::mount(local_card_id, force);
+#if AB_USB_MSC_ENABLED
+    oxi_usb_pending = CardEpoch::usb_write_pending();
+#endif
     const bool temporary = result.source == CardEpoch::Source::Temporary;
     const char *action = temporary ? "temporary" :
         result.source == CardEpoch::Source::Saved ? "saved" : "reused";
@@ -304,6 +312,7 @@ void select_epoch(bool force) {
     status.epoch_action = action;
     portEXIT_CRITICAL(&status_mux);
     Log::logf(CAT_STORAGE, temporary ? LOG_WARN : LOG_INFO, "SD epoch: %s\n", action);
+    return result.source == CardEpoch::Source::Reused;
 }
 
 struct OpenFile {
@@ -496,16 +505,28 @@ void process_request(Request &value) {
 #if AB_STORAGE_SPI_SD_ENABLED
         const bool valid = usb_host_started && usb_io.size && !(usb_io.size % 512) &&
             uint64_t(usb_io.sector) + usb_io.size / 512 <= usb_sectors;
-        const esp_err_t result = !valid ? ESP_ERR_INVALID_STATE : usb_io.write
-            ? storage_card.write_sectors(usb_io.buffer, usb_io.sector, usb_io.size / 512)
-            : storage_card.read_sectors(usb_io.buffer, usb_io.sector, usb_io.size / 512);
 #else
         const bool valid = usb_host_started && usb_io.size && !(usb_io.size % 512) &&
             uint64_t(usb_io.sector) + usb_io.size / 512 <= usb_card.csd.capacity;
-        const esp_err_t result = !valid ? ESP_ERR_INVALID_STATE : usb_io.write
+#endif
+        // The raw write must not reach the card before NVS can survive a reset.
+        if (valid && usb_io.write && !usb_write_started)
+            usb_write_started = CardEpoch::mark_usb_write();
+        const bool allowed = valid && (!usb_io.write || usb_write_started);
+#if AB_STORAGE_SPI_SD_ENABLED
+        const esp_err_t result = !allowed ? ESP_ERR_INVALID_STATE : usb_io.write
+            ? storage_card.write_sectors(usb_io.buffer, usb_io.sector, usb_io.size / 512)
+            : storage_card.read_sectors(usb_io.buffer, usb_io.sector, usb_io.size / 512);
+#else
+        const esp_err_t result = !allowed ? ESP_ERR_INVALID_STATE : usb_io.write
             ? sdmmc_write_sectors(&usb_card, usb_io.buffer, usb_io.sector, usb_io.size / 512)
             : sdmmc_read_sectors(&usb_card, usb_io.buffer, usb_io.sector, usb_io.size / 512);
 #endif
+        if (allowed && result != ESP_OK && !usb_write_started && !usb_media_uncertain) {
+            usb_media_uncertain = true;
+            if (!CardEpoch::mark_uncertain())
+                Log::logf(CAT_STORAGE, LOG_WARN, "Could not persist uncertain USB media\n");
+        }
         if (result != ESP_OK)
             Log::logf(CAT_STORAGE, LOG_WARN, "USB %s sector=%lu bytes=%u failed: %s\n",
                       usb_io.write ? "write" : "read", (unsigned long)usb_io.sector,
@@ -1056,7 +1077,7 @@ void init() {
 
 #if AB_STORAGE_HAS_SDCARD
 namespace {
-void mount_card() {
+void mount_card(bool known_usb_return) {
     if (mounted()) return;
 
     portENTER_CRITICAL(&status_mux);
@@ -1147,7 +1168,7 @@ void mount_card() {
 #endif
     if (!UploadRestore::recover(storage_card))
         Log::logf(CAT_STORAGE, LOG_WARN, "Cannot recover SD upload; keeping recovery files\n");
-    select_epoch(mount_revision() != 0);
+    const bool same_card = select_epoch(mount_revision() != 0 && !known_usb_return);
     portENTER_CRITICAL(&status_mux);
     status.card_bytes = card_bytes;
     status.total_bytes = total_bytes;
@@ -1160,7 +1181,12 @@ void mount_card() {
 #endif
     // Also covers a USB round trip missed by consumers observing mounted=true.
     __atomic_add_fetch(&mount_generation, 1u, __ATOMIC_RELEASE);
-    for (auto &revision : file_mutation_revision) ++revision;
+    for (size_t i = 0; i < size_t(FileScope::Count); ++i) {
+        const auto scope = FileScope(i);
+        if (known_usb_return && same_card && (scope == FileScope::Oximetry || scope == FileScope::LiveOximetry ||
+            scope == FileScope::RingSamples || scope == FileScope::OximetryExport)) continue;
+        ++file_mutation_revision[i];
+    }
     __atomic_store_n(&status.mounted, true, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
 #if !AB_STORAGE_SPI_SD_ENABLED
@@ -1205,11 +1231,13 @@ void advance_usb() {
             __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
             return;
         }
-        if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) || !mounted() || !CardEpoch::mark_uncertain()) {
-            mount_error("cannot mark SD uncertain before USB");
+        if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) || !mounted()) {
+            mount_error("SD unavailable for USB");
             __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
             return;
         }
+        usb_write_started = false;
+        usb_media_uncertain = false;
         portENTER_CRITICAL(&status_mux);
         local_epoch = 0;
         clear_bus_status();
@@ -1292,8 +1320,10 @@ void advance_usb() {
             usb_sectors = 0;
 #endif
         }
-        mount_card();
+        mount_card(!usb_write_started && !usb_media_uncertain && !usb_failed);
         if (!mounted()) {
+            if (!usb_write_started && !usb_media_uncertain) CardEpoch::mark_uncertain();
+            usb_media_uncertain = true;
             Log::logf(CAT_STORAGE, LOG_ERROR, "SD remount after USB failed\n");
             return;
         }
@@ -1404,6 +1434,14 @@ uint64_t card_epoch() {
     return value;
 #else
     return 0;
+#endif
+}
+
+void oximetry_reconciled() {
+#if AB_USB_MSC_ENABLED
+    if (!oxi_usb_pending) return;
+    if (CardEpoch::clear_usb_write()) oxi_usb_pending = false;
+    else Log::logf(CAT_STORAGE, LOG_WARN, "Could not clear USB write marker\n");
 #endif
 }
 
