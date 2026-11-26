@@ -383,6 +383,13 @@ std::string ring_zone;
 struct Scan {
     ScanPage<Recording, 12> recordings;
     ScanPage<Extent, 64> extents;
+    // Ordered input to the bank builder. Adjacent ordinals from the same
+    // input need just one range, regardless of how many nights they cover.
+    struct Range { uint32_t begin, end, source; bool sealed; };
+    ScanPage<Range, 32> ranges;
+    Range tail{};
+    size_t hint = 0;
+    bool copied = false, staged_recording = false;
     OxiDayRegistry::View prior;
     OxiDayRegistry::Page page;
     unsigned ordinal = 0, position = 0;
@@ -403,9 +410,11 @@ struct Scan {
     bool *capacity = nullptr;
     char last_path[sizeof(Recording::path)]{};
 
-    bool write(const Session &sd, const Part &p) {
+    uint32_t prior_ordinal() const { return ordinal - page.count + position; }
+
+    bool write(const Session &sd, const Part &p, uint32_t source = UINT32_MAX) {
         if (strcmp(p.path, last_path)) {
-            if (!recordings.append(sd, Scratch::Recordings, &p, 1)) return false;
+            staged_recording = false;
             strlcpy(last_path, p.path, sizeof(last_path));
             rings |= p.stride != 0;
             if (p.stride && !aliases.add(p)) return no_capacity(capacity);
@@ -426,6 +435,17 @@ struct Scan {
                 }
             }
         }
+        const bool sealed = source != UINT32_MAX;
+        if (sealed) copied = true;
+        else source = extents.count;
+        if (!tail.end || sealed != tail.sealed || source != tail.source + (tail.end - tail.begin)) {
+            if (tail.end && !ranges.append(sd, Scratch::Ranges, &tail, 1)) return false;
+            tail = {tail.end, tail.end, source, sealed};
+        }
+        ++tail.end;
+        if (sealed) return true;
+        if (!staged_recording && !recordings.append(sd, Scratch::Recordings, &p, 1)) return false;
+        staged_recording = true;
         Extent e = p;
         e.recording = recordings.count - 1;
         return extents.append(sd, Scratch::Extents, &e, 1);
@@ -454,9 +474,9 @@ struct Scan {
             int cmp = path && kind != live ? (kind ? 1 : -1) : path ? strcmp(old.path, path) : -1;
             if (!cmp) cmp = old.first < first ? -1 : old.first > first;
             if (cmp >= 0) { matched = !cmp; break; }
-            ++position;
             if (replaces[kind] && !outside(old, folders[kind])) unchanged = false;
-            else if (!write(sd, old)) return false;
+            else if (!write(sd, old, prior_ordinal())) return false;
+            ++position;
         }
         return true;
     }
@@ -466,6 +486,7 @@ struct Scan {
         if (!seek(sd, next ? next->path : nullptr, next && !next->stride, next ? next->first : 0, matched)) return false;
         if (!next) return true;
         if (matched) {
+            const auto source = prior_ordinal();
             const auto &old = page.rows[position++];
             const auto kind = !old.stride;
             if ((!invalidates[kind] || outside(old, mutations[kind])) &&
@@ -474,6 +495,9 @@ struct Scan {
                 next->hold_ms == old.hold_ms && next->stride == old.stride &&
                 next->utc_start_ms == old.utc_start_ms) {
                 next->local_id = old.local_id;
+                if (!strcmp(old.serial, next->serial) && !strcmp(old.peer, next->peer) &&
+                    !strcmp(old.source, next->source))
+                    return write(sd, old, source);
             } else unchanged = false;
             unchanged &= !strcmp(old.serial, next->serial) && !strcmp(old.peer, next->peer) &&
                          !strcmp(old.source, next->source);
@@ -486,7 +510,22 @@ struct Scan {
         return write(sd, *next);
     }
 
-    bool get(const Session &sd, size_t i, Part &out) {
+    bool get(const Session &sd, size_t i, Part &out, uint32_t &prior_row) {
+        Range span = tail;
+        if (i < tail.begin) {
+            // Usually sequential. A retried build turn can revisit its first row.
+            if (!i) hint = 0;
+            while (true) {
+                if (!ranges.read(sd, Scratch::Ranges, hint, &span, 1)) return false;
+                if (i < span.begin && hint) --hint;
+                else if (i >= span.end) ++hint;
+                else break;
+            }
+        }
+        if (i < span.begin || i >= span.end) return false;
+        i = span.source + (i - span.begin);
+        prior_row = span.sealed ? i : UINT32_MAX;
+        if (span.sealed) return true;
         auto &e = static_cast<Extent &>(out);
         if (!extents.read(sd, Scratch::Extents, i, &e, 1) ||
             !recordings.read(sd, Scratch::Recordings, e.recording, &out, 1)) return false;
@@ -564,10 +603,11 @@ bool retain_ring(const Recording &clock, bool &retained) {
         auto &p = s.page.rows[s.position];
         if (!p.stride || strcmp(p.path, clock.path)) break;
         if (p.utc_start_ms != clock.utc_start_ms) return !retained;
-        s.unchanged &= !strcmp(p.serial, clock.serial) && !strcmp(p.peer, clock.peer);
+        const bool same = !strcmp(p.serial, clock.serial) && !strcmp(p.peer, clock.peer);
+        s.unchanged &= same;
         strlcpy(p.serial, clock.serial, sizeof(p.serial));
         strlcpy(p.peer, clock.peer, sizeof(p.peer));
-        if (!s.write(sd, p)) return false;
+        if (!s.write(sd, p, same ? s.prior_ordinal() : UINT32_MAX)) return false;
         ++s.position;
         retained = true;
         if (!s.seek(sd, clock.path, false, 0, matched)) return false;
@@ -670,19 +710,19 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
         s.files[0] != files_revision(FileScope::Oximetry) || s.files[1] != files_revision(FileScope::LiveOximetry))
         return RegistryTurn::Failed;
     struct Read { Scan &scan; const SdStorage::Session &sd; bool failed = false; } reader{s, sd};
-    const OxiDayRegistry::Build::Input parts{s.extents.count, &reader,
-        [](void *ctx, size_t i, Part &out) {
+    const OxiDayRegistry::Build::Input parts{s.tail.end, &reader,
+        [](void *ctx, size_t i, Part &out, uint32_t &prior_row) {
             auto &r = *static_cast<Read *>(ctx);
-            r.failed = !r.scan.get(r.sd, i, out);
+            r.failed = !r.scan.get(r.sd, i, out, prior_row);
             return !r.failed;
         }, s.ring_devices, [](void *ctx, size_t i) -> const OxiDayRegistry::DeviceBinding & {
             return static_cast<Read *>(ctx)->scan.devices.p[i];
-        }};
+        }, s.copied ? last_sealed.sequence : 0};
     const auto result = cursor.step(sd, generation, parts, s.files[0], s.files[1],
                                     identity().sequence);
-    if (reader.failed && sd.valid()) {
-        staging.reset();
-        Log::logf(CAT_OXI, LOG_WARN, "Archive scan page unreadable; rescanning originals\n");
+    if ((reader.failed && sd.valid()) || result == RegistryTurn::Rescan) {
+        discard_scan();
+        Log::logf(CAT_OXI, LOG_WARN, "Archive scan input unavailable; rescanning originals\n");
         return RegistryTurn::Rescan;
     }
     if (result == RegistryTurn::Done) {

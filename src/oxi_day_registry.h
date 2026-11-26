@@ -4,7 +4,7 @@
 
 namespace OxiDayRegistry {
 bool discard_seal(fs::FS &fs);
-enum class Scratch { Recordings, Extents, Clocks, ExportCount };
+enum class Scratch { Recordings, Extents, Ranges, Clocks, ExportCount };
 bool scratch_io(const SdStorage::Session &sd, Scratch table, bool write,
                 uint64_t offset, void *data, size_t bytes, bool truncate_first = true);
 bool clear_scratch(const SdStorage::Session &sd);
@@ -102,9 +102,11 @@ struct Build {
     struct Input {
         size_t count;
         void *context;
-        bool (*next)(void *, size_t ordinal, ReportOximetry::Part &);
+        // UINT32_MAX selects a supplied Part; otherwise copy that sealed ordinal.
+        bool (*next)(void *, size_t ordinal, ReportOximetry::Part &, uint32_t &prior);
         size_t devices;
         const DeviceBinding &(*binding)(void *, size_t);
+        uint32_t prior_sequence;
     };
     uint64_t epoch = 0, archive_id = 0;
     uint32_t revision = 0, sequence = 0, length = 0, days = 0, refs = 0;

@@ -20,7 +20,8 @@ using namespace ReportOximetry;
 constexpr char Banks[][28] = {"/airbridge/oxi-index/a.bin", "/airbridge/oxi-index/b.bin"};
 constexpr char Seal[] = "/airbridge/oxi-index/seal";
 constexpr char ScratchFiles[][36] = {"/airbridge/oxi-index/records.tmp", "/airbridge/oxi-index/blocks.tmp",
-                                     "/airbridge/oxi-index/clocks.tmp", "/airbridge/oxi-index/count.tmp"};
+                                     "/airbridge/oxi-index/ranges.tmp", "/airbridge/oxi-index/clocks.tmp",
+                                     "/airbridge/oxi-index/count.tmp"};
 constexpr size_t Head = 56, Directory = 256 * 4, Entry = 336, PageHeader = 8, Batch = 6;
 static_assert(sizeof(Page::rows) / sizeof(Part) == Batch);
 struct BankInfo {
@@ -293,7 +294,7 @@ int compare_key(const uint8_t *a, const uint8_t *b) {
     return x == y ? 0 : x < y ? -1 : 1;
 }
 bool merge_rows(fs::FS &fs, int fd, Build &n, size_t total, uint8_t *rows, unsigned count, uint8_t *old,
-                bool &corrupt) {
+                const uint32_t *ordinals, bool &corrupt) {
     const auto prior = n.sequence - 1;
     int reader = -1;
     if (n.previous_part < n.previous_count) {
@@ -306,6 +307,17 @@ bool merge_rows(fs::FS &fs, int fd, Build &n, size_t total, uint8_t *rows, unsig
     const bool ok = [&]() {
         while (used < count) {
             uint8_t *row = rows + used * Entry;
+            const auto source = ordinals[used];
+            const bool retained = source != UINT32_MAX;
+            if (retained && (source < n.previous_part || source >= n.previous_count)) {
+                corrupt = true;
+                return false;
+            }
+            if (retained && source != n.previous_part) {
+                n.changed = true; // The scan omitted deleted rows before this run.
+                n.previous_part = source;
+                loaded = false;
+            }
             int cmp = 1;
             if (n.previous_part < n.previous_count) {
                 if (!loaded) {
@@ -321,9 +333,14 @@ bool merge_rows(fs::FS &fs, int fd, Build &n, size_t total, uint8_t *rows, unsig
                     }
                     loaded = true;
                 }
-                cmp = compare_key(old, row);
+                cmp = retained ? 0 : compare_key(old, row);
                 if (cmp <= 0) { ++n.previous_part; loaded = false; }
                 if (cmp < 0) { n.changed = true; continue; }
+            }
+            if (retained) {
+                memcpy(row, old, Entry); // Already checked; keep its ID, version and CRC.
+                ++used;
+                continue;
             }
             if (cmp == 0) {
                 put_le32(row + BlockId, get_le32(old + BlockId));
@@ -648,14 +665,19 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         })) return T::Failed;
         const auto &prev = slots[base & 1];
         const auto seq = base + 1;
+        if (input.prior_sequence && (base != input.prior_sequence || damaged == base ||
+            prev.epoch != media || !prev.mapped)) return T::Rescan;
+        bool lost_base = false;
         if (!seq || !sd.mutate(Banks[seq & 1], [&](fs::FS &fs) {
             if (!read_seal(fs, prev.seq, prev.id, sealed_base)) return false;
             sealed_base &= prev.seq == base;
+            lost_base = input.prior_sequence && !sealed_base;
+            if (lost_base) return false;
             int fd = open_file(fs, Banks[seq & 1], O_RDWR | O_CREAT | O_TRUNC);
             if (fd < 0) return false;
             const bool ok = write_at(fd, 0, zeroes, FirstRow);
             return !::close(fd) && ok;
-        })) return T::Failed;
+        })) return lost_base ? T::Rescan : T::Failed;
         sequence = seq;
         prior_monthly = prev.monthly;
         length = FirstRow;
@@ -676,14 +698,16 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
     auto next = *this;
     uint8_t page[PageHeader + Batch * Entry + 4]{};
     uint8_t old[Entry];
+    uint32_t ordinals[Batch];
     const auto total = input.count;
     const bool merging = written < total;
     unsigned date = 0, count = 0;
     if (merging) {
         for (size_t i = written; i < total && count < Batch; ++i) {
             Part row;
-            if (!input.next(input.context, i, row)) return T::Failed;
-            encode(page + count++ * Entry, row, row);
+            if (!input.next(input.context, i, row, ordinals[count])) return T::Failed;
+            if (ordinals[count] == UINT32_MAX) encode(page + count * Entry, row, row);
+            ++count;
         }
     }
     bool touched = false, corrupt = false, committed_header = false;
@@ -696,7 +720,7 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         touched = true;
         const bool wrote = [&]() {
             if (::lseek(fd, 0, SEEK_END) != off_t(length)) return false;
-            if (merging) return merge_rows(fs, fd, next, total, page, count, old, corrupt);
+            if (merging) return merge_rows(fs, fd, next, total, page, count, old, ordinals, corrupt);
             if (next.part < total) {
                 while (next.part < total && count < Batch) {
                     uint8_t loc[Locator];
