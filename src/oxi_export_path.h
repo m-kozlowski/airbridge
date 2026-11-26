@@ -28,15 +28,25 @@ inline std::string_view day_path(std::string_view path) {
 
 // Advance before rename: an interrupted publication may cause an extra scan,
 // but a visible recording can never be hidden behind the previous receipt.
-template<class FS> bool before_publish(FS &fs, const char *path) {
-    const auto day = day_path(path);
-    if (day.empty()) return true;
-    const auto marker = std::string(day) + ".rev";
+template<class FS> bool advance_revision(FS &fs, const std::string &marker) {
     auto file = fs.open(marker.c_str(), "a");
     if (!file || file.write(static_cast<uint8_t>('\n')) != 1) return false;
     file.flush();
     bool ok = !file.getWriteError();
     file.close();
     return ok;
+}
+
+template<class FS> bool before_publish(FS &fs, const char *path) {
+    const auto day = day_path(path);
+    return day.empty() || advance_revision(fs, std::string(day) + ".rev");
+}
+}
+
+namespace O2Ring {
+template<class FS> bool before_replace(FS &fs, const char *path) {
+    const std::string_view name(path);
+    return name.size() < 4 || name.substr(name.size() - 4) != ".bin" ||
+           OxiExport::day_path(name).empty() || OxiExport::advance_revision(fs, std::string(path) + ".rev");
 }
 }

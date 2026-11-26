@@ -27,6 +27,7 @@ uint32_t retry_delay = 0, retry_at = 0;
 struct Bin : Recording {
     char peer[18]{};
     bool serial = false;
+    uint32_t replacement = 0;
 };
 
 struct SourceIdentity {
@@ -207,6 +208,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         signature + "StartUTC=" + std::to_string(b.utc) + " Samples=" + std::to_string(b.samples) +
         " Interval=" + std::to_string(b.interval) +
         " OffsetSeconds=" + std::to_string(clock.offset);
+    if (b.replacement) meta += " BinRevision=" + std::to_string(b.replacement);
     const size_t timing_end = meta.size();
     meta += " RingClock=";
     meta += b.listed ? "listed" : b.observed_ms ? "inferred" : "unconfirmed";
@@ -427,14 +429,32 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
         return true;
     };
     return recording_days(root, day, capacity_failed, [&](const char *date) {
-        Items<Name> files;
-        if (!names(root + "/" + date, files, false, [&](auto n) {
-                return n.size() == 18 && n.substr(14) == ".bin" && n.substr(0, 8) == date;
-            }, capacity_failed, file)) return false;
-        sort_names(files);
+        struct Entry { char text[23]{}; uint32_t size; };
+        Items<Entry> files;
+        {
+            Turn sd;
+            if (!sd.acquire() || !entries(sd, root + "/" + date, [&](const Reader::Entry &e) {
+                const std::string_view n(e.name);
+                if (e.directory || n.substr(0, 8) != date || n.size() < 18 ||
+                    (n.substr(14) != ".bin" && n.substr(14) != ".bin.rev") ||
+                    (*file && (strlen(file) != 18 || strncasecmp(file, e.name, 18)))) return true;
+                Entry entry{{}, uint32_t(e.size)};
+                n.copy(entry.text, sizeof(entry.text) - 1);
+                return files.push(entry, capacity_failed);
+            })) return false;
+        }
+        if (files.count > 1)
+            std::sort(files.p, files.p + files.count, [](const Entry &a, const Entry &b) {
+                return strcmp(a.text, b.text) < 0;
+            });
         for (size_t f = 0; f < files.count; ++f) {
             Bin b;
-            if (!b.identify({files.p[f].text, 14})) continue;
+            const char *name = files.p[f].text;
+            if (name[18] || !b.identify({name, 14})) continue;
+            // A replacement marker sorts immediately after its BIN. Its FAT
+            // directory entry gives the revision without a per-recording open.
+            if (f + 1 < files.count && !strncmp(name, files.p[f + 1].text, 18))
+                b.replacement = files.p[f + 1].size;
             if (bins.count == Batch && !convert_batch(true)) return false;
             if (!bins.push(b, capacity_failed)) return false;
         }

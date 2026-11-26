@@ -1920,7 +1920,7 @@ const char *Session::publish_file(const char *temporary, const char *path,
             file.close();
             if (!overwrite) { error = "file_exists"; return false; }
             if (fs.exists(backup)) { error = "backup_exists"; return false; }
-            if (!before_remove(fs, path)) return false;
+            if (!before_remove(fs, path) || !O2Ring::before_replace(fs, path)) return false;
         }
         if (!OxiExport::before_publish(fs, path)) { error = "day_revision_write"; return false; }
         if (exists && upload_id && !UploadRestore::arm(fs, upload_id, path)) {
