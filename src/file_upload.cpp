@@ -19,6 +19,7 @@
 #include <utility>
 #if AB_STORAGE_HAS_SDCARD
 #include <FS.h>
+#include "sd_upload_restore.h"
 #endif
 
 namespace FileUpload {
@@ -111,6 +112,8 @@ void run_upload() {
             if (session.begin(SdStorage::Access::Exclusive)) break;
             vTaskDelay(pdMS_TO_TICKS(10));
         }
+        if (!failure && !session.run([](fs::FS &fs) { return SdStorage::UploadRestore::recover(fs); }))
+            failure = "replace_restore_failed";
         if (!failure && !session.ensure_parent(path)) failure = "directory_failed";
         if (!failure && !session.run([&](fs::FS &fs) {
             if (fs.exists(path)) {
@@ -210,7 +213,7 @@ void run_upload() {
         xSemaphoreGive(mutex);
 #if AB_STORAGE_HAS_SDCARD
         if (!failure && !interrupted() && destination == Destination::Sd) {
-            failure = session.publish_file(temporary, path, overwrite, backup);
+            failure = session.publish_file(temporary, path, overwrite, backup, id);
             committed = !failure;
         }
 #endif

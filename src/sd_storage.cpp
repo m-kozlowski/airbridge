@@ -35,6 +35,7 @@
 #endif
 #include <esp_heap_caps.h>
 #include "sd_card_epoch.h"
+#include "sd_upload_restore.h"
 #include "oxi_day_registry.h"
 #include "memory_manager.h"
 #include "uart_arbiter.h"
@@ -1144,6 +1145,8 @@ void mount_card() {
         put_le16(local_card_id + 13, cid.date);
     }
 #endif
+    if (!UploadRestore::recover(storage_card))
+        Log::logf(CAT_STORAGE, LOG_WARN, "Cannot recover SD upload; keeping recovery files\n");
     select_epoch(mount_revision() != 0);
     portENTER_CRITICAL(&status_mux);
     status.card_bytes = card_bytes;
@@ -1842,7 +1845,7 @@ bool before_remove(fs::FS &fs, const char *path) {
 }
 
 const char *Session::publish_file(const char *temporary, const char *path,
-                                  bool overwrite, const char *backup) const {
+                                  bool overwrite, const char *backup, uint32_t upload_id) const {
 #if AB_STORAGE_HAS_SDCARD
     const char *error = "publish_failed";
     const bool published = mutate(temporary, path, [&](fs::FS &fs) {
@@ -1856,6 +1859,7 @@ const char *Session::publish_file(const char *temporary, const char *path,
             if (!before_remove(fs, path)) return false;
         }
         if (!OxiExport::before_publish(fs, path)) { error = "day_revision_write"; return false; }
+        if (exists && upload_id && !UploadRestore::arm(fs, upload_id, path)) return false;
         if (exists && !fs.rename(path, backup)) return false;
         if (!fs.rename(temporary, path)) {
             if (exists && !fs.rename(backup, path)) {
@@ -1864,13 +1868,13 @@ const char *Session::publish_file(const char *temporary, const char *path,
             }
             return false;
         }
-        if (exists) fs.remove(backup);
+        if (exists && fs.remove(backup) && upload_id) UploadRestore::clear(fs);
         notify_files_changed(path);
         return true;
     });
     return published ? nullptr : error;
 #else
-    (void)temporary; (void)path; (void)overwrite; (void)backup;
+    (void)temporary; (void)path; (void)overwrite; (void)backup; (void)upload_id;
     return "unsupported";
 #endif
 }

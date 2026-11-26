@@ -246,9 +246,9 @@ public:
 
     // Publish a finished temporary file. Overwrite retains the old file at
     // backup until rename succeeds, and restores it on a failed rename.
-    // FAT is not power-loss atomic; interrupted replacement may leave backup.
+    // A generic upload supplies its ID to recover the target name on remount.
     const char *publish_file(const char *temporary, const char *path,
-                             bool overwrite, const char *backup) const;
+                             bool overwrite, const char *backup, uint32_t upload_id = 0) const;
 
 private:
     uint32_t generation_ = 0;

@@ -1,0 +1,70 @@
+#pragma once
+
+#include "crc.h"
+#include <cerrno>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+// Included by the storage owner after FS and sd_storage.h. Only one generic
+// upload can publish at a time; the receipt follows the card, not the ESP.
+namespace SdStorage::UploadRestore {
+struct Receipt {
+    uint32_t id;
+    char target[256];
+    uint32_t crc;
+};
+static_assert(sizeof(Receipt) == 264);
+
+inline bool location(fs::FS &fs, char (&name)[64], const char *suffix = "") {
+    const char *mount = fs.mountpoint();
+    return mount && *mount && snprintf(name, sizeof(name), "%s/.upload-restore%s", mount, suffix) < int(sizeof(name));
+}
+
+inline bool arm(fs::FS &fs, uint32_t id, const char *target) {
+    char pending[64], ready[64];
+    struct stat existing;
+    if (!location(fs, pending, ".tmp") || !location(fs, ready) ||
+        !::stat(ready, &existing) || errno != ENOENT) return false;
+    Receipt receipt{id, {}, 0};
+    if (snprintf(receipt.target, sizeof(receipt.target), "%s", target) >= int(sizeof(receipt.target))) return false;
+    receipt.crc = crc32_ieee(reinterpret_cast<const uint8_t *>(&receipt), offsetof(Receipt, crc));
+    int fd = ::open(pending, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+    if (fd < 0) return false;
+    bool ok = ::write(fd, &receipt, sizeof(receipt)) == sizeof(receipt) && !::fsync(fd);
+    return !::close(fd) && ok && !::rename(pending, ready);
+}
+
+inline bool clear(fs::FS &fs) {
+    char ready[64];
+    return location(fs, ready) && !::unlink(ready);
+}
+
+inline bool recover(fs::FS &fs) {
+    char ready[64];
+    if (!location(fs, ready)) return false;
+    int fd = ::open(ready, O_RDONLY);
+    if (fd < 0) return errno == ENOENT;
+    Receipt receipt;
+    char extra;
+    const bool read = ::read(fd, &receipt, sizeof(receipt)) == sizeof(receipt) && ::read(fd, &extra, 1) == 0;
+    if (::close(fd) || !read || !receipt.id || !memchr(receipt.target, 0, sizeof(receipt.target)) ||
+        !valid_write_path(receipt.target) || !strncasecmp(receipt.target, "/.upload-", 9) ||
+        receipt.crc != crc32_ieee(reinterpret_cast<const uint8_t *>(&receipt), offsetof(Receipt, crc))) return false;
+    char backup[32], part[32];
+    snprintf(backup, sizeof(backup), "/.upload-%lu.bak", (unsigned long)receipt.id);
+    snprintf(part, sizeof(part), "/.upload-%lu.part", (unsigned long)receipt.id);
+    if (!fs.exists(receipt.target)) {
+        if (!fs.rename(backup, receipt.target)) return false;
+        notify_files_changed(receipt.target);
+    } else if (fs.exists(backup)) {
+        auto final = fs.open(receipt.target);
+        if (!final || final.isDirectory() || fs.exists(part)) return false;
+        final.close();
+        if (!fs.remove(backup)) return false;
+    }
+    return (!fs.exists(part) || fs.remove(part)) && clear(fs);
+}
+}
