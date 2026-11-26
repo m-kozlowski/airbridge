@@ -1983,6 +1983,7 @@ bool Session::ensure_parent(const char *path, bool notify) const {
 
 bool Reader::open(const Session &session, const char *path, bool directory) {
     close();
+    missing_directory_ = false;
 #if AB_STORAGE_HAS_SDCARD
     if (!path) return false;
     const bool opened = session.run([&](fs::FS &fs) {
@@ -2000,7 +2001,10 @@ bool Reader::open(const Session &session, const char *path, bool directory) {
                 return false;
             snprintf(native, sizeof(native), "%u:%s", unsigned(local_fat_drive), path);
             auto *cursor = new (std::nothrow) FF_DIR{};
-            if (!cursor || f_opendir(cursor, native) != FR_OK) {
+            if (!cursor) return false;
+            const auto result = f_opendir(cursor, native);
+            if (result != FR_OK) {
+                missing_directory_ = result == FR_NO_FILE || result == FR_NO_PATH;
                 delete cursor;
                 return false;
             }

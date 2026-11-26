@@ -77,8 +77,7 @@ inline bool digits(std::string_view s, size_t n) {
 template <class Visit>
 bool entries(const Session &sd, const std::string &path, Visit visit) {
     Reader dir;
-    if (!dir.open(sd, path.c_str(), true))
-        return sd.run([&](fs::FS &fs) { return !fs.exists(path.c_str()); });
+    if (!dir.open(sd, path.c_str(), true)) return dir.directory_missing() && sd.valid();
     Reader::Entry e{};
     bool end;
     while (dir.next(e, end)) {

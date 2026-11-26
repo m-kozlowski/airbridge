@@ -286,6 +286,8 @@ public:
     Reader(const Reader &) = delete;
     Reader &operator=(const Reader &) = delete;
     bool open(const Session &session, const char *path, bool directory = false);
+    // Only a missing FAT path, not a failed admission, allocation or read.
+    bool directory_missing() const { return missing_directory_; }
     bool next(Entry &entry, bool &end);
     // Absolute file offset through UINT32_MAX, including EOF; failure keeps offset.
     bool seek(uint64_t offset);
@@ -307,6 +309,7 @@ private:
     uint64_t offset_ = 0;
     // Stream position can differ from credited offset after a short read.
     uint64_t physical_offset_ = UINT64_MAX;
+    bool missing_directory_ = false;
 };
 
 // One output and two background inputs, plus one input per interactive reader.
