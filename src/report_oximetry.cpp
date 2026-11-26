@@ -369,11 +369,13 @@ namespace {
 using OxiDayRegistry::Scratch;
 using OxiDayRegistry::ScanPage;
 
-bool outside(const Recording &rec, const SdStorage::OximetryFolder &folder) {
+bool outside(const Recording &rec, const SdStorage::OximetryChange &folder) {
     if (!*folder.source) return false;
     if (strcasecmp(folder.source, rec.source)) return true;
     const char *name = strrchr(rec.path, '/');
-    return *folder.day && name && (size_t(name - rec.path) < 9 || strncmp(folder.day, name - 8, 8));
+    if (!*folder.day || !name) return false;
+    return size_t(name - rec.path) < 9 || strncmp(folder.day, name - 8, 8) ||
+           (*folder.file && strcasecmp(name + 1, folder.file));
 }
 
 Identity last_sealed;
@@ -384,7 +386,7 @@ struct Scan {
     OxiDayRegistry::Page page;
     unsigned ordinal = 0, position = 0;
     bool previous = false, unchanged = false, replaces[2]{}, invalidates[2]{}, rings = false, finished = false;
-    SdStorage::OximetryFolder folders[2]{}, mutations[2]{};
+    SdStorage::OximetryChange folders[2]{}, mutations[2]{};
     uint32_t files[2]{}, clocks = 0;
     uint64_t epoch = 0;
     Identities aliases;
@@ -499,7 +501,7 @@ void discard_scan() {
     published = {};
 }
 
-bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryFolder (&folders)[2],
+bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryChange (&folders)[2],
                 uint32_t rfiles, uint32_t lfiles, uint32_t clocks, bool *capacity_failed) {
     staging.reset();
     auto *mem = aircannect::Memory::alloc_large(sizeof(Scan), false);
@@ -575,7 +577,7 @@ bool finish_scan() {
     return true;
 }
 
-bool scan_live(const SdStorage::OximetryFolder &changed, bool *capacity_failed, const VisitRecording &visit) {
+bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, const VisitRecording &visit) {
     using namespace OxiArchive;
     Items<Name> sources;
     if (!names(OximetryCsv::Root, sources, true, OximetryCsv::live_source, capacity_failed)) return false;
@@ -590,7 +592,7 @@ bool scan_live(const SdStorage::OximetryFolder &changed, bool *capacity_failed, 
             Items<Filename> files;
             if (!names(directory, files, false, [&](auto n) {
                     return OximetryCsv::live_file(n) && n.substr(5, 8) == date;
-                }, capacity_failed)) return false;
+                }, capacity_failed, changed.file)) return false;
             sort_names(files);
             for (size_t f = 0; f < files.count; ++f) {
                 Parts part;

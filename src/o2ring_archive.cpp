@@ -372,7 +372,7 @@ bool read_clocks(const std::string &root, const char *source, SourceIdentity &id
 }
 
 bool archive_source(const char *source, const char *day, const ReportOximetry::VisitRecording &visit,
-                    bool *capacity_failed = nullptr) {
+                    bool *capacity_failed = nullptr, const char *file = "") {
     const auto root = std::string(Root) + "/" + source;
     // Parse original clock JSONs once per source. If more BINs follow this
     // window, replay just the validated facts, preserving observation order.
@@ -425,7 +425,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
         Items<Name> files;
         if (!names(root + "/" + date, files, false, [&](auto n) {
                 return n.size() == 18 && n.substr(14) == ".bin" && n.substr(0, 8) == date;
-            }, capacity_failed)) return false;
+            }, capacity_failed, file)) return false;
         sort_names(files);
         for (size_t f = 0; f < files.count; ++f) {
             Bin b;
@@ -440,7 +440,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
 bool scan(bool rings = true, bool live = true, bool incremental = false, bool *capacity_failed = nullptr) {
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
     const auto old_clocks = EdfCatalog::revision();
-    OximetryFolder folders[2]{};
+    OximetryChange folders[2]{};
     if (!ReportOximetry::begin_scan(rings, live, incremental, folders, old_files, old_live, old_clocks,
                                      capacity_failed)) return false;
     if (rings) {
@@ -450,7 +450,8 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
         sort_names(sources);
         for (size_t i = 0; i < sources.count; ++i)
             if ((!*folder.source || !strcasecmp(folder.source, sources.p[i].text)) &&
-                !archive_source(sources.p[i].text, folder.day, ReportOximetry::stage_recording, capacity_failed)) return false;
+                !archive_source(sources.p[i].text, folder.day, ReportOximetry::stage_recording,
+                                capacity_failed, folder.file)) return false;
     }
     if (live && !ReportOximetry::scan_live(folders[1], capacity_failed, ReportOximetry::stage_recording)) return false;
     if ((rings && (old_files != files_revision(FileScope::Oximetry) || old_clocks != EdfCatalog::revision())) ||

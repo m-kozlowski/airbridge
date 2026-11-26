@@ -89,17 +89,19 @@ bool entries(const Session &sd, const std::string &path, Visit visit) {
 }
 template <class T, class Accept>
 bool names(const Session &sd, const std::string &path, Items<T> &items, bool dirs, Accept accept,
-           bool *capacity_failed = nullptr) {
+           bool *capacity_failed = nullptr, const char *only = "") {
     return entries(sd, path, [&](const Reader::Entry &e) {
-        if (e.directory != dirs || !accept(std::string_view(e.name))) return true;
+        if (e.directory != dirs || (*only && strcasecmp(only, e.name)) || !accept(std::string_view(e.name)))
+            return true;
         T name;
         return strlcpy(name.text, e.name, sizeof(name.text)) < sizeof(name.text) && items.push(name, capacity_failed);
     });
 }
 template <class T, class Accept>
-bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept, bool *capacity_failed = nullptr) {
+bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept,
+           bool *capacity_failed = nullptr, const char *only = "") {
     Turn sd;
-    return sd.acquire() && names(sd, path, items, dirs, accept, capacity_failed);
+    return sd.acquire() && names(sd, path, items, dirs, accept, capacity_failed, only);
 }
 
 // No directory handle survives descent into a recording. A ten-year radix

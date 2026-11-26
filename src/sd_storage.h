@@ -133,9 +133,10 @@ enum class FileScope : uint8_t {
 };
 uint32_t files_revision(FileScope scope = FileScope::All);
 struct OximetryFolder { char source[33]{}, day[9]{}; };
-// Smallest source/day covering every change since the given revision.
+struct OximetryChange : OximetryFolder { char file[41]{}; };
+// Smallest source/day/filename covering every change since the given revision.
 // An empty source requires a full scan, including after USB or a rename.
-OximetryFolder oximetry_changes(FileScope scope, uint32_t since);
+OximetryChange oximetry_changes(FileScope scope, uint32_t since);
 // Canonical absolute paths; includes descendants and affected parent directories.
 // Rename supplies both paths. Omit paths when the change extent is unknown.
 // Unknown changes and successful remounts invalidate all scopes.

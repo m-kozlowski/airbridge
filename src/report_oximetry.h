@@ -29,12 +29,12 @@ struct Parts : OxiArchive::Items<Extent> {
     Part at(size_t i) const { return {recordings.p[p[i].recording], p[i]}; }
 };
 // Only ring_csv calls these. Emit complete recordings in BIN/live, path order.
-bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryFolder (&folders)[2],
+bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryChange (&folders)[2],
                 uint32_t rfiles, uint32_t lfiles, uint32_t clocks, bool *capacity_failed);
 bool stage_recording(const Parts &parts);
 bool finish_scan();
 using VisitRecording = std::function<bool(const Parts &)>;
-bool scan_live(const SdStorage::OximetryFolder &changed, bool *capacity_failed, const VisitRecording &visit);
+bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, const VisitRecording &visit);
 void discard_scan();
 uint32_t revision();
 struct Identity { uint64_t id = 0; uint32_t version = 0; };
