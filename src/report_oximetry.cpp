@@ -654,23 +654,6 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     return result;
 }
 
-bool originals(const SdStorage::Session &sd, Items<Original> &out, bool &ready) {
-    const auto archive = identity();
-    ready = archive.id != 0;
-    if (!ready) return true;
-    OxiDayRegistry::View view;
-    if (!view.open(sd, archive)) return false;
-    uint32_t ordinal = 0;
-    unsigned n;
-    Original batch[6];
-    do {
-        if (!view.originals(sd, ordinal, batch, n)) return false;
-        for (unsigned i = 0; i < n; ++i) if (!out.push(batch[i])) return false;
-    } while (n == 6);
-    const auto now = identity();
-    return now.id == archive.id && now.version == archive.version;
-}
-
 bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive) {
     archive = identity();
     if (!archive.id) return true;

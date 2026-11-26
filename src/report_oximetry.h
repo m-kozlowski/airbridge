@@ -49,7 +49,6 @@ struct Original {
     int64_t start = 0, end = 0;
     bool live = false;
 };
-bool originals(const SdStorage::Session &sd, OxiArchive::Items<Original> &out, bool &ready);
 bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive);
 int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
          aircannect::LargeTextBuffer &out, uint64_t archive_id);

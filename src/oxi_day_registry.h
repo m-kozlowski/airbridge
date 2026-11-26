@@ -4,10 +4,11 @@
 
 namespace OxiDayRegistry {
 bool discard_seal(fs::FS &fs);
-enum class Scratch { Recordings, Extents, Clocks };
+enum class Scratch { Recordings, Extents, Clocks, ExportCount };
 bool scratch_io(const SdStorage::Session &sd, Scratch table, bool write,
-                uint64_t offset, void *data, size_t bytes);
+                uint64_t offset, void *data, size_t bytes, bool truncate_first = true);
 bool clear_scratch(const SdStorage::Session &sd);
+bool clear_count_scratch(const SdStorage::Session &sd);
 
 // Private to a scan, never reopened across boots. Short inputs stay in the
 // first page. Spilled pages can be reread after yielding the SD session.

@@ -28,6 +28,7 @@
 #include "sleephq_sync.h"
 #include "oxi_export.h"
 #include "sleephq_oximetry.h"
+#include "report_oximetry.h"
 #include "oxi_ble.h"
 #include "storage_smb_client.h"
 #include "tls_memory.h"
@@ -1361,18 +1362,13 @@ static bool selected_csv(const std::string &account, const char *preference, con
         if (count_only) ox_deadline = 0;
         return true;
     }
-    OxiArchive::Items<ReportOximetry::Original> records;
-    bool ready = false;
-    if (!ReportOximetry::originals(storage, records, ready)) return false;
-    if (!ready) {
-        if (error) copy_text(error, error_size, "catalog_not_ready");
-        return false;
-    }
-    SleepHqOximetry::Plan plan;
-    if (!plan.begin(records, preference)) return false;
-    bool ok = SleepHqOximetry::sync(storage, account, plan, from, to, count_only, visit,
-        [&] { return run_aborted(&run); }, OxiBle::recordings_enabled, time(nullptr));
-    if (ok && count_only) ox_deadline = plan.deadline;
+    time_t deadline;
+    bool ready;
+    const auto ok = SleepHqOximetry::sync(storage, account, preference, from, to, count_only, visit,
+        [&] { return run_aborted(&run) && !resume_export_storage(run.request, run); },
+        OxiBle::recordings_enabled, time(nullptr), deadline, ready);
+    if (!ready && error) copy_text(error, error_size, "catalog_not_ready");
+    if (ok && count_only) ox_deadline = deadline;
     return ok;
 }
 

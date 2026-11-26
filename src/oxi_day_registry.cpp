@@ -20,7 +20,7 @@ using namespace ReportOximetry;
 constexpr char Banks[][28] = {"/airbridge/oxi-index/a.bin", "/airbridge/oxi-index/b.bin"};
 constexpr char Seal[] = "/airbridge/oxi-index/seal";
 constexpr char ScratchFiles[][36] = {"/airbridge/oxi-index/records.tmp", "/airbridge/oxi-index/blocks.tmp",
-                                     "/airbridge/oxi-index/clocks.tmp"};
+                                     "/airbridge/oxi-index/clocks.tmp", "/airbridge/oxi-index/count.tmp"};
 constexpr size_t Head = 56, Directory = 256 * 4, Entry = 336, PageHeader = 8, Batch = 6;
 static_assert(sizeof(Page::rows) / sizeof(Part) == Batch);
 struct BankInfo {
@@ -369,11 +369,12 @@ bool discard_seal(fs::FS &fs) {
     return native(fs, Seal, path) && (!::unlink(path) || errno == ENOENT);
 }
 
-bool scratch_io(const Session &sd, Scratch table, bool write, uint64_t offset, void *data, size_t bytes) {
+bool scratch_io(const Session &sd, Scratch table, bool write, uint64_t offset, void *data, size_t bytes,
+                bool truncate_first) {
     const char *path = ScratchFiles[static_cast<unsigned>(table)];
     if (offset + bytes + sizeof(uint32_t) > INT32_MAX) return false;
     auto io = [&](fs::FS &fs) {
-        const int fd = open_file(fs, path, write ? O_RDWR | (offset ? 0 : O_TRUNC | O_CREAT) : O_RDONLY);
+        const int fd = open_file(fs, path, write ? O_RDWR | (!offset && truncate_first ? O_TRUNC | O_CREAT : 0) : O_RDONLY);
         if (fd < 0) return false;
         bool ok = at(fd, offset) && (write ? ::write(fd, data, bytes) : ::read(fd, data, bytes)) == ssize_t(bytes);
         if (ok) {
@@ -386,14 +387,20 @@ bool scratch_io(const Session &sd, Scratch table, bool write, uint64_t offset, v
     };
     return write ? (offset || sd.ensure_parent(path, false)) && sd.mutate(path, io) : sd.run(io);
 }
-bool clear_scratch(const Session &sd) {
-    return sd.mutate(ScratchFiles[0], [&](fs::FS &fs) {
-        for (const auto &path : ScratchFiles) {
+static bool remove_scratch(const Session &sd, unsigned first, unsigned last) {
+    return sd.mutate(ScratchFiles[first], [&](fs::FS &fs) {
+        for (unsigned i = first; i <= last; ++i) {
             NativePath full;
-            if (!native(fs, path, full) || (::unlink(full) && errno != ENOENT)) return false;
+            if (!native(fs, ScratchFiles[i], full) || (::unlink(full) && errno != ENOENT)) return false;
         }
         return true;
     });
+}
+bool clear_scratch(const Session &sd) {
+    return remove_scratch(sd, 0, unsigned(Scratch::Clocks));
+}
+bool clear_count_scratch(const Session &sd) {
+    return remove_scratch(sd, unsigned(Scratch::ExportCount), unsigned(Scratch::ExportCount));
 }
 
 bool View::open(const Session &sd, Identity expected) {
