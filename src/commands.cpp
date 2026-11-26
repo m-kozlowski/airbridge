@@ -155,6 +155,8 @@ void dispatch_command(const char *line, String &response) {
                 if (sd.format_error[0]) response += "format_error: " + String(sd.format_error) + '\n';
             }
 #if AB_STORAGE_HAS_SDCARD
+            if (sd.mounted && sd.upload_recovery[0])
+                response += "upload_recovery: " + String(sd.upload_recovery) + '\n';
             StorageBrowser::MutationStatus status;
             StorageBrowser::mutation_status(status);
             if (status.active || status.succeeded || status.error[0]) {

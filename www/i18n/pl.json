@@ -1079,6 +1079,7 @@
   "storage.state.usbStopping": "Przywracanie dostępu AirBridge",
   "storage.up": "Wyżej",
   "storage.usbFailed": "Przekazanie karty przez USB nie powiodło się",
+  "storage.uploadRecovery": "Sprawdź przerwane nadpisanie: {path}",
   "storage.usbRetry": "Ponów przywracanie karty SD",
   "storage.usbReturn": "Przywróć dostęp AirBridge",
   "storage.usbShare": "Udostępnij przez USB",

@@ -42,7 +42,8 @@ inline bool clear(fs::FS &fs) {
     return location(fs, ready) && !::unlink(ready);
 }
 
-inline bool recover(fs::FS &fs) {
+inline bool recover(fs::FS &fs, char (&pending)[256]) {
+    strcpy(pending, "/.upload-restore"); // The destination is unknown until its CRC checks out.
     char ready[64];
     if (!location(fs, ready)) return false;
     int fd = ::open(ready, O_RDONLY);
@@ -53,6 +54,7 @@ inline bool recover(fs::FS &fs) {
     if (::close(fd) || !read || !receipt.id || !memchr(receipt.target, 0, sizeof(receipt.target)) ||
         !valid_write_path(receipt.target) || !strncasecmp(receipt.target, "/.upload-", 9) ||
         receipt.crc != crc32_ieee(reinterpret_cast<const uint8_t *>(&receipt), offsetof(Receipt, crc))) return false;
+    strcpy(pending, receipt.target);
     char backup[32], part[32];
     snprintf(backup, sizeof(backup), "/.upload-%lu.bak", (unsigned long)receipt.id);
     snprintf(part, sizeof(part), "/.upload-%lu.part", (unsigned long)receipt.id);

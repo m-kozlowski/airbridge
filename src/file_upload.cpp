@@ -19,7 +19,6 @@
 #include <utility>
 #if AB_STORAGE_HAS_SDCARD
 #include <FS.h>
-#include "sd_upload_restore.h"
 #endif
 
 namespace FileUpload {
@@ -112,7 +111,9 @@ void run_upload() {
             if (session.begin(SdStorage::Access::Exclusive)) break;
             vTaskDelay(pdMS_TO_TICKS(10));
         }
-        if (!failure && !session.run([](fs::FS &fs) { return SdStorage::UploadRestore::recover(fs); }))
+        if (!failure && !session.run([&](fs::FS &fs) {
+            return SdStorage::recover_upload(fs, overwrite ? nullptr : path);
+        }))
             failure = "replace_restore_failed";
         if (!failure && !session.ensure_parent(path)) failure = "directory_failed";
         if (!failure && !session.run([&](fs::FS &fs) {
@@ -200,6 +201,9 @@ void run_upload() {
                     failure = "invalid_bootloader";
                 else if (!ResmedFirmwareRepository::bootloader_path(image.bid, path, sizeof(path)) ||
                          !session.ensure_parent(path)) failure = "bootloader_store_failed";
+                else if (!overwrite && !session.run([&](fs::FS &fs) {
+                    return SdStorage::recover_upload(fs, path);
+                })) failure = "replace_restore_failed";
             }
             input.close();
         }

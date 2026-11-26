@@ -868,6 +868,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
         <div class="card">
           <div class="card-header"><span class="label"><span data-i18n="common.sd"></span></span><span id="storageState" class="badge badge-idle">--</span></div>
           <div id="storageUsage"></div>
+          <div id="storageRecovery" role="status" hidden></div>
           <div class="storage-toolbar">
             <div id="storagePath" aria-label="" data-i18n-aria-label="storage.folder">/</div>
             <button class="btn" id="storageUp" onclick="storageUp()"><span data-i18n="storage.up"></span></button>
@@ -5810,6 +5811,9 @@ function renderStorageStatus(data) {
   uiText(document.getElementById('storageState'), uiMessage(STORAGE_STATES[data.sd] || 'storage.state.unavailable'));
   uiText(document.getElementById('storageUsage'), data.sd === 'mounted' ?
     uiMessage('storage.usedTotal', {used:data.sd_used_mb || 0, total:data.sd_total_mb || 0}) : '');
+  const recovery = document.getElementById('storageRecovery');
+  recovery.hidden = !data.sd_upload_recovery;
+  uiText(recovery, recovery.hidden ? '' : uiMessage('storage.uploadRecovery', {path:data.sd_upload_recovery}));
   const usb = document.getElementById('storageUsb');
   usb.hidden = !data.sd_usb_supported;
   uiText(usb, uiMessage(data.sd === 'mounted' ? 'storage.usbShare' :

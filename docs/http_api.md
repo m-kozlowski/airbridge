@@ -83,6 +83,7 @@ before retrying.
 | `esp_time`, `resmed_time` | Local clock strings; `--` when unknown |
 | `oxi`, `oxi_addr`, `oxi_name`, `feeding`, `spo2`, `pulse` | Oximetry; invalid readings are `-1`; `feeding` is `"yes"` or `"no"` |
 | `sd`, `sd_error`, `sd_bus`, `sd_bus_clock_khz` | Storage state; all except `sd` require an SD build |
+| `sd_upload_recovery` | SD only. Path awaiting upload recovery, or `/.upload-restore` if its destination cannot be verified. Empty if none or the card is not locally mounted. |
 | `edf`, `edf_prefix`, `edf_errors` | Recording state; non-SD builds return only `edf: "unsupported"` |
 | `clinical_revision`, `report_revision`, `config_revision` | Change counters; see below |
 | `report_archive_id` | SD builds: verified oximetry archive ID as a decimal string, or `"0"` until verified. An unchanged archive retains its ID and version across ESP restarts. |

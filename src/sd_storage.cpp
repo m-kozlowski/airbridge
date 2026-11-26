@@ -1166,7 +1166,7 @@ void mount_card(bool known_usb_return) {
         put_le16(local_card_id + 13, cid.date);
     }
 #endif
-    if (!UploadRestore::recover(storage_card))
+    if (!recover_upload(storage_card))
         Log::logf(CAT_STORAGE, LOG_WARN, "Cannot recover SD upload; keeping recovery files\n");
     const bool same_card = select_epoch(mount_revision() != 0 && !known_usb_return);
     portENTER_CRITICAL(&status_mux);
@@ -1882,6 +1882,23 @@ bool before_remove(fs::FS &fs, const char *path) {
 #endif
 }
 
+#if AB_STORAGE_HAS_SDCARD
+static void set_upload_recovery(const char *path) {
+    portENTER_CRITICAL(&status_mux);
+    strlcpy(status.upload_recovery, path, sizeof(status.upload_recovery));
+    portEXIT_CRITICAL(&status_mux);
+}
+
+bool recover_upload(fs::FS &fs, const char *create_only) {
+    // Only this worker writes the cached path; status readers copy it under status_mux.
+    if (create_only && !paths_overlap(create_only, status.upload_recovery)) return true;
+    char pending[sizeof(status.upload_recovery)];
+    const bool ok = UploadRestore::recover(fs, pending);
+    set_upload_recovery(ok ? "" : pending);
+    return ok || (create_only && !paths_overlap(create_only, pending));
+}
+#endif
+
 const char *Session::publish_file(const char *temporary, const char *path,
                                   bool overwrite, const char *backup, uint32_t upload_id) const {
 #if AB_STORAGE_HAS_SDCARD
@@ -1897,16 +1914,21 @@ const char *Session::publish_file(const char *temporary, const char *path,
             if (!before_remove(fs, path)) return false;
         }
         if (!OxiExport::before_publish(fs, path)) { error = "day_revision_write"; return false; }
-        if (exists && upload_id && !UploadRestore::arm(fs, upload_id, path)) return false;
-        if (exists && !fs.rename(path, backup)) return false;
-        if (!fs.rename(temporary, path)) {
-            if (exists && !fs.rename(backup, path)) {
-                error = "replace_restore_failed";
-                notify_files_changed(path);
-            }
+        if (exists && upload_id && !UploadRestore::arm(fs, upload_id, path)) {
+            recover_upload(fs);
             return false;
         }
-        if (exists && fs.remove(backup) && upload_id) UploadRestore::clear(fs);
+        const bool moved = !exists || fs.rename(path, backup);
+        const bool installed = moved && fs.rename(temporary, path);
+        if (!installed && exists && moved && !fs.rename(backup, path)) {
+            error = "replace_restore_failed";
+            notify_files_changed(path);
+        }
+        if (exists) {
+            const bool cleaned = installed && fs.remove(backup);
+            if (upload_id && (!cleaned || !UploadRestore::clear(fs))) set_upload_recovery(path);
+        }
+        if (!installed) return false;
         notify_files_changed(path);
         return true;
     });

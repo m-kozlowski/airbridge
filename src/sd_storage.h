@@ -1,5 +1,8 @@
 #pragma once
 
+#ifndef AB_STORAGE_HAS_SDCARD
+#include "board.h"
+#endif
 #include <stdint.h>
 #include <stddef.h>
 #include <type_traits>
@@ -61,6 +64,9 @@ struct Status {
     // First SPI fault is retained until reboot, even if a retry recovered it.
     SpiError spi_error;
     const char *epoch_action = nullptr;
+#if AB_STORAGE_HAS_SDCARD
+    char upload_recovery[256] = {};
+#endif
 };
 
 // Binary storage records use little-endian fields regardless of alignment.
@@ -91,6 +97,8 @@ inline void put_le32(uint8_t *data, uint32_t value) {
 bool write_exact(fs::File &file, const uint8_t *data, size_t size);
 bool valid_path(const char *path);
 bool valid_write_path(const char *path);
+// SD worker only. Create-only uploads need not resolve an unrelated receipt.
+bool recover_upload(fs::FS &fs, const char *create_only = nullptr);
 
 // Boot coordinator only, before init or any worker/network/recorder starts.
 // Replaces the card partition table and creates one empty FAT32 partition.

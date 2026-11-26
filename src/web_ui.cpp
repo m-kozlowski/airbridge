@@ -501,6 +501,7 @@ static void appendStatusFields(Output &json, const DeviceStatus::Snapshot &statu
         jsonAddString(json, "sd_error", sd.error);
         jsonAddString(json, "sd_format_result", SdStorage::format_result_name(sd.format_result));
         jsonAddString(json, "sd_format_error", sd.format_error);
+        jsonAddString(json, "sd_upload_recovery", sd.mounted ? sd.upload_recovery : "");
         const auto &error = sd.spi_error;
         jsonAddBool(json, "sd_spi_error", error.valid);
         if (error.valid) {
@@ -660,7 +661,7 @@ static size_t buildStatusJson(char *out, size_t cap) {
 static const uint32_t STATUS_CACHE_TTL_MS = 500;
 // Includes bounded owner strings at the WebUI escape worst case (two bytes)
 // and uint32 owner revisions/SPI diagnostics.
-static const size_t STATUS_JSON_MAX = AB_STORAGE_HAS_SDCARD ? 6144 : 4096;
+static const size_t STATUS_JSON_MAX = AB_STORAGE_HAS_SDCARD ? 6400 : 4096;
 static String status_cache;
 static uint32_t status_cache_built_at = 0;
 static uint32_t status_cache_config_revision = 0;
@@ -3139,6 +3140,9 @@ static uint16_t statusChanges(const DeviceStatus::Snapshot &a,
         a.storage.card_type != b.storage.card_type ||
         a.storage.card_bytes != b.storage.card_bytes || a.storage.used_bytes != b.storage.used_bytes ||
         a.storage.usb_supported != b.storage.usb_supported ||
+#if AB_STORAGE_HAS_SDCARD
+        strcmp(a.storage.upload_recovery, b.storage.upload_recovery) ||
+#endif
         strcmp(a.storage.error, b.storage.error) ||
         a.storage.format_result != b.storage.format_result ||
         strcmp(a.storage.format_error, b.storage.format_error))

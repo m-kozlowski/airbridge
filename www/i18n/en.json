@@ -1067,6 +1067,7 @@
   "storage.state.usbStopping": "Returning to AirBridge",
   "storage.up": "Up",
   "storage.usbFailed": "USB handoff failed",
+  "storage.uploadRecovery": "Upload recovery needs attention: {path}",
   "storage.usbRetry": "Retry SD return",
   "storage.usbReturn": "Return to AirBridge",
   "storage.usbShare": "Share via USB",
