@@ -104,7 +104,13 @@ uint32_t file_scope_mask(const char *path) {
             mask |= 1u << unsigned(FileScope::OximetryExport);
         if (!ext || !strcasecmp(ext, ".bin") || !strcasecmp(ext, ".json"))
             mask |= 1u << unsigned(FileScope::Oximetry);
-        if (!ext || !strcasecmp(ext, ".bin")) mask |= 1u << unsigned(FileScope::RingSamples);
+        // Creating clock/YYYY/MM before the first observation in a new month
+        // does not touch any BIN in the source's recording directories.
+        constexpr char prefix[] = "/airbridge/oximetry/";
+        const char *sub = !strncasecmp(path, prefix, sizeof(prefix) - 1)
+            ? strchr(path + sizeof(prefix) - 1, '/') : nullptr;
+        const bool clock = sub && !strncasecmp(sub, "/clock", 6) && (!sub[6] || sub[6] == '/');
+        if (!clock && (!ext || !strcasecmp(ext, ".bin"))) mask |= 1u << unsigned(FileScope::RingSamples);
         if (!ext || (!strcasecmp(ext, ".csv") && !strncasecmp(strrchr(path, '/') + 1, "live-", 5)))
             mask |= 1u << unsigned(FileScope::LiveOximetry);
     }

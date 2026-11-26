@@ -32,6 +32,8 @@ struct Parts : OxiArchive::Items<Extent> {
 bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryChange (&folders)[2],
                 uint32_t rfiles, uint32_t lfiles, uint32_t clocks, bool *capacity_failed);
 bool stage_recording(const Parts &parts);
+// Retain sealed extents if the BIN, winning UTC and EDF clock still match.
+bool retain_ring(const Recording &clock, bool &retained);
 bool finish_scan();
 using VisitRecording = std::function<bool(const Parts &)>;
 bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, const VisitRecording &visit);

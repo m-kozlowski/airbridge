@@ -298,9 +298,21 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
 }
 
 bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry::Parts *parts,
-             bool &converted, bool *capacity_failed) {
+             bool &converted, bool *capacity_failed, bool incremental = false) {
     const auto base = root + "/" + std::string(b.id, 8) + "/" + b.id;
     const auto bin = base + ".bin";
+    ReportOximetry::Part track;
+    strlcpy(track.source, source, sizeof(track.source));
+    if (b.serial) strlcpy(track.serial, source, sizeof(track.serial));
+    char addr[17];
+    if (OximetryCsv::ble_source(b.peer, addr)) strlcpy(track.peer, addr, sizeof(track.peer));
+    strlcpy(track.path, bin.c_str(), sizeof(track.path));
+    track.utc_start_ms = b.utc * int64_t(1000);
+    if (incremental && !failed_folders.count) {
+        bool retained;
+        if (!ReportOximetry::retain_ring(track, retained)) return false;
+        if (retained) return true;
+    }
     Turn sd;
     Reader in;
     if (!sd.acquire() || !in.open(sd, bin.c_str())) return false;
@@ -321,16 +333,9 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     Items<Slice> axis;
     Slice clock{};
     if (!slices(b, axis, clock, capacity_failed)) return false;
-    ReportOximetry::Part track;
-    strlcpy(track.source, source, sizeof(track.source));
-    if (b.serial) strlcpy(track.serial, source, sizeof(track.serial));
-    char addr[17];
-    if (OximetryCsv::ble_source(b.peer, addr)) strlcpy(track.peer, addr, sizeof(track.peer));
-    strlcpy(track.path, bin.c_str(), sizeof(track.path));
     track.size = in.size();
     track.stride = b.layout.stride();
     track.step = b.interval * 1000;
-    track.utc_start_ms = b.utc * int64_t(1000);
     for (size_t a = 0; parts && a < axis.count; ++a) {
         const uint32_t limit = a+1 < axis.count ? axis.p[a+1].first : b.samples;
         for (uint32_t i = axis.p[a].first; i < limit;) {
@@ -372,7 +377,7 @@ bool read_clocks(const std::string &root, const char *source, SourceIdentity &id
 }
 
 bool archive_source(const char *source, const char *day, const ReportOximetry::VisitRecording &visit,
-                    bool *capacity_failed = nullptr, const char *file = "") {
+                    bool *capacity_failed = nullptr, const char *file = "", bool incremental = false) {
     const auto root = std::string(Root) + "/" + source;
     // Parse original clock JSONs once per source. If more BINs follow this
     // window, replay just the validated facts, preserving observation order.
@@ -400,7 +405,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
             bool converted = true;
             ReportOximetry::Parts parts;
             parts.capacity_failed = capacity_failed;
-            if (!convert(root, source, bin, visit ? &parts : nullptr, converted, capacity_failed) ||
+            if (!convert(root, source, bin, visit ? &parts : nullptr, converted, capacity_failed, incremental) ||
                 (visit && !visit(parts))) return false;
             if (!converted) {
                 if (!visit) return false;
@@ -451,7 +456,7 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
         for (size_t i = 0; i < sources.count; ++i)
             if ((!*folder.source || !strcasecmp(folder.source, sources.p[i].text)) &&
                 !archive_source(sources.p[i].text, folder.day, ReportOximetry::stage_recording,
-                                capacity_failed, folder.file)) return false;
+                                capacity_failed, folder.file, incremental)) return false;
     }
     if (live && !ReportOximetry::scan_live(folders[1], capacity_failed, ReportOximetry::stage_recording)) return false;
     if ((rings && (old_files != files_revision(FileScope::Oximetry) || old_clocks != EdfCatalog::revision())) ||
