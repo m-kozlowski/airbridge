@@ -47,6 +47,8 @@ inline bool before(const Original &a, const Original &b) {
     return d ? d > 0 : strcmp(a.name, b.name) < 0;
 }
 
+// Start at cursor 0. Every nonfinal page has six originals; a short or
+// empty page ends the sequence. Nonempty pages advance the opaque cursor.
 using ReadPage = std::function<bool(uint32_t &, Original (&)[6], unsigned &)>;
 
 // An immutable span cursor skips chart blocks. Each range describes whole
@@ -118,13 +120,14 @@ struct Window {
                const std::function<bool(const Original &, bool &)> &check_clean) {
         bool exact = false, ambiguous = false;
         uint32_t width = 1;
-        uint32_t ordinal = 0;
+        uint32_t cursor = 0;
         unsigned n;
         do {
-            const auto first = ordinal;
-            if (stop() || !read(ordinal, batch, n)) return false;
+            const auto first = cursor;
+            if (stop() || !read(cursor, batch, n)) return false;
             if (!n) break;
-            Range r{Folder(batch[0]), Folder(batch[0]), batch[0].start, batch[0].end, first, ordinal, total};
+            if (!cursor || cursor == first || n > 6 || UINT32_MAX - total < n) return false;
+            Range r{Folder(batch[0]), Folder(batch[0]), batch[0].start, batch[0].end, first, cursor, total};
             for (unsigned i = 0; i < n; ++i) {
                 const auto &o = batch[i];
                 if (r.clean && !check_clean(o, r.clean)) return false;
@@ -174,10 +177,14 @@ struct Window {
 
     template<class Row> bool each(const Range &r, const ReadPage &read, const Stop &stop, Row row) {
         uint32_t pos = r.first, i = r.base;
-        while (pos < r.limit) {
+        // A cursor identifies a position in this sealed view, not its rank.
+        // Reused physical slots can put the next page before the current one.
+        for (unsigned page = 0; page < r.pages; ++page) {
             const auto prev = pos;
             unsigned n;
-            if (stop() || !read(pos, batch, n) || pos <= prev || pos > r.limit) return false;
+            const bool last = page + 1 == r.pages;
+            if (stop() || !read(pos, batch, n) || pos == prev || !n || n > 6 ||
+                (!last && n != 6) || (pos == r.limit) != last) return false;
             for (unsigned j = 0; j < n; ++j, ++i) if (!row(batch[j], i)) return false;
         }
         return true;
