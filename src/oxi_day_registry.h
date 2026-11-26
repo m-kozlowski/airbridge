@@ -4,6 +4,54 @@
 
 namespace OxiDayRegistry {
 bool discard_seal(fs::FS &fs);
+enum class Scratch { Recordings, Extents, Clocks };
+bool scratch_io(const SdStorage::Session &sd, Scratch table, bool write,
+                uint64_t offset, void *data, size_t bytes);
+bool clear_scratch(const SdStorage::Session &sd);
+
+// Private to a scan, never reopened across boots. Short inputs stay in the
+// first page. Spilled pages can be reread after yielding the SD session.
+template<class T, size_t N> struct ScanPage {
+    T data[N]{};
+    size_t base = 0, used = 0, count = 0;
+    bool dirty = false;
+
+    bool flush(const SdStorage::Session &sd, Scratch table) {
+        if (dirty && !scratch_io(sd, table, true, offset(base), data, used * sizeof(T))) return false;
+        dirty = false;
+        return true;
+    }
+    bool append(const SdStorage::Session &sd, Scratch table, const T *p, size_t n) {
+        while (n) {
+            if (used == N) {
+                if (!flush(sd, table)) return false;
+                base = count; used = 0;
+            }
+            const size_t take = std::min(n, N - used);
+            std::copy_n(p, take, data + used);
+            used += take; count += take; p += take; n -= take; dirty = true;
+        }
+        return true;
+    }
+    bool read(const SdStorage::Session &sd, Scratch table, size_t index, T *out, size_t n) {
+        if (index > count || n > count - index) return false;
+        while (n) {
+            if (index < base || index >= base + used) {
+                if (!flush(sd, table)) return false;
+                const auto first = index / N * N, size = std::min(N, count - first);
+                used = 0;
+                if (!scratch_io(sd, table, false, offset(first), data, size * sizeof(T))) return false;
+                base = first; used = size;
+            }
+            const size_t take = std::min(n, base + used - index);
+            std::copy_n(data + (index - base), take, out);
+            index += take; out += take; n -= take;
+        }
+        return true;
+    }
+private:
+    static uint64_t offset(size_t index) { return uint64_t(index / N) * (sizeof(data) + sizeof(uint32_t)); }
+};
 
 // The day chain runs backwards. Each page contains rows in ascending order.
 // Start at offset 0; after a successful read, previous == 0 ends the chain.
@@ -15,6 +63,7 @@ struct Page {
 class View {
 public:
     bool open(const SdStorage::Session &sd, ReportOximetry::Identity expected);
+    bool blocks(const SdStorage::Session &sd, uint32_t ordinal, Page &out) const;
     bool groups(const SdStorage::Session &sd, uint8_t (&mask)[32]) const;
     bool dates(const SdStorage::Session &sd, uint8_t group, uint8_t (&mask)[32]) const;
     bool page(const SdStorage::Session &sd, uint16_t day, uint32_t offset, Page &out) const;

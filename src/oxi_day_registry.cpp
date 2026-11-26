@@ -19,6 +19,8 @@ using namespace SdStorage;
 using namespace ReportOximetry;
 constexpr char Banks[][28] = {"/airbridge/oxi-index/a.bin", "/airbridge/oxi-index/b.bin"};
 constexpr char Seal[] = "/airbridge/oxi-index/seal";
+constexpr char ScratchFiles[][36] = {"/airbridge/oxi-index/records.tmp", "/airbridge/oxi-index/blocks.tmp",
+                                     "/airbridge/oxi-index/clocks.tmp"};
 constexpr size_t Head = 56, Directory = 256 * 4, Entry = 336, PageHeader = 8, Batch = 6;
 static_assert(sizeof(Page::rows) / sizeof(Part) == Batch);
 struct BankInfo {
@@ -367,6 +369,33 @@ bool discard_seal(fs::FS &fs) {
     return native(fs, Seal, path) && (!::unlink(path) || errno == ENOENT);
 }
 
+bool scratch_io(const Session &sd, Scratch table, bool write, uint64_t offset, void *data, size_t bytes) {
+    const char *path = ScratchFiles[static_cast<unsigned>(table)];
+    if (offset + bytes + sizeof(uint32_t) > INT32_MAX) return false;
+    auto io = [&](fs::FS &fs) {
+        const int fd = open_file(fs, path, write ? O_RDWR | (offset ? 0 : O_TRUNC | O_CREAT) : O_RDONLY);
+        if (fd < 0) return false;
+        bool ok = at(fd, offset) && (write ? ::write(fd, data, bytes) : ::read(fd, data, bytes)) == ssize_t(bytes);
+        if (ok) {
+            auto crc = crc32_ieee(static_cast<const uint8_t *>(data), bytes);
+            uint32_t stored;
+            ok = write ? ::write(fd, &crc, sizeof(crc)) == sizeof(crc) :
+                 ::read(fd, &stored, sizeof(stored)) == sizeof(stored) && crc == stored;
+        }
+        return !::close(fd) && ok;
+    };
+    return write ? (offset || sd.ensure_parent(path, false)) && sd.mutate(path, io) : sd.run(io);
+}
+bool clear_scratch(const Session &sd) {
+    return sd.mutate(ScratchFiles[0], [&](fs::FS &fs) {
+        for (const auto &path : ScratchFiles) {
+            NativePath full;
+            if (!native(fs, path, full) || (::unlink(full) && errno != ENOENT)) return false;
+        }
+        return true;
+    });
+}
+
 bool View::open(const Session &sd, Identity expected) {
     *this = {};
     BankInfo bank;
@@ -396,6 +425,19 @@ bool View::directory(int fd, uint8_t group, uint32_t &pos) const {
     return pointer(fd, Head + 4 * group, pos) && (!pos ||
         (pos >= FirstRow + rows_ * (monthly_ ? Locator : Entry) &&
          uint64_t(pos) + (monthly_ ? DayDirectory : Directory) <= length_));
+}
+bool View::blocks(const Session &sd, uint32_t ordinal, Page &out) const {
+    out.count = 0;
+    if (ordinal > rows_) return false;
+    return read(sd, [&](fs::FS &fs, int fd) {
+        MonthFile month{fs, sequence_};
+        uint8_t row[Entry];
+        for (; ordinal < rows_ && out.count < Batch; ++ordinal) {
+            if (!stored_row(fd, month, monthly_, ordinal, row) || !decode(row, out.rows[out.count])) return false;
+            ++out.count;
+        }
+        return month.finish();
+    });
 }
 bool View::groups(const Session &sd, uint8_t (&mask)[32]) const {
     memset(mask, 0, sizeof(mask));
@@ -547,8 +589,7 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         return T::More;
     }
 
-    // Only ring_csv changes the input arrays. Prepare a bounded page on
-    // its stack, not on sd_io's stack or under the report's index mutex.
+    // Assemble the page on ring_csv, before entering the SD worker callback.
     auto next = *this;
     uint8_t page[PageHeader + Batch * Entry + 4]{};
     uint8_t old[Entry];

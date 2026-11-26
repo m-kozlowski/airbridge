@@ -5,6 +5,8 @@
 #include "sd_storage.h"
 #include <Arduino.h>
 #include <FS.h>
+#include <algorithm>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
@@ -60,6 +62,15 @@ template <class T> struct Items {
 struct Name {
     char text[34]{};
 };
+template<class T> void sort_names(Items<T> &items) {
+    if (items.count > 1) std::sort(items.p, items.p + items.count,
+        [](const T &a, const T &b) {
+            const char *x = a.text, *y = b.text;
+            while (*x && *x == *y) { ++x; ++y; }
+            // Match the full path, including the slash after a source prefix.
+            return (*x ? *x : '/') < (*y ? *y : '/');
+        });
+}
 inline bool digits(std::string_view s, size_t n) {
     return s.size() == n && s.find_first_not_of("0123456789") == s.npos;
 }
@@ -91,10 +102,44 @@ bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept, b
     return sd.acquire() && names(sd, path, items, dirs, accept, capacity_failed);
 }
 
-inline bool recording_days(const std::string &root, const char *day, Items<Name> &days, bool *capacity_failed = nullptr) {
-    if (!*day) return names(root, days, true, [](auto n) { return digits(n, 8); }, capacity_failed);
-    Name selected{};
-    memcpy(selected.text, day, 9);
-    return days.push(selected, capacity_failed);
+// No directory handle survives descent into a recording. A ten-year radix
+// window preserves lexical ordering and accepts the same eight-digit names.
+template<class Visit>
+bool recording_days(const std::string &root, const char *day, bool *capacity_failed, Visit visit) {
+    if (*day) return visit(day);
+    struct Window { uint8_t decades[125]{}, suffixes[12500]{}; };
+    auto *mem = aircannect::Memory::alloc_large(sizeof(Window), false);
+    if (!mem) return no_capacity(capacity_failed);
+    std::unique_ptr<Window, decltype(&aircannect::Memory::free)> w(new (mem) Window{}, aircannect::Memory::free);
+    int loaded = -1;
+    auto list = [&](bool first) {
+        Turn sd;
+        return sd.acquire() && entries(sd, root, [&](const Reader::Entry &e) {
+            if (!e.directory || !digits(e.name, 8)) return true;
+            const int number = atoi(e.name), decade = number / 100000, suffix = number % 100000;
+            if (first) {
+                w->decades[decade / 8] |= 1u << (decade % 8);
+                if (loaded < 0) loaded = decade;
+            }
+            if (loaded == decade) w->suffixes[suffix / 8] |= 1u << (suffix % 8);
+            return true;
+        });
+    };
+    if (!list(true)) return false;
+    for (int d = 0; d < 1000; ++d) {
+        if (!(w->decades[d / 8] & (1u << (d % 8)))) continue;
+        if (d != loaded) {
+            loaded = d;
+            memset(w->suffixes, 0, sizeof(w->suffixes));
+            if (!list(false)) return false;
+        }
+        for (unsigned i = 0; i < sizeof(w->suffixes); ++i)
+            for (unsigned bits = w->suffixes[i]; bits; bits &= bits - 1) {
+                char date[11];
+                snprintf(date, sizeof(date), "%08u", unsigned(d) * 100000 + i * 8 + __builtin_ctz(bits));
+                if (!visit(date)) return false;
+            }
+    }
+    return true;
 }
 }
