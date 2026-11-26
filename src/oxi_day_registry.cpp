@@ -632,13 +632,21 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
     if (complete) return T::Done;
     if (!sequence) {
         BankInfo slots[2]{};
+        uint32_t base = active_sequence;
         if (!sd.ensure_parent(Banks[0], false) || !sd.run([&](fs::FS &fs) {
-            return committed(fs, 0, slots[0]) && committed(fs, 1, slots[1]);
+            if (!committed(fs, 0, slots[0]) || !committed(fs, 1, slots[1])) return false;
+            if (!base) {
+                uint32_t seq;
+                uint64_t id;
+                if (!load_seal(fs, seq, id)) return false;
+                const auto &candidate = slots[seq & 1];
+                // A reset may leave a newer header on the other bank, without its seal.
+                base = seq && id && candidate.seq == seq && candidate.id == id &&
+                    candidate.epoch == media ? seq : std::max(slots[0].seq, slots[1].seq);
+            }
+            return true;
         })) return T::Failed;
-        const auto &prev = slots[active_sequence ? active_sequence & 1 : slots[1].seq > slots[0].seq];
-        // A header can reach disk before its seal. Always write opposite the bank
-        // still published to readers, even if an unsealed header has a higher sequence.
-        const auto base = active_sequence ? active_sequence : prev.seq;
+        const auto &prev = slots[base & 1];
         const auto seq = base + 1;
         if (!seq || !sd.mutate(Banks[seq & 1], [&](fs::FS &fs) {
             if (!read_seal(fs, prev.seq, prev.id, sealed_base)) return false;
