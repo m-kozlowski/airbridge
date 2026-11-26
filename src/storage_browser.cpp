@@ -413,7 +413,7 @@ const char *mutate(Job &job, uint32_t &changed) {
             if (!check(fs)) return false;
             error = "rename_failed";
             if (!SdStorage::before_remove(fs, job.request.path) || !fs.rename(job.request.path, destination)) return false;
-            SdStorage::notify_files_changed(job.request.path, destination);
+            SdStorage::file_edited(fs, job.request.path, destination);
             return true;
         });
         if (!renamed) return error;
@@ -431,7 +431,7 @@ const char *mutate(Job &job, uint32_t &changed) {
             if (job.cancelled.load()) return false;
             if (!SdStorage::before_remove(fs, entry.path) ||
                 !(entry.directory ? fs.rmdir(entry.path) : fs.remove(entry.path))) return false;
-            SdStorage::notify_files_changed(entry.path);
+            SdStorage::file_edited(fs, entry.path);
             return true;
         });
         if (!removed) { error = job.session.valid() ? "delete_failed" : "cancelled"; break; }

@@ -99,6 +99,8 @@ bool valid_path(const char *path);
 bool valid_write_path(const char *path);
 // SD worker only. Create-only uploads need not resolve an unrelated receipt.
 bool recover_upload(fs::FS &fs, const char *create_only = nullptr);
+// SD worker, after a successful file-browser rename or removal.
+void file_edited(fs::FS &fs, const char *path, const char *destination = nullptr);
 
 // Boot coordinator only, before init or any worker/network/recorder starts.
 // Replaces the card partition table and creates one empty FAT32 partition.

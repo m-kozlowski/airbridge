@@ -1897,6 +1897,15 @@ bool recover_upload(fs::FS &fs, const char *create_only) {
     set_upload_recovery(ok ? "" : pending);
     return ok || (create_only && !paths_overlap(create_only, pending));
 }
+
+void file_edited(fs::FS &fs, const char *path, const char *destination) {
+    notify_files_changed(path, destination);
+    if (!status.upload_recovery[0]) return;
+    auto relevant = [](const char *p) {
+        return p && (!strncasecmp(p, "/.upload-", 9) || paths_overlap(p, status.upload_recovery));
+    };
+    if (relevant(path) || relevant(destination)) recover_upload(fs);
+}
 #endif
 
 const char *Session::publish_file(const char *temporary, const char *path,
@@ -1926,7 +1935,7 @@ const char *Session::publish_file(const char *temporary, const char *path,
         }
         if (exists) {
             const bool cleaned = installed && fs.remove(backup);
-            if (upload_id && (!cleaned || !UploadRestore::clear(fs))) set_upload_recovery(path);
+            if (upload_id && (!cleaned || !UploadRestore::clear(fs))) recover_upload(fs);
         }
         if (!installed) return false;
         notify_files_changed(path);

@@ -97,9 +97,8 @@ void run_upload() {
     char temporary[256] = {};
     char backup[64] = {};
     bool private_created = false;
+    uint32_t file_id = id;
     if (destination == Destination::Sd) {
-        snprintf(temporary, sizeof(temporary), "/.upload-%lu.part", static_cast<unsigned long>(id));
-        snprintf(backup, sizeof(backup), "/.upload-%lu.bak", static_cast<unsigned long>(id));
         const uint32_t started = millis();
         for (;;) {
             const Result admission = sd_admission();
@@ -121,8 +120,21 @@ void run_upload() {
                 fs::File current = fs.open(path);
                 if (!overwrite || !current || current.isDirectory()) return false;
             }
-            return !fs.exists(temporary) && !fs.exists(backup);
+            return true;
         })) failure = "file_exists";
+        // The public token was already returned. A previous boot may own its filenames.
+        while (!failure) {
+            snprintf(temporary, sizeof(temporary), "/.upload-%lu.part", static_cast<unsigned long>(file_id));
+            snprintf(backup, sizeof(backup), "/.upload-%lu.bak", static_cast<unsigned long>(file_id));
+            bool occupied = false;
+            if (interrupted() || !session.run([&](fs::FS &fs) {
+                occupied = fs.exists(temporary) || fs.exists(backup);
+                return true;
+            })) failure = "storage_busy";
+            if (!occupied) break;
+            if (!++file_id) file_id = 1;
+            if (file_id == id) failure = "open_failed";
+        }
         if (!failure && !(private_created = output.open(session, temporary))) failure = "open_failed";
     }
 #else
@@ -217,7 +229,7 @@ void run_upload() {
         xSemaphoreGive(mutex);
 #if AB_STORAGE_HAS_SDCARD
         if (!failure && !interrupted() && destination == Destination::Sd) {
-            failure = session.publish_file(temporary, path, overwrite, backup, id);
+            failure = session.publish_file(temporary, path, overwrite, backup, file_id);
             committed = !failure;
         }
 #endif
