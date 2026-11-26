@@ -16,7 +16,7 @@
 namespace ReportOximetry {
 namespace {
 using namespace OxiArchive;
-constexpr uint16_t JitterMs = 200, DefaultHold = 1000 + JitterMs;
+constexpr uint16_t JitterMs = 200;
 constexpr uint32_t LiveBlock = 96 * 1024;
 Parts ring_index, live_index;
 uint32_t ring_files = 0, live_files = 0, ring_clocks = 0;
@@ -548,7 +548,12 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
         std::lock_guard<std::mutex> state(identity_mutex);
         published = {};
     }
-    const auto result = cursor.step(sd, generation, ring_index, live_index, ring_files, live_files);
+    const OxiDayRegistry::Build::Input parts{ring_index.count + live_index.count, nullptr,
+        [](void *, size_t i, Part &p) {
+            p = i < ring_index.count ? ring_index.at(i) : live_index.at(i - ring_index.count);
+            return true;
+        }};
+    const auto result = cursor.step(sd, generation, parts, ring_files, live_files);
     if (result == RegistryTurn::Done) {
         std::lock_guard<std::mutex> lock(index_mutex);
         std::lock_guard<std::mutex> state(identity_mutex);
@@ -562,35 +567,21 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     return result;
 }
 
-bool originals(Items<Original> &out, bool &ready) {
-    std::lock_guard<std::mutex> lock(index_mutex);
-    ready = rings_loaded && live_loaded && ring_files == files_revision(FileScope::Oximetry) &&
-            live_files == files_revision(FileScope::LiveOximetry);
+bool originals(const SdStorage::Session &sd, Items<Original> &out, bool &ready) {
+    const auto archive = identity();
+    ready = archive.id != 0;
     if (!ready) return true;
-    for (const auto *list : {&ring_index, &live_index}) {
-        uint32_t previous = UINT32_MAX;
-        for (size_t i = 0; i < list->count; ++i) {
-            const auto &p = list->p[i];
-            const auto &r = list->recordings.p[p.recording];
-            if (p.recording != previous) {
-                Original o;
-                o.live = !r.stride;
-                strlcpy(o.source, r.source, sizeof(o.source));
-                strlcpy(o.device, o.live ? r.source : r.device, sizeof(o.device));
-                strlcpy(o.serial, r.serial, sizeof(o.serial));
-                const char *name = strrchr(r.path, '/') + 1;
-                strlcpy(o.name, name, sizeof(o.name));
-                if (!o.live) strcpy(o.name + strlen(o.name) - 3, "csv");
-                o.start = o.end = r.utc_start_ms;
-                if (!out.push(o)) return false;
-                previous = p.recording;
-            }
-            auto &o = out.p[out.count - 1];
-            // Display freshness does not extend the interval matched by SleepHQ.
-            o.end = o.live ? p.end - r.offset * 1000 - (r.hold_ms - DefaultHold) : o.end + p.end - p.start;
-        }
-    }
-    return true;
+    OxiDayRegistry::View view;
+    if (!view.open(sd, archive)) return false;
+    uint32_t ordinal = 0;
+    unsigned n;
+    Original batch[6];
+    do {
+        if (!view.originals(sd, ordinal, batch, n)) return false;
+        for (unsigned i = 0; i < n; ++i) if (!out.push(batch[i])) return false;
+    } while (n == 6);
+    const auto now = identity();
+    return now.id == archive.id && now.version == archive.version;
 }
 
 bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive) {

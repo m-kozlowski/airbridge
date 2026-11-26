@@ -1363,7 +1363,7 @@ static bool selected_csv(const std::string &account, const char *preference, con
     }
     OxiArchive::Items<ReportOximetry::Original> records;
     bool ready = false;
-    if (!ReportOximetry::originals(records, ready)) return false;
+    if (!ReportOximetry::originals(storage, records, ready)) return false;
     if (!ready) {
         if (error) copy_text(error, error_size, "catalog_not_ready");
         return false;

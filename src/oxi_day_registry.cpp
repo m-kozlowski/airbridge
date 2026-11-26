@@ -6,6 +6,8 @@
 #include <FS.h>
 #include <algorithm>
 #include <cerrno>
+#include <climits>
+#include <ctime>
 #include <fcntl.h>
 #include <esp_random.h>
 #include <sys/stat.h>
@@ -22,12 +24,17 @@ static_assert(sizeof(Page::rows) / sizeof(Part) == Batch);
 struct BankInfo {
     uint64_t epoch = 0, id = 0;
     uint32_t seq = 0, count = 0, high_id = 0, version = 0, length = 0;
+    bool monthly = false;
 };
 constexpr size_t BlockId = 16, BlockVersion = 20, Axis = 24, Path = 60, BootPart = 328, RowCheck = 332;
 constexpr uint32_t FirstRow = Head + Directory;
-constexpr uint8_t zeroes[FirstRow] = {};
+constexpr unsigned Locator = 12, MonthHeader = 20;
+constexpr unsigned Span = 20;
+constexpr unsigned DayDirectory = 2 * Directory;
+constexpr uint8_t zeroes[DayDirectory] = {};
 
-bool native(fs::FS &fs, const char *file, char (&path)[64]) {
+using NativePath = char[128]; // Mount prefix plus the longest monthly bank filename.
+bool native(fs::FS &fs, const char *file, NativePath &path) {
     const auto *mount = fs.mountpoint();
     if (!mount || !*mount || snprintf(path, sizeof(path), "%s%s", mount, file) >= int(sizeof(path))) {
         errno = EINVAL;
@@ -36,7 +43,7 @@ bool native(fs::FS &fs, const char *file, char (&path)[64]) {
     return true;
 }
 int open_file(fs::FS &fs, const char *file, int flags) {
-    char path[64];
+    NativePath path;
     return native(fs, file, path) ? ::open(path, flags, 0666) : -1;
 }
 // A seal identifies one fully committed bank. Missing or torn is a cache miss;
@@ -83,6 +90,12 @@ bool pointer(int fd, uint32_t pos, uint32_t &value) {
     value = get_le32(bytes);
     return true;
 }
+bool day_pointer(int fd, uint32_t base, uint16_t day, uint32_t &value) {
+    uint8_t bytes[8];
+    if (!at(fd, base + 8 * (day & 255)) || ::read(fd, bytes, sizeof(bytes)) != sizeof(bytes)) return false;
+    value = get_le32(bytes);
+    return value ? value >= MonthHeader && get_le32(bytes + 4) == crc32_ieee(bytes, 4) : !get_le32(bytes + 4);
+}
 bool directory_mask(int fd, uint32_t pos, uint32_t first, uint32_t last, uint8_t (&mask)[32]) {
     if (!at(fd, pos)) return false;
     uint8_t slots[128];
@@ -115,8 +128,11 @@ bool committed(fs::FS &fs, unsigned slot, BankInfo &info) {
         if (ok && get_le32(h + 12) == st.st_size && (get_le32(h + 8) & 1) == slot) {
             if (!memcmp(h, "ABOXDAY1", 8) && get_le32(h + 36) == crc32_ieee(h, 36)) {
                 info.seq = get_le32(h + 8); // Keep v1 until the first durable IDs commit.
-            } else if (!memcmp(h, "ABOXDAY2", 8) && get_le32(h + 52) == crc32_ieee(h, 52) &&
-                       uint64_t(FirstRow) + uint64_t(get_le32(h + 36)) * Entry <= uint64_t(st.st_size)) {
+            } else if ((!memcmp(h, "ABOXDAY2", 8) || !memcmp(h, "ABOXDAY3", 8)) &&
+                       get_le32(h + 52) == crc32_ieee(h, 52) &&
+                       uint64_t(FirstRow) + uint64_t(get_le32(h + 36)) *
+                           (h[7] == '3' ? Locator : Entry) <= uint64_t(st.st_size)) {
+                info.monthly = h[7] == '3';
                 info.seq = get_le32(h + 8);
                 info.epoch = word64(h + 16);
                 info.length = get_le32(h + 12);
@@ -168,6 +184,88 @@ bool decode(const uint8_t *row, Part &p) {
         field(p.path) && field(p.source) && field(p.peer) && field(p.serial) && field(p.device);
 }
 
+unsigned month_of(uint16_t day) {
+    const time_t t = int64_t(day) * 86400;
+    tm date{};
+    gmtime_r(&t, &date);
+    return unsigned(date.tm_year - 70) * 12 + date.tm_mon;
+}
+
+// Stays open only inside one SD operation, including consecutive rows in
+// the same month. Never reuse an inactive slot's file without truncating it.
+struct MonthFile {
+    fs::FS &fs;
+    uint32_t sequence;
+    uint8_t *created = nullptr;
+    int fd = -1;
+    unsigned current = UINT_MAX;
+    uint32_t length = MonthHeader;
+    bool damaged = false, dirty = false;
+    ~MonthFile() { if (fd >= 0) ::close(fd); }
+    bool save_length() {
+        uint8_t h[MonthHeader]{'O','X','M','1'};
+        put_le32(h + 4, sequence); put_le32(h + 8, current); put_le32(h + 12, length);
+        put_le32(h + 16, crc32_ieee(h, 16));
+        return write_at(fd, 0, h, sizeof(h));
+    }
+    bool finish() {
+        const int file = fd;
+        const bool ok = !dirty || save_length();
+        fd = -1; current = UINT_MAX; dirty = false;
+        return (file < 0 || !::close(file)) && ok;
+    }
+    bool select(unsigned month) {
+        if (month >= sizeof(Build::months) * 8) { damaged = true; return false; }
+        if (current == month) return true;
+        if (!finish()) return false;
+        char path[48];
+        snprintf(path, sizeof(path), "/airbridge/oxi-index/%c-%04u%02u.bin",
+                 sequence & 1 ? 'b' : 'a', 1970 + month / 12, 1 + month % 12);
+        const auto bit = uint8_t(1u << (month % 8));
+        const bool fresh = created && !(created[month / 8] & bit);
+        fd = open_file(fs, path, fresh ? O_TRUNC | O_CREAT | O_RDWR : created ? O_RDWR : O_RDONLY);
+        if (fd < 0) { damaged = errno == ENOENT; return false; }
+        current = month;
+        if (fresh) {
+            length = MonthHeader;
+            if (!save_length()) return false;
+            created[month / 8] |= bit;
+        } else {
+            uint8_t h[MonthHeader];
+            struct stat st{};
+            const auto n = ::read(fd, h, sizeof(h));
+            if (n < 0 || ::fstat(fd, &st)) return false;
+            if (n != sizeof(h) || memcmp(h, "OXM1", 4) || get_le32(h + 4) != sequence ||
+                get_le32(h + 8) != month || get_le32(h + 12) != st.st_size ||
+                get_le32(h + 16) != crc32_ieee(h, 16)) { damaged = true; return false; }
+            length = get_le32(h + 12);
+        }
+        return true;
+    }
+    bool append(const uint8_t *p, size_t n, uint32_t &offset) {
+        if (uint64_t(length) + n > INT32_MAX || !write_at(fd, length, p, n)) return false;
+        offset = length;
+        length += n; dirty = true;
+        return true;
+    }
+};
+
+bool locator(int index, uint32_t ordinal, uint8_t (&loc)[Locator], bool &damaged) {
+    if (!at(index, FirstRow + ordinal * Locator) || ::read(index, loc, Locator) != Locator) return false;
+    damaged = get_le32(loc + 8) != crc32_ieee(loc, 8) || get_le32(loc + 4) < MonthHeader ||
+              get_le16(loc) > get_le16(loc + 2);
+    return !damaged;
+}
+bool stored_row(int index, MonthFile &month, bool monthly, uint32_t ordinal, uint8_t *row) {
+    if (!monthly) return at(index, FirstRow + ordinal * Entry) && ::read(index, row, Entry) == Entry;
+    uint8_t loc[Locator];
+    if (!locator(index, ordinal, loc, month.damaged) ||
+        !month.select(month_of(get_le16(loc))) || !at(month.fd, get_le32(loc + 4))) return false;
+    const auto n = ::read(month.fd, row, Entry);
+    if (n >= 0 && n != Entry) month.damaged = true;
+    return n == Entry;
+}
+
 // Both inputs use publish()'s ordering: BIN before live, then path and first byte.
 int compare_key(const uint8_t *a, const uint8_t *b) {
     if (bool(a[58]) != bool(b[58])) return a[58] ? -1 : 1;
@@ -175,7 +273,7 @@ int compare_key(const uint8_t *a, const uint8_t *b) {
     const auto x = get_le32(a), y = get_le32(b);
     return x == y ? 0 : x < y ? -1 : 1;
 }
-bool merge_rows(fs::FS &fs, int fd, Build &n, uint8_t *rows, unsigned count, uint8_t *old,
+bool merge_rows(fs::FS &fs, int fd, Build &n, size_t total, uint8_t *rows, unsigned count, uint8_t *old,
                 bool &corrupt) {
     const auto prior = n.sequence - 1;
     int reader = -1;
@@ -183,10 +281,10 @@ bool merge_rows(fs::FS &fs, int fd, Build &n, uint8_t *rows, unsigned count, uin
         reader = open_file(fs, Banks[prior & 1], O_RDONLY);
         if (reader < 0) return false;
     }
+    MonthFile base{fs, prior}, output{fs, n.sequence, n.months};
     unsigned used = 0, reads = 0;
     bool loaded = false;
     const bool ok = [&]() {
-        if (reader >= 0 && !at(reader, FirstRow + n.previous_part * Entry)) return false;
         while (used < count) {
             uint8_t *row = rows + used * Entry;
             int cmp = 1;
@@ -194,7 +292,10 @@ bool merge_rows(fs::FS &fs, int fd, Build &n, uint8_t *rows, unsigned count, uin
                 if (!loaded) {
                     if (reads == Batch) break; // Deleted prefix can span many turns.
                     ++reads;
-                    if (::read(reader, old, Entry) != Entry) return false;
+                    if (!stored_row(reader, base, n.prior_monthly, n.previous_part, old)) {
+                        corrupt = base.damaged;
+                        return false;
+                    }
                     if (get_le32(old + RowCheck) != crc32_ieee(old, RowCheck)) {
                         corrupt = true;
                         return false;
@@ -220,17 +321,49 @@ bool merge_rows(fs::FS &fs, int fd, Build &n, uint8_t *rows, unsigned count, uin
             put_le32(row + RowCheck, crc32_ieee(row, RowCheck));
             ++used;
         }
-        if (used && !write_at(fd, n.length, rows, used * Entry)) return false;
-        n.length += used * Entry;
+        uint8_t locators[Batch * Locator];
+        auto finish_span = [&](uint32_t end) {
+            uint8_t span[Span];
+            put_le32(span, n.first_block); put_le32(span + 4, end);
+            word64(span + 8, n.utc_end); put_le32(span + 16, crc32_ieee(span, 16));
+            return output.select(n.span_month) && write_at(output.fd, n.span_offset, span, sizeof(span));
+        };
+        for (unsigned i = 0; i < used; ++i) {
+            const auto *row = rows + i * Entry;
+            const auto first = Air10Clock::therapy_day(int64_t(word64(row + Axis)) / 1000);
+            const auto end = int64_t(word64(row + 32));
+            const auto last = Air10Clock::therapy_day((end - 1) / 1000);
+            const auto m = month_of(first);
+            const char *path = reinterpret_cast<const char *>(row + Path);
+            if (!memchr(path, 0, sizeof(n.recording_path))) return false;
+            if (strcmp(n.recording_path, path)) {
+                if (*n.recording_path && !finish_span(n.written + i)) return false;
+                if (!output.select(m) || !output.append(zeroes, Span, n.span_offset)) return false;
+                strlcpy(n.recording_path, path, sizeof(n.recording_path));
+                n.first_block = n.written + i; n.span_month = m;
+                n.utc_end = int64_t(word64(row + 48));
+            }
+            // Live display freshness is not part of the SleepHQ overlap interval.
+            n.utc_end = row[58] ? n.utc_end + end - int64_t(word64(row + Axis)) :
+                end - int64_t(word64(row + 40)) * 1000 - (int(get_le16(row + 56)) - DefaultHold);
+            uint32_t pos;
+            if (last < first || !output.select(m) || !output.append(row, Entry, pos)) return false;
+            auto *loc = locators + i * Locator;
+            put_le16(loc, first); put_le16(loc + 2, last);
+            put_le32(loc + 4, pos); put_le32(loc + 8, crc32_ieee(loc, 8));
+        }
+        if (used && n.written + used == total && !finish_span(total)) return false;
+        if (used && !write_at(fd, n.length, locators, used * Locator)) return false;
+        n.length += used * Locator;
         n.written += used;
         return true;
     }();
-    return (reader < 0 || !::close(reader)) && ok;
+    return (reader < 0 || !::close(reader)) && output.finish() && base.finish() && ok;
 }
 }
 
 bool discard_seal(fs::FS &fs) {
-    char path[64];
+    NativePath path;
     return native(fs, Seal, path) && (!::unlink(path) || errno == ENOENT);
 }
 
@@ -245,7 +378,7 @@ bool View::open(const Session &sd, Identity expected) {
             bank.version == expected.version && bank.epoch && bank.epoch == card_epoch();
     })) return false;
     epoch_ = bank.epoch; id_ = bank.id; sequence_ = bank.seq;
-    length_ = bank.length; rows_ = bank.count;
+    length_ = bank.length; rows_ = bank.count; monthly_ = bank.monthly;
     return true;
 }
 
@@ -255,65 +388,123 @@ template<class Operation> bool View::read(const Session &sd, Operation op) const
         if (epoch_ != card_epoch() || !read_seal(fs, sequence_, id_, matches) || !matches) return false;
         const int fd = open_file(fs, Banks[sequence_ & 1], O_RDONLY);
         if (fd < 0) return false;
-        const bool ok = op(fd);
+        const bool ok = op(fs, fd);
         return !::close(fd) && ok;
     });
 }
 bool View::directory(int fd, uint8_t group, uint32_t &pos) const {
     return pointer(fd, Head + 4 * group, pos) && (!pos ||
-        (pos >= FirstRow + rows_ * Entry && pos <= length_ - Directory));
+        (pos >= FirstRow + rows_ * (monthly_ ? Locator : Entry) &&
+         uint64_t(pos) + (monthly_ ? DayDirectory : Directory) <= length_));
 }
 bool View::groups(const Session &sd, uint8_t (&mask)[32]) const {
     memset(mask, 0, sizeof(mask));
-    return read(sd, [&](int fd) {
-        return directory_mask(fd, Head, FirstRow + rows_ * Entry, length_ - Directory, mask);
+    return read(sd, [&](fs::FS &, int fd) {
+        const unsigned size = monthly_ ? DayDirectory : Directory;
+        return directory_mask(fd, Head, FirstRow + rows_ * (monthly_ ? Locator : Entry),
+                              length_ < size ? 0 : length_ - size, mask);
     });
 }
 bool View::dates(const Session &sd, uint8_t group, uint8_t (&mask)[32]) const {
     memset(mask, 0, sizeof(mask));
-    return read(sd, [&](int fd) {
+    return read(sd, [&](fs::FS &, int fd) {
         uint32_t pos;
         if (!directory(fd, group, pos)) return false;
-        return !pos || directory_mask(fd, pos, FirstRow + rows_ * Entry, length_ - PageHeader, mask);
+        if (!pos) return true;
+        if (!monthly_) return directory_mask(fd, pos, FirstRow + rows_ * Entry, length_ - PageHeader, mask);
+        if (!at(fd, pos)) return false;
+        uint8_t slots[128];
+        for (unsigned i = 0; i < 256; i += sizeof(slots) / 8) {
+            if (::read(fd, slots, sizeof(slots)) != sizeof(slots)) return false;
+            for (unsigned j = 0; j < sizeof(slots) / 8; ++j) {
+                const auto *slot = slots + 8 * j;
+                const auto value = get_le32(slot), check = get_le32(slot + 4);
+                if (!value && !check) continue;
+                if (value < MonthHeader || check != crc32_ieee(slot, 4)) return false;
+                mask[(i + j) / 8] |= 1u << ((i + j) % 8);
+            }
+        }
+        return true;
     });
 }
 bool View::page(const Session &sd, uint16_t day, uint32_t offset, Page &out) const {
     out.count = out.previous = 0;
-    return read(sd, [&](int fd) {
+    return read(sd, [&](fs::FS &fs, int fd) {
         if (!offset) {
             uint32_t pos;
             if (!directory(fd, day >> 8, pos)) return false;
             if (!pos) return true;
-            if (!pointer(fd, pos + 4 * (day & 255), offset)) return false;
+            if (!(monthly_ ? day_pointer(fd, pos, day, offset) : pointer(fd, pos + 4 * (day & 255), offset))) return false;
             if (!offset) return true;
         }
-        const uint32_t first = FirstRow + rows_ * Entry;
+        MonthFile month{fs, sequence_};
+        if (monthly_ && !month.select(month_of(day))) return false;
+        const int chain = monthly_ ? month.fd : fd;
+        const uint32_t first = monthly_ ? MonthHeader : FirstRow + rows_ * Entry;
         uint8_t block[PageHeader + Batch * 4 + 4];
-        if (offset < first || offset > length_ - PageHeader || !at(fd, offset) ||
-            ::read(fd, block, PageHeader) != PageHeader) return false;
+        if (offset < first || (!monthly_ && offset > length_ - PageHeader) || !at(chain, offset) ||
+            ::read(chain, block, PageHeader) != PageHeader) return false;
         const unsigned count = get_le16(block + 6);
         const auto prev = get_le32(block);
         if (!count || count > Batch || get_le16(block + 4) != day ||
             (prev && (prev < first || prev >= offset))) return false;
         const size_t tail = 4 * count + 4;
-        if (::read(fd, block + PageHeader, tail) != ssize_t(tail) ||
+        if (::read(chain, block + PageHeader, tail) != ssize_t(tail) ||
             get_le32(block + PageHeader + tail - 4) != crc32_ieee(block, PageHeader + tail - 4)) return false;
         for (unsigned i = 0; i < count; ++i) {
             const uint32_t ordinal = get_le32(block + PageHeader + 4 * i);
             uint8_t row[Entry];
-            if (ordinal >= rows_ || !at(fd, FirstRow + ordinal * Entry) ||
-                ::read(fd, row, sizeof(row)) != sizeof(row) || !decode(row, out.rows[i])) return false;
+            if (ordinal >= rows_ || !stored_row(fd, month, monthly_, ordinal, row) || !decode(row, out.rows[i])) return false;
             const auto &part = out.rows[i];
             if (day < Air10Clock::therapy_day(part.start / 1000) ||
                 day > Air10Clock::therapy_day((part.end - 1) / 1000)) return false;
         }
         out.previous = prev; out.count = count;
-        return true;
+        return month.finish();
     });
 }
 
+bool View::originals(const Session &sd, uint32_t &ordinal, Original (&batch)[6], unsigned &count) const {
+    count = 0;
+    if (!monthly_ || ordinal > rows_) return false;
+    auto next = ordinal;
+    uint8_t row[Entry];
+    Part part;
+    const bool ok = read(sd, [&](fs::FS &fs, int fd) {
+        MonthFile month{fs, sequence_};
+        while (next < rows_ && count < Batch) {
+            uint8_t loc[Locator], span[Span];
+            if (!locator(fd, next, loc, month.damaged) || !month.select(month_of(get_le16(loc)))) return false;
+            const auto offset = get_le32(loc + 4);
+            if (offset < MonthHeader + Span || !at(month.fd, offset - Span) ||
+                ::read(month.fd, span, Span) != Span || get_le32(span + 16) != crc32_ieee(span, 16) ||
+                get_le32(span) != next || get_le32(span + 4) <= next || get_le32(span + 4) > rows_ ||
+                ::read(month.fd, row, Entry) != Entry || !decode(row, part)) return false;
+            Original &o = batch[count++];
+            o.live = !part.stride;
+            strlcpy(o.source, part.source, sizeof(o.source));
+            strlcpy(o.device, o.live ? part.source : part.device, sizeof(o.device));
+            strlcpy(o.serial, part.serial, sizeof(o.serial));
+            const char *name = strrchr(part.path, '/');
+            if (!name || strlcpy(o.name, name + 1, sizeof(o.name)) >= sizeof(o.name)) return false;
+            if (!o.live) {
+                const auto len = strlen(o.name);
+                if (len < 4 || strcmp(o.name + len - 4, ".bin")) return false;
+                memcpy(o.name + len - 3, "csv", 3);
+            }
+            o.start = part.utc_start_ms; o.end = int64_t(word64(span + 8));
+            if (o.end < o.start) return false;
+            next = get_le32(span + 4);
+        }
+        return month.finish();
+    });
+    if (ok) ordinal = next;
+    else count = 0;
+    return ok;
+}
+
 ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t version,
-                                         Parts &rings, Parts &live, uint32_t rfiles, uint32_t lfiles) {
+                                         const Input &input, uint32_t rfiles, uint32_t lfiles) {
     using T = RegistryTurn;
     const auto media = card_epoch();
     if (!media || !version) return T::Failed;
@@ -341,6 +532,7 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
             return !::close(fd) && ok;
         })) return T::Failed;
         sequence = seq;
+        prior_monthly = prev.monthly;
         length = FirstRow;
         high_id = prev.high_id;
         changed = !sealed_base || prev.epoch != media || !prev.version || damaged == prev.seq;
@@ -351,7 +543,7 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
             previous_count = prev.count;
             archive_version = prev.version;
         }
-        changed |= previous_count != rings.count + live.count;
+        changed |= previous_count != input.count;
         return T::More;
     }
 
@@ -360,29 +552,17 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
     auto next = *this;
     uint8_t page[PageHeader + Batch * Entry + 4]{};
     uint8_t old[Entry];
-    const auto total = rings.count + live.count;
+    const auto total = input.count;
     const bool merging = written < total;
     unsigned date = 0, count = 0;
     if (merging) {
         for (size_t i = written; i < total && count < Batch; ++i) {
-            const auto &src = i < rings.count ? rings : live;
-            const auto &e = src.p[i < rings.count ? i : i - rings.count];
-            encode(page + count++ * Entry, e, src.recordings.p[e.recording]);
+            Part row;
+            if (!input.next(input.context, i, row)) return T::Failed;
+            encode(page + count++ * Entry, row, row);
         }
     }
-    while (!merging && next.part < rings.count + live.count && count < Batch) {
-        const bool bin = next.part < rings.count;
-        const auto &src = bin ? rings : live;
-        const auto &e = src.p[bin ? next.part : next.part - rings.count];
-        const unsigned d = next.continuing ? next.day : Air10Clock::therapy_day(e.start / 1000);
-        if (count && d != date) break;
-        date = d;
-        put_le32(page + PageHeader + count++ * 4, next.part);
-        next.continuing = d < Air10Clock::therapy_day((e.end - 1) / 1000);
-        if (next.continuing) next.day = d + 1;
-        else ++next.part;
-    }
-    bool touched = false, corrupt = false;
+    bool touched = false, corrupt = false, committed_header = false;
     const bool ok = sd.mutate(Banks[sequence & 1], [&](fs::FS &fs) {
         int fd = open_file(fs, Banks[sequence & 1], O_RDWR);
         if (fd < 0) {
@@ -392,41 +572,65 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         touched = true;
         const bool wrote = [&]() {
             if (::lseek(fd, 0, SEEK_END) != off_t(length)) return false;
-            if (merging) return merge_rows(fs, fd, next, page, count, old, corrupt);
+            if (merging) return merge_rows(fs, fd, next, total, page, count, old, corrupt);
+            if (next.part < total) {
+                while (next.part < total && count < Batch) {
+                    uint8_t loc[Locator];
+                    bool bad;
+                    if (!locator(fd, next.part, loc, bad)) return false;
+                    const unsigned d = next.continuing ? next.day : get_le16(loc);
+                    if (count && d != date) break;
+                    date = d;
+                    put_le32(page + PageHeader + count++ * 4, next.part);
+                    next.continuing = d < get_le16(loc + 2);
+                    if (next.continuing) next.day = d + 1;
+                    else ++next.part;
+                }
+            }
             if (!count) {
+                while (next.sync_month < sizeof(months) * 8) {
+                    unsigned m = next.sync_month++;
+                    if (!(months[m / 8] & (1u << (m % 8)))) continue;
+                    MonthFile month{fs, sequence, next.months};
+                    return month.select(m) && !::fsync(month.fd) && month.finish();
+                }
                 if (card_epoch() != epoch || files_revision(FileScope::Oximetry) != rfiles ||
                     files_revision(FileScope::LiveOximetry) != lfiles) return false;
                 bool trusted;
                 if (sealed_base && (!read_seal(fs, sequence - 1, archive_id, trusted) || !trusted)) return false;
-                uint8_t h[Head] = {'A','B','O','X','D','A','Y','2'};
+                uint8_t h[Head] = {'A','B','O','X','D','A','Y','3'};
                 put_le32(h + 8, sequence); put_le32(h + 12, length);
                 word64(h + 16, epoch); put_le32(h + 24, changed ? sequence : archive_version);
                 put_le32(h + 28, days); put_le32(h + 32, refs);
                 put_le32(h + 36, written); put_le32(h + 40, high_id);
                 word64(h + 44, archive_id);
                 put_le32(h + 52, crc32_ieee(h, 52));
-                return !::fsync(fd) && write_at(fd, 0, h, sizeof(h)) && !::fsync(fd) &&
+                committed_header = !::fsync(fd) && write_at(fd, 0, h, sizeof(h)) && !::fsync(fd) &&
                     seal(fs, sequence, archive_id);
+                return committed_header;
             }
             const auto bytes = PageHeader + count * 4 + 4;
-            if (length > INT32_MAX - Directory - bytes) return false;
+            if (length > INT32_MAX - DayDirectory) return false;
             const auto root = Head + 4 * (date >> 8);
-            const auto first_page = FirstRow + written * Entry;
+            const auto first_page = FirstRow + written * Locator;
             uint32_t directory, previous;
             if (!pointer(fd, root, directory)) return false;
             if (!directory) {
                 directory = next.length;
-                if (!write_at(fd, directory, zeroes, Directory) || !link(fd, root, directory)) return false;
-                next.length += Directory;
-            } else if (directory < first_page || directory > length || length - directory < Directory) return false;
-            const auto slot = directory + 4 * (date & 255);
-            if (!pointer(fd, slot, previous)) return false;
-            if (previous && (previous < first_page || previous >= length)) return false;
+                if (!write_at(fd, directory, zeroes, DayDirectory) || !link(fd, root, directory)) return false;
+                next.length += DayDirectory;
+            } else if (directory < first_page || directory > length || length - directory < DayDirectory) return false;
+            if (!day_pointer(fd, directory, date, previous)) return false;
             put_le32(page, previous);
             put_le16(page + 4, date); put_le16(page + 6, count);
             put_le32(page + bytes - 4, crc32_ieee(page, bytes - 4));
-            if (!write_at(fd, next.length, page, bytes) || !link(fd, slot, next.length)) return false;
-            next.length += bytes;
+            MonthFile month{fs, sequence, next.months};
+            uint32_t offset;
+            if (!month.select(month_of(date)) || !month.append(page, bytes, offset) ||
+                (previous && previous >= offset) || !month.finish()) return false;
+            uint8_t slot[8];
+            put_le32(slot, offset); put_le32(slot + 4, crc32_ieee(slot, 4));
+            if (!write_at(fd, directory + 8 * (date & 255), slot, sizeof(slot))) return false;
             next.days += !previous;
             next.refs += count;
             return true;
@@ -442,15 +646,8 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         }
         return T::Failed;
     }
-    // These tables are private to the builder until the identity is published.
-    for (size_t i = written; i < next.written; ++i) {
-        auto &e = i < rings.count ? rings.p[i] : live.p[i - rings.count];
-        const auto *row = page + (i - written) * Entry;
-        e.id = get_le32(row + BlockId);
-        e.version = get_le32(row + BlockVersion);
-    }
+    next.complete = committed_header;
     *this = next;
-    complete = !count;
     if (complete) {
         local_commit = sequence;
         if (changed) archive_version = sequence;

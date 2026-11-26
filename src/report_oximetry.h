@@ -4,6 +4,7 @@
 #include "large_text_buffer.h"
 
 namespace ReportOximetry {
+constexpr uint16_t DefaultHold = 1200;
 // One bounded read on the EDF timeline. CSV offsets delimit complete rows;
 // ring blocks never straddle two Air10 clock offsets.
 struct Recording {
@@ -45,7 +46,7 @@ struct Original {
     int64_t start = 0, end = 0;
     bool live = false;
 };
-bool originals(OxiArchive::Items<Original> &out, bool &ready);
+bool originals(const SdStorage::Session &sd, OxiArchive::Items<Original> &out, bool &ready);
 bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive);
 int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
          aircannect::LargeTextBuffer &out, uint64_t archive_id);
