@@ -19,7 +19,7 @@ namespace {
 using namespace OxiArchive;
 constexpr uint16_t JitterMs = 200;
 constexpr uint32_t LiveBlock = 96 * 1024;
-uint32_t ring_files = 0, live_files = 0, ring_clocks = 0;
+uint32_t ring_files = 0, live_files = 0, ring_clocks = 0, ring_samples = 0;
 uint32_t generation = 0; // ring_csv's scan revision, independent of the public archive version.
 std::mutex identity_mutex;
 Identity published;
@@ -387,17 +387,17 @@ struct Scan {
     unsigned ordinal = 0, position = 0;
     bool previous = false, unchanged = false, replaces[2]{}, invalidates[2]{}, rings = false, finished = false;
     SdStorage::OximetryChange folders[2]{}, mutations[2]{};
-    uint32_t files[2]{}, clocks = 0;
+    uint32_t files[2]{}, clocks = 0, samples = 0;
     uint64_t epoch = 0;
     Identities aliases;
     // One row per observed identity, not per file. Resolve names only after
     // collecting all evidence, including retained folders.
-    struct Device {
-        char source[33], peer[17], serial[33];
+    struct Device : OxiDayRegistry::DeviceBinding {
         int64_t latest;
         bool live;
     };
     Items<Device> devices;
+    size_t ring_devices = 0;
     bool *capacity = nullptr;
     char last_path[sizeof(Recording::path)]{};
 
@@ -407,12 +407,11 @@ struct Scan {
             strlcpy(last_path, p.path, sizeof(last_path));
             rings |= p.stride != 0;
             if (p.stride && !aliases.add(p)) return no_capacity(capacity);
-            if (strcmp(p.source, "udp")) {
+            if (p.stride || strcmp(p.source, "udp")) {
                 size_t d = 0;
                 for (; d < devices.count; ++d) {
                     auto &v = devices.p[d];
-                    if (v.live == !p.stride && !strcmp(v.source, p.source) &&
-                        !strcmp(v.serial, p.serial) && !strcmp(v.peer, p.peer)) {
+                    if (v.live == !p.stride && !v.compare(p)) {
                         v.latest = std::max(v.latest, p.utc_start_ms);
                         break;
                     }
@@ -483,7 +482,6 @@ struct Scan {
         auto &e = static_cast<Extent &>(out);
         if (!extents.read(sd, Scratch::Extents, i, &e, 1) ||
             !recordings.read(sd, Scratch::Recordings, e.recording, &out, 1)) return false;
-        if (out.stride) aliases.resolve(out);
         return true;
     }
 };
@@ -519,13 +517,15 @@ bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryCh
     rings |= rfiles != ring_files || ring_clocks != clocks;
     live |= lfiles != live_files;
     s.replaces[0] = rings; s.replaces[1] = live;
+    s.samples = files_revision(FileScope::RingSamples);
     for (unsigned k = 0; k < 2; ++k) {
-        const auto before = k ? live_files : ring_files;
-        if (before != s.files[k]) {
+        const auto before = k ? live_files : ring_samples;
+        if (before != (k ? lfiles : s.samples)) {
             s.invalidates[k] = true;
-            s.mutations[k] = SdStorage::oximetry_changes(k ? FileScope::LiveOximetry : FileScope::Oximetry, before);
-            if (incremental && s.previous && (k || ring_clocks == clocks)) folders[k] = s.mutations[k];
+            s.mutations[k] = SdStorage::oximetry_changes(k ? FileScope::LiveOximetry : FileScope::RingSamples, before);
         }
+        if (incremental && s.previous && (k || ring_clocks == clocks) && s.files[k] != (k ? live_files : ring_files))
+            folders[k] = k ? s.mutations[k] : SdStorage::oximetry_changes(FileScope::Oximetry, ring_files);
         s.folders[k] = folders[k];
     }
     return true;
@@ -561,14 +561,24 @@ bool finish_scan() {
     sd.end();
     s.finished = true; s.capacity = nullptr;
     {
+        if (s.devices.count > 1)
+            std::sort(s.devices.p, s.devices.p + s.devices.count, [](const auto &a, const auto &b) {
+                return a.live == b.live ? a.compare(b) < 0 : !a.live;
+            });
         OxiSources::ArchiveUpdate choices;
         for (size_t d = 0; d < s.devices.count; ++d) {
-            const auto &v = s.devices.p[d];
+            auto &v = s.devices.p[d];
+            if (v.live) {
+                choices.recording(v.source, v.serial, v.latest);
+                continue;
+            }
+            ++s.ring_devices;
             Recording r;
             strlcpy(r.peer, v.peer, sizeof(r.peer)); strlcpy(r.serial, v.serial, sizeof(r.serial));
             strlcpy(r.source, v.source, sizeof(r.source));
             s.aliases.resolve(r);
-            choices.recording(v.live ? v.source : r.device, r.serial, v.latest);
+            strlcpy(v.device, r.device, sizeof(v.device));
+            if (strcmp(v.source, "udp")) choices.recording(v.device, v.serial, v.latest);
         }
     }
     if (!++generation) ++generation;
@@ -632,6 +642,8 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
             auto &r = *static_cast<Read *>(ctx);
             r.failed = !r.scan.get(r.sd, i, out);
             return !r.failed;
+        }, s.ring_devices, [](void *ctx, size_t i) -> const OxiDayRegistry::DeviceBinding & {
+            return static_cast<Read *>(ctx)->scan.devices.p[i];
         }};
     const auto result = cursor.step(sd, generation, parts, s.files[0], s.files[1]);
     if (reader.failed && sd.valid()) {
@@ -640,7 +652,7 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
         return RegistryTurn::Rescan;
     }
     if (result == RegistryTurn::Done) {
-        ring_files = s.files[0]; live_files = s.files[1]; ring_clocks = s.clocks;
+        ring_files = s.files[0]; live_files = s.files[1]; ring_clocks = s.clocks; ring_samples = s.samples;
         last_sealed = {cursor.archive_id, cursor.archive_version};
         {
             std::lock_guard<std::mutex> state(identity_mutex);

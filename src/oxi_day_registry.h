@@ -61,6 +61,16 @@ struct Page {
     uint32_t previous = 0;
     unsigned count = 0;
 };
+// One result of the archive's identity rules per distinct ring identity.
+// The wire fields are zero-padded strings; no per-block alias is persisted.
+struct DeviceBinding {
+    char source[33]{}, peer[17]{}, serial[33]{}, device[39]{};
+    template<class Key> int compare(const Key &key) const {
+        if (int c = strcmp(source, key.source)) return c;
+        if (int c = strcmp(peer, key.peer)) return c;
+        return strcmp(serial, key.serial);
+    }
+};
 class View {
 public:
     bool open(const SdStorage::Session &sd, ReportOximetry::Identity expected);
@@ -75,9 +85,12 @@ public:
 private:
     template<class Operation> bool read(const SdStorage::Session &sd, Operation op) const;
     bool directory(int fd, uint8_t group, uint32_t &position) const;
+    bool device(int fd, ReportOximetry::Part &part, DeviceBinding &last) const;
     uint64_t epoch_ = 0, id_ = 0;
     uint32_t sequence_ = 0, length_ = 0, rows_ = 0;
     bool monthly_ = false;
+    uint32_t bindings_ = 0;
+    bool mapped_ = false;
 };
 
 // One cursor in ring_csv, never shared with report readers. No file handle
@@ -87,6 +100,8 @@ struct Build {
         size_t count;
         void *context;
         bool (*next)(void *, size_t ordinal, ReportOximetry::Part &);
+        size_t devices;
+        const DeviceBinding &(*binding)(void *, size_t);
     };
     uint64_t epoch = 0, archive_id = 0;
     uint32_t revision = 0, sequence = 0, length = 0, days = 0, refs = 0;
@@ -99,6 +114,7 @@ struct Build {
     // One bit per possible month in a uint16_t EDF day; no list of past nights.
     uint8_t months[270]{};
     unsigned sync_month = 0;
+    uint32_t bindings_written = 0;
     char recording_path[sizeof(ReportOximetry::Recording::path)]{};
     int64_t utc_end = 0;
     uint32_t first_block = 0, span_offset = 0;

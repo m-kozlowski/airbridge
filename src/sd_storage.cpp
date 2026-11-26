@@ -104,6 +104,7 @@ uint32_t file_scope_mask(const char *path) {
             mask |= 1u << unsigned(FileScope::OximetryExport);
         if (!ext || !strcasecmp(ext, ".bin") || !strcasecmp(ext, ".json"))
             mask |= 1u << unsigned(FileScope::Oximetry);
+        if (!ext || !strcasecmp(ext, ".bin")) mask |= 1u << unsigned(FileScope::RingSamples);
         if (!ext || (!strcasecmp(ext, ".csv") && !strncasecmp(strrchr(path, '/') + 1, "live-", 5)))
             mask |= 1u << unsigned(FileScope::LiveOximetry);
     }
@@ -1495,8 +1496,8 @@ struct FolderHistory {
 };
 
 static FolderHistory &folder_history(FileScope scope) {
-    static FolderHistory recent[2]{};
-    return recent[scope == FileScope::LiveOximetry];
+    static FolderHistory recent[3]{};
+    return recent[scope == FileScope::RingSamples ? 2 : scope == FileScope::LiveOximetry];
 }
 
 static OximetryChange oximetry_folder(const char *path) {
@@ -1541,7 +1542,7 @@ void notify_files_changed(const char *path, const char *destination) {
     const uint32_t ox = (1u << unsigned(FileScope::Oximetry)) | (1u << unsigned(FileScope::LiveOximetry));
     const auto folder = (mask & ox) && !destination ? oximetry_folder(path) : OximetryChange{};
     portENTER_CRITICAL(&status_mux);
-    for (auto scope : {FileScope::Oximetry, FileScope::LiveOximetry}) {
+    for (auto scope : {FileScope::Oximetry, FileScope::LiveOximetry, FileScope::RingSamples}) {
         if (!(mask & (1u << unsigned(scope)))) continue;
         auto &h = folder_history(scope);
         const auto before = file_mutation_revision[size_t(scope)];

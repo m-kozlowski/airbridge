@@ -26,11 +26,16 @@ static_assert(sizeof(Page::rows) / sizeof(Part) == Batch);
 struct BankInfo {
     uint64_t epoch = 0, id = 0;
     uint32_t seq = 0, count = 0, high_id = 0, version = 0, length = 0;
-    bool monthly = false;
+    bool monthly = false, mapped = false;
+    uint32_t bindings = 0;
 };
 constexpr size_t BlockId = 16, BlockVersion = 20, Axis = 24, Path = 60, BootPart = 328, RowCheck = 332;
 constexpr uint32_t FirstRow = Head + Directory;
 constexpr unsigned Locator = 12, MonthHeader = 20;
+static_assert(sizeof(DeviceBinding) == 122);
+constexpr unsigned BindingRow = sizeof(DeviceBinding) + 4, BindingFooter = 12;
+constexpr unsigned RawEnd = Path + sizeof(Recording::path) + sizeof(Recording::source) +
+                            sizeof(Recording::peer) + sizeof(Recording::serial);
 constexpr unsigned Span = 20;
 constexpr unsigned DayDirectory = 2 * Directory;
 constexpr uint8_t zeroes[DayDirectory] = {};
@@ -130,11 +135,12 @@ bool committed(fs::FS &fs, unsigned slot, BankInfo &info) {
         if (ok && get_le32(h + 12) == st.st_size && (get_le32(h + 8) & 1) == slot) {
             if (!memcmp(h, "ABOXDAY1", 8) && get_le32(h + 36) == crc32_ieee(h, 36)) {
                 info.seq = get_le32(h + 8); // Keep v1 until the first durable IDs commit.
-            } else if ((!memcmp(h, "ABOXDAY2", 8) || !memcmp(h, "ABOXDAY3", 8)) &&
+            } else if ((!memcmp(h, "ABOXDAY2", 8) || !memcmp(h, "ABOXDAY3", 8) || !memcmp(h, "ABOXDAY4", 8)) &&
                        get_le32(h + 52) == crc32_ieee(h, 52) &&
                        uint64_t(FirstRow) + uint64_t(get_le32(h + 36)) *
-                           (h[7] == '3' ? Locator : Entry) <= uint64_t(st.st_size)) {
-                info.monthly = h[7] == '3';
+                           (h[7] == '2' ? Entry : Locator) <= uint64_t(st.st_size)) {
+                info.monthly = h[7] != '2';
+                info.mapped = h[7] == '4';
                 info.seq = get_le32(h + 8);
                 info.epoch = word64(h + 16);
                 info.length = get_le32(h + 12);
@@ -142,6 +148,17 @@ bool committed(fs::FS &fs, unsigned slot, BankInfo &info) {
                 info.count = get_le32(h + 36);
                 info.high_id = get_le32(h + 40);
                 info.id = word64(h + 44);
+                if (info.mapped) {
+                    uint8_t f[BindingFooter];
+                    ok = at(fd, info.length - sizeof(f)) && ::read(fd, f, sizeof(f)) == sizeof(f);
+                    if (ok) {
+                        info.bindings = get_le32(f + 4);
+                        const uint64_t bytes = uint64_t(info.bindings) * BindingRow + BindingFooter;
+                        if (memcmp(f, "OXID", 4) || get_le32(f + 8) != crc32_ieee(f, 8) ||
+                            bytes + FirstRow + uint64_t(info.count) * Locator > info.length) info = {};
+                        else info.length -= bytes;
+                    }
+                }
             }
         }
     }
@@ -162,7 +179,7 @@ void encode(uint8_t *p, const Extent &e, const Recording &r) {
                   sizeof(r.serial) + sizeof(r.device) <= Entry);
     p += Path;
     for (const auto s : {std::string_view(r.path, sizeof(r.path)), {r.source, sizeof(r.source)},
-                         {r.peer, sizeof(r.peer)}, {r.serial, sizeof(r.serial)}, {r.device, sizeof(r.device)}}) {
+                         {r.peer, sizeof(r.peer)}, {r.serial, sizeof(r.serial)}}) {
         memcpy(p, s.data(), strnlen(s.data(), s.size()));
         p += s.size();
     }
@@ -313,7 +330,7 @@ bool merge_rows(fs::FS &fs, int fd, Build &n, size_t total, uint8_t *rows, unsig
                 const bool new_data = memcmp(row, old, BlockId) || memcmp(row + Axis, old + Axis, Path - Axis) ||
                     (n.local_commit == prior && get_le32(old + BootPart) != get_le32(row + BootPart));
                 put_le32(row + BlockVersion, new_data ? n.sequence : get_le32(old + BlockVersion));
-                n.changed |= new_data || memcmp(old + Path, row + Path, BootPart - Path) != 0;
+                n.changed |= new_data || memcmp(old + Path, row + Path, RawEnd - Path) != 0;
             } else {
                 if (n.high_id == UINT32_MAX) return false;
                 put_le32(row + BlockId, ++n.high_id);
@@ -415,6 +432,30 @@ bool View::open(const Session &sd, Identity expected) {
     })) return false;
     epoch_ = bank.epoch; id_ = bank.id; sequence_ = bank.seq;
     length_ = bank.length; rows_ = bank.count; monthly_ = bank.monthly;
+    mapped_ = bank.mapped; bindings_ = bank.bindings;
+    return true;
+}
+
+bool View::device(int fd, Part &part, DeviceBinding &last) const {
+    if (!mapped_ || !part.stride) return true;
+    if (!*last.device || last.compare(part)) {
+        uint32_t lo = 0, hi = bindings_;
+        while (lo < hi) {
+            const auto mid = lo + (hi - lo) / 2;
+            uint8_t wire[BindingRow];
+            if (!at(fd, length_ + mid * BindingRow) || ::read(fd, wire, sizeof(wire)) != sizeof(wire) ||
+                crc32_ieee(wire, sizeof(last)) != get_le32(wire + sizeof(last))) return false;
+            memcpy(&last, wire, sizeof(last));
+            if (last.source[sizeof(last.source)-1] || last.peer[sizeof(last.peer)-1] ||
+                last.serial[sizeof(last.serial)-1] || last.device[sizeof(last.device)-1] || !*last.device) return false;
+            const int cmp = last.compare(part);
+            if (!cmp) break;
+            if (cmp < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        if (lo == hi) return false;
+    }
+    strlcpy(part.device, last.device, sizeof(part.device));
     return true;
 }
 
@@ -500,10 +541,12 @@ bool View::page(const Session &sd, uint16_t day, uint32_t offset, Page &out) con
         const size_t tail = 4 * count + 4;
         if (::read(chain, block + PageHeader, tail) != ssize_t(tail) ||
             get_le32(block + PageHeader + tail - 4) != crc32_ieee(block, PageHeader + tail - 4)) return false;
+        DeviceBinding last;
         for (unsigned i = 0; i < count; ++i) {
             const uint32_t ordinal = get_le32(block + PageHeader + 4 * i);
             uint8_t row[Entry];
-            if (ordinal >= rows_ || !stored_row(fd, month, monthly_, ordinal, row) || !decode(row, out.rows[i])) return false;
+            if (ordinal >= rows_ || !stored_row(fd, month, monthly_, ordinal, row) ||
+                !decode(row, out.rows[i]) || !device(fd, out.rows[i], last)) return false;
             const auto &part = out.rows[i];
             if (day < Air10Clock::therapy_day(part.start / 1000) ||
                 day > Air10Clock::therapy_day((part.end - 1) / 1000)) return false;
@@ -521,6 +564,7 @@ bool View::originals(const Session &sd, uint32_t &ordinal, Original (&batch)[6],
     Part part;
     const bool ok = read(sd, [&](fs::FS &fs, int fd) {
         MonthFile month{fs, sequence_};
+        DeviceBinding last;
         while (next < rows_ && count < Batch) {
             uint8_t loc[Locator], span[Span];
             if (!locator(fd, next, loc, month.damaged) || !month.select(month_of(get_le16(loc)))) return false;
@@ -528,7 +572,7 @@ bool View::originals(const Session &sd, uint32_t &ordinal, Original (&batch)[6],
             if (offset < MonthHeader + Span || !at(month.fd, offset - Span) ||
                 ::read(month.fd, span, Span) != Span || get_le32(span + 16) != crc32_ieee(span, 16) ||
                 get_le32(span) != next || get_le32(span + 4) <= next || get_le32(span + 4) > rows_ ||
-                ::read(month.fd, row, Entry) != Entry || !decode(row, part)) return false;
+                ::read(month.fd, row, Entry) != Entry || !decode(row, part) || !device(fd, part, last)) return false;
             Original &o = batch[count++];
             o.live = !part.stride;
             strlcpy(o.source, part.source, sizeof(o.source));
@@ -646,8 +690,24 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
                     files_revision(FileScope::LiveOximetry) != lfiles) return false;
                 bool trusted;
                 if (sealed_base && (!read_seal(fs, sequence - 1, archive_id, trusted) || !trusted)) return false;
-                uint8_t h[Head] = {'A','B','O','X','D','A','Y','3'};
-                put_le32(h + 8, sequence); put_le32(h + 12, length);
+                if (next.bindings_written < input.devices) {
+                    const auto n = std::min<size_t>(Batch, input.devices - next.bindings_written);
+                    if (uint64_t(length) + n * BindingRow + BindingFooter > INT32_MAX) return false;
+                    for (size_t i = 0; i < n; ++i) {
+                        auto dst = page + i * BindingRow;
+                        const auto &binding = input.binding(input.context, next.bindings_written++);
+                        memcpy(dst, &binding, sizeof(binding));
+                        put_le32(dst + sizeof(binding), crc32_ieee(dst, sizeof(binding)));
+                    }
+                    next.length += n * BindingRow;
+                    return write_at(fd, length, page, n * BindingRow);
+                }
+                uint8_t f[BindingFooter] = {'O','X','I','D'};
+                put_le32(f + 4, next.bindings_written); put_le32(f + 8, crc32_ieee(f, 8));
+                if (uint64_t(length) + sizeof(f) > INT32_MAX || !write_at(fd, length, f, sizeof(f))) return false;
+                next.length += sizeof(f);
+                uint8_t h[Head] = {'A','B','O','X','D','A','Y','4'};
+                put_le32(h + 8, sequence); put_le32(h + 12, next.length);
                 word64(h + 16, epoch); put_le32(h + 24, changed ? sequence : archive_version);
                 put_le32(h + 28, days); put_le32(h + 32, refs);
                 put_le32(h + 36, written); put_le32(h + 40, high_id);
