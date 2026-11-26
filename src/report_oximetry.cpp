@@ -389,6 +389,8 @@ struct Scan {
     ScanPage<Range, 32> ranges;
     Range tail{};
     size_t hint = 0;
+    uint32_t identical_prefix = 0;
+    OxiDayRegistry::Build::DayWrites dirty_days;
     bool copied = false, staged_recording = false;
     OxiDayRegistry::View prior;
     OxiDayRegistry::Page page;
@@ -436,6 +438,7 @@ struct Scan {
             }
         }
         const bool sealed = source != UINT32_MAX;
+        if (sealed && source == identical_prefix && tail.end == identical_prefix) ++identical_prefix;
         if (sealed) copied = true;
         else source = extents.count;
         if (!tail.end || sealed != tail.sealed || source != tail.source + (tail.end - tail.begin)) {
@@ -558,7 +561,7 @@ bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryCh
         OxiArchive::Turn sd;
         if (!sd.acquire()) return false;
         s.previous = s.prior.open(sd, last_sealed);
-        s.unchanged = s.previous && rfiles == ring_files && lfiles == live_files;
+        s.unchanged = s.previous;
     }
     if (!s.previous) rings = live = true;
     const bool same_axis = ring_clocks == clocks && s.zone == ring_zone;
@@ -622,18 +625,9 @@ bool finish_scan() {
     if (!sd.acquire() || !s.merge(sd, nullptr) || card_epoch() != s.epoch ||
         s.files[0] != files_revision(FileScope::Oximetry) || s.files[1] != files_revision(FileScope::LiveOximetry) ||
         s.clocks != EdfCatalog::revision()) return false;
-    if (s.unchanged) {
-        ring_clocks = s.clocks;
-        ring_zone = std::move(s.zone);
-        staging.reset();
-        OxiDayRegistry::clear_scratch(sd);
-        std::lock_guard<std::mutex> state(identity_mutex);
-        published_clocks = ring_clocks;
-        published = last_sealed;
-        return true;
-    }
     sd.end();
     s.finished = true; s.capacity = nullptr;
+    if (s.unchanged) return true;
     {
         if (s.devices.count > 1)
             std::sort(s.devices.p, s.devices.p + s.devices.count, [](const auto &a, const auto &b) {
@@ -717,9 +711,14 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
             return !r.failed;
         }, s.ring_devices, [](void *ctx, size_t i) -> const OxiDayRegistry::DeviceBinding & {
             return static_cast<Read *>(ctx)->scan.devices.p[i];
-        }, s.copied ? last_sealed.sequence : 0};
-    const auto result = cursor.step(sd, generation, parts, s.files[0], s.files[1],
-                                    identity().sequence);
+        }, s.copied ? last_sealed.sequence : 0, s.identical_prefix, s.dirty_days};
+    if (s.unchanged && !s.prior.open(sd, last_sealed)) {
+        if (!sd.valid()) return RegistryTurn::Failed;
+        discard_scan();
+        return RegistryTurn::Rescan;
+    }
+    const auto result = s.unchanged ? RegistryTurn::Done :
+        cursor.step(sd, generation, parts, s.files[0], s.files[1], identity().sequence);
     if ((reader.failed && sd.valid()) || result == RegistryTurn::Rescan) {
         discard_scan();
         Log::logf(CAT_OXI, LOG_WARN, "Archive scan input unavailable; rescanning originals\n");
@@ -728,8 +727,8 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     if (result == RegistryTurn::Done) {
         ring_files = s.files[0]; live_files = s.files[1]; ring_clocks = s.clocks; ring_samples = s.samples;
         ring_zone = std::move(s.zone);
-        last_sealed = {cursor.archive_id, cursor.archive_version, cursor.sequence};
-        {
+        if (!s.unchanged) {
+            last_sealed = {cursor.archive_id, cursor.archive_version, cursor.sequence};
             OxiSources::ArchiveUpdate choices;
             for (size_t i = 0; i < s.devices.count; ++i) {
                 const auto &v = s.devices.p[i];
@@ -738,7 +737,7 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
         }
         {
             std::lock_guard<std::mutex> state(identity_mutex);
-            published_epoch = cursor.epoch;
+            published_epoch = s.epoch;
             published_rings = ring_files; published_live = live_files;
             published_samples = ring_samples;
             published_clocks = ring_clocks; uses_ring_clock = s.rings;

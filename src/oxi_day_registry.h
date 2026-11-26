@@ -93,12 +93,17 @@ private:
     bool monthly_ = false;
     bool published_ = false;
     uint32_t bindings_ = 0;
-    bool mapped_ = false;
+    bool mapped_ = false, direct_ = false;
 };
 
 // One cursor in ring_csv, never shared with report readers. No file handle
 // survives a storage turn. The old bank stays committed until the last step.
 struct Build {
+    using MonthMask = uint8_t[270];
+    struct DayWrites {
+        MonthMask slots[2]{};
+        uint8_t inherited_groups[32]{};
+    };
     struct Input {
         size_t count;
         void *context;
@@ -107,6 +112,8 @@ struct Build {
         size_t devices;
         const DeviceBinding &(*binding)(void *, size_t);
         uint32_t prior_sequence;
+        uint32_t identical_prefix;
+        DayWrites &dirty_days;
     };
     uint64_t epoch = 0, archive_id = 0;
     uint32_t revision = 0, sequence = 0, length = 0, days = 0, refs = 0;
@@ -116,8 +123,15 @@ struct Build {
     unsigned day = 0;
     bool continuing = false, complete = false, changed = false, sealed_base = false;
     bool prior_monthly = false;
+    bool prior_direct = false, inherit_days = false;
+    unsigned inherit_group = 256;
+    unsigned sync_day_file = 0;
+    uint32_t copy_page = 0, copy_end = 0, copy_generation = 0;
+    uint32_t prior_length = 0, rebuild_dates = 0;
+    uint16_t copy_day = 0;
+    bool copy_slot = false;
     // One bit per possible month in a uint16_t EDF day; no list of past nights.
-    uint8_t months[270]{};
+    MonthMask months{};
     unsigned sync_month = 0;
     uint32_t bindings_written = 0;
     char recording_path[sizeof(ReportOximetry::Recording::path)]{};

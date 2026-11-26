@@ -23,12 +23,14 @@ constexpr char ScratchFiles[][36] = {"/airbridge/oxi-index/records.tmp", "/airbr
                                      "/airbridge/oxi-index/ranges.tmp", "/airbridge/oxi-index/clocks.tmp",
                                      "/airbridge/oxi-index/count.tmp"};
 constexpr size_t Head = 56, Directory = 256 * 4, Entry = 336, PageHeader = 8, Batch = 6;
+constexpr size_t GenerationHeader = PageHeader + 4, RowAddress = 6;
 static_assert(sizeof(Page::rows) / sizeof(Part) == Batch);
 struct BankInfo {
     uint64_t epoch = 0, id = 0;
     uint32_t seq = 0, count = 0, high_id = 0, version = 0, length = 0;
-    bool monthly = false, mapped = false;
+    bool monthly = false, mapped = false, direct = false;
     uint32_t bindings = 0;
+    uint32_t days = 0, refs = 0;
 };
 constexpr size_t BlockId = 16, BlockVersion = 20, Axis = 24, Path = 60, BootPart = 328, RowCheck = 332;
 constexpr uint32_t FirstRow = Head + Directory;
@@ -39,7 +41,8 @@ constexpr unsigned RawEnd = Path + sizeof(Recording::path) + sizeof(Recording::s
                             sizeof(Recording::peer) + sizeof(Recording::serial);
 constexpr unsigned Span = 20;
 constexpr unsigned DayDirectory = 2 * Directory;
-constexpr uint8_t zeroes[DayDirectory] = {};
+constexpr unsigned DaySlot = 12, DaySlots = 256 * DaySlot, CellBytes = 64;
+constexpr uint8_t zeroes[DaySlots] = {};
 
 using NativePath = char[128]; // Mount prefix plus the longest monthly bank filename.
 bool native(fs::FS &fs, const char *file, NativePath &path) {
@@ -136,17 +139,20 @@ bool committed(fs::FS &fs, unsigned slot, BankInfo &info) {
         if (ok && get_le32(h + 12) == st.st_size && (get_le32(h + 8) & 1) == slot) {
             if (!memcmp(h, "ABOXDAY1", 8) && get_le32(h + 36) == crc32_ieee(h, 36)) {
                 info.seq = get_le32(h + 8); // Keep v1 until the first durable IDs commit.
-            } else if ((!memcmp(h, "ABOXDAY2", 8) || !memcmp(h, "ABOXDAY3", 8) || !memcmp(h, "ABOXDAY4", 8)) &&
+            } else if (!memcmp(h, "ABOXDAY", 7) && h[7] >= '2' && h[7] <= '5' &&
                        get_le32(h + 52) == crc32_ieee(h, 52) &&
                        uint64_t(FirstRow) + uint64_t(get_le32(h + 36)) *
                            (h[7] == '2' ? Entry : Locator) <= uint64_t(st.st_size)) {
                 info.monthly = h[7] != '2';
-                info.mapped = h[7] == '4';
+                info.mapped = h[7] >= '4';
+                info.direct = h[7] == '5';
                 info.seq = get_le32(h + 8);
                 info.epoch = word64(h + 16);
                 info.length = get_le32(h + 12);
                 info.version = get_le32(h + 24);
                 info.count = get_le32(h + 36);
+                info.days = get_le32(h + 28);
+                info.refs = get_le32(h + 32);
                 info.high_id = get_le32(h + 40);
                 info.id = word64(h + 44);
                 if (info.mapped) {
@@ -204,11 +210,70 @@ bool decode(const uint8_t *row, Part &p) {
         field(p.path) && field(p.source) && field(p.peer) && field(p.serial) && field(p.device);
 }
 
-unsigned month_of(uint16_t day) {
+unsigned month_of(uint16_t day, unsigned *month_day = nullptr) {
     const time_t t = int64_t(day) * 86400;
     tm date{};
     gmtime_r(&t, &date);
+    if (month_day) *month_day = date.tm_mday;
     return unsigned(date.tm_year - 70) * 12 + date.tm_mon;
+}
+
+// The root, not generation parity, selects the slot for each EDF day.
+struct DayImage {
+    uint32_t generation = 0, pages = 0;
+    bool slot = false;
+    bool load(const uint8_t *p) {
+        generation = get_le32(p);
+        const auto size = get_le32(p + 4);
+        slot = size >> 31;
+        pages = size & INT32_MAX;
+        return generation && pages ? get_le32(p + 8) == crc32_ieee(p, 8) :
+            !generation && !size && !get_le32(p + 8);
+    }
+    bool store(int fd, uint32_t address) const {
+        uint8_t p[DaySlot];
+        put_le32(p, generation); put_le32(p + 4, pages | (uint32_t(slot) << 31));
+        put_le32(p + 8, crc32_ieee(p, 8));
+        return write_at(fd, address, p, sizeof(p));
+    }
+};
+bool day_image(int fd, uint32_t directory, uint16_t day, DayImage &image, bool *damaged = nullptr) {
+    if (!directory) { image = {}; return true; }
+    uint8_t p[DaySlot];
+    if (!at(fd, directory + DaySlot * (day & 255)) || ::read(fd, p, sizeof(p)) != sizeof(p)) return false;
+    if (image.load(p)) return true;
+    if (damaged) *damaged = true;
+    return false;
+}
+int open_day_file(fs::FS &fs, unsigned month, bool slot, int flags) {
+    char path[48];
+    snprintf(path, sizeof(path), "/airbridge/oxi-index/%c-%04u%02u.bin",
+             slot ? 'y' : 'x', 1970 + month / 12, 1 + month % 12);
+    return open_file(fs, path, flags);
+}
+bool day_cell(fs::FS &fs, uint16_t day, const DayImage &image, uint32_t index,
+              uint8_t (&cell)[CellBytes], Build::DayWrites *dirty = nullptr) {
+    unsigned month_day;
+    const auto month = month_of(day, &month_day);
+    // Eight pages of the same day per FAT sector. No in-place write shares
+    // a data sector with another day's published pages.
+    const uint64_t pos = ((uint64_t(index / 8) * 31 + month_day - 1) * 8 + index % 8) * CellBytes;
+    if (pos + CellBytes > INT32_MAX) return false;
+    const int fd = open_day_file(fs, month, image.slot, dirty ? O_CREAT | O_RDWR : O_RDONLY);
+    if (fd < 0) return false;
+    bool ok;
+    if (dirty) {
+        put_le32(cell, index); put_le16(cell + 4, day); put_le32(cell + PageHeader, image.generation);
+        put_le32(cell + CellBytes - 4, crc32_ieee(cell, CellBytes - 4));
+        dirty->slots[image.slot][month / 8] |= 1u << (month % 8);
+        ok = write_at(fd, pos, cell, CellBytes);
+    } else {
+        ok = at(fd, pos) && ::read(fd, cell, CellBytes) == CellBytes &&
+            get_le32(cell) == index && get_le16(cell + 4) == day && get_le16(cell + 6) &&
+            get_le16(cell + 6) <= Batch && get_le32(cell + PageHeader) == image.generation &&
+            get_le32(cell + CellBytes - 4) == crc32_ieee(cell, CellBytes - 4);
+    }
+    return !::close(fd) && ok;
 }
 
 // Stays open only inside one SD operation, including consecutive rows in
@@ -276,14 +341,118 @@ bool locator(int index, uint32_t ordinal, uint8_t (&loc)[Locator], bool &damaged
               get_le16(loc) > get_le16(loc + 2);
     return !damaged;
 }
-bool stored_row(int index, MonthFile &month, bool monthly, uint32_t ordinal, uint8_t *row) {
-    if (!monthly) return at(index, FirstRow + ordinal * Entry) && ::read(index, row, Entry) == Entry;
-    uint8_t loc[Locator];
-    if (!locator(index, ordinal, loc, month.damaged) ||
-        !month.select(month_of(get_le16(loc))) || !at(month.fd, get_le32(loc + 4))) return false;
+bool month_row(MonthFile &month, uint16_t first_day, uint32_t offset, uint8_t *row) {
+    if (offset < MonthHeader || !month.select(month_of(first_day)) || !at(month.fd, offset)) return false;
     const auto n = ::read(month.fd, row, Entry);
     if (n >= 0 && n != Entry) month.damaged = true;
     return n == Entry;
+}
+bool stored_row(int index, MonthFile &month, bool monthly, uint32_t ordinal, uint8_t *row) {
+    if (!monthly) return at(index, FirstRow + ordinal * Entry) && ::read(index, row, Entry) == Entry;
+    uint8_t loc[Locator];
+    return locator(index, ordinal, loc, month.damaged) && month_row(month, get_le16(loc), get_le32(loc + 4), row);
+}
+
+bool prior_directory(int fd, unsigned group, uint32_t limit, uint32_t &dir, bool &damaged) {
+    if (!pointer(fd, Head + 4 * group, dir)) return false;
+    damaged = dir && (dir < FirstRow || uint64_t(dir) + DaySlots > limit);
+    return !damaged;
+}
+bool inherit_dates(fs::FS &fs, int dst, Build &n, uint8_t (&groups)[32], bool &rescan) {
+    const int src = open_file(fs, Banks[(n.sequence - 1) & 1], O_RDONLY);
+    if (src < 0) return false;
+    const bool ok = [&] {
+        if (!n.inherit_group && !directory_mask(src, Head, FirstRow + n.previous_count * Locator,
+                n.prior_length < DaySlots ? 0 : n.prior_length - DaySlots, groups)) {
+            rescan = true;
+            return false;
+        }
+        while (n.inherit_group < 256) {
+            const auto group = n.inherit_group++;
+            if (!(groups[group / 8] & (1u << (group % 8)))) continue;
+            uint32_t dir;
+            if (!prior_directory(src, group, n.prior_length, dir, rescan)) return false;
+            if (!dir) continue;
+            uint8_t buf[16 * DaySlot];
+            if (n.length > INT32_MAX - DaySlots || !at(src, dir)) return false;
+            for (unsigned pos = 0; pos < DaySlots; pos += sizeof(buf)) {
+                if (::read(src, buf, sizeof(buf)) != sizeof(buf)) return false;
+                for (unsigned i = 0; i < sizeof(buf); i += DaySlot) {
+                    DayImage image;
+                    if (!image.load(buf + i) || image.generation >= n.sequence) { rescan = true; return false; }
+                }
+                if (!write_at(dst, n.length + pos, buf, sizeof(buf))) return false;
+            }
+            if (!link(dst, Head + 4 * group, n.length)) return false;
+            n.length += DaySlots;
+            break; // At most one directory in this storage grant.
+        }
+        return true;
+    }();
+    return !::close(src) && ok;
+}
+
+bool add_day_page(fs::FS &fs, int fd, Build &n, Build::DayWrites &dirty, uint16_t date,
+                  unsigned count, const uint8_t *addresses, bool &rescan) {
+    const auto root = Head + 4 * (date >> 8);
+    uint32_t dir;
+    if (!pointer(fd, root, dir)) return false;
+    if (!dir) {
+        dir = n.length;
+        if (dir > INT32_MAX - DaySlots || !write_at(fd, dir, zeroes, DaySlots) || !link(fd, root, dir)) return false;
+        n.length += DaySlots;
+    }
+    DayImage current;
+    if (!day_image(fd, dir, date, current)) return false;
+    n.days += !current.pages;
+    uint8_t cell[CellBytes]{};
+    put_le16(cell + 6, count);
+    memcpy(cell + GenerationHeader, addresses, count * RowAddress);
+    if (current.pages == INT32_MAX) return false;
+    if (current.generation != n.sequence) {
+        DayImage old = current;
+        if (n.prior_direct && (!n.inherit_days || !current.pages)) {
+            const int src = open_file(fs, Banks[(n.sequence - 1) & 1], O_RDONLY);
+            if (src < 0) return false;
+            uint32_t prior;
+            bool damaged = false;
+            const bool ok = prior_directory(src, date >> 8, n.prior_length, prior, damaged) &&
+                            day_image(src, prior, date, old, &damaged);
+            if (::close(src) || (!ok && !damaged)) return false;
+            // This date is already unreadable from the published root. Rebuild
+            // it from verified rows; an I/O error alone never frees its slot.
+            if (damaged || old.generation >= n.sequence) old = {};
+        }
+        uint8_t prior_cell[CellBytes];
+        if (n.sealed_base && current.pages < old.pages &&
+            day_cell(fs, date, old, current.pages, prior_cell) &&
+            get_le16(prior_cell + 6) == count &&
+            !memcmp(prior_cell + GenerationHeader, addresses, count * RowAddress)) {
+            current.generation = old.generation;
+            current.slot = old.slot;
+        } else {
+            // Until the new root is sealed the old slot stays readable. Copy
+            // a previously matched prefix one page per subsequent SD grant.
+            n.copy_day = date; n.copy_page = 0; n.copy_end = current.pages;
+            n.copy_generation = old.generation; n.copy_slot = old.slot;
+            if (n.inherit_days && current.pages) {
+                if (!day_cell(fs, date, old, current.pages - 1, prior_cell)) { rescan = true; return false; }
+                const unsigned previous = get_le16(prior_cell + 6);
+                if (previous + count <= Batch) {
+                    memcpy(cell + GenerationHeader, prior_cell + GenerationHeader, previous * RowAddress);
+                    memcpy(cell + GenerationHeader + previous * RowAddress, addresses, count * RowAddress);
+                    put_le16(cell + 6, previous + count);
+                    --current.pages; --n.copy_end;
+                }
+            }
+            current.generation = n.sequence;
+            current.slot = old.pages ? !old.slot : bool(n.sequence & 1);
+        }
+    }
+    if (current.generation == n.sequence && !day_cell(fs, date, current, current.pages, cell, &dirty)) return false;
+    n.refs += count;
+    ++current.pages;
+    return current.store(fd, dir + (date & 255) * DaySlot);
 }
 
 // Both inputs use publish()'s ordering: BIN before live, then path and first byte.
@@ -457,7 +626,7 @@ bool View::open_bank(const Session &sd, Identity expected, bool published) {
     })) return false;
     epoch_ = bank.epoch; id_ = bank.id; sequence_ = bank.seq;
     length_ = bank.length; rows_ = bank.count; monthly_ = bank.monthly;
-    mapped_ = bank.mapped; bindings_ = bank.bindings;
+    mapped_ = bank.mapped; bindings_ = bank.bindings; direct_ = bank.direct;
     published_ = published;
     return true;
 }
@@ -508,7 +677,7 @@ template<class Operation> bool View::read(const Session &sd, Operation op) const
 bool View::directory(int fd, uint8_t group, uint32_t &pos) const {
     return pointer(fd, Head + 4 * group, pos) && (!pos ||
         (pos >= FirstRow + rows_ * (monthly_ ? Locator : Entry) &&
-         uint64_t(pos) + (monthly_ ? DayDirectory : Directory) <= length_));
+         uint64_t(pos) + (direct_ ? DaySlots : monthly_ ? DayDirectory : Directory) <= length_));
 }
 bool View::blocks(const Session &sd, uint32_t ordinal, Page &out) const {
     out.count = 0;
@@ -526,7 +695,7 @@ bool View::blocks(const Session &sd, uint32_t ordinal, Page &out) const {
 bool View::groups(const Session &sd, uint8_t (&mask)[32]) const {
     memset(mask, 0, sizeof(mask));
     return read(sd, [&](fs::FS &, int fd) {
-        const unsigned size = monthly_ ? DayDirectory : Directory;
+        const unsigned size = direct_ ? DaySlots : monthly_ ? DayDirectory : Directory;
         return directory_mask(fd, Head, FirstRow + rows_ * (monthly_ ? Locator : Entry),
                               length_ < size ? 0 : length_ - size, mask);
     });
@@ -539,11 +708,18 @@ bool View::dates(const Session &sd, uint8_t group, uint8_t (&mask)[32]) const {
         if (!pos) return true;
         if (!monthly_) return directory_mask(fd, pos, FirstRow + rows_ * Entry, length_ - PageHeader, mask);
         if (!at(fd, pos)) return false;
-        uint8_t slots[128];
-        for (unsigned i = 0; i < 256; i += sizeof(slots) / 8) {
-            if (::read(fd, slots, sizeof(slots)) != sizeof(slots)) return false;
-            for (unsigned j = 0; j < sizeof(slots) / 8; ++j) {
-                const auto *slot = slots + 8 * j;
+        const unsigned width = direct_ ? DaySlot : 8;
+        uint8_t slots[16 * DaySlot];
+        for (unsigned i = 0; i < 256; i += 16) {
+            if (::read(fd, slots, 16 * width) != ssize_t(16 * width)) return false;
+            for (unsigned j = 0; j < 16; ++j) {
+                const auto *slot = slots + width * j;
+                if (direct_) {
+                    DayImage image;
+                    if (!image.load(slot) || image.generation > sequence_) return false;
+                    if (image.pages) mask[(i + j) / 8] |= 1u << ((i + j) % 8);
+                    continue;
+                }
                 const auto value = get_le32(slot), check = get_le32(slot + 4);
                 if (!value && !check) continue;
                 if (value < MonthHeader || check != crc32_ieee(slot, 4)) return false;
@@ -556,7 +732,15 @@ bool View::dates(const Session &sd, uint8_t group, uint8_t (&mask)[32]) const {
 bool View::page(const Session &sd, uint16_t day, uint32_t offset, Page &out) const {
     out.count = out.previous = 0;
     return read(sd, [&](fs::FS &fs, int fd) {
-        if (!offset) {
+        uint8_t block[CellBytes]{};
+        if (direct_) {
+            uint32_t group;
+            DayImage image;
+            if (!directory(fd, day >> 8, group) || !day_image(fd, group, day, image) ||
+                image.generation > sequence_ || offset > image.pages) return false;
+            if (!image.pages) return true;
+            if (!day_cell(fs, day, image, (offset ? offset : image.pages) - 1, block)) return false;
+        } else if (!offset) {
             uint32_t pos;
             if (!directory(fd, day >> 8, pos)) return false;
             if (!pos) return true;
@@ -564,27 +748,37 @@ bool View::page(const Session &sd, uint16_t day, uint32_t offset, Page &out) con
             if (!offset) return true;
         }
         MonthFile month{fs, sequence_};
-        if (monthly_ && !month.select(month_of(day))) return false;
-        const int chain = monthly_ ? month.fd : fd;
-        const uint32_t first = monthly_ ? MonthHeader : FirstRow + rows_ * Entry;
-        uint8_t block[PageHeader + Batch * 4 + 4];
-        if (offset < first || (!monthly_ && offset > length_ - PageHeader) || !at(chain, offset) ||
-            ::read(chain, block, PageHeader) != PageHeader) return false;
+        if (!direct_) {
+            if (monthly_ && !month.select(month_of(day))) return false;
+            const int chain = monthly_ ? month.fd : fd;
+            const uint32_t first = monthly_ ? MonthHeader : FirstRow + rows_ * Entry;
+            if (offset < first || (!monthly_ && offset > length_ - PageHeader) || !at(chain, offset) ||
+                ::read(chain, block, PageHeader) != PageHeader) return false;
+            const auto n = get_le16(block + 6);
+            const auto prev = get_le32(block);
+            if (!n || n > Batch || get_le16(block + 4) != day || (prev && (prev < first || prev >= offset))) return false;
+            const size_t tail = 4 * n + 4;
+            if (::read(chain, block + PageHeader, tail) != ssize_t(tail) ||
+                get_le32(block + PageHeader + tail - 4) != crc32_ieee(block, PageHeader + tail - 4)) return false;
+        }
+        const auto head = direct_ ? GenerationHeader : PageHeader;
+        const size_t ref = direct_ ? RowAddress : 4;
         const unsigned count = get_le16(block + 6);
         const auto prev = get_le32(block);
-        if (!count || count > Batch || get_le16(block + 4) != day ||
-            (prev && (prev < first || prev >= offset))) return false;
-        const size_t tail = 4 * count + 4;
-        if (::read(chain, block + PageHeader, tail) != ssize_t(tail) ||
-            get_le32(block + PageHeader + tail - 4) != crc32_ieee(block, PageHeader + tail - 4)) return false;
         DeviceBinding last;
         for (unsigned i = 0; i < count; ++i) {
-            const uint32_t ordinal = get_le32(block + PageHeader + 4 * i);
+            const auto *address = block + head + ref * i;
             uint8_t row[Entry];
-            if (ordinal >= rows_ || !stored_row(fd, month, monthly_, ordinal, row) ||
-                !decode(row, out.rows[i]) || !device(fd, out.rows[i], last)) return false;
+            if (direct_) {
+                if (!month_row(month, get_le16(address), get_le32(address + 2), row)) return false;
+            } else {
+                const auto ordinal = get_le32(address);
+                if (ordinal >= rows_ || !stored_row(fd, month, monthly_, ordinal, row)) return false;
+            }
+            if (!decode(row, out.rows[i]) || !device(fd, out.rows[i], last)) return false;
             const auto &part = out.rows[i];
-            if (day < Air10Clock::therapy_day(part.start / 1000) ||
+            const auto start = Air10Clock::therapy_day(part.start / 1000);
+            if ((direct_ && get_le16(address) != start) || day < start ||
                 day > Air10Clock::therapy_day((part.end - 1) / 1000)) return false;
         }
         out.previous = prev; out.count = count;
@@ -640,9 +834,11 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
     if (!media || !version) return T::Failed;
     if (revision != version || epoch != media) {
         const auto last = epoch == media ? local_commit : 0, bad = epoch == media ? damaged : 0;
+        const auto dates = epoch == media ? rebuild_dates : 0;
         *this = {};
         local_commit = last;
         damaged = bad;
+        rebuild_dates = dates;
         revision = version;
         epoch = media;
     }
@@ -679,7 +875,10 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
             return !::close(fd) && ok;
         })) return lost_base ? T::Rescan : T::Failed;
         sequence = seq;
+        input.dirty_days = {};
         prior_monthly = prev.monthly;
+        prior_direct = prev.direct && prev.seq == base;
+        prior_length = prev.length;
         length = FirstRow;
         high_id = prev.high_id;
         changed = !sealed_base || prev.epoch != media || !prev.version || damaged == prev.seq;
@@ -689,6 +888,12 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         if (!changed) {
             previous_count = prev.count;
             archive_version = prev.version;
+        }
+        inherit_days = prior_direct && sealed_base && rebuild_dates != base && input.identical_prefix == previous_count;
+        if (inherit_days) {
+            inherit_group = 0;
+            part = previous_count;
+            days = prev.days; refs = prev.refs;
         }
         changed |= previous_count != input.count;
         return T::More;
@@ -710,7 +915,7 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
             ++count;
         }
     }
-    bool touched = false, corrupt = false, committed_header = false;
+    bool touched = false, corrupt = false, rescan = false, committed_header = false;
     const bool ok = sd.mutate(Banks[sequence & 1], [&](fs::FS &fs) {
         int fd = open_file(fs, Banks[sequence & 1], O_RDWR);
         if (fd < 0) {
@@ -721,6 +926,15 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         const bool wrote = [&]() {
             if (::lseek(fd, 0, SEEK_END) != off_t(length)) return false;
             if (merging) return merge_rows(fs, fd, next, total, page, count, old, ordinals, corrupt);
+            if (next.inherit_group < 256) return inherit_dates(fs, fd, next, input.dirty_days.inherited_groups, rescan);
+            if (next.copy_page < next.copy_end) {
+                uint8_t cell[CellBytes];
+                DayImage src{next.copy_generation, next.copy_end, next.copy_slot};
+                DayImage dst{sequence, next.copy_end, !next.copy_slot};
+                const auto i = next.copy_page++;
+                if (!day_cell(fs, next.copy_day, src, i, cell)) { rescan = true; return false; }
+                return day_cell(fs, next.copy_day, dst, i, cell, &input.dirty_days);
+            }
             if (next.part < total) {
                 while (next.part < total && count < Batch) {
                     uint8_t loc[Locator];
@@ -729,13 +943,23 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
                     const unsigned d = next.continuing ? next.day : get_le16(loc);
                     if (count && d != date) break;
                     date = d;
-                    put_le32(page + PageHeader + count++ * 4, next.part);
+                    auto *address = page + GenerationHeader + count++ * RowAddress;
+                    put_le16(address, get_le16(loc));
+                    put_le32(address + 2, get_le32(loc + 4));
                     next.continuing = d < get_le16(loc + 2);
                     if (next.continuing) next.day = d + 1;
                     else ++next.part;
                 }
             }
             if (!count) {
+                while (next.sync_day_file < sizeof(input.dirty_days.slots) * 8) {
+                    const unsigned file = next.sync_day_file++, m = file / 2;
+                    if (!(input.dirty_days.slots[file % 2][m / 8] & (1u << (m % 8)))) continue;
+                    const int day_fd = open_day_file(fs, m, file % 2, O_RDWR);
+                    if (day_fd < 0) return false;
+                    const bool synced = !::fsync(day_fd);
+                    return !::close(day_fd) && synced;
+                }
                 while (next.sync_month < sizeof(months) * 8) {
                     unsigned m = next.sync_month++;
                     if (!(months[m / 8] & (1u << (m % 8)))) continue;
@@ -762,7 +986,7 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
                 put_le32(f + 4, next.bindings_written); put_le32(f + 8, crc32_ieee(f, 8));
                 if (uint64_t(length) + sizeof(f) > INT32_MAX || !write_at(fd, length, f, sizeof(f))) return false;
                 next.length += sizeof(f);
-                uint8_t h[Head] = {'A','B','O','X','D','A','Y','4'};
+                uint8_t h[Head] = {'A','B','O','X','D','A','Y','5'};
                 put_le32(h + 8, sequence); put_le32(h + 12, next.length);
                 word64(h + 16, epoch); put_le32(h + 24, changed ? sequence : archive_version);
                 put_le32(h + 28, days); put_le32(h + 32, refs);
@@ -773,31 +997,7 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
                     seal(fs, sequence, archive_id);
                 return committed_header;
             }
-            const auto bytes = PageHeader + count * 4 + 4;
-            if (length > INT32_MAX - DayDirectory) return false;
-            const auto root = Head + 4 * (date >> 8);
-            const auto first_page = FirstRow + written * Locator;
-            uint32_t directory, previous;
-            if (!pointer(fd, root, directory)) return false;
-            if (!directory) {
-                directory = next.length;
-                if (!write_at(fd, directory, zeroes, DayDirectory) || !link(fd, root, directory)) return false;
-                next.length += DayDirectory;
-            } else if (directory < first_page || directory > length || length - directory < DayDirectory) return false;
-            if (!day_pointer(fd, directory, date, previous)) return false;
-            put_le32(page, previous);
-            put_le16(page + 4, date); put_le16(page + 6, count);
-            put_le32(page + bytes - 4, crc32_ieee(page, bytes - 4));
-            MonthFile month{fs, sequence, next.months};
-            uint32_t offset;
-            if (!month.select(month_of(date)) || !month.append(page, bytes, offset) ||
-                (previous && previous >= offset) || !month.finish()) return false;
-            uint8_t slot[8];
-            put_le32(slot, offset); put_le32(slot + 4, crc32_ieee(slot, 4));
-            if (!write_at(fd, directory + 8 * (date & 255), slot, sizeof(slot))) return false;
-            next.days += !previous;
-            next.refs += count;
-            return true;
+            return add_day_page(fs, fd, next, input.dirty_days, date, count, page + GenerationHeader, rescan);
         }();
         const bool closed = !::close(fd) && wrote;
 #if AB_USB_MSC_ENABLED
@@ -810,9 +1010,12 @@ ReportOximetry::RegistryTurn Build::step(const SdStorage::Session &sd, uint32_t 
         // in-place directory write requires rebuilding the private bank.
         if (touched) {
             if (corrupt) damaged = sequence - 1;
+            if (rescan) rebuild_dates = sequence - 1;
             sequence = revision = 0;
         }
-        return T::Failed;
+        // Rebuild a bad day directory from this scan's verified rows. Its
+        // damage does not invalidate the original recordings or their keys.
+        return rescan && inherit_days && sd.valid() ? T::More : T::Failed;
     }
     next.complete = committed_header;
     *this = next;
