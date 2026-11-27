@@ -157,17 +157,22 @@ bool read_page(int fd, Kind kind, Ref ref, Page &page, bool *invalid = nullptr);
 // the only visible head is Root::paths. Scratch pages belong to ring_csv.
 class RecordingIndex {
 public:
-    RecordingIndex(Page &node, Page &split) : node_(node), split_(split) {}
+    RecordingIndex(Page &node, Page &split, bool *capacity = nullptr)
+        : node_(node), split_(split), capacity_(capacity) {}
     enum class Lookup { Found, Missing, Error };
     Lookup find(int fd, Ref head, RecordingRow &key) const;
     // Nearest key strictly before or after the supplied key.
     static Lookup adjacent(int fd, Ref head, RecordingRow &key, bool earlier, Page &page, bool &cached);
-    struct Trail {
-        struct Parent { Ref ref; unsigned slot; } parents[7];
+    // 7,300 recording rows at the five-year workload: up to two branch
+    // levels, followed by a leaf. Do not publish a tree the cursor cannot walk.
+    static constexpr unsigned BranchLevels = 2;
+    template<unsigned Levels> struct Ancestors {
+        struct Parent { Ref ref; unsigned slot; } parents[Levels];
         unsigned depth = 0;
     };
+    using Trail = Ancestors<BranchLevels>;
     struct LeafCursor {
-        struct Level { Ref children[46]; uint8_t at, count; } levels[7];
+        struct Level { Ref children[46]; uint8_t at, count; } levels[BranchLevels];
         Ref root{};
         unsigned depth = 0;
         void reset() { root = {}; depth = 0; }
@@ -186,6 +191,7 @@ public:
     static constexpr unsigned LinksPerPage = (PayloadBytes - sizeof(Ref)) / sizeof(RecordingRef);
 private:
     Page &node_, &split_;
+    bool *capacity_;
 };
 
 // UTC entries identify originals, not chart blocks. The link group is
@@ -202,7 +208,7 @@ static_assert(sizeof(Interval) == 104);
 class UtcIndex {
 public:
     using Lookup = RecordingIndex::Lookup;
-    using Trail = RecordingIndex::Trail;
+    using Trail = RecordingIndex::Ancestors<7>;
     struct Cursor { Trail trail; Ref page{}, root{}; unsigned slot = 0; bool ended = false; };
     UtcIndex(Page &page, Page &split) : page_(page), split_(split) {}
     bool update(int fd, uint32_t generation, Ref &head, const Interval &value, bool remove);

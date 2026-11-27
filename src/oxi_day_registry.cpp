@@ -749,7 +749,7 @@ bool Append::finish_usage(OxiArchive::Turn &sd) {
             if (!sd.run([&](fs::FS &fs) {
                 return with_file(fs, PagePaths, O_RDONLY, [&](int fd) {
                     unsigned slot;
-                    RecordingIndex index(node, split);
+                    RecordingIndex index(node, split, capacity_failed);
                     const auto found = index.next_leaf(fd, next.paths, key, cursor, slot);
                     if (found == RecordingIndex::Lookup::Error) return false;
                     if (found == RecordingIndex::Lookup::Missing) { end = true; return true; }
@@ -794,6 +794,8 @@ static bool includes(const OximetryChange &a, const OximetryChange &b) {
 bool Append::force(Scope incoming) {
     for (size_t i=0; i<forced.count && incoming.mask;) {
         auto &old = forced.p[i];
+        if ((old.mask & incoming.mask) && (includes(old,incoming) || includes(incoming,old)))
+            old.move = incoming.move = 0; // A second edit is not evidence of unchanged bytes.
         if (includes(old,incoming)) incoming.mask &= ~old.mask;
         if (includes(incoming,old)) old.mask &= ~incoming.mask;
         if (!old.mask) old = forced.p[--forced.count];
@@ -838,13 +840,19 @@ bool Append::start(const Session &sd, Identity expected, bool *capacity_failed, 
             next.high_id = current.high_id;
             bindings_dirty = true;
         }
+        if (!OxiIntent::settle_marker(fs)) return false;
         const auto pending = OxiIntent::since(fs, current.applied_intent, next.applied_intent,
             [&](const OxiIntent::Entry &e) {
                 for (const auto *p : {e.path, e.destination}) {
                     if (!*p) continue;
                     const unsigned mask = oximetry_scope_mask(p);
                     if (!mask) continue;
-                    const Scope change{oximetry_folder(p),mask};
+                    Scope change{oximetry_folder(p),uint8_t(mask)};
+                    change.remove_tree = e.op == OxiIntent::Op::Remove && !*change.file;
+                    if (e.op == OxiIntent::Op::Rename && *change.file && (mask & 1)) {
+                        const int n = int(e.sequence-current.applied_intent);
+                        change.move = p == e.path ? -n : n;
+                    }
                     if (!*change.source) { intent_full = true; continue; }
                     if (!force(change)) return false;
                 }
@@ -880,7 +888,7 @@ bool Append::erase(const Session &sd, const OximetryChange &file) {
     bool missing = false;
     auto erase_key = [&](fs::FS &fs) {
         return with_file(fs, PagePaths, O_RDWR, [&](int fd) {
-            V6::RecordingIndex index(node, split);
+            V6::RecordingIndex index(node, split, capacity_failed);
             const auto found = index.find(fd, next.paths, key);
             missing = found == index.Lookup::Missing;
             if (found != index.Lookup::Found) return missing;
@@ -896,6 +904,43 @@ bool Append::erase(const Session &sd, const OximetryChange &file) {
         return true;
     })) return false;
     return !strcmp(key.source, file.source) || sd.run(erase_key);
+}
+
+bool Append::renamed_timestamp(const Recording &file, bool &mismatch) {
+    mismatch = false;
+    if (intent_full || !current.paths.generation || current.epoch != next.epoch) return true;
+    const auto name = oximetry_folder(file.path);
+    for (size_t i=0; i<forced.count; ++i) {
+        const auto &to = forced.p[i];
+        if (to.move <= 0 || !includes(to,name)) continue;
+        for (size_t j=0; j<forced.count; ++j) {
+            const auto &from = forced.p[j];
+            if (from.move != -to.move || strcmp(from.source,name.source) ||
+                !strcasecmp(from.file,name.file)) continue;
+            // Both BIN formats validate their embedded wall timestamp against
+            // the basename. A sealed valid BIN cannot validate at another stamp.
+            V6::RecordingRow row{};
+            strlcpy(row.source,from.source,sizeof(row.source));
+            strlcpy(row.filename,from.file,sizeof(row.filename));
+            row.folder_date = strtoul(from.day,nullptr,10);
+            const auto old = std::string(OximetryCsv::Root)+"/"+from.source+"/"+from.day+"/"+from.file;
+            OxiArchive::Turn sd;
+            return sd.acquire() && sd.run([&](fs::FS &fs) {
+                bool exists;
+                if (!SdStorage::path_present(fs,old.c_str(),exists)) return false;
+                if (exists) return true;
+                return with_file(fs,PagePaths,O_RDONLY,[&](int fd) {
+                    V6::RecordingIndex index(node,split, capacity_failed);
+                    const auto found = index.find(fd,current.paths,row);
+                    mismatch = found == index.Lookup::Found && row.type == V6::RecordingType::Bin &&
+                        row.file_size == file.size && row.fdate == file.fdate && row.ftime == file.ftime &&
+                        row.bin_revision == file.bin_revision;
+                    return found != index.Lookup::Error;
+                });
+            });
+        }
+    }
+    return true;
 }
 
 // Merge the ordered originals with the sealed path tree. Only a completed
@@ -918,7 +963,7 @@ bool Append::inventory(bool clocks, const char *only, bool &different,
                         Turn sd;
                         if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
                             return with_file(fs, PagePaths, O_RDONLY, [&](int fd) {
-                                RecordingIndex index(s.page, split);
+                                RecordingIndex index(s.page, split, capacity_failed);
                                 const auto found = index.next_leaf(fd, sealed, s.cursor, s.walk, s.slot);
                                 s.ended = found == Lookup::Missing;
                                 s.count = s.ended ? 0 : s.page.header().count;
@@ -954,7 +999,7 @@ bool Append::inventory(bool clocks, const char *only, bool &different,
                     Turn sd;
                     if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
                         return with_file(fs, PagePaths, O_RDWR | O_CREAT, [&](int fd) {
-                            RecordingIndex index(node, split);
+                            RecordingIndex index(node, split, capacity_failed);
                             return order < 0 ? index.erase(fd,sealed,next.version,next.clock_files,row)
                                              : index.store(fd,sealed,next.version,next.clock_files,row);
                         });
@@ -1028,7 +1073,7 @@ bool Append::reconcile(OxiArchive::Turn &sd, unsigned kind, const OximetryChange
             if (s.slot == s.count) {
                 if (!sd.run([&](fs::FS &fs) {
                     return with_file(fs, PagePaths, O_RDONLY, [&](int fd) {
-                        V6::RecordingIndex index(s.page, split);
+                        V6::RecordingIndex index(s.page, split, capacity_failed);
                         const auto found = index.next_leaf(fd, current.paths, s.cursor, s.walk, s.slot);
                         if (found == index.Lookup::Error) return false;
                         s.ended = found == index.Lookup::Missing;
@@ -1067,7 +1112,7 @@ bool Append::reconcile(OxiArchive::Turn &sd, unsigned kind, const OximetryChange
             checked_day = {};
             if (!sd.run([&](fs::FS &fs) {
                 return with_file(fs, PagePaths, O_RDWR, [&](int fd) {
-                    V6::RecordingIndex index(node, split);
+                    V6::RecordingIndex index(node, split, capacity_failed);
                     return unlink_blocks(*this, fs, fd, r) && index.erase(fd, current.paths, next.version, next.paths, r) &&
                            update_interval(*this, fs, &r, nullptr);
                 });
@@ -1086,7 +1131,7 @@ bool Append::rebind_ring(const Session &sd, const V6::RecordingRow &prior, const
     using namespace V6;
     return sd.run([&](fs::FS &fs) {
         return with_file(fs, PagePaths, O_RDONLY, [&](int fd) {
-            RecordingIndex index(node, split);
+            RecordingIndex index(node, split, capacity_failed);
             DayAccess access{fs,0,damage};
             DayReader reader{node, split, read_month_page, &access};
             uint32_t last = 0;
@@ -1211,7 +1256,7 @@ bool Append::add(const Session &sd, Parts &parts, uint32_t binding, bool changed
             if (!with_file(fs, PagePaths, O_RDONLY, [&](int fd) {
                 RecordingRow key{};
                 if (!describe_recording(parts, binding, key)) return false;
-                RecordingIndex index(node, split);
+                RecordingIndex index(node, split, capacity_failed);
                 const auto found = index.find(fd, current.paths, key);
                 return found == RecordingIndex::Lookup::Missing ||
                     (found == RecordingIndex::Lookup::Found && affected(*this, fd, key, done));
@@ -1262,7 +1307,7 @@ bool Append::add(const Session &sd, Parts &parts, uint32_t binding, bool changed
         }
         checked_day = {};
         bool unchanged = false;
-        RecordingIndex index(node, split);
+        RecordingIndex index(node, split, capacity_failed);
         if (!with_file(fs, PagePaths, O_RDWR | O_CREAT, [&](int fd) {
                 if (next.paths.generation == gen && !current.paths.generation) {
                     RecordingRow key;

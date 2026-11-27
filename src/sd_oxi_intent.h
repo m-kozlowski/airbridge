@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
+#include <string>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -65,13 +66,42 @@ inline off_t slot(uint64_t seq) {
     // between syncing the new entry and syncing its head.
     return (1 + (seq - 1) % (Limit + 1)) * 2 * Sector;
 }
-inline bool append(fs::FS &fs, Op op, const char *path, const char *destination = nullptr) {
+// Only the last namespace operation can own this backup. Restore the marker
+// before another intent can replace that head, or before exposing it to a reader.
+constexpr char MarkerBackup[] = "/.oxi-bin-rev";
+inline bool reserved(const char *path) {
+    return path && (!strcasecmp(path,MarkerBackup) || !strcasecmp(path,"/.oxi-intents"));
+}
+enum Pair : uint8_t { FromBin = 1, ToBin = 2 };
+inline bool settle_marker(fs::FS &fs) {
+    bool saved;
+    if (!path_present(fs, MarkerBackup, saved)) return false;
+    if (!saved) return true;
+    const int fd = open_log(fs, O_RDONLY);
+    if (fd < 0) return false;
     Entry e{};
-    if (!path || strlen(path) >= sizeof(e.path) ||
+    uint64_t last;
+    const bool valid = head(fd,last) && last && ::lseek(fd,slot(last),SEEK_SET) == slot(last) &&
+        ::read(fd,&e,sizeof(e)) == sizeof(e) && e.sequence == last && e.crc == checksum(e) &&
+        (e.reserved[0] & FromBin) && (e.op == Op::Rename || e.op == Op::Remove) &&
+        memchr(e.path,0,sizeof(e.path)) && memchr(e.destination,0,sizeof(e.destination));
+    if (::close(fd) || !valid) return false;
+    bool from, to = false;
+    if (!path_present(fs,e.path,from) || (e.op == Op::Rename && !path_present(fs,e.destination,to))) return false;
+    if (e.op == Op::Rename && from == to) return false;
+    if (!from && !(e.reserved[0] & ToBin)) return fs.remove(MarkerBackup);
+    const auto marker = std::string(from ? e.path : e.destination) + ".rev";
+    return fs.rename(MarkerBackup, marker.c_str());
+}
+
+inline bool append(fs::FS &fs, Op op, const char *path, const char *destination = nullptr, uint8_t pair = 0) {
+    Entry e{};
+    if (!settle_marker(fs) || !path || strlen(path) >= sizeof(e.path) ||
         (destination && strlen(destination) >= sizeof(e.destination))) return false;
     strcpy(e.path, path);
     if (destination) strcpy(e.destination, destination);
     e.op = op;
+    e.reserved[0] = pair;
     const int fd = open_log(fs, O_CREAT | O_RDWR);
     if (fd < 0) return false;
     uint64_t last;
@@ -88,7 +118,18 @@ inline bool append(fs::FS &fs, Op op, const char *path, const char *destination 
         ok = write_sync(fd, slot(e.sequence), &e, sizeof(e)) &&
              write_sync(fd, (h.sequence & 1) * Sector, &h, sizeof(h));
     }
-    return !::close(fd) && ok;
+    if (::close(fd) || !ok) return false;
+    bool exists;
+    if (pair & ToBin) {
+        // StorageBrowser already proved the destination BIN absent.
+        const auto target = std::string(destination) + ".rev";
+        if (!path_present(fs,target.c_str(),exists) || (exists && !fs.remove(target.c_str()))) return false;
+    }
+    if (pair & FromBin) {
+        const auto marker = std::string(path) + ".rev";
+        if (!path_present(fs,marker.c_str(),exists) || (exists && !fs.rename(marker.c_str(),MarkerBackup))) return false;
+    }
+    return true;
 }
 
 enum class Replay { Exact, Full, Error };

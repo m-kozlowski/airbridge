@@ -381,12 +381,16 @@ bool path_child(const Page &page, const PathKey &key, unsigned &slot, PathBranch
 }
 
 using PathTrail = RecordingIndex::Trail;
-bool descend_path(PathTrail &t, int fd, Ref &ref, const PathKey &key, Page &node) {
+bool descend_path(PathTrail &t, int fd, Ref &ref, const PathKey &key, Page &node, bool *capacity = nullptr) {
     while (load_path(fd, ref, node)) {
         if (node.header().kind == Kind::Recordings) return true;
         PathBranch b;
         unsigned slot;
-        if (t.depth == sizeof(t.parents)/sizeof(t.parents[0]) || !path_child(node, key, slot, b)) break;
+        if (t.depth == RecordingIndex::BranchLevels) {
+            if (capacity) *capacity = true;
+            break;
+        }
+        if (!path_child(node, key, slot, b)) break;
         t.parents[t.depth++] = {ref, slot};
         ref = b.child;
     }
@@ -462,7 +466,7 @@ RecordingIndex::Lookup RecordingIndex::find(int fd, Ref head, RecordingRow &row)
     if (!head.generation) return head.address ? Lookup::Error : Lookup::Missing;
     const auto key = path_key(row);
     PathTrail trail;
-    if (!descend_path(trail, fd, head, key, node_)) return Lookup::Error;
+    if (!descend_path(trail, fd, head, key, node_, capacity_)) return Lookup::Error;
     RecordingRow found;
     bool equal;
     path_slot(node_, key, found, equal);
@@ -558,7 +562,10 @@ RecordingIndex::Lookup RecordingIndex::next_leaf(int fd, Ref head, const Recordi
             ref = {}; seek = false;
             continue;
         }
-        if (cursor.depth == sizeof(cursor.levels)/sizeof(cursor.levels[0])) return Lookup::Error;
+        if (cursor.depth == BranchLevels) {
+            if (capacity_) *capacity_ = true;
+            return Lookup::Error;
+        }
         auto &l = cursor.levels[cursor.depth++];
         static_assert(sizeof(l.children)/sizeof(Ref) == PriorOffset / sizeof(PathBranch));
         PathBranch b;
@@ -638,7 +645,7 @@ bool RecordingIndex::store(int fd, Ref published, uint32_t generation, Ref &head
     if (!ref.generation) {
         if (ref.address || !new_path_slot(fd, generation, ref)) return false;
         node_.init(Kind::Recordings, ref, 0);
-    } else if (!descend_path(trail, fd, ref, key, node_)) return false;
+    } else if (!descend_path(trail, fd, ref, key, node_, capacity_)) return false;
     RecordingRow old;
     bool equal;
     const unsigned i = path_slot(node_, key, old, equal);
@@ -649,6 +656,7 @@ bool RecordingIndex::store(int fd, Ref published, uint32_t generation, Ref &head
         if (!node_.put(i * sizeof(row), &row, sizeof(row)) || !flush_path(fd, node_)) return false;
     } else if (!path_insert(fd, node_, split_, i, row, sibling)) return false;
     Ref next = node_.header().self;
+    const auto depth = trail.depth;
     while (trail.depth) {
         const auto parent = trail.parents[--trail.depth];
         if (!sibling.child.generation && ref.address == next.address && ref.generation == next.generation) return true;
@@ -663,6 +671,10 @@ bool RecordingIndex::store(int fd, Ref published, uint32_t generation, Ref &head
         next = node_.header().self;
     }
     if (sibling.child.generation) {
+        if (depth == BranchLevels) {
+            if (capacity_) *capacity_ = true;
+            return false;
+        }
         Ref top;
         if (!new_path_slot(fd, generation, top)) return false;
         node_.init(Kind::PathIndex, top, 2);

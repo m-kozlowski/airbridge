@@ -318,6 +318,9 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     track.stride = 1; // Ring path discriminator before decoding its actual layout.
     track.fdate = b.fdate;
     track.ftime = b.ftime;
+    bool invalid_name = false;
+    if (parts && !ReportOximetry::renamed_timestamp(track,invalid_name)) return false;
+    if (invalid_name) return true;
     if (incremental && !failed_folders.count) {
         bool retained;
         if (!ReportOximetry::retain_ring(track, retained)) return false;
@@ -445,6 +448,18 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
         for (size_t f = 0; f < files.count; ++f) {
             Bin b;
             const char *name = files.p[f].text;
+            if (name[18] && (!f || strncmp(files.p[f-1].text,name,18)) &&
+                ReportOximetry::removing_folder(source,date)) {
+                // A recursive delete may have lost power between BIN and marker.
+                const auto original = root + "/" + date + "/" + std::string(name,18);
+                const auto marker = original + ".rev";
+                Turn sd;
+                if (!sd.acquire() || !sd.mutate(original.c_str(), [&](fs::FS &fs) {
+                    bool present;
+                    return recover_upload(fs, original.c_str()) && path_present(fs, original.c_str(), present) &&
+                           (present || (path_present(fs, marker.c_str(), present) && (!present || fs.remove(marker.c_str()))));
+                })) return false;
+            }
             if (name[18] || !b.identify({name, 14})) continue;
             b.fdate = files.p[f].fdate;
             b.file_size = files.p[f].size;
@@ -463,26 +478,23 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
 bool scan(bool rings = true, bool live = true, bool incremental = false, bool *capacity_failed = nullptr) {
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
     const auto old_clocks = EdfCatalog::revision();
-    OximetryChange folders[2]{};
     bool tree_order = false;
-    if (!ReportOximetry::begin_scan(rings, live, incremental, folders, old_files, old_live, old_clocks,
+    if (!ReportOximetry::begin_scan(rings, live, old_files, old_live, old_clocks,
                                      capacity_failed, &tree_order)) return false;
     auto parse = [&](const OximetryChange &file, bool csv, const ReportOximetry::VisitRecording &visit) {
         return csv ? ReportOximetry::scan_live(file, capacity_failed, visit) :
-            archive_source(file.source, file.day, visit, capacity_failed, file.file);
+            archive_source(file.source, file.day, visit, capacity_failed, file.file, incremental);
     };
     if (!ReportOximetry::check_inventory(rings,live,parse) || !ReportOximetry::repair_days(parse)) return false;
     if (rings) {
-        const auto &folder = folders[0];
         Items<Name> sources;
         if (!names(Root, sources, true, valid_source, capacity_failed)) return false;
         sort_sources(sources, tree_order);
         for (size_t i = 0; i < sources.count; ++i)
-            if ((!*folder.source || !strcasecmp(folder.source, sources.p[i].text)) &&
-                !archive_source(sources.p[i].text, folder.day, ReportOximetry::stage_recording,
-                                capacity_failed, folder.file, incremental)) return false;
+            if (!archive_source(sources.p[i].text, "", ReportOximetry::stage_recording,
+                                capacity_failed, "", incremental)) return false;
     }
-    if (live && !ReportOximetry::scan_live(folders[1], capacity_failed, ReportOximetry::stage_recording, tree_order)) return false;
+    if (live && !ReportOximetry::scan_live({}, capacity_failed, ReportOximetry::stage_recording, tree_order)) return false;
     if ((rings && (old_files != files_revision(FileScope::Oximetry) || old_clocks != EdfCatalog::revision())) ||
         (live && old_live != files_revision(FileScope::LiveOximetry))) return false;
     return ReportOximetry::finish_scan();
@@ -532,7 +544,7 @@ void archive_work(unsigned work) {
         ReportOximetry::discard_scan();
         waiting_for_archive_change = true;
         failed_folders.clear();
-        Log::logf(CAT_OXI, LOG_WARN, "Archive scan out of memory; waiting for changed archive files\n");
+        Log::logf(CAT_OXI, LOG_WARN, "Archive scan capacity exhausted; waiting for changed archive files\n");
         finish_attempt(0);
         return;
     }

@@ -1545,16 +1545,6 @@ uint32_t files_revision(FileScope scope) {
     return revision;
 }
 
-struct FolderHistory {
-    OximetryChange folder;
-    uint32_t revision, source_since, day_since, file_since;
-};
-
-static FolderHistory &folder_history(FileScope scope) {
-    static FolderHistory recent[3]{};
-    return recent[scope == FileScope::RingSamples ? 2 : scope == FileScope::LiveOximetry];
-}
-
 OximetryChange oximetry_folder(const char *path) {
     OximetryChange folder;
     constexpr char prefix[] = "/airbridge/oximetry/";
@@ -1577,37 +1567,10 @@ OximetryChange oximetry_folder(const char *path) {
     return folder;
 }
 
-OximetryChange oximetry_changes(FileScope scope, uint32_t since) {
-    OximetryChange folder;
-    portENTER_CRITICAL(&status_mux);
-    const auto &h = folder_history(scope);
-    const auto revision = file_mutation_revision[size_t(scope)];
-    if (revision == h.revision && revision != since && revision - since <= revision - h.source_since) {
-        folder = h.folder;
-        if (revision - since > revision - h.day_since) folder.day[0] = 0;
-        if (revision - since > revision - h.file_since) folder.file[0] = 0;
-    }
-    portEXIT_CRITICAL(&status_mux);
-    return folder;
-}
-
 void notify_files_changed(const char *path, const char *destination) {
     const uint32_t mask = file_scope_mask(path) |
         (destination ? file_scope_mask(destination) : 0);
-    const uint32_t ox = (1u << unsigned(FileScope::Oximetry)) | (1u << unsigned(FileScope::LiveOximetry));
-    const auto folder = (mask & ox) && !destination ? oximetry_folder(path) : OximetryChange{};
     portENTER_CRITICAL(&status_mux);
-    for (auto scope : {FileScope::Oximetry, FileScope::LiveOximetry, FileScope::RingSamples}) {
-        if (!(mask & (1u << unsigned(scope)))) continue;
-        auto &h = folder_history(scope);
-        const auto before = file_mutation_revision[size_t(scope)];
-        if (h.revision != before || strcasecmp(folder.source, h.folder.source))
-            h.source_since = h.day_since = h.file_since = before;
-        else if (strcmp(folder.day, h.folder.day)) h.day_since = h.file_since = before;
-        else if (strcasecmp(folder.file, h.folder.file)) h.file_since = before;
-        h.folder = folder;
-        h.revision = before + 1;
-    }
     for (size_t i = 0; i < size_t(FileScope::Count); ++i)
         if (mask & (1u << i)) ++file_mutation_revision[i];
     portEXIT_CRITICAL(&status_mux);
@@ -1903,21 +1866,43 @@ uint32_t oximetry_scope_mask(const char *path) {
 }
 
 static bool record_edit(fs::FS &fs, OxiIntent::Op op, const char *path, const char *destination = nullptr) {
+    if (OxiIntent::reserved(path) || OxiIntent::reserved(destination)) return false;
     return (!oximetry_scope_mask(path) && (!destination || !oximetry_scope_mask(destination))) ||
            OxiIntent::append(fs, op, path, destination);
 }
 
-bool before_file_edit(fs::FS &fs, const char *path, const char *destination) {
-    return record_edit(fs, destination ? OxiIntent::Op::Rename : OxiIntent::Op::Remove, path, destination);
+bool path_present(fs::FS &fs, const char *path, bool &present) {
+    // Arduino FS::exists opens regular files. A directory-entry lookup must
+    // neither open the original nor confuse an I/O failure with absence.
+    const char *mount = fs.mountpoint();
+    if (!mount || !*mount) return false;
+    const auto native = std::string(mount) + path;
+    struct stat st;
+    present = ::stat(native.c_str(), &st) == 0;
+    return present || errno == ENOENT || errno == ENOTDIR;
 }
 
-void file_edited(fs::FS &fs, const char *path, const char *destination) {
-    notify_files_changed(path, destination);
-    if (!status.upload_recovery[0]) return;
+bool before_file_edit(fs::FS &fs, const char *path, const char *destination) {
+    if (OxiIntent::reserved(path) || OxiIntent::reserved(destination)) return false;
+    if (!oximetry_scope_mask(path) && (!destination || !oximetry_scope_mask(destination))) return true;
+    auto bin = [](const char *p) {
+        const char *ext = p ? strrchr(p,'.') : nullptr;
+        return ext && !strcasecmp(ext,".bin") && (oximetry_scope_mask(p) & 1);
+    };
+    const unsigned pair = (bin(path) ? OxiIntent::FromBin : 0) | (bin(destination) ? OxiIntent::ToBin : 0);
+    return OxiIntent::append(fs,destination ? OxiIntent::Op::Rename : OxiIntent::Op::Remove,path,destination,pair);
+}
+
+bool file_edited(fs::FS &fs, const char *path, const char *destination, bool changed) {
+    if (changed) notify_files_changed(path, destination);
+    if ((oximetry_scope_mask(path) || (destination && oximetry_scope_mask(destination))) &&
+        !OxiIntent::settle_marker(fs)) return false;
+    if (!changed || !status.upload_recovery[0]) return changed;
     auto relevant = [](const char *p) {
         return p && (!strncasecmp(p, "/.upload-", 9) || paths_overlap(p, status.upload_recovery));
     };
     if (relevant(path) || relevant(destination)) recover_upload(fs);
+    return true;
 }
 #endif
 

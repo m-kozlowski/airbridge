@@ -381,6 +381,7 @@ bool collect(Job &job) {
         char parent[256];
         strcpy(parent, job.entries[i].path);
         if (!job.open_input(parent, true)) return job.fail("directory_open_failed", parent);
+        const size_t children = job.entry_count;
         bool end = false;
         SdStorage::Reader::Entry entry;
         while (!end) {
@@ -392,6 +393,14 @@ bool collect(Job &job) {
             if (!job.add(path, entry.size, entry.directory, entry.modified)) return false;
         }
         job.close_input();
+        if (job.request.kind == Kind::Delete && job.entry_count > children) {
+            // Delete in reverse below: a cut must not strip the revision from
+            // a BIN that is still in the selected directory.
+            std::partition(job.entries+children, job.entries+job.entry_count, [](const ZipEntry &e) {
+                const size_t n = strlen(e.path);
+                return !e.directory && n > 8 && !strcasecmp(e.path+n-8,".bin.rev");
+            });
+        }
     }
     return true;
 }
@@ -404,8 +413,11 @@ const char *mutate(Job &job, uint32_t &changed) {
         const char *error = "storage_busy";
         auto check = [&](fs::FS &fs) {
             if (job.cancelled.load()) { error = "cancelled"; return false; }
-            if (!fs.exists(job.request.path)) { error = "not_found"; return false; }
-            if (fs.exists(destination)) { error = "destination_exists"; return false; }
+            bool present;
+            if (!SdStorage::path_present(fs, job.request.path, present)) return false;
+            if (!present) { error = "not_found"; return false; }
+            if (!SdStorage::path_present(fs, destination, present)) return false;
+            if (present) { error = "destination_exists"; return false; }
             return true;
         };
         if (!job.session.run(check)) return error;
@@ -415,9 +427,8 @@ const char *mutate(Job &job, uint32_t &changed) {
             if (!check(fs)) return false;
             error = "rename_failed";
             if (!SdStorage::before_file_edit(fs, job.request.path, destination)) return false;
-            if (!fs.rename(job.request.path, destination)) return false;
-            SdStorage::file_edited(fs, job.request.path, destination);
-            return true;
+            const bool changed = fs.rename(job.request.path, destination);
+            return SdStorage::file_edited(fs, job.request.path, destination, changed);
         });
         if (!renamed) return error;
         changed = 1;
@@ -430,7 +441,7 @@ const char *mutate(Job &job, uint32_t &changed) {
     // session prevents the archive worker acknowledging a half-deleted tree.
     if (!job.session.run([&](fs::FS &fs) {
             for (size_t i = 0; i < job.selected_count; ++i)
-                if (!SdStorage::before_file_edit(fs, job.entries[i].path)) return false;
+                if (job.entries[i].directory && !SdStorage::before_file_edit(fs, job.entries[i].path)) return false;
             return true;
         })) return "delete_failed";
     const char *error = nullptr;
@@ -439,9 +450,10 @@ const char *mutate(Job &job, uint32_t &changed) {
         const ZipEntry &entry = job.entries[i - 1];
         const bool removed = job.session.mutate(entry.path, [&](fs::FS &fs) {
             if (job.cancelled.load()) return false;
-            if (!(entry.directory ? fs.rmdir(entry.path) : fs.remove(entry.path))) return false;
-            SdStorage::file_edited(fs, entry.path);
-            return true;
+            if (i <= job.selected_count && !entry.directory && !SdStorage::before_file_edit(fs, entry.path))
+                return false;
+            const bool changed = entry.directory ? fs.rmdir(entry.path) : fs.remove(entry.path);
+            return SdStorage::file_edited(fs, entry.path, nullptr, changed);
         });
         if (!removed) { error = job.session.valid() ? "delete_failed" : "cancelled"; break; }
         changed++;

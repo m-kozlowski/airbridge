@@ -9,6 +9,7 @@
 #include "oxi_ble_measurement.h"
 #include "ring_bin_layout.h"
 #include "crc.h"
+#include "sd_oxi_intent.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -417,7 +418,7 @@ Identity last_sealed;
 std::string ring_zone;
 struct Scan {
     bool previous = false, replaces[2]{}, invalidates[2]{}, rings = false, finished = false;
-    SdStorage::OximetryChange folders[2]{}, mutations[2]{};
+    SdStorage::OximetryChange folders[2]{};
     uint32_t files[2]{}, clocks = 0, samples = 0;
     uint64_t epoch = 0;
     std::string zone;
@@ -441,7 +442,7 @@ void discard_scan() {
     last_sealed = {};
 }
 
-bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryChange (&folders)[2],
+bool begin_scan(bool &rings, bool &live,
                 uint32_t rfiles, uint32_t lfiles, uint32_t clocks, bool *capacity_failed, bool *path_tree_order) {
     if (path_tree_order) *path_tree_order = false;
     staging.reset();
@@ -473,7 +474,7 @@ bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryCh
         if (path_tree_order) *path_tree_order = s.previous;
         s.cold = s.previous && (s.append.intent_full || !expected.id || s.append.current.epoch != s.epoch ||
                                  (s.append.current.paths.generation && !s.append.current.utc.generation));
-        if (s.cold) { rings = live = true; incremental = false; }
+        if (s.cold) rings = live = true;
         s.append.recount = !s.previous || s.cold;
         if (!s.append.recount)
             for (size_t i = 0; i < sealed_sources.count; ++i)
@@ -487,13 +488,7 @@ bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryCh
     s.samples = files_revision(FileScope::RingSamples);
     for (unsigned k = 0; k < 2; ++k) {
         const auto before = k ? live_files : ring_samples;
-        if (before != (k ? lfiles : s.samples)) {
-            s.invalidates[k] = true;
-            s.mutations[k] = SdStorage::oximetry_changes(k ? FileScope::LiveOximetry : FileScope::RingSamples, before);
-        }
-        if (incremental && s.previous && (k || same_axis) && s.files[k] != (k ? live_files : ring_files))
-            folders[k] = k ? s.mutations[k] : SdStorage::oximetry_changes(FileScope::Oximetry, ring_files);
-        s.folders[k] = folders[k];
+        s.invalidates[k] = before != (k ? lfiles : s.samples);
     }
     return true;
 }
@@ -528,7 +523,7 @@ bool stage_recording(Parts &parts) {
     if (!s.append.repair_row && s.append.recount && !s.append.note(r.source, key, r.utc_start_ms, true)) return false;
     const OxiDayRegistry::V6::RecordingRow *walked = nullptr;
     if (!s.append.repair_row && !*s.folders[k].file && !s.append.reconcile(sd, k, s.folders[k], &r, nullptr, &walked)) return false;
-    const bool changed = s.cold ? !r.stride : s.invalidates[k] && !outside(r, s.mutations[k]);
+    const bool changed = s.cold ? !r.stride : s.invalidates[k] && !outside(r, s.folders[k]);
     if (!s.append.add(sd, parts, key, changed, walked)) return false;
     if (!s.append.repair_row) s.visited[k] = true;
     return true;
@@ -581,7 +576,7 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse) {
     }
     if (!boot && !exact) return true;
     auto apply = [&](const SdStorage::OximetryChange &path, bool csv) {
-        s.folders[csv] = s.mutations[csv] = path;
+        s.folders[csv] = path;
         s.visited[csv] = false;
         s.invalidates[csv] = true;
         if (!*path.file) tx.sweep[csv].reset(path);
@@ -701,6 +696,22 @@ bool retain_ring(const Recording &clock, bool &retained) {
     return retained;
 }
 
+bool renamed_timestamp(const Recording &file, bool &mismatch) {
+    mismatch = false;
+    return !staging || staging->append.renamed_timestamp(file,mismatch);
+}
+
+bool removing_folder(const char *source, const char *day) {
+    if (!staging) return false;
+    const auto &ranges = staging->append.forced;
+    for (size_t i = 0; i < ranges.count; ++i) {
+        const auto &r = ranges.p[i];
+        if (r.remove_tree && (r.mask & 1) && !strcasecmp(r.source,source) &&
+            (!*r.day || !strcmp(r.day,day))) return true;
+    }
+    return false;
+}
+
 bool finish_scan() {
     if (!staging) return false;
     auto &s = *staging;
@@ -775,7 +786,7 @@ bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, 
                     strlcpy(entry.path, path.c_str(), sizeof(entry.path));
                     // A coalesced live overwrite can keep both FAT fields.
                     // Unlike a BIN it has no replacement marker.
-                    if (!s.invalidates[1] || outside(entry, s.mutations[1])) {
+                    if (!s.invalidates[1] || outside(entry, s.folders[1])) {
                         Turn sd;
                         bool retained;
                         if (!sd.acquire() || !s.append.reconcile(sd, 1, changed, &entry, &retained)) return false;
@@ -961,6 +972,7 @@ int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t 
          aircannect::LargeTextBuffer &out, uint64_t archive_id) {
     Part chosen;
     uint32_t samples_revision = 0, lfiles = 0;
+    uint64_t applied = 0;
     Identity seen;
     out.clear();
     {
@@ -969,6 +981,7 @@ int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t 
         if (!seen.id || seen.id != archive_id || (!part && version != seen.version)) return 409;
         samples_revision = published_samples;
         lfiles = published_live;
+        applied = report_directory->applied_intent;
     }
     if (!part) return manifest(sd, seen, day, out);
     const int code = select_block(sd, seen, day, part, version, chosen);
@@ -976,7 +989,18 @@ int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t 
     const auto current = [&]() {
         const auto scope = chosen.stride ? FileScope::RingSamples : FileScope::LiveOximetry;
         const auto files = chosen.stride ? samples_revision : lfiles;
-        return files == files_revision(scope) || outside(chosen, SdStorage::oximetry_changes(scope, files));
+        if (files == files_revision(scope)) return true;
+        return sd.run([&](fs::FS &fs) {
+            uint64_t tail;
+            bool unaffected = true;
+            const auto state = OxiIntent::since(fs,applied,tail,[&](const OxiIntent::Entry &e) {
+                for (const auto *path : {e.path,e.destination})
+                    if (*path && (oximetry_scope_mask(path) & (chosen.stride ? 1u : 2u)) &&
+                        !outside(chosen,oximetry_folder(path))) unaffected = false;
+                return unaffected;
+            });
+            return state == OxiIntent::Replay::Exact && tail != applied && unaffected;
+        });
     };
     if (!current()) return 409;
     if (!samples(sd, chosen, raw, out)) {

@@ -100,7 +100,8 @@ bool valid_write_path(const char *path);
 // SD worker only. Create-only uploads need not resolve an unrelated receipt.
 bool recover_upload(fs::FS &fs, const char *create_only = nullptr);
 // SD worker, after a successful file-browser rename or removal.
-void file_edited(fs::FS &fs, const char *path, const char *destination = nullptr);
+bool path_present(fs::FS &fs, const char *path, bool &present);
+bool file_edited(fs::FS &fs, const char *path, const char *destination = nullptr, bool changed = true);
 bool before_file_edit(fs::FS &fs, const char *path, const char *destination = nullptr);
 
 // Boot coordinator only, before init or any worker/network/recorder starts.
@@ -152,7 +153,6 @@ OximetryChange oximetry_folder(const char *path);
 uint32_t oximetry_scope_mask(const char *path);
 // Smallest source/day/filename covering every change since the given revision.
 // An empty source requires a full scan, including after USB or a rename.
-OximetryChange oximetry_changes(FileScope scope, uint32_t since);
 // Canonical absolute paths; includes descendants and affected parent directories.
 // Rename supplies both paths. Omit paths when the change extent is unknown.
 // Unknown changes and successful remounts invalidate all scopes.

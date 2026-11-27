@@ -142,9 +142,14 @@ struct Append {
     OxiArchive::Items<DeviceBinding> bindings;
     OxiArchive::Items<SourceUsage> usage;
     bool recount = false, intent_full = false;
-    struct Scope : SdStorage::OximetryChange { unsigned mask; };
+    struct Scope : SdStorage::OximetryChange {
+        uint8_t mask;
+        bool remove_tree = false;
+        int16_t move = 0; // Paired offsets in the unapplied suffix: from (-), to (+).
+    };
     OxiArchive::Items<Scope> forced;
     bool force(Scope scope);
+    bool renamed_timestamp(const ReportOximetry::Recording &file, bool &mismatch);
     bool inventory(bool clocks, const char *source, bool &different,
                    const std::function<bool(const V6::RecordingRow &)> &changed);
     bool *capacity_failed = nullptr;
