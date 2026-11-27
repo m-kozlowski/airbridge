@@ -4,6 +4,7 @@
 #include "oxi_restart_probe.h"
 #include "oxi_export_path.h"
 #include "edf_catalog.h"
+#include "o2ring_csv.h"
 #include "air10_clock.h"
 #include "crc.h"
 #include "debug_log.h"
@@ -797,13 +798,280 @@ static bool includes(const OximetryChange &a, const OximetryChange &b) {
     return !strcasecmp(a.source,b.source) && (!*a.day || !strcmp(a.day,b.day)) &&
            (!*a.file || !strcasecmp(a.file,b.file));
 }
+namespace {
+// Same tree key as a RecordingRow, but the value is a clock observation,
+// not an original or a reference to chart data.
+struct ClockRow {
+    char peer[18]{};
+    uint8_t serial = 0, flags = 0;
+    uint32_t local_start = 0, reserved = 0, group = 0;
+    int64_t when = 0, delta = 0;
+    V6::RecordingType type = V6::RecordingType::ClockFact;
+    char source[33]{}, key[41]{};
+    uint8_t tail[5]{};
+    ClockRow(const char *name, unsigned g, std::string_view k) : group(g) {
+        strlcpy(source,name,sizeof(source)); k.copy(key,sizeof(key)-1);
+    }
+};
+static_assert(sizeof(ClockRow) == sizeof(V6::RecordingRow) &&
+              offsetof(ClockRow,group) == offsetof(V6::RecordingRow,folder_date) &&
+              offsetof(ClockRow,type) == offsetof(V6::RecordingRow,type) &&
+              offsetof(ClockRow,key) == offsetof(V6::RecordingRow,filename));
+using ClockLookup = V6::RecordingIndex::Lookup;
+struct ClockTree {
+    Append &tx;
+    int fd;
+    V6::RecordingIndex tree{tx.node,tx.split,tx.capacity_failed};
+    ClockLookup lookup(ClockRow &r, bool adjacent = false) {
+        V6::RecordingRow wire;
+        memcpy(&wire,&r,sizeof(wire));
+        bool cached = false;
+        const auto hit = adjacent ? tree.adjacent(fd,tx.next.clocks,wire,false,tx.node,cached)
+                                  : tree.find(fd,tx.next.clocks,wire);
+        if (hit == ClockLookup::Found) {
+            if (wire.type != V6::RecordingType::ClockFact) return ClockLookup::Error;
+            memcpy(&r,&wire,sizeof(r));
+        }
+        return hit;
+    }
+    bool save(const ClockRow &r, bool erase = false) {
+        V6::RecordingRow wire;
+        memcpy(&wire,&r,sizeof(wire));
+        return erase ? tree.erase(fd,tx.current.clocks,tx.next.version,tx.next.clocks,wire)
+                     : tree.store(fd,tx.current.clocks,tx.next.version,tx.next.clocks,wire);
+    }
+};
+template<class F> bool clock_tree(Append &tx, const Session &sd, bool write, F op) {
+    return sd.run([&](fs::FS &fs) {
+        return with_file(fs,PagePaths,write ? O_RDWR|O_CREAT : O_RDONLY,[&](int fd) {
+            ClockTree tree{tx,fd};
+            return op(tree);
+        });
+    });
+}
+enum { SourceKey = 1, ListedKey, TimeKey, CandidateId, CandidateTime };
+enum SourceFlags : uint8_t { ConflictingPeers = 1, CompleteReverseIndex = 2, TiedTimestamp = 4 };
+
+template<class Visit> bool each_listed_id(std::string_view ids,Visit visit) {
+    for (size_t at=0; at<ids.size();) {
+        const auto comma=ids.find(',',at);
+        const auto id=ids.substr(at,comma==ids.npos ? comma : comma-at);
+        // Keep the original importer's first-substring boundary rule.
+        if (OxiArchive::digits(id,14) && ids.find(id)==at && !visit(id)) return false;
+        if (comma==ids.npos) break;
+        at=comma+1;
+    }
+    return true;
+}
+
+ClockRow candidate_time(const char *source,const char *id,int64_t winner) {
+    char key[32];
+    snprintf(key,sizeof(key),"%013lld:%s",(long long)(winner ? winner : 9999999999999LL),id);
+    return ClockRow(source,CandidateTime,key);
+}
+// A later observation cannot displace an earlier winner of equal rank.
+// The ID link locates the old time key when a winner changes or a BIN goes away.
+bool update_candidate(ClockTree &t,const char *source,const char *id,int64_t local,int64_t wall,
+                      int64_t when,bool unlisted) {
+    ClockRow link(source,CandidateId,id);
+    const auto old=t.lookup(link);
+    if (old==ClockLookup::Error) return false;
+    if (old==ClockLookup::Found && (!unlisted || link.when!=when)) {
+        if (!t.save(candidate_time(source,id,link.when),true)) return false;
+        if (!unlisted) return t.save(link,true);
+    }
+    if (!unlisted) return true;
+    auto r=candidate_time(source,id,when);
+    r.local_start=uint32_t(local); r.delta=wall;
+    link.when=when;
+    return t.save(link) && t.save(r);
+}
+}
+
+bool RingClocks::source(const char *name, ClockSource &value, bool &found, bool write) {
+    found = false;
+    if (!write && !tx.next.clocks.generation) return true;
+    OxiArchive::Turn sd;
+    return sd.acquire() && clock_tree(tx,sd,write,[&](ClockTree &t) {
+        ClockRow r(name,SourceKey,"summary");
+        if (write) {
+            strlcpy(r.peer,value.peer,sizeof(r.peer));
+            r.serial=value.serial;
+            r.flags=(value.conflicting_peers ? ConflictingPeers : 0) |
+                    (value.candidates_complete ? CompleteReverseIndex : 0) | (value.tied ? TiedTimestamp : 0);
+            return t.save(r);
+        }
+        const auto hit=t.lookup(r);
+        if ((found=hit==ClockLookup::Found)) {
+            strlcpy(value.peer,r.peer,sizeof(value.peer));
+            value.serial=r.serial;
+            value.conflicting_peers=r.flags&ConflictingPeers;
+            value.candidates_complete=r.flags&CompleteReverseIndex;
+            value.tied=r.flags&TiedTimestamp;
+        }
+        return hit!=ClockLookup::Error;
+    });
+}
+
+bool RingClocks::forget(const char *source) {
+    if (!tx.next.clocks.generation) return true;
+    for (;;) {
+        bool done=false;
+        OxiArchive::Turn sd;
+        if (!sd.acquire() || !clock_tree(tx,sd,true,[&](ClockTree &t) {
+            ClockRow r(source,0,"");
+            const auto hit=t.lookup(r,true);
+            done=hit==ClockLookup::Missing || strcmp(source,r.source);
+            return hit!=ClockLookup::Error && (done || t.save(r,true));
+        })) return false;
+        if (done) return true;
+    }
+}
+
+bool RingClocks::observe(OxiArchive::Turn &sd, const char *source, ClockSource &identity,
+                         const ClockChoice &fact, std::string_view ids) {
+    auto store=[&](ClockTree &t,ClockRow &r) {
+        r.when=fact.when; r.delta=fact.delta; strlcpy(r.peer,fact.peer,sizeof(r.peer));
+        return t.save(r);
+    };
+    if (!clock_tree(tx,sd,true,[&](ClockTree &t) {
+        char stamp[32];
+        snprintf(stamp,sizeof(stamp),"%013lld",(long long)fact.when);
+        ClockRow r(source,TimeKey,stamp);
+        const auto hit=t.lookup(r);
+        if (hit==ClockLookup::Error) return false;
+        if (hit==ClockLookup::Found) identity.tied=true;
+        return store(t,r);
+    })) return false;
+    return each_listed_id(ids,[&](std::string_view id) {
+        if (sd.yield_requested() && !sd.resume_unchanged()) return false;
+        return clock_tree(tx,sd,true,[&](ClockTree &t) {
+            ClockRow r(source,ListedKey,id);
+            const auto hit=t.lookup(r);
+            return hit!=ClockLookup::Error && ((hit==ClockLookup::Found && fact.when>=r.when) || store(t,r));
+        });
+    });
+}
+
+bool RingClocks::choose(const char *source, const char *id, int64_t local, int64_t wall,
+                        ClockChoice &out, bool &listed) {
+    OxiArchive::Turn sd;
+    if (!sd.acquire()) return false;
+    ClockRow r(source,ListedKey,id);
+    bool inferred=false, done=false;
+    do {
+        if (sd.yield_requested() && !sd.resume_unchanged()) return false;
+        if (!clock_tree(tx,sd,false,[&](ClockTree &t) {
+            if (!inferred) {
+                const auto hit=t.lookup(r);
+                if (hit==ClockLookup::Error) return false;
+                if ((listed=hit==ClockLookup::Found)) { done=true; return true; }
+                char threshold[32];
+                snprintf(threshold,sizeof(threshold),"%013lld~",(long long)(local*1000+999));
+                r=ClockRow(source,TimeKey,threshold);
+                inferred=true;
+            }
+            for (unsigned i=0; i<8; ++i) {
+                const auto hit=t.lookup(r,true);
+                if (hit==ClockLookup::Error) return false;
+                if (hit==ClockLookup::Missing || r.group!=TimeKey || strcmp(r.source,source)) {
+                    r.when=0; done=true; break;
+                }
+                if (wall-r.delta<r.when/1000) { done=true; break; }
+            }
+            return true;
+        })) return false;
+    } while (!done);
+    if (r.when) { out.when=r.when; out.delta=r.delta; strlcpy(out.peer,r.peer,sizeof(out.peer)); }
+    return true;
+}
+
+bool RingClocks::candidate(const char *source,const char *id,int64_t local,int64_t wall,int64_t when,bool unlisted) {
+    OxiArchive::Turn sd;
+    return sd.acquire() && clock_tree(tx,sd,true,[&](ClockTree &t) {
+        return update_candidate(t,source,id,local,wall,when,unlisted);
+    });
+}
+
+bool RingClocks::select(OxiArchive::Turn &sd,const char *source,const ClockChoice &fact,
+                       std::string_view ids,const Select &visit) {
+    if (!each_listed_id(ids,[&](std::string_view id) {
+            if (sd.yield_requested() && !sd.resume_unchanged()) return false;
+            bool changed=false;
+            if (!clock_tree(tx,sd,false,[&](ClockTree &t) {
+                ClockRow r(source,ListedKey,id);
+                if (t.lookup(r)!=ClockLookup::Found) return false;
+                if (r.when!=fact.when) return true;
+                V6::RecordingRow path{};
+                strlcpy(path.source,source,sizeof(path.source));
+                id.copy(path.filename,14); strcpy(path.filename+14,".bin");
+                char date[9]{}; id.copy(date,8);
+                path.folder_date=strtoul(date,nullptr,10);
+                const auto found=t.tree.find(t.fd,tx.current.paths,path);
+                changed=found==ClockLookup::Found;
+                return found!=ClockLookup::Error;
+            }) || (changed && !visit(sd,source,id))) return false;
+        return true;
+    })) return false;
+    char lower[24];
+    snprintf(lower,sizeof(lower),"%013lld~",(long long)fact.when);
+    ClockRow r(source,CandidateTime,lower);
+    for (;;) {
+        if (sd.yield_requested() && !sd.resume_unchanged()) return false;
+        ClockLookup hit;
+        if (!clock_tree(tx,sd,false,[&](ClockTree &t) {
+            hit=t.lookup(r,true);
+            return hit!=ClockLookup::Error;
+        })) return false;
+        if (hit==ClockLookup::Missing || r.group!=CandidateTime || strcmp(r.source,source)) return true;
+        const auto *id=r.key+14;
+        if (r.local_start<fact.when/1000 && r.delta-fact.delta<fact.when/1000 &&
+            !O2Ring::Recording::member_of(ids,id) && !visit(sd,source,id)) return false;
+    }
+}
+
+bool Append::new_clock_entry(const Scope &scope,bool &added) {
+    using namespace OxiArchive;
+    added=false;
+    V6::RecordingRow r{};
+    strcpy(r.source,scope.source); strcpy(r.filename,scope.file);
+    r.folder_date=strtoul(scope.day,nullptr,10);
+    r.type=V6::RecordingType::ClockFile;
+    Turn sd;
+    if (!sd.acquire()) return false;
+    auto dir=std::string(OximetryCsv::Root)+"/"+scope.source+"/clock/"+std::string(scope.day,4)+"/"+(scope.day+4);
+    if (!entries(sd,dir,[&](const Reader::Entry &e) {
+        if (!e.directory && !strcmp(e.name,scope.file)) {
+            r.file_size=e.size; r.fdate=e.fdate; r.ftime=e.ftime; added=true;
+        }
+        return true;
+    })) return false;
+    if (!added) return true;
+    return sd.run([&](fs::FS &fs) {
+        return with_file(fs,PagePaths,O_RDWR,[&](int fd) {
+            V6::RecordingIndex tree(node,split,capacity_failed);
+            const auto hit=tree.find(fd,current.clock_files,r);
+            added=hit==ClockLookup::Missing;
+            return hit!=ClockLookup::Error && (!added || tree.store(fd,current.clock_files,next.version,next.clock_files,r));
+        });
+    });
+}
+
+static bool remove_candidate(Append &tx,int fd,const V6::RecordingRow &r) {
+    if (r.type!=V6::RecordingType::Bin || !tx.next.clocks.generation) return true;
+    ClockTree tree{tx,fd};
+    char id[15]{};
+    memcpy(id,r.filename,14);
+    return update_candidate(tree,r.source,id,0,0,0,false);
+}
+
 bool Append::force(Scope incoming) {
     for (size_t i=0; i<forced.count && incoming.mask;) {
         auto &old = forced.p[i];
         if ((old.mask & incoming.mask) && (includes(old,incoming) || includes(incoming,old)))
             old.move = incoming.move = 0; // A second edit is not evidence of unchanged bytes.
-        if (includes(old,incoming)) incoming.mask &= ~old.mask;
-        if (includes(incoming,old)) old.mask &= ~incoming.mask;
+        if (includes(old,incoming)) { old.reset_clocks |= incoming.reset_clocks; incoming.mask &= ~old.mask; }
+        if (includes(incoming,old)) { incoming.reset_clocks |= old.reset_clocks; old.mask &= ~incoming.mask; }
         if (!old.mask) old = forced.p[--forced.count];
         else ++i;
     }
@@ -841,7 +1109,7 @@ bool Append::start(const Session &sd, Identity expected, bool *capacity_failed, 
         if (repairing.rebuild()) {
             // Keep both roots' month and binding slots pinned until the replacement seal.
             // New path/UTC trees allocate at EOF; do not truncate any published file.
-            current.paths = current.utc = current.clock_files = {};
+            current.paths = current.utc = current.clock_files = current.clocks = {};
             next = {};
             next.high_id = current.high_id;
             bindings_dirty = true;
@@ -854,6 +1122,18 @@ bool Append::start(const Session &sd, Identity expected, bool *capacity_failed, 
                     const unsigned mask = oximetry_scope_mask(p);
                     if (!mask) continue;
                     Scope change{oximetry_folder(p),uint8_t(mask)};
+                    change.reset_clocks = (mask & 1) && !*change.day && e.op != OxiIntent::Op::Create;
+                    if ((mask & 1) && *change.source && !*change.day &&
+                        (e.op==OxiIntent::Op::Create || e.op==OxiIntent::Op::Replace)) {
+                        const auto at=strstr(p,"/clock/");
+                        const std::string_view tail=at ? at+7 : "";
+                        if (tail.size()==26 && tail[4]=='/' && tail[7]=='/' && tail.substr(21)==".json" &&
+                            OxiArchive::digits(tail.substr(0,4),4) && OxiArchive::digits(tail.substr(5,2),2) &&
+                            OxiArchive::digits(tail.substr(8,13),13)) {
+                            tail.copy(change.day,4); tail.copy(change.day+4,2,5);
+                            tail.copy(change.file,18,8);
+                        }
+                    }
                     change.remove_tree = e.op == OxiIntent::Op::Remove && !*change.file;
                     if (e.op == OxiIntent::Op::Rename && *change.file && (mask & 1)) {
                         const int n = int(e.sequence-current.applied_intent);
@@ -898,7 +1178,7 @@ bool Append::erase(const Session &sd, const OximetryChange &file) {
             const auto found = index.find(fd, next.paths, key);
             missing = found == index.Lookup::Missing;
             if (found != index.Lookup::Found) return missing;
-            return unlink_blocks(*this, fs, fd, key) && index.erase(fd, current.paths, next.version, next.paths, key) &&
+            return remove_candidate(*this,fd,key) && unlink_blocks(*this, fs, fd, key) && index.erase(fd, current.paths, next.version, next.paths, key) &&
                    update_interval(*this, fs, &key, nullptr);
         });
     };
@@ -1243,7 +1523,7 @@ bool Append::reconcile(OxiArchive::Turn &sd, unsigned kind, const OximetryChange
             if (!sd.run([&](fs::FS &fs) {
                 return with_file(fs, PagePaths, O_RDWR, [&](int fd) {
                     V6::RecordingIndex index(node, split, capacity_failed);
-                    return unlink_blocks(*this, fs, fd, r) && index.erase(fd, current.paths, next.version, next.paths, r) &&
+                    return remove_candidate(*this,fd,r) && unlink_blocks(*this, fs, fd, r) && index.erase(fd, current.paths, next.version, next.paths, r) &&
                            update_interval(*this, fs, &r, nullptr);
                 });
             })) return false;
@@ -1491,10 +1771,12 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
                     const uint32_t *edf_revision, Identity &result) {
     using namespace V6;
     if (next.epoch != card_epoch()) return false;
+    if (next.clocks.generation) next.inventory_format=V6::Root::IndexedClocks;
     const bool same = current.version && current.epoch == next.epoch && current.applied_intent == next.applied_intent &&
         current.inventory_format == next.inventory_format && current.edf_generation == next.edf_generation &&
         current.zone_crc == next.zone_crc && current.edf_windows.generation == next.edf_windows.generation &&
         !memcmp(&current.clock_files,&next.clock_files,sizeof(next.clock_files)) &&
+        !memcmp(&current.clocks,&next.clocks,sizeof(next.clocks)) &&
         !bindings_dirty && !utc_dirty && current.paths.address == next.paths.address &&
         current.paths.generation == next.paths.generation &&
         std::none_of(std::begin(dirty_months), std::end(dirty_months), [](uint8_t bits) { return bits != 0; });
@@ -1528,7 +1810,8 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
                 for (unsigned bits = dirty_months[i]; bits; bits &= bits - 1)
                     if (!with_month(fs, i * 8 + __builtin_ctz(bits), O_RDWR, sync)) return false;
             return (!utc_dirty || with_file(fs, PageUtc, O_RDWR, sync)) &&
-                   ((!next.paths.generation && !next.clock_files.generation) || with_file(fs, PagePaths, O_RDWR, sync));
+                   ((!next.paths.generation && !next.clock_files.generation && !next.clocks.generation) ||
+                    with_file(fs, PagePaths, O_RDWR, sync));
         };
         V6::Seal pub{next.epoch, next.archive_id, {}, 0};
         if (!spare(0, next.version, seal.root, older.root, pub.root)) return false;

@@ -61,7 +61,7 @@ struct RecordingRef {
     uint16_t day;
     uint16_t reserved;
 };
-enum class RecordingType : uint8_t { Bin = 1, Live = 2, ClockFile = 3 };
+enum class RecordingType : uint8_t { Bin = 1, Live = 2, ClockFile = 3, ClockFact = 4 };
 struct RecordingRow {
     int64_t utc_start_ms, utc_end_ms;
     Ref refs;
@@ -140,6 +140,7 @@ struct Root {
     Ref bindings, paths, utc, clocks, edf_windows;
     MonthEntry months[128];
     Ref clock_files; // Separate path tree; clock observations do not have sample blocks.
+    enum : uint32_t { DirectoryEntries = 1, IndexedClocks = 2 };
     uint32_t inventory_format, zone_crc;
     enum class Install { Stored, OutsideWindow, Invalid };
     Install set_month(MonthEntry entry);

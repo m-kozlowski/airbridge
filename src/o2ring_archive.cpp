@@ -36,14 +36,9 @@ struct Bin : Recording {
     uint16_t fdate = 0, ftime = 0;
 };
 
-struct SourceIdentity {
-    bool serial, conflicting_peers = false;
-    char peer[18]{};
-};
+using SourceIdentity = OxiDayRegistry::ClockSource;
 
-struct ClockFact {
-    int64_t when = 0, delta = 0;
-    char peer[18]{};
+struct ClockFact : OxiDayRegistry::ClockChoice {
     uint16_t length = 0;
     void apply(Items<Bin> &bins, std::string_view ids) const {
         for (size_t i = 0; i < bins.count; ++i) {
@@ -79,7 +74,8 @@ struct ClockReplay {
 };
 
 bool observe(Items<Bin> &bins, const char *source, SourceIdentity &identity, const std::string &path,
-             ClockReplay *replay, bool *capacity_failed) {
+             ClockReplay *replay, bool *capacity_failed, OxiDayRegistry::RingClocks *index = nullptr,
+             const ReportOximetry::ClockSelection &select = {}) {
     Turn sd;
     Reader file;
     if (!sd.acquire() || !file.open(sd, path.c_str())) return false;
@@ -92,6 +88,7 @@ bool observe(Items<Bin> &bins, const char *source, SourceIdentity &identity, con
     bool ok = file.read_at(0, p, n > READ_CHUNK_BYTES ? READ_CHUNK_BYTES : n);
     if (ok && n > READ_CHUNK_BYTES)
         ok = file.read_at(READ_CHUNK_BYTES, p + READ_CHUNK_BYTES, n - READ_CHUNK_BYTES);
+    file.close();
     auto err =
         ok ? deserializeJson(doc, p, n) : DeserializationError(DeserializationError::IncompleteInput);
     aircannect::Memory::free(p);
@@ -115,6 +112,9 @@ bool observe(Items<Bin> &bins, const char *source, SourceIdentity &identity, con
     ClockFact fact;
     fact.when = when; fact.delta = delta; fact.length = ids.size();
     if (valid_peer) strlcpy(fact.peer, peer, sizeof(fact.peer));
+    if (index && !index->observe(sd,source,identity,fact,{ids.c_str(),ids.size()})) return false;
+    if (select && identity.candidates_complete && !identity.tied &&
+        !index->select(sd,source,fact,{ids.c_str(),ids.size()},select)) return false;
     fact.apply(bins, {ids.c_str(), ids.size()});
     constexpr auto table = OxiDayRegistry::Scratch::Clocks;
     return !replay || (replay->tape.append(sd, table, reinterpret_cast<const uint8_t *>(&fact), sizeof(fact)) &&
@@ -311,7 +311,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
 }
 
 bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry::Parts *parts,
-             bool &converted, bool *capacity_failed, bool incremental, BinScratch &scratch) {
+             bool &converted, bool *capacity_failed, bool incremental, BinScratch &scratch, bool &accepted) {
     const auto base = root + "/" + std::string(b.id, 8) + "/" + b.id;
     const auto bin = base + ".bin";
     auto &track = *new (&scratch.track) ReportOximetry::Part{};
@@ -332,7 +332,7 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     if (incremental && !failed_folders.count) {
         bool retained;
         if (!ReportOximetry::retain_ring(track, retained)) return false;
-        if (retained) return true;
+        if (retained) { accepted=true; return true; }
     }
     Turn sd;
     Reader in;
@@ -354,6 +354,7 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
         return true;
     }
     Items<Slice> axis;
+    accepted=true;
     Slice clock{};
     if (!slices(b, axis, clock, capacity_failed)) return false;
     track.size = in.size();
@@ -379,10 +380,31 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
 }
 
 bool read_clocks(const std::string &root, const char *source, SourceIdentity &identity, Items<Bin> &bins,
-                 ClockReplay *replay, bool *capacity_failed) {
+                 ClockReplay *replay, bool *capacity_failed, OxiDayRegistry::RingClocks *index = nullptr) {
     return clock_files(root + "/clock", false, capacity_failed, [&](const auto &dir, uint32_t, const FileMeta &f) {
-        return observe(bins, source, identity, dir + "/" + f.text, replay, capacity_failed);
+        return observe(bins, source, identity, dir + "/" + f.text, replay, capacity_failed,index);
     });
+}
+
+bool index_new_clock(const char *source, uint32_t ym, const char *name, bool *capacity,
+                     const ReportOximetry::ClockSelection &select, bool &bounded) {
+    auto &index=*ReportOximetry::scan_clocks();
+    SourceIdentity identity{};
+    bool ready;
+    if (!index.source(source,identity,ready,false)) return false;
+    bounded=false;
+    if (!ready) return true; // First BIN builds this source from its originals.
+    const auto before=identity;
+    char month[16];
+    snprintf(month,sizeof(month),"/%04u/%02u/",unsigned(ym/100),unsigned(ym%100));
+    Items<Bin> none;
+    const auto file=std::string(Root)+"/"+source+"/clock"+month+name;
+    if (!observe(none,source,identity,file,nullptr,capacity,&index,select) ||
+        !index.source(source,identity,ready,true)) return false;
+    bounded=identity.candidates_complete && !identity.tied &&
+            identity.serial==before.serial && identity.conflicting_peers==before.conflicting_peers &&
+            !strcmp(identity.peer,before.peer);
+    return true;
 }
 
 bool archive_source(const char *source, const char *day, const ReportOximetry::VisitRecording &visit,
@@ -393,6 +415,8 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
     constexpr size_t Batch = 128;
     Items<Bin> bins;
     SourceIdentity identity{strlen(source) != 12 || strspn(source, "0123456789abcdefABCDEF") != 12};
+    auto *index=visit ? ReportOximetry::scan_clocks() : nullptr;
+    bool ready=false;
     std::unique_ptr<ClockReplay, decltype(&aircannect::Memory::free)> replay(nullptr, aircannect::Memory::free);
     std::unique_ptr<BinScratch, decltype(&aircannect::Memory::free)> scratch(nullptr, aircannect::Memory::free);
     auto convert_batch = [&](bool more) {
@@ -402,7 +426,26 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
             if (!mem) return no_capacity(capacity_failed);
             scratch.reset(new (mem) BinScratch);
         }
-        if (replay) {
+        if (index) {
+            if (!ready && !index->source(source,identity,ready,false)) return false;
+            if (!ready) {
+                Items<Bin> none;
+                if (!read_clocks(root,source,identity,none,nullptr,capacity_failed,index) ||
+                    !index->source(source,identity,ready,true)) return false;
+                ready=true;
+            }
+            if (identity.tied) index=nullptr; // Equal timestamps use FAT traversal order, including peer provenance.
+        }
+        if (index) {
+            for (size_t i=0; i<bins.count; ++i) {
+                auto &b=bins.p[i];
+                OxiDayRegistry::ClockChoice choice;
+                if (!index->choose(source,b.id,b.local_start,b.wall,choice,b.listed)) return false;
+                if (!choice.when) continue;
+                b.utc=b.wall-choice.delta; b.observed_ms=choice.when;
+                strlcpy(b.peer,choice.peer,sizeof(b.peer));
+            }
+        } else if (replay) {
             if (!replay->apply(bins)) return false;
         } else {
             if (more) {
@@ -417,11 +460,13 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
             bin.serial = identity.serial;
             if (!*bin.peer && !identity.conflicting_peers)
                 strlcpy(bin.peer, identity.peer, sizeof(bin.peer));
-            bool converted = true;
+            bool converted = true, accepted = false;
             ReportOximetry::Parts parts;
             parts.capacity_failed = capacity_failed;
-            if (!convert(root, source, bin, visit ? &parts : nullptr, converted, capacity_failed, incremental, *scratch) ||
+            if (!convert(root, source, bin, visit ? &parts : nullptr, converted, capacity_failed, incremental, *scratch, accepted) ||
                 (visit && !visit(parts))) return false;
+            if (index && accepted &&
+                !index->candidate(source,bin.id,bin.local_start,bin.wall,bin.observed_ms,!bin.listed)) return false;
             if (!converted) {
                 if (!visit) return false;
                 bool known = false;
@@ -441,7 +486,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
         bins.count = 0;
         return true;
     };
-    return recording_days(root, day, capacity_failed, [&](const char *date) {
+    const bool scanned=recording_days(root, day, capacity_failed, [&](const char *date) {
         struct Entry { char text[23]{}; uint32_t size; uint16_t fdate, ftime; };
         Items<Entry> files;
         {
@@ -488,6 +533,11 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
         }
         return true;
     }) && convert_batch(false);
+    if (scanned && index && ready && !*day && !identity.candidates_complete) {
+        identity.candidates_complete=true;
+        return index->source(source,identity,ready,true);
+    }
+    return scanned;
 }
 
 bool scan(bool rings = true, bool live = true, bool incremental = false, bool *capacity_failed = nullptr) {
@@ -501,7 +551,7 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
         return csv ? ReportOximetry::scan_live(file, capacity_failed, visit) :
             archive_source(file.source, file.day, visit, capacity_failed, file.file, incremental);
     };
-    if (!ReportOximetry::check_inventory(rings,live,parse,waiting_for_catalog) ||
+    if (!ReportOximetry::check_inventory(rings,live,parse,waiting_for_catalog,index_new_clock) ||
         !ReportOximetry::repair_days(parse)) return false;
     if (rings) {
         Items<Name> sources;

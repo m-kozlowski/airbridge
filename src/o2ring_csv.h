@@ -58,10 +58,13 @@ struct Recording {
         return true;
     }
 
+    static bool member_of(std::string_view ids,std::string_view id) {
+        const auto pos=ids.find(id);
+        return pos!=ids.npos && (!pos || ids[pos-1]==',') &&
+            (pos+id.size()==ids.size() || ids[pos+id.size()]==',');
+    }
     void observe(int64_t when, int64_t delta, std::string_view ids) {
-        auto pos = ids.find(id);
-        bool member = pos != ids.npos && (!pos || ids[pos - 1] == ',') &&
-                      (pos + 14 == ids.size() || ids[pos + 14] == ',');
+        const bool member=member_of(ids,id);
         if (!member && (listed || local_start >= when / 1000 || wall - delta >= when / 1000)) return;
         if (observed_ms && member == listed && observed_ms <= when) return;
         listed = member;

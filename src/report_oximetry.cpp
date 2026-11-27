@@ -427,6 +427,7 @@ struct Scan {
     Identities aliases;
     bool *capacity = nullptr;
     OxiDayRegistry::Append append;
+    OxiDayRegistry::RingClocks clocks{append};
     OxiDayRegistry::ScanPage<OxiDayRegistry::Append::Scope, 8> differences;
     bool visited[2]{};
     bool cold = false, windows_checked = false;
@@ -541,19 +542,26 @@ bool repair_requested() {
     return std::any_of(std::begin(repairs), std::end(repairs), [](RepairRequest &r) { return eligible(r,published.id); });
 }
 
-bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_edf) {
+OxiDayRegistry::RingClocks *scan_clocks() {
+    return staging && !staging->finished ? &staging->clocks : nullptr;
+}
+
+bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_edf, NewObservation clock) {
     using namespace OxiDayRegistry::V6;
     auto &s = *staging;
     auto &tx = s.append;
     const auto &catalog = s.catalog;
-    constexpr uint32_t Format = 1;
-    tx.next.inventory_format = Format;
+    const bool inventory = tx.current.inventory_format==Root::DirectoryEntries ||
+                           tx.current.inventory_format==Root::IndexedClocks;
+    tx.next.inventory_format=Root::DirectoryEntries;
+    // A pre-index writer can preserve the reserved head without updating it.
+    if (tx.current.inventory_format!=Root::IndexedClocks) tx.next.clocks={};
     tx.next.edf_generation = catalog.generation;
     tx.next.zone_crc = crc32_ieee(reinterpret_cast<const uint8_t *>(s.zone.data()), s.zone.size());
     // The recorder may still be loading the same on-card catalogue. Its
     // publication wakes the existing scan; "not ready" is not a new axis.
     if (s.cold && !tx.intent_full && !s.ticket.archive && tx.current.epoch == tx.next.epoch &&
-        tx.current.inventory_format == Format && tx.current.edf_generation && tx.bindings.count &&
+        inventory && tx.current.edf_generation && tx.bindings.count &&
         catalog.supported && !catalog.ready && !catalog.error[0]) {
         wait_edf = true;
 #ifdef AB_OXI_RESTART_PROBE
@@ -565,15 +573,49 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
         (catalog.ready && tx.current.edf_generation == catalog.generation && tx.current.zone_crc == tx.next.zone_crc);
     const bool boot = s.cold && !tx.intent_full && tx.current.epoch == tx.next.epoch &&
         (!tx.current.paths.generation || tx.current.utc.generation) &&
-        tx.current.inventory_format == Format && verified_axis && !s.ticket.archive;
+        inventory && verified_axis && !s.ticket.archive;
     const bool exact = !s.cold && !tx.intent_full && !s.ticket.archive && tx.forced.count &&
-        tx.current.inventory_format == Format && verified_axis && s.catalog.revision == ring_clocks && s.zone == ring_zone;
+        inventory && verified_axis && s.catalog.revision == ring_clocks && s.zone == ring_zone;
     bool edf_delta = s.previous && !s.cold && !s.ticket.archive && !tx.intent_full && !tx.forced.count &&
         catalog.ready && tx.current.edf_windows.generation && tx.current.edf_generation != catalog.generation &&
         tx.current.utc.generation && s.files[0] == ring_files && s.files[1] == live_files && s.zone == ring_zone;
+    if (tx.intent_full || tx.current.epoch != tx.next.epoch) tx.next.clocks = {};
+    size_t clock_intents=0;
+    for (size_t i=0; i<tx.forced.count; ++i) clock_intents+=tx.forced.p[i].clock_file();
+    bool clock_delta=false;
+    for (size_t i=0; i<tx.forced.count;) {
+        auto edit=tx.forced.p[i];
+        if (!(edit.mask&1) || !edit.clock_file()) { ++i; continue; }
+        bool added=false;
+        if (exact && clock_intents==1 && tx.next.clocks.generation && !tx.new_clock_entry(edit,added)) return false;
+        if (added) {
+            const ClockSelection select=[&](const Session &sd,const char *source,std::string_view id) {
+                OxiDayRegistry::Append::Scope path{};
+                path.mask=1;
+                strlcpy(path.source,source,sizeof(path.source));
+                id.copy(path.day,8); id.copy(path.file,14); strcpy(path.file+14,".bin");
+                for (size_t k=0; k<tx.forced.count; ++k) {
+                    const auto &other=tx.forced.p[k];
+                    if ((other.mask & 1) && !strcasecmp(source,other.source) &&
+                        (!*other.day || !strcmp(path.day,other.day)) &&
+                        (!*other.file || !strcasecmp(path.file,other.file))) return true;
+                }
+                return s.differences.append(sd,OxiDayRegistry::Scratch::Inventory,&path,1);
+            };
+            if (!clock(edit.source,strtoul(edit.day,nullptr,10),edit.file,s.capacity,select,clock_delta)) return false;
+            edit.reset_clocks=false;
+            if (clock_delta) { tx.forced.p[i].mask=0; ++i; continue; }
+        }
+        edit.day[0]=edit.file[0]=0;
+        tx.forced.p[i]=tx.forced.p[--tx.forced.count];
+        if (!tx.force(edit)) return false;
+        i=0; // The widened prefix also consumes other edits in this source.
+    }
     auto clocks_for = [&](const char *source) {
         bool different = false;
         return tx.inventory(true, source, different, [&](const RecordingRow &r) {
+            if (tx.next.clocks.generation && !s.clocks.forget(r.source))
+                return false;
             if (!boot) return true;
             OxiDayRegistry::Append::Scope all{};
             all.mask = 1;
@@ -590,6 +632,9 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
     OxiRestartProbe::path(boot ? "inventory" : exact ? "intent" : edf_delta ? "edf-delta" :
                           s.previous ? "rescan" : "rebuild", tx.forced.count);
 #endif
+    for (size_t i=0; i<tx.forced.count; ++i)
+        if ((tx.forced.p[i].mask & 1) && tx.forced.p[i].reset_clocks && !s.clocks.forget(tx.forced.p[i].source))
+            return false;
     if (exact) {
         for (size_t i=0; i<tx.forced.count; ++i) {
             const auto &scope = tx.forced.p[i];
@@ -599,10 +644,10 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
         if (!clocks_for(tx.current.inventory_format && !s.cold ? s.folders[0].source : "")) return false;
     }
     if (!boot && !exact && !edf_delta) return true;
-    auto apply = [&](const SdStorage::OximetryChange &path, bool csv) {
+    auto apply = [&](const SdStorage::OximetryChange &path, bool csv, bool samples_changed) {
         s.folders[csv] = path;
         s.visited[csv] = false;
-        s.invalidates[csv] = !edf_delta;
+        s.invalidates[csv] = samples_changed;
         if (!*path.file) tx.sweep[csv].reset(path);
         if (!parse(path,csv,stage_recording)) return false;
         if (*path.file && s.visited[csv]) return true;
@@ -631,7 +676,7 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
                    page.append(sd,OxiDayRegistry::Scratch::Inventory,&path,1);
         })) return false;
     }
-    if (boot || edf_delta) {
+    if (boot || edf_delta || clock_delta) {
         // Conversion (including logging invalid BINs) must not run on top
         // of the directory walk or while its sealed-path cursor is live.
         for (size_t i=0; i<s.differences.count; ++i) {
@@ -642,7 +687,7 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
                 if ((i < page.base || i >= page.base + page.used) && !sd.acquire()) return false;
                 if (!page.read(sd,OxiDayRegistry::Scratch::Inventory,i,&path,1)) return false;
             }
-            if (!apply(path,path.mask == 2)) return false;
+            if (!apply(path,path.mask == 2,boot)) return false;
         }
     }
     // Process an affected ring source as one batch. Do not replay all its
@@ -651,7 +696,7 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
         const auto &path = tx.forced.p[i];
         if (boot && *path.file) continue;
         for (unsigned k=0; k<2; ++k)
-            if ((path.mask & (1u<<k)) && !apply(path,k)) return false;
+            if ((path.mask & (1u<<k)) && !apply(path,k,true)) return false;
     }
     rings = live = s.replaces[0] = s.replaces[1] = false;
     return true;

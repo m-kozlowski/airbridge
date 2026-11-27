@@ -63,7 +63,10 @@ bool removing_folder(const char *source, const char *day);
 bool finish_scan();
 using VisitRecording = std::function<bool(Parts &)>;
 using Reparse = std::function<bool(const SdStorage::OximetryChange &, bool, const VisitRecording &)>;
-bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_edf);
+using ClockSelection = std::function<bool(const SdStorage::Session &,const char *,std::string_view)>;
+using NewObservation = bool (*)(const char *source, uint32_t month, const char *name, bool *capacity,
+                                const ClockSelection &select, bool &indexed);
+bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_edf, NewObservation clock);
 bool repair_requested();
 bool repair_days(const Reparse &parse);
 bool note_scan_damage();

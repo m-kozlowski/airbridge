@@ -132,6 +132,29 @@ struct SourceUsage {
     int64_t newest = 0;
 };
 
+struct ClockSource {
+    bool serial, conflicting_peers = false, candidates_complete = false, tied = false;
+    char peer[18]{};
+};
+struct ClockChoice {
+    int64_t when = 0, delta = 0;
+    char peer[18]{};
+};
+struct Append;
+// A borrowed view of ring_csv's transaction, with no page buffers of its own.
+struct RingClocks {
+    Append &tx;
+    using Select = ReportOximetry::ClockSelection;
+    bool source(const char *name, ClockSource &value, bool &found, bool write);
+    bool forget(const char *source);
+    bool observe(OxiArchive::Turn &sd, const char *source, ClockSource &identity,
+                 const ClockChoice &fact, std::string_view ids);
+    bool choose(const char *source, const char *id, int64_t local, int64_t wall, ClockChoice &out, bool &listed);
+    bool candidate(const char *source, const char *id, int64_t local, int64_t wall, int64_t when, bool unlisted);
+    bool select(OxiArchive::Turn &sd, const char *source, const ClockChoice &fact,
+                std::string_view ids, const Select &visit);
+};
+
 // ring_csv's transaction. Only commit() publishes the staged paths and dates.
 struct Append {
     V6::Root current{}, previous{}, next{};
@@ -146,10 +169,13 @@ struct Append {
     struct Scope : SdStorage::OximetryChange {
         uint8_t mask;
         bool remove_tree = false;
+        bool reset_clocks = false;
+        bool clock_file() const { return strlen(day)==6; }
         int16_t move = 0; // Paired offsets in the unapplied suffix: from (-), to (+).
     };
     OxiArchive::Items<Scope> forced;
     bool force(Scope scope);
+    bool new_clock_entry(const Scope &scope, bool &added);
     bool renamed_timestamp(const ReportOximetry::Recording &file, bool &mismatch);
     bool inventory(bool clocks, const char *source, bool &different,
                    const std::function<bool(const V6::RecordingRow &)> &changed);
@@ -193,4 +219,7 @@ struct Append {
     bool commit(const SdStorage::Session &sd, uint32_t ring_files, uint32_t live_files,
                 const uint32_t *edf_revision, ReportOximetry::Identity &result);
 };
+}
+namespace ReportOximetry {
+OxiDayRegistry::RingClocks *scan_clocks();
 }
