@@ -20,9 +20,39 @@ using namespace OxiArchive;
 constexpr uint16_t JitterMs = 200;
 constexpr uint32_t LiveBlock = 96 * 1024;
 uint32_t ring_files = 0, live_files = 0, ring_clocks = 0, ring_samples = 0;
-uint32_t generation = 0; // ring_csv's scan revision, independent of the public archive version.
 std::mutex identity_mutex;
 Identity published;
+using RegistryRoot = OxiDayRegistry::V6::Root;
+Items<OxiDayRegistry::SourceUsage> sealed_sources; // Only ring_csv reads or replaces this list.
+std::unique_ptr<RegistryRoot, decltype(&aircannect::Memory::free)> report_directory(nullptr, aircannect::Memory::free);
+struct RepairRequest {
+    uint64_t archive = 0;
+    OxiDayRegistry::PageDamage fault{};
+    uint64_t epoch = 0;
+    uint32_t rings = 0, live = 0;
+    bool blocked = false;
+};
+RepairRequest repairs[8]{};
+
+bool request_repair(Identity id, OxiDayRegistry::PageDamage fault, bool from_writer = false) {
+    if (!id.id || fault.kind == OxiDayRegistry::V6::Kind{}) return false;
+    std::lock_guard<std::mutex> lock(identity_mutex);
+    if (!from_writer && (published.id != id.id || published.sequence != id.sequence)) return false;
+    RepairRequest *empty = nullptr;
+    for (auto &r : repairs) {
+        if (r.archive == id.id && r.fault.day == fault.day && r.fault.kind == fault.kind) return !r.blocked;
+        if (!empty && r.archive != id.id) empty = &r;
+    }
+    if (empty) *empty = {id.id, fault,card_epoch()};
+    return empty != nullptr;
+}
+
+bool eligible(RepairRequest &r, uint64_t archive) {
+    if (!r.archive || r.archive != archive || r.epoch != card_epoch()) return false;
+    if (r.blocked && (r.rings != files_revision(FileScope::Oximetry) ||
+                      r.live != files_revision(FileScope::LiveOximetry))) r.blocked = false;
+    return !r.blocked;
+}
 uint64_t published_epoch = 0;
 uint32_t published_rings = 0, published_live = 0, published_samples = 0;
 uint32_t published_clocks = 0;
@@ -100,7 +130,8 @@ uint16_t live_hold(const char *source, std::string_view header, char *prefix_row
     return rows >= 3 ? slow + JitterMs : DefaultHold;
 }
 
-bool live_file_parts(const char *source, const std::string &path, const char *id, Parts &parts) {
+struct LiveFile { char text[41]; uint16_t fdate, ftime; uint32_t size; };
+bool live_file_parts(const char *source, const std::string &path, const LiveFile &file, Parts &parts) {
     Turn sd;
     Reader in;
     if (!sd.acquire() || !in.open(sd, path.c_str())) return false;
@@ -110,7 +141,9 @@ bool live_file_parts(const char *source, const std::string &path, const char *id
     const auto n = std::min<size_t>(size, sizeof(buf) - 1);
     if (!n) return true;
     if (!in.read_at(0, reinterpret_cast<uint8_t *>(buf), n)) return false;
-    const auto signature = std::string("# Source=") + source + "/" + id + " Version=3 OffsetSeconds=";
+    OriginalCrc content;
+    content.bytes(0, reinterpret_cast<uint8_t *>(buf), n);
+    const auto signature = std::string("# Source=") + source + "/" + file.text + " Version=3 OffsetSeconds=";
     const auto eol = strstr(buf, "\r\n");
     if (!eol || strncmp(buf, signature.c_str(), signature.size()) ||
         strncmp(eol + 2, OximetryCsv::Columns, sizeof(OximetryCsv::Columns) - 1))
@@ -123,30 +156,34 @@ bool live_file_parts(const char *source, const std::string &path, const char *id
     strlcpy(part.path, path.c_str(), sizeof(part.path));
     strlcpy(part.source, source, sizeof(part.source));
     part.size = size;
+    part.fdate = file.fdate;
+    part.ftime = file.ftime;
     part.first = (eol - buf) + 2 + sizeof(OximetryCsv::Columns) - 1;
     part.hold_ms = live_hold(source, {buf, size_t(eol - buf)}, buf + part.first);
     const auto initial = parts.count;
     const auto files = parts.recordings.count;
     while (part.first < size) {
         const uint32_t cut = part.first + std::min(LiveBlock, size - part.first);
+        Row last, first;
+        const auto prefix = std::min<uint32_t>(cut - part.first, 112);
+        if (!in.read_at(part.first, reinterpret_cast<uint8_t *>(buf), prefix)) return false;
+        content.bytes(part.first, reinterpret_cast<uint8_t *>(buf), prefix);
+        buf[prefix] = 0;
+        auto *nl = strstr(buf, "\r\n");
+        if (!nl) break;
+        *nl = 0;
+        if (!csv_row(buf, first)) break;
         const auto tail = std::min<uint32_t>(cut - part.first, 240);
         if (!in.read_at(cut - tail, reinterpret_cast<uint8_t *>(buf), tail)) return false;
+        content.bytes(cut - tail, reinterpret_cast<uint8_t *>(buf), tail);
         std::string_view lines(buf, tail);
         const auto end = lines.rfind("\r\n");
         if (end == lines.npos || (cut == size && end + 2 != tail)) break;
         const auto prev = lines.substr(0, end).rfind('\n');
         if (prev == lines.npos && cut - tail != part.first) break;
         buf[end] = 0;
-        Row last, first;
-        if (!csv_row(buf + (prev == lines.npos ? 0 : prev + 1), last)) break;
+        if (!csv_row(buf + (prev == lines.npos ? 0 : prev + 1), last) || first.utc > last.utc) break;
         part.bytes = cut - tail + end + 2 - part.first;
-        auto prefix = std::min<uint32_t>(part.bytes, 112);
-        if (!in.read_at(part.first, reinterpret_cast<uint8_t *>(buf), prefix)) return false;
-        buf[prefix] = 0;
-        auto *nl = strstr(buf, "\r\n");
-        if (!nl) break;
-        *nl = 0;
-        if (!csv_row(buf, first) || first.utc > last.utc) break;
         part.start = first.utc + part.offset * 1000;
         part.end = last.utc + part.offset * 1000 + part.hold_ms;
         if (parts.count > initial)
@@ -157,7 +194,7 @@ bool live_file_parts(const char *source, const std::string &path, const char *id
     if (part.first != size) {
         parts.count = initial;
         parts.recordings.count = files;
-    }
+    } else if (parts.recordings.count > files) content.finish(parts.recordings.p[files]);
     return true;
 }
 
@@ -190,11 +227,11 @@ struct Links {
 
 struct Identities {
     Links archive_peer, serial_peer, peer_serial;
-    bool add(const Recording &r) {
+    template<class Key> bool add(const Key &r) {
         return archive_peer.link(r.source, r.peer) && serial_peer.link(r.serial, r.peer) &&
                peer_serial.link(r.peer, r.serial);
     }
-    void resolve(Recording &r) const {
+    template<class Key> void resolve(Key &r) const {
         const auto peer = *r.peer ? r.peer : archive_peer.lookup(r.source);
         const auto serial = *r.serial ? r.serial : peer_serial.lookup(peer);
         const auto bound = serial_peer.lookup(serial);
@@ -366,9 +403,6 @@ bool Parts::push(const Part &part) {
 }
 
 namespace {
-using OxiDayRegistry::Scratch;
-using OxiDayRegistry::ScanPage;
-
 bool outside(const Recording &rec, const SdStorage::OximetryChange &folder) {
     if (!*folder.source) return false;
     if (strcasecmp(folder.source, rec.source)) return true;
@@ -381,159 +415,18 @@ bool outside(const Recording &rec, const SdStorage::OximetryChange &folder) {
 Identity last_sealed;
 std::string ring_zone;
 struct Scan {
-    ScanPage<Recording, 12> recordings;
-    ScanPage<Extent, 64> extents;
-    // Ordered input to the bank builder. Adjacent ordinals from the same
-    // input need just one range, regardless of how many nights they cover.
-    struct Range { uint32_t begin, end, source; bool sealed; };
-    ScanPage<Range, 32> ranges;
-    Range tail{};
-    size_t hint = 0;
-    uint32_t identical_prefix = 0;
-    OxiDayRegistry::Build::DayWrites dirty_days;
-    bool copied = false, staged_recording = false;
-    OxiDayRegistry::View prior;
-    OxiDayRegistry::Page page;
-    unsigned ordinal = 0, position = 0;
-    bool previous = false, unchanged = false, replaces[2]{}, invalidates[2]{}, rings = false, finished = false;
+    bool previous = false, replaces[2]{}, invalidates[2]{}, rings = false, finished = false;
     SdStorage::OximetryChange folders[2]{}, mutations[2]{};
     uint32_t files[2]{}, clocks = 0, samples = 0;
     uint64_t epoch = 0;
     std::string zone;
     Identities aliases;
-    // One row per observed identity, not per file. Resolve names only after
-    // collecting all evidence, including retained folders.
-    struct Device : OxiDayRegistry::DeviceBinding {
-        int64_t latest;
-        bool live;
-    };
-    Items<Device> devices;
-    size_t ring_devices = 0;
     bool *capacity = nullptr;
-    char last_path[sizeof(Recording::path)]{};
-
-    uint32_t prior_ordinal() const { return ordinal - page.count + position; }
-
-    bool write(const Session &sd, const Part &p, uint32_t source = UINT32_MAX) {
-        if (strcmp(p.path, last_path)) {
-            staged_recording = false;
-            strlcpy(last_path, p.path, sizeof(last_path));
-            rings |= p.stride != 0;
-            if (p.stride && !aliases.add(p)) return no_capacity(capacity);
-            if (p.stride || strcmp(p.source, "udp")) {
-                size_t d = 0;
-                for (; d < devices.count; ++d) {
-                    auto &v = devices.p[d];
-                    if (v.live == !p.stride && !v.compare(p)) {
-                        v.latest = std::max(v.latest, p.utc_start_ms);
-                        break;
-                    }
-                }
-                if (d == devices.count) {
-                    Device v{};
-                    strlcpy(v.source, p.source, sizeof(v.source)); strlcpy(v.peer, p.peer, sizeof(v.peer));
-                    strlcpy(v.serial, p.serial, sizeof(v.serial)); v.latest = p.utc_start_ms; v.live = !p.stride;
-                    if (!devices.push(v, capacity)) return false;
-                }
-            }
-        }
-        const bool sealed = source != UINT32_MAX;
-        if (sealed && source == identical_prefix && tail.end == identical_prefix) ++identical_prefix;
-        if (sealed) copied = true;
-        else source = extents.count;
-        if (!tail.end || sealed != tail.sealed || source != tail.source + (tail.end - tail.begin)) {
-            if (tail.end && !ranges.append(sd, Scratch::Ranges, &tail, 1)) return false;
-            tail = {tail.end, tail.end, source, sealed};
-        }
-        ++tail.end;
-        if (sealed) return true;
-        if (!staged_recording && !recordings.append(sd, Scratch::Recordings, &p, 1)) return false;
-        staged_recording = true;
-        Extent e = p;
-        e.recording = recordings.count - 1;
-        return extents.append(sd, Scratch::Extents, &e, 1);
-    }
-
-    bool seek(OxiArchive::Turn &sd, const char *path, bool live, uint32_t first, bool &matched) {
-        matched = false;
-        while (previous) {
-            if (position == page.count) {
-                if (ordinal && sd.yield_requested()) {
-                    sd.end();
-                    if (!sd.acquire() || card_epoch() != epoch || files[0] != files_revision(FileScope::Oximetry) ||
-                        files[1] != files_revision(FileScope::LiveOximetry)) return false;
-                }
-                if (!prior.blocks(sd, ordinal, page)) {
-                    // Retry from originals if the sealed input cannot be read.
-                    // Never clear its seal or expose a partially retained archive.
-                    last_sealed = {};
-                    return false;
-                }
-                if (!page.count) { previous = false; break; }
-                ordinal += page.count; position = 0;
-            }
-            const auto &old = page.rows[position];
-            const auto kind = !old.stride;
-            int cmp = path && kind != live ? (kind ? 1 : -1) : path ? strcmp(old.path, path) : -1;
-            if (!cmp) cmp = old.first < first ? -1 : old.first > first;
-            if (cmp >= 0) { matched = !cmp; break; }
-            if (replaces[kind] && !outside(old, folders[kind])) unchanged = false;
-            else if (!write(sd, old, prior_ordinal())) return false;
-            ++position;
-        }
-        return true;
-    }
-
-    bool merge(OxiArchive::Turn &sd, Part *next) {
-        bool matched;
-        if (!seek(sd, next ? next->path : nullptr, next && !next->stride, next ? next->first : 0, matched)) return false;
-        if (!next) return true;
-        if (matched) {
-            const auto source = prior_ordinal();
-            const auto &old = page.rows[position++];
-            const auto kind = !old.stride;
-            if ((!invalidates[kind] || outside(old, mutations[kind])) &&
-                next->start == old.start && next->end == old.end && next->bytes == old.bytes &&
-                next->size == old.size && next->step == old.step && next->offset == old.offset &&
-                next->hold_ms == old.hold_ms && next->stride == old.stride &&
-                next->utc_start_ms == old.utc_start_ms) {
-                next->local_id = old.local_id;
-                if (!strcmp(old.serial, next->serial) && !strcmp(old.peer, next->peer) &&
-                    !strcmp(old.source, next->source))
-                    return write(sd, old, source);
-            } else unchanged = false;
-            unchanged &= !strcmp(old.serial, next->serial) && !strcmp(old.peer, next->peer) &&
-                         !strcmp(old.source, next->source);
-        }
-        unchanged &= matched;
-        if (!next->local_id) {
-            if (!++last_part_id) ++last_part_id;
-            next->local_id = last_part_id;
-        }
-        return write(sd, *next);
-    }
-
-    bool get(const Session &sd, size_t i, Part &out, uint32_t &prior_row) {
-        Range span = tail;
-        if (i < tail.begin) {
-            // Usually sequential. A retried build turn can revisit its first row.
-            if (!i) hint = 0;
-            while (true) {
-                if (!ranges.read(sd, Scratch::Ranges, hint, &span, 1)) return false;
-                if (i < span.begin && hint) --hint;
-                else if (i >= span.end) ++hint;
-                else break;
-            }
-        }
-        if (i < span.begin || i >= span.end) return false;
-        i = span.source + (i - span.begin);
-        prior_row = span.sealed ? i : UINT32_MAX;
-        if (span.sealed) return true;
-        auto &e = static_cast<Extent &>(out);
-        if (!extents.read(sd, Scratch::Extents, i, &e, 1) ||
-            !recordings.read(sd, Scratch::Recordings, e.recording, &out, 1)) return false;
-        return true;
-    }
+    OxiDayRegistry::Append append;
+    bool visited[2]{};
+    bool cold = false;
+    bool blocked = false;
+    RepairRequest ticket{};
 };
 
 struct FreeScan {
@@ -548,7 +441,8 @@ void discard_scan() {
 }
 
 bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryChange (&folders)[2],
-                uint32_t rfiles, uint32_t lfiles, uint32_t clocks, bool *capacity_failed) {
+                uint32_t rfiles, uint32_t lfiles, uint32_t clocks, bool *capacity_failed, bool *path_tree_order) {
+    if (path_tree_order) *path_tree_order = false;
     staging.reset();
     auto *mem = aircannect::Memory::alloc_large(sizeof(Scan), false);
     if (!mem) return no_capacity(capacity_failed);
@@ -557,11 +451,32 @@ bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryCh
     const char *zone = getenv("TZ");
     s.zone = zone ? zone : "";
     s.capacity = capacity_failed; s.files[0] = rfiles; s.files[1] = lfiles; s.clocks = clocks; s.epoch = card_epoch();
-    if (last_sealed.id) {
+    if (!report_directory) {
+        auto *p = aircannect::Memory::alloc_large(sizeof(RegistryRoot), false);
+        if (!p) return no_capacity(capacity_failed);
+        std::lock_guard<std::mutex> lock(identity_mutex);
+        report_directory.reset(new (p) RegistryRoot{});
+    }
+    {
         OxiArchive::Turn sd;
-        if (!sd.acquire()) return false;
-        s.previous = s.prior.open(sd, last_sealed);
-        s.unchanged = s.previous;
+        const auto expected = published_epoch == s.epoch ? last_sealed : Identity{};
+        {
+            std::lock_guard<std::mutex> lock(identity_mutex);
+            for (auto &r : repairs)
+                if (eligible(r,expected.id ? expected.id : r.archive) && (!s.ticket.archive || r.fault.rebuild()))
+                    s.ticket = r;
+        }
+        if (!sd.acquire() || !s.append.start(sd, expected, capacity_failed, s.ticket.fault, s.ticket.archive)) return false;
+        if (s.ticket.archive != s.append.seal.archive || s.append.seal.epoch != s.epoch) s.ticket = {};
+        s.previous = s.append.current.version != 0 && !s.append.repairing.rebuild();
+        if (path_tree_order) *path_tree_order = s.previous;
+        s.cold = s.previous && (!expected.id || s.append.current.epoch != s.epoch ||
+                                 (s.append.current.paths.generation && !s.append.current.utc.generation));
+        if (s.cold) { rings = live = true; incremental = false; }
+        s.append.recount = !s.previous || s.cold;
+        if (!s.append.recount)
+            for (size_t i = 0; i < sealed_sources.count; ++i)
+                if (!s.append.usage.push(sealed_sources.p[i], capacity_failed)) return false;
     }
     if (!s.previous) rings = live = true;
     const bool same_axis = ring_clocks == clocks && s.zone == ring_zone;
@@ -582,93 +497,212 @@ bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryCh
     return true;
 }
 
-bool stage_recording(const Parts &parts) {
+bool stage_recording(Parts &parts) {
     if (!parts.count) return true;
     OxiArchive::Turn sd;
     if (!staging || !sd.acquire() || card_epoch() != staging->epoch) return false;
-    for (size_t i = 0; i < parts.count; ++i) {
-        auto row = parts.at(i);
-        if (!staging->merge(sd, &row)) return false;
+    auto &s = *staging;
+    const auto &r = parts.recordings.p[0];
+    uint32_t key = 0;
+    if (r.stride) {
+        s.rings = true;
+        auto &map = s.append.bindings;
+        size_t i = 0;
+        for (; i < map.count && map.p[i].compare(r); ++i) {}
+        if (i == map.count) {
+            OxiDayRegistry::DeviceBinding b;
+            strlcpy(b.source, r.source, sizeof(b.source));
+            strlcpy(b.peer, r.peer, sizeof(b.peer));
+            strlcpy(b.serial, r.serial, sizeof(b.serial));
+            if (!map.push(b, s.capacity)) return false;
+            s.append.bindings_dirty = true;
+        }
+        key = uint32_t(i + 1);
     }
+    for (size_t i = 0; i < parts.count; ++i) {
+        if (!++last_part_id) ++last_part_id;
+        parts.p[i].local_id = last_part_id;
+    }
+    const unsigned k = !r.stride;
+    if (!s.append.repair_row && s.append.recount && !s.append.note(r.source, key, r.utc_start_ms, true)) return false;
+    const OxiDayRegistry::V6::RecordingRow *walked = nullptr;
+    if (!s.append.repair_row && !*s.folders[k].file && !s.append.reconcile(sd, k, s.folders[k], &r, nullptr, &walked)) return false;
+    const bool changed = s.cold ? !r.stride : s.invalidates[k] && !outside(r, s.mutations[k]);
+    if (!s.append.add(sd, parts, key, changed, walked)) return false;
+    if (!s.append.repair_row) s.visited[k] = true;
     return true;
+}
+
+bool repair_requested() {
+    std::lock_guard<std::mutex> lock(identity_mutex);
+    return std::any_of(std::begin(repairs), std::end(repairs), [](RepairRequest &r) { return eligible(r,published.id); });
+}
+
+void index_damaged(Identity archive, OxiDayRegistry::V6::Kind kind) {
+    if (kind != OxiDayRegistry::V6::Kind{}) request_repair(archive,{kind,0});
+}
+
+static bool park_repair(Scan &s) {
+    if (!s.ticket.archive || s.epoch != card_epoch() || s.files[0] != files_revision(FileScope::Oximetry) ||
+        s.files[1] != files_revision(FileScope::LiveOximetry)) return false;
+    bool warn = false;
+    {
+        std::lock_guard<std::mutex> lock(identity_mutex);
+        for (auto &r : repairs) if (r.archive == s.ticket.archive && r.fault.kind == s.ticket.fault.kind &&
+            r.fault.day == s.ticket.fault.day) {
+            warn = !r.blocked;
+            r.rings = s.files[0]; r.live = s.files[1]; r.blocked = true;
+        }
+    }
+    if (warn) Log::logf(CAT_OXI, LOG_WARN, "Oximetry repair stopped (page %u, day %u); waiting for changed files\n",
+                        unsigned(s.ticket.fault.kind),s.ticket.fault.day);
+    return s.blocked = true;
+}
+
+bool note_scan_damage() {
+    if (!staging) return false;
+    auto &s = *staging;
+    auto fault = s.append.failure();
+    if (s.ticket.fault.rebuild() && park_repair(s)) return false;
+    if (fault.kind == OxiDayRegistry::V6::Kind{} || !s.append.seal.archive) return false;
+    if (s.ticket.archive && s.ticket.fault.kind == fault.kind && s.ticket.fault.day == fault.day) {
+        if (fault.kind == OxiDayRegistry::V6::Kind::Recordings) {
+            // The authoritative path walk and the staged edit still disagree.
+            fault = {OxiDayRegistry::V6::Kind::PathIndex, 0};
+        } else {
+            park_repair(s);
+            return false;
+        }
+    }
+    const auto &seal = s.append.seal;
+    if (request_repair({seal.archive, seal.root.generation, seal.root.generation},fault,true)) return true;
+    staging->blocked = true;
+    return false;
+}
+
+bool repair_blocked() { return staging && staging->blocked; }
+
+bool repair_days(const Reparse &parse) {
+    auto &s = *staging;
+    const auto ticket = s.ticket;
+    if (!ticket.archive) return true;
+    OxiArchive::Turn sd;
+    if (!sd.acquire()) return false;
+    const bool ok = s.append.repair(sd, ticket.fault, [&](const OxiDayRegistry::V6::RecordingRow &row,
+                                                           const VisitRecording &visit) {
+        SdStorage::OximetryChange file{};
+        strlcpy(file.source,row.source,sizeof(file.source));
+        strlcpy(file.file,row.filename,sizeof(file.file));
+        snprintf(file.day,sizeof(file.day),"%08u",unsigned(row.folder_date));
+        return parse(file, row.type == OxiDayRegistry::V6::RecordingType::Live, visit);
+    });
+    if (!ok) park_repair(s);
+    return ok;
 }
 
 bool retain_ring(const Recording &clock, bool &retained) {
     retained = false;
-    if (!staging || !staging->previous) return true;
+    if (!staging || !staging->previous || staging->cold) return true;
     auto &s = *staging;
-    if (s.clocks != ring_clocks || s.zone != ring_zone ||
-        (s.invalidates[0] && !outside(clock, s.mutations[0]))) return true;
+    if (s.append.repairing.kind != OxiDayRegistry::V6::Kind{}) return true;
+    if (*s.folders[0].file || s.clocks != ring_clocks || s.zone != ring_zone) return true;
     OxiArchive::Turn sd;
-    bool matched;
-    if (!sd.acquire() || !s.seek(sd, clock.path, false, 0, matched)) return false;
-    while (s.previous) {
-        auto &p = s.page.rows[s.position];
-        if (!p.stride || strcmp(p.path, clock.path)) break;
-        if (p.utc_start_ms != clock.utc_start_ms) return !retained;
-        const bool same = !strcmp(p.serial, clock.serial) && !strcmp(p.peer, clock.peer);
-        s.unchanged &= same;
-        strlcpy(p.serial, clock.serial, sizeof(p.serial));
-        strlcpy(p.peer, clock.peer, sizeof(p.peer));
-        if (!s.write(sd, p, same ? s.prior_ordinal() : UINT32_MAX)) return false;
-        ++s.position;
-        retained = true;
-        if (!s.seek(sd, clock.path, false, 0, matched)) return false;
-    }
-    return true;
+    const OxiDayRegistry::V6::RecordingRow *prior = nullptr;
+    if (!sd.acquire() || !s.append.reconcile(sd, 0, s.folders[0], &clock, &retained, &prior)) return false;
+    if (retained || !prior) return true;
+    // Only the raw sensor binding changed. Stage the sealed extents, not the BIN.
+    Parts parts;
+    parts.capacity_failed = s.capacity;
+    if (!s.append.rebind_ring(sd, *prior, clock, parts)) return false;
+    sd.end();
+    retained = stage_recording(parts);
+    return retained;
 }
 
 bool finish_scan() {
     if (!staging) return false;
     auto &s = *staging;
     OxiArchive::Turn sd;
-    if (!sd.acquire() || !s.merge(sd, nullptr) || card_epoch() != s.epoch ||
+    if (!sd.acquire() ||
+        card_epoch() != s.epoch ||
         s.files[0] != files_revision(FileScope::Oximetry) || s.files[1] != files_revision(FileScope::LiveOximetry) ||
         s.clocks != EdfCatalog::revision()) return false;
+    for (unsigned k = 0; k < 2; ++k) {
+        if (!s.previous || !s.replaces[k]) continue;
+        if (!*s.folders[k].file) {
+            if (!s.append.reconcile(sd, k, s.folders[k], nullptr)) return false;
+        } else if (!s.visited[k] && !s.append.erase(sd, s.folders[k])) return false;
+    }
+    if (!s.append.finish_usage(sd)) return false;
     sd.end();
-    s.finished = true; s.capacity = nullptr;
-    if (s.unchanged) return true;
-    {
-        if (s.devices.count > 1)
-            std::sort(s.devices.p, s.devices.p + s.devices.count, [](const auto &a, const auto &b) {
-                return a.live == b.live ? a.compare(b) < 0 : !a.live;
-            });
-        for (size_t d = 0; d < s.devices.count; ++d) {
-            auto &v = s.devices.p[d];
-            if (v.live) break;
-            ++s.ring_devices;
-            Recording r;
-            strlcpy(r.peer, v.peer, sizeof(r.peer)); strlcpy(r.serial, v.serial, sizeof(r.serial));
-            strlcpy(r.source, v.source, sizeof(r.source));
-            s.aliases.resolve(r);
-            strlcpy(v.device, r.device, sizeof(v.device));
+    s.rings = false;
+    for (size_t i = 0; i < s.append.usage.count; ++i) {
+        const auto key = s.append.usage.p[i].binding;
+        if (!key) continue;
+        if (key > s.append.bindings.count) return false;
+        s.rings = true;
+        if (!s.aliases.add(s.append.bindings.p[key-1])) return no_capacity(s.capacity);
+    }
+    for (size_t i = 0; i < s.append.bindings.count; ++i) {
+        auto b = s.append.bindings.p[i];
+        s.aliases.resolve(b);
+        if (strcmp(b.device, s.append.bindings.p[i].device)) {
+            s.append.bindings_dirty = true;
+            s.append.bindings.p[i] = b;
         }
     }
-    if (!++generation) ++generation;
+    s.finished = true; s.capacity = s.append.capacity_failed = nullptr;
     return true;
 }
 
-bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, const VisitRecording &visit) {
+bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, const VisitRecording &visit,
+               bool path_tree_order) {
     using namespace OxiArchive;
     Items<Name> sources;
     if (!names(OximetryCsv::Root, sources, true, OximetryCsv::live_source, capacity_failed)) return false;
-    sort_names(sources);
+    sort_sources(sources, path_tree_order);
     for (size_t i = 0; i < sources.count; ++i) {
         const auto source = sources.p[i].text;
         if (*changed.source && strcasecmp(source, changed.source)) continue;
         const auto root = std::string(OximetryCsv::Root) + "/" + source;
         if (!recording_days(root, changed.day, capacity_failed, [&](const char *date) {
             const auto directory = root + "/" + date;
-            struct Filename { char text[41]; };
-            Items<Filename> files;
-            if (!names(directory, files, false, [&](auto n) {
-                    return OximetryCsv::live_file(n) && n.substr(5, 8) == date;
-                }, capacity_failed, changed.file)) return false;
+            Items<LiveFile> files;
+            {
+                Turn sd;
+                if (!sd.acquire() || !entries(sd, directory, [&](const Reader::Entry &e) {
+                    const std::string_view name(e.name);
+                    if (e.directory || (*changed.file && strcasecmp(changed.file, e.name)) ||
+                        !OximetryCsv::live_file(name) || name.substr(5, 8) != date) return true;
+                    if (e.size > UINT32_MAX) return true;
+                    LiveFile file{{}, e.fdate, e.ftime, uint32_t(e.size)};
+                    return strlcpy(file.text, e.name, sizeof(file.text)) < sizeof(file.text) &&
+                           files.push(file, capacity_failed);
+                })) return false;
+            }
             sort_names(files);
             for (size_t f = 0; f < files.count; ++f) {
+                const auto path = directory + "/" + files.p[f].text;
+                if (staging && path_tree_order && !staging->cold && !*changed.file) {
+                    auto &s = *staging;
+                    Recording entry{};
+                    entry.size = files.p[f].size;
+                    entry.fdate = files.p[f].fdate;
+                    entry.ftime = files.p[f].ftime;
+                    strlcpy(entry.source, source, sizeof(entry.source));
+                    strlcpy(entry.path, path.c_str(), sizeof(entry.path));
+                    // A coalesced live overwrite can keep both FAT fields.
+                    // Unlike a BIN it has no replacement marker.
+                    if (!s.invalidates[1] || outside(entry, s.mutations[1])) {
+                        Turn sd;
+                        bool retained;
+                        if (!sd.acquire() || !s.append.reconcile(sd, 1, changed, &entry, &retained)) return false;
+                        if (retained) continue;
+                    }
+                }
                 Parts part;
                 part.capacity_failed = capacity_failed;
-                if (!live_file_parts(source, directory + "/" + files.p[f].text, files.p[f].text, part) ||
+                if (!live_file_parts(source, path, files.p[f], part) ||
                     !visit(part)) return false;
             }
             return true;
@@ -697,42 +731,28 @@ Identity export_identity() {
 uint32_t revision() { return identity().version; }
 
 RegistryTurn rebuild_days(const SdStorage::Session &sd) {
-    static OxiDayRegistry::Build cursor;
     if (!staging) return identity().id ? RegistryTurn::Done : RegistryTurn::Failed;
     auto &s = *staging;
     if (!s.finished || s.epoch != card_epoch() || (s.rings && s.clocks != EdfCatalog::revision()) ||
         s.files[0] != files_revision(FileScope::Oximetry) || s.files[1] != files_revision(FileScope::LiveOximetry))
         return RegistryTurn::Failed;
-    struct Read { Scan &scan; const SdStorage::Session &sd; bool failed = false; } reader{s, sd};
-    const OxiDayRegistry::Build::Input parts{s.tail.end, &reader,
-        [](void *ctx, size_t i, Part &out, uint32_t &prior_row) {
-            auto &r = *static_cast<Read *>(ctx);
-            r.failed = !r.scan.get(r.sd, i, out, prior_row);
-            return !r.failed;
-        }, s.ring_devices, [](void *ctx, size_t i) -> const OxiDayRegistry::DeviceBinding & {
-            return static_cast<Read *>(ctx)->scan.devices.p[i];
-        }, s.copied ? last_sealed.sequence : 0, s.identical_prefix, s.dirty_days};
-    if (s.unchanged && !s.prior.open(sd, last_sealed)) {
-        if (!sd.valid()) return RegistryTurn::Failed;
-        discard_scan();
-        return RegistryTurn::Rescan;
-    }
-    const auto result = s.unchanged ? RegistryTurn::Done :
-        cursor.step(sd, generation, parts, s.files[0], s.files[1], identity().sequence);
-    if ((reader.failed && sd.valid()) || result == RegistryTurn::Rescan) {
-        discard_scan();
-        Log::logf(CAT_OXI, LOG_WARN, "Archive scan input unavailable; rescanning originals\n");
-        return RegistryTurn::Rescan;
+    const auto result = s.append.commit(sd, s.files[0], s.files[1], s.clocks, last_sealed)
+        ? RegistryTurn::Done : RegistryTurn::Failed;
+    if (result == RegistryTurn::Failed && park_repair(s)) {
+        staging.reset();
+        return RegistryTurn::Parked;
     }
     if (result == RegistryTurn::Done) {
         ring_files = s.files[0]; live_files = s.files[1]; ring_clocks = s.clocks; ring_samples = s.samples;
         ring_zone = std::move(s.zone);
-        if (!s.unchanged) {
-            last_sealed = {cursor.archive_id, cursor.archive_version, cursor.sequence};
+        if (s.append.recount || last_sealed.sequence != s.append.current.version ||
+            s.append.repairing.kind == OxiDayRegistry::V6::Kind::Recordings) {
+            sealed_sources.swap(s.append.usage);
             OxiSources::ArchiveUpdate choices;
-            for (size_t i = 0; i < s.devices.count; ++i) {
-                const auto &v = s.devices.p[i];
-                if (strcmp(v.source, "udp")) choices.recording(v.live ? v.source : v.device, v.serial, v.latest);
+            for (size_t i = 0; i < sealed_sources.count; ++i) {
+                const auto &u = sealed_sources.p[i];
+                const auto *b = u.binding ? &s.append.bindings.p[u.binding-1] : nullptr;
+                choices.recording(b ? b->device : u.source, b ? b->serial : "", u.newest);
             }
         }
         {
@@ -740,7 +760,12 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
             published_epoch = s.epoch;
             published_rings = ring_files; published_live = live_files;
             published_samples = ring_samples;
-            published_clocks = ring_clocks; uses_ring_clock = s.rings;
+            published_clocks = ring_clocks;
+            *report_directory = s.append.current.version == last_sealed.sequence ? s.append.current : s.append.next;
+            for (auto &r : repairs)
+                if (r.archive == s.ticket.archive && r.fault.day == s.append.repairing.day &&
+                    r.fault.kind == s.append.repairing.kind) r = {};
+            uses_ring_clock = s.rings;
             published = last_sealed;
         }
         staging.reset();
@@ -753,25 +778,27 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
 bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive) {
     archive = identity();
     if (!archive.id) return true;
-    OxiDayRegistry::View view;
-    uint8_t groups[32], dates[32];
-    if (!view.open_published(sd, archive) || !view.groups(sd, groups)) return sd.valid();
     const auto prefix = out.length();
     char text[96];
     snprintf(text, sizeof(text), ",\"archive_id\":\"%llu\",\"archive\":%u,\"oximetry_days\":[",
              (unsigned long long)archive.id, unsigned(archive.version));
     out += text;
     bool comma = false;
-    for (unsigned g = 0; g < 256; ++g) {
-        if (!(groups[g / 8] & (1u << (g % 8)))) continue;
-        if (!view.dates(sd, g, dates)) {
-            // Never send dates from a partial archive or discard the CPAP calendar.
-            out.truncate(prefix);
-            return sd.valid() && !out.overflowed();
+    for (unsigned i = 0;; ++i) {
+        OxiDayRegistry::V6::MonthEntry month;
+        {
+            std::lock_guard<std::mutex> lock(identity_mutex);
+            const auto now = current_identity();
+            if (!report_directory || now.id != archive.id || now.sequence != archive.sequence) {
+                out.truncate(prefix);
+                return sd.valid() && !out.overflowed();
+            }
+            if (i == report_directory->month_count) break;
+            month = report_directory->months[i];
         }
-        for (unsigned d = 0; d < 256; ++d) {
-            if (!(dates[d / 8] & (1u << (d % 8)))) continue;
-            const int n = snprintf(text, sizeof(text), "%s%u", comma ? "," : "", g * 256 + d);
+        const auto first = Air10Clock::civil_seconds({1970 + month.number / 12, 1 + month.number % 12, 1, 0, 0, 0}) / 86400;
+        for (auto bits = month.occupied_days; bits; bits &= bits-1) {
+            const int n = snprintf(text, sizeof(text), "%s%u", comma ? "," : "", unsigned(first + __builtin_ctz(bits)));
             if (!out.append(text, n)) return false;
             comma = true;
         }
@@ -779,34 +806,47 @@ bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identi
     return out.append("]");
 }
 
-// Visit backwards in bank order. Zero continues the walk; a nonzero result stops it.
+// Zero continues the sealed day's walk; a nonzero result stops it.
 template<class Visit>
-static int visit_day(const SdStorage::Session &sd, Identity archive, uint16_t day, Visit visit) {
-    OxiDayRegistry::View view;
+static int visit_day(const SdStorage::Session &sd, Identity archive, uint16_t day, uint32_t id, Visit visit) {
     auto failed = [&]() {
         const auto now = identity();
         return now.id == archive.id && now.version == archive.version ? 503 : 409;
     };
-    if (!view.open_published(sd, archive)) return failed();
-    using Page = OxiDayRegistry::Page;
-    static_assert(sizeof(Page) <= 3 * 1024);
-    void *memory = aircannect::Memory::alloc_large(sizeof(Page));
+    using namespace OxiDayRegistry;
+    unsigned date;
+    const auto number = ReportDay::month_number(day, date);
+    V6::DayReader::MonthView month{};
+    V6::Ref bindings;
+    {
+        std::lock_guard<std::mutex> lock(identity_mutex);
+        const auto now = current_identity();
+        if (!report_directory || now.id != archive.id || now.sequence != archive.sequence) return 409;
+        const auto *entry = report_directory->month(number);
+        if (!entry) return 0;
+        month = {now.sequence, *entry};
+        bindings = report_directory->bindings;
+    }
+    auto *memory = aircannect::Memory::alloc_large(sizeof(ReportDay), false);
     if (!memory) return 503;
-    static_assert(std::is_trivially_destructible_v<Page>);
-    std::unique_ptr<Page, decltype(&aircannect::Memory::free)> page(new (memory) Page{}, aircannect::Memory::free);
-    do {
-        if (!view.page(sd, day, page->previous, *page)) return failed();
-        for (unsigned i = page->count; i--;) {
-            const int code = visit(page->rows[i]);
-            if (code) return code;
+    static_assert(std::is_trivially_destructible_v<ReportDay>);
+    std::unique_ptr<ReportDay, decltype(&aircannect::Memory::free)> reader(new (memory) ReportDay{}, aircannect::Memory::free);
+    for (;;) {
+        Part part;
+        const auto result = reader->read(sd, month, bindings, date, day, id, part);
+        if (result == V6::DayReader::Lookup::Missing) return 0;
+        if (result == V6::DayReader::Lookup::Error) {
+            request_repair(archive, reader->damage);
+            return failed();
         }
-    } while (page->previous);
-    return 0;
+        const int code = visit(part);
+        if (code || id) return code;
+    }
 }
 
 static int select_block(const SdStorage::Session &sd, Identity archive, uint16_t day, uint32_t id,
                         uint32_t version, Part &chosen) {
-    const int code = visit_day(sd, archive, day, [&](const Part &p) {
+    const int code = visit_day(sd, archive, day, id, [&](const Part &p) {
         if (p.id != id) return 0;
         if (version != archive.version && version != p.version) return 409;
         chosen = p;
@@ -819,7 +859,7 @@ static int manifest(const SdStorage::Session &sd, Identity archive, uint16_t day
                     aircannect::LargeTextBuffer &out) {
     if (!out.append("{\"parts\":[")) return 503;
     const auto begin = out.length();
-    const int code = visit_day(sd, archive, day, [&](const Part &p) {
+    const int code = visit_day(sd, archive, day, 0, [&](const Part &p) {
         char entry[272];
         const char *file = strrchr(p.path, '/');
         if (!file) return 503;
@@ -829,13 +869,9 @@ static int manifest(const SdStorage::Session &sd, Identity archive, uint16_t day
             unsigned(p.id), unsigned(p.version), p.stride ? p.device : p.source, p.source, file + 1,
             (long long)p.start, (long long)p.end, unsigned(p.step), unsigned(p.hold_ms));
         if (n < 0 || size_t(n) >= sizeof(entry)) return 503;
-        // The bank links pages backwards. Two in-place reversals preserve wire
-        // order with one SD pass and without storing a list of page offsets.
-        std::reverse(entry, entry + n);
         return (out.length() == begin || out.append(",")) && out.append(entry, n) ? 0 : 503;
     });
     if (code) return code;
-    out.reverse_suffix(begin);
     return out.append("]}") ? 200 : 503;
 }
 

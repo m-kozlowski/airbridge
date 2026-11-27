@@ -153,8 +153,6 @@ OximetryChange oximetry_changes(FileScope scope, uint32_t since);
 // Rename supplies both paths. Omit paths when the change extent is unknown.
 // Unknown changes and successful remounts invalidate all scopes.
 void notify_files_changed(const char *path = nullptr, const char *destination = nullptr);
-// In the same SD operation, before removing or replacing an existing source.
-bool before_remove(fs::FS &fs, const char *path);
 // Recorder publishes report/export changes through the catalog. STR metadata
 // must also be invalidated if that later catalog commit fails.
 void notify_str_changed();
@@ -280,6 +278,7 @@ public:
         uint64_t size;
         int64_t modified;
         bool directory;
+        uint16_t fdate, ftime;
     };
     Reader() = default;
     ~Reader() { close(); }

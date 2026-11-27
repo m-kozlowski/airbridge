@@ -19,7 +19,7 @@ using namespace SdStorage;
 using namespace OxiArchive;
 std::atomic<bool> working{false};
 Items<OximetryFolder> failed_folders;
-enum Work : unsigned { ScanRings = 1, ScanLive = 2, RetryCsv = 4, BuildDays = 8 };
+enum Work : unsigned { ScanRings = 1, ScanLive = 2, RetryCsv = 4, BuildDays = 8, RepairDays = 16 };
 unsigned pending_work = 0;
 bool waiting_for_archive_change = false;
 uint32_t retry_delay = 0, retry_at = 0;
@@ -27,7 +27,9 @@ uint32_t retry_delay = 0, retry_at = 0;
 struct Bin : Recording {
     char peer[18]{};
     bool serial = false;
-    uint32_t replacement = 0;
+    uint32_t bin_revision = 0;
+    uint32_t file_size = 0;
+    uint16_t fdate = 0, ftime = 0;
 };
 
 struct SourceIdentity {
@@ -201,14 +203,14 @@ bool check_published_csv(Reader &file, std::string_view signature, std::string_v
 
 bool export_csv(const std::string &base, const char *source, const Bin &b, Turn &sd, Reader &in,
                 const uint8_t *header, const Slice &clock, uint32_t input_revision,
-                uint32_t catalog_revision, bool *capacity_failed) {
+                uint32_t catalog_revision, bool *capacity_failed, ReportOximetry::OriginalCrc &content) {
     const auto bin = base + ".bin", csv = base + ".csv", part = csv + ".part", backup = csv + ".bak";
     const std::string signature = std::string("# Source=") + source + "/" + b.id + " Version=3 ";
     std::string meta =
         signature + "StartUTC=" + std::to_string(b.utc) + " Samples=" + std::to_string(b.samples) +
         " Interval=" + std::to_string(b.interval) +
         " OffsetSeconds=" + std::to_string(clock.offset);
-    if (b.replacement) meta += " BinRevision=" + std::to_string(b.replacement);
+    if (b.bin_revision) meta += " BinRevision=" + std::to_string(b.bin_revision);
     const size_t timing_end = meta.size();
     meta += " RingClock=";
     meta += b.listed ? "listed" : b.observed_ms ? "inferred" : "unconfirmed";
@@ -285,6 +287,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         const size_t stride = b.layout.stride();
         size_t n = std::min<size_t>(sizeof(raw) / stride, b.samples - i);
         if (!in.read_at(b.layout.offset(i), raw, n * stride)) return false;
+        content.bytes(b.layout.offset(i), raw, n * stride);
         for (size_t j = 0; j < n; ++j, ++i) {
             char row[112];
             const size_t len =
@@ -310,6 +313,11 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     if (OximetryCsv::ble_source(b.peer, addr)) strlcpy(track.peer, addr, sizeof(track.peer));
     strlcpy(track.path, bin.c_str(), sizeof(track.path));
     track.utc_start_ms = b.utc * int64_t(1000);
+    track.bin_revision = b.bin_revision;
+    track.size = b.file_size;
+    track.stride = 1; // Ring path discriminator before decoding its actual layout.
+    track.fdate = b.fdate;
+    track.ftime = b.ftime;
     if (incremental && !failed_folders.count) {
         bool retained;
         if (!ReportOximetry::retain_ring(track, retained)) return false;
@@ -323,6 +331,8 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     uint8_t header[45];
     if (in.size() < sizeof(header)) return true;
     if (!in.read_at(0, header, sizeof(header))) return false;
+    ReportOximetry::OriginalCrc content;
+    content.bytes(0, header, sizeof(header));
     uint8_t footer[RingBinLayout::SFooter];
     if (RingBinLayout::s_header(header)) {
         if (in.size() < RingBinLayout::SMinSize) return true;
@@ -350,7 +360,9 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
             i += count;
         }
     }
-    converted = export_csv(base, source, b, sd, in, header, clock, input_revision, catalog_revision, capacity_failed);
+    converted = export_csv(base, source, b, sd, in, header, clock, input_revision, catalog_revision, capacity_failed, content);
+    if (RingBinLayout::s_header(header)) content.bytes(track.size - sizeof(footer), footer, sizeof(footer));
+    if (parts && parts->recordings.count) content.finish(parts->recordings.p[0]);
     return !capacity_failed || !*capacity_failed;
 }
 
@@ -383,7 +395,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
     const auto root = std::string(Root) + "/" + source;
     // Parse original clock JSONs once per source. If more BINs follow this
     // window, replay just the validated facts, preserving observation order.
-    constexpr size_t Batch = 256;
+    constexpr size_t Batch = 128;
     Items<Bin> bins;
     SourceIdentity identity{strlen(source) != 12 || strspn(source, "0123456789abcdefABCDEF") != 12};
     std::unique_ptr<ClockReplay, decltype(&aircannect::Memory::free)> replay(nullptr, aircannect::Memory::free);
@@ -429,7 +441,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
         return true;
     };
     return recording_days(root, day, capacity_failed, [&](const char *date) {
-        struct Entry { char text[23]{}; uint32_t size; };
+        struct Entry { char text[23]{}; uint32_t size; uint16_t fdate, ftime; };
         Items<Entry> files;
         {
             Turn sd;
@@ -438,7 +450,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
                 if (e.directory || n.substr(0, 8) != date || n.size() < 18 ||
                     (n.substr(14) != ".bin" && n.substr(14) != ".bin.rev") ||
                     (*file && (strlen(file) != 18 || strncasecmp(file, e.name, 18)))) return true;
-                Entry entry{{}, uint32_t(e.size)};
+                Entry entry{{}, uint32_t(e.size), e.fdate, e.ftime};
                 n.copy(entry.text, sizeof(entry.text) - 1);
                 return files.push(entry, capacity_failed);
             })) return false;
@@ -451,10 +463,13 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
             Bin b;
             const char *name = files.p[f].text;
             if (name[18] || !b.identify({name, 14})) continue;
+            b.fdate = files.p[f].fdate;
+            b.file_size = files.p[f].size;
+            b.ftime = files.p[f].ftime;
             // A replacement marker sorts immediately after its BIN. Its FAT
             // directory entry gives the revision without a per-recording open.
             if (f + 1 < files.count && !strncmp(name, files.p[f + 1].text, 18))
-                b.replacement = files.p[f + 1].size;
+                b.bin_revision = files.p[f + 1].size;
             if (bins.count == Batch && !convert_batch(true)) return false;
             if (!bins.push(b, capacity_failed)) return false;
         }
@@ -466,27 +481,32 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
     const auto old_clocks = EdfCatalog::revision();
     OximetryChange folders[2]{};
+    bool tree_order = false;
     if (!ReportOximetry::begin_scan(rings, live, incremental, folders, old_files, old_live, old_clocks,
-                                     capacity_failed)) return false;
+                                     capacity_failed, &tree_order)) return false;
+    if (!ReportOximetry::repair_days([&](const OximetryChange &file, bool csv, const ReportOximetry::VisitRecording &visit) {
+        return csv ? ReportOximetry::scan_live(file, capacity_failed, visit) :
+            archive_source(file.source, file.day, visit, capacity_failed, file.file);
+    })) return false;
     if (rings) {
         const auto &folder = folders[0];
         Items<Name> sources;
         if (!names(Root, sources, true, valid_source, capacity_failed)) return false;
-        sort_names(sources);
+        sort_sources(sources, tree_order);
         for (size_t i = 0; i < sources.count; ++i)
             if ((!*folder.source || !strcasecmp(folder.source, sources.p[i].text)) &&
                 !archive_source(sources.p[i].text, folder.day, ReportOximetry::stage_recording,
                                 capacity_failed, folder.file, incremental)) return false;
     }
-    if (live && !ReportOximetry::scan_live(folders[1], capacity_failed, ReportOximetry::stage_recording)) return false;
+    if (live && !ReportOximetry::scan_live(folders[1], capacity_failed, ReportOximetry::stage_recording, tree_order)) return false;
     if ((rings && (old_files != files_revision(FileScope::Oximetry) || old_clocks != EdfCatalog::revision())) ||
         (live && old_live != files_revision(FileScope::LiveOximetry))) return false;
     return ReportOximetry::finish_scan();
 }
 
-void finish_attempt(unsigned pending, bool yielded = false) {
+void finish_attempt(unsigned pending) {
     pending_work = pending;
-    retry_delay = !pending ? 0 : yielded ? 100 : std::clamp<uint32_t>(retry_delay * 2, 5000, 300000);
+    retry_delay = !pending ? 0 : std::clamp<uint32_t>(retry_delay * 2, 5000, 300000);
     retry_at = millis() + retry_delay;
     working.store(false);
 }
@@ -495,8 +515,25 @@ void archive_work(unsigned work) {
     unsigned remaining = 0;
     const auto clocks = EdfCatalog::revision();
     bool capacity_failed = false;
-    if ((work & (ScanRings | ScanLive)) && !scan(work & ScanRings, work & ScanLive, true, &capacity_failed))
-        remaining = work & (ScanRings | ScanLive);
+    const unsigned scan_work = work & (ScanRings | ScanLive | RepairDays);
+    if (scan_work && !scan(work & ScanRings, work & ScanLive, true, &capacity_failed)) {
+        if (!capacity_failed && ReportOximetry::note_scan_damage()) {
+            // Discard the unpublished edit and replay it alongside the repair.
+            if (!scan(work & ScanRings, work & ScanLive, true, &capacity_failed)) {
+                if (!capacity_failed) ReportOximetry::note_scan_damage();
+                remaining = scan_work;
+            }
+        } else remaining = scan_work;
+    }
+    if (remaining && ReportOximetry::repair_blocked()) {
+        // An unreadable old recording must not hold an unrelated new day hostage.
+        if (!(work & (ScanRings | ScanLive))) { finish_attempt(0); return; }
+        if (scan(work & ScanRings, work & ScanLive, true, &capacity_failed)) remaining = 0;
+        else if (!ReportOximetry::note_scan_damage() && ReportOximetry::repair_blocked()) {
+            finish_attempt(0);
+            return;
+        }
+    }
     if ((work & RetryCsv) && !(work & ScanRings) && !capacity_failed) {
         size_t keep = 0;
         for (size_t i = 0; i < failed_folders.count; ++i) {
@@ -515,25 +552,19 @@ void archive_work(unsigned work) {
         finish_attempt(0);
         return;
     }
-    bool yielded = false;
-    if (work & (BuildDays | ScanRings | ScanLive)) {
+    if (work & (BuildDays | ScanRings | ScanLive | RepairDays)) {
         remaining |= BuildDays;
-        if (!(remaining & (ScanLive | ScanRings)) && clocks == EdfCatalog::revision()) {
+        if (!(remaining & (ScanLive | ScanRings | RepairDays)) && clocks == EdfCatalog::revision()) {
             Turn sd;
             if (sd.acquire()) {
                 using T = ReportOximetry::RegistryTurn;
-                do {
-                    const auto result = ReportOximetry::rebuild_days(sd);
-                    if (result == T::Done) remaining &= ~BuildDays;
-                    if (result == T::Rescan) remaining |= ScanRings | ScanLive;
-                    if (result != T::More) break;
-                    yielded = sd.yield_requested() || !sd.valid() || clocks != EdfCatalog::revision();
-                } while (!yielded);
+                const auto result = ReportOximetry::rebuild_days(sd);
+                if (result == T::Done || result == T::Parked) remaining &= ~BuildDays;
             }
         }
     }
     remaining |= failed_folders.count ? RetryCsv : 0u;
-    finish_attempt(remaining, yielded && remaining == BuildDays);
+    finish_attempt(remaining);
 }
 }
 
@@ -545,6 +576,7 @@ void start_archive() {
     const auto f = files_revision(FileScope::Oximetry), c = EdfCatalog::revision();
     const auto l = files_revision(FileScope::LiveOximetry);
     unsigned changed = (f != files || c != catalog ? ScanRings : 0u) | (l != csv ? ScanLive : 0u);
+    if (!(pending_work & BuildDays) && ReportOximetry::repair_requested()) changed |= RepairDays;
     if (waiting_for_archive_change) {
         if (f == files && l == csv) return;
         changed = ScanRings | ScanLive;

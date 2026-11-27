@@ -1,10 +1,12 @@
 #pragma once
 
 #include "report_oximetry.h"
+#include "oxi_registry_pages.h"
+
+namespace ReportOximetry { void index_damaged(Identity archive, OxiDayRegistry::V6::Kind kind); }
 
 namespace OxiDayRegistry {
-bool discard_seal(fs::FS &fs);
-enum class Scratch { Recordings, Extents, Ranges, Clocks, ExportCount };
+enum class Scratch { Clocks, ExportCount };
 bool scratch_io(const SdStorage::Session &sd, Scratch table, bool write,
                 uint64_t offset, void *data, size_t bytes, bool truncate_first = true);
 bool clear_scratch(const SdStorage::Session &sd);
@@ -54,13 +56,6 @@ private:
     static uint64_t offset(size_t index) { return uint64_t(index / N) * (sizeof(data) + sizeof(uint32_t)); }
 };
 
-// The day chain runs backwards. Each page contains rows in ascending order.
-// Start at offset 0; after a successful read, previous == 0 ends the chain.
-struct Page {
-    ReportOximetry::Part rows[6];
-    uint32_t previous = 0;
-    unsigned count = 0;
-};
 // One result of the archive's identity rules per distinct ring identity.
 // The wire fields are zero-padded strings; no per-block alias is persisted.
 struct DeviceBinding {
@@ -71,75 +66,111 @@ struct DeviceBinding {
         return strcmp(serial, key.serial);
     }
 };
-class View {
-public:
-    bool open(const SdStorage::Session &sd, ReportOximetry::Identity expected);
-    bool open_published(const SdStorage::Session &sd, ReportOximetry::Identity expected);
-    bool blocks(const SdStorage::Session &sd, uint32_t ordinal, Page &out) const;
-    bool groups(const SdStorage::Session &sd, uint8_t (&mask)[32]) const;
-    bool dates(const SdStorage::Session &sd, uint8_t group, uint8_t (&mask)[32]) const;
-    bool page(const SdStorage::Session &sd, uint16_t day, uint32_t offset, Page &out) const;
-    // Ordinals skip directly to the next recording, not to its next chart block.
-    bool originals(const SdStorage::Session &sd, uint32_t &ordinal,
-                   ReportOximetry::Original (&batch)[6], unsigned &count) const;
 
+// A complete original as emitted by ring_csv. refs addresses its list of
+// (block ID, EDF day) pairs, not a second copy of the chart descriptors.
+bool stage_recording_row(V6::Page &leaf, unsigned slot, const ReportOximetry::Parts &parts,
+                         V6::Ref refs, uint32_t identity_key);
+// Read the prior descriptor from a canonical day, never by scan ordinal.
+using PriorBlock = bool (*)(void *, V6::RecordingRef, V6::BlockRow &);
+bool stage_recording_index(V6::RecordingIndex &index, int fd, const V6::Root &published, uint32_t generation,
+                           V6::Root &staging, ReportOximetry::Parts &parts, uint32_t identity_key,
+                           bool samples_changed, V6::Page &links_page, PriorBlock load, void *context,
+                           V6::RecordingRow *replaced = nullptr, bool *unchanged = nullptr,
+                           const V6::RecordingRow *walked = nullptr, V6::RecordingRow *stored = nullptr,
+                           bool reconstruct = false);
+bool stage_block(V6::BlockLeaf &leaf, unsigned slot, const ReportOximetry::Part &part, uint32_t identity_key);
+bool restore_block(const V6::BlockRow &row, const DeviceBinding *binding, ReportOximetry::Part &out);
+// The binding is resolved in the same generation as the row; live sources
+// use their directory name and do not need a binding.
+bool recording_original(const V6::RecordingRow &row, const DeviceBinding *binding,
+                        ReportOximetry::Original &out);
+
+struct PageDamage {
+    V6::Kind kind{};
+    uint16_t day = 0;
+    bool rebuild() const {
+        return kind == V6::Kind::PathIndex || kind == V6::Kind::RecordingRefs || kind == V6::Kind::Bindings;
+    }
+};
+class ReportDay {
+public:
+    PageDamage damage{};
+    V6::DayReader::Lookup read(const SdStorage::Session &sd, const V6::DayReader::MonthView &month,
+                               V6::Ref bindings, unsigned date, uint16_t day, uint32_t id,
+                               ReportOximetry::Part &out);
+    static unsigned month_number(uint16_t day, unsigned &date);
 private:
-    bool open_bank(const SdStorage::Session &sd, ReportOximetry::Identity expected, bool published);
-    template<class Operation> bool read(const SdStorage::Session &sd, Operation op) const;
-    bool directory(int fd, uint8_t group, uint32_t &position) const;
-    bool device(int fd, ReportOximetry::Part &part, DeviceBinding &last) const;
-    uint64_t epoch_ = 0, id_ = 0;
-    uint32_t sequence_ = 0, length_ = 0, rows_ = 0;
-    bool monthly_ = false;
-    bool published_ = false;
-    uint32_t bindings_ = 0;
-    bool mapped_ = false, direct_ = false;
+    V6::Page directory_, leaf_, bindings_;
+    V6::DayReader::Cursor cursor_{};
 };
 
-// One cursor in ring_csv, never shared with report readers. No file handle
-// survives a storage turn. The old bank stays committed until the last step.
-struct Build {
-    using MonthMask = uint8_t[270];
-    struct DayWrites {
-        MonthMask slots[2]{};
-        uint8_t inherited_groups[32]{};
-    };
-    struct Input {
-        size_t count;
-        void *context;
-        // UINT32_MAX selects a supplied Part; otherwise copy that sealed ordinal.
-        bool (*next)(void *, size_t ordinal, ReportOximetry::Part &, uint32_t &prior);
-        size_t devices;
-        const DeviceBinding &(*binding)(void *, size_t);
-        uint32_t prior_sequence;
-        uint32_t identical_prefix;
-        DayWrites &dirty_days;
-    };
-    uint64_t epoch = 0, archive_id = 0;
-    uint32_t revision = 0, sequence = 0, length = 0, days = 0, refs = 0;
-    uint32_t previous_count = 0, previous_part = 0, high_id = 0, archive_version = 0;
-    uint32_t written = 0, local_commit = 0, damaged = 0;
-    size_t part = 0;
-    unsigned day = 0;
-    bool continuing = false, complete = false, changed = false, sealed_base = false;
-    bool prior_monthly = false;
-    bool prior_direct = false, inherit_days = false;
-    unsigned inherit_group = 256;
-    unsigned sync_day_file = 0;
-    uint32_t copy_page = 0, copy_end = 0, copy_generation = 0;
-    uint32_t prior_length = 0, rebuild_dates = 0;
-    uint16_t copy_day = 0;
-    bool copy_slot = false;
-    // One bit per possible month in a uint16_t EDF day; no list of past nights.
-    MonthMask months{};
-    unsigned sync_month = 0;
-    uint32_t bindings_written = 0;
-    char recording_path[sizeof(ReportOximetry::Recording::path)]{};
-    int64_t utc_end = 0;
-    uint32_t first_block = 0, span_offset = 0;
-    unsigned span_month = 0;
+class ExportCatalog {
+public:
+    using Lookup = V6::RecordingIndex::Lookup;
+    bool open(const SdStorage::Session &sd, ReportOximetry::Identity expected);
+    // Resume with the last returned original. Order matches the export
+    // receipts: source ascending, folder date descending, filename ascending.
+    Lookup after(const SdStorage::Session &sd, V6::RecordingRow &key, ReportOximetry::Original &out,
+                 uint32_t first = 0, uint32_t last = UINT32_MAX);
+    Lookup overlap(const SdStorage::Session &sd, V6::UtcIndex::Cursor &cursor, int64_t from, int64_t to,
+                   ReportOximetry::Original &out, uint32_t &token);
+private:
+    bool resolve(fs::FS &fs, const V6::Interval &interval, ReportOximetry::Original &out);
+    V6::Page path_page_, utc_page_;
+    V6::Ref paths_{}, utc_{}, bindings_{};
+    ReportOximetry::Identity archive_{};
+    DeviceBinding binding_{};
+    uint32_t binding_key_ = 0;
+    bool cached_path_ = false;
+};
 
-    ReportOximetry::RegistryTurn step(const SdStorage::Session &sd, uint32_t version, const Input &input,
-                                      uint32_t ring_files, uint32_t live_files, uint32_t active_sequence);
+struct SourceUsage {
+    char source[33]{};
+    uint32_t binding = 0, recordings = 0, newest_count = 0;
+    int64_t newest = 0;
+};
+
+// ring_csv's transaction. Only commit() publishes the staged paths and dates.
+struct Append {
+    V6::Root current{}, previous{}, next{};
+    V6::Seal seal{}, older{};
+    V6::Page node, split, leaf, published_root;
+    V6::DayReader::Cursor checked_day{};
+    // Month numbers start at 1970; a uint16_t EDF day spans <180 years.
+    uint8_t dirty_months[180 * 12 / 8]{};
+    OxiArchive::Items<DeviceBinding> bindings;
+    OxiArchive::Items<SourceUsage> usage;
+    bool recount = false;
+    bool *capacity_failed = nullptr;
+    bool note(const char *source, uint32_t binding, int64_t utc, bool add);
+    bool finish_usage(OxiArchive::Turn &sd);
+    PageDamage failure() const;
+    bool bindings_dirty = false, utc_dirty = false;
+    PageDamage damage{}, repairing{};
+    const V6::RecordingRow *repair_row = nullptr;
+    using Reparse = std::function<bool(const V6::RecordingRow &, const ReportOximetry::VisitRecording &)>;
+    bool repair(OxiArchive::Turn &sd, PageDamage fault, const Reparse &parse);
+    bool covers(uint16_t day) const;
+    struct Sweep {
+        V6::RecordingRow cursor{};
+        V6::RecordingIndex::LeafCursor walk{};
+        V6::Page page;
+        unsigned slot = 0, count = 0;
+        bool positioned = false, ended = false;
+    } sweep[2];
+    bool reconcile(OxiArchive::Turn &sd, unsigned kind, const SdStorage::OximetryChange &scope,
+                   const ReportOximetry::Recording *next_recording, bool *retained_by_entry = nullptr,
+                   const V6::RecordingRow **matched = nullptr);
+    bool start(const SdStorage::Session &sd, ReportOximetry::Identity expected, bool *capacity_failed,
+               PageDamage requested = {}, uint64_t request_archive = 0);
+    bool rebind_ring(const SdStorage::Session &sd, const V6::RecordingRow &prior,
+                     const ReportOximetry::Recording &clock, ReportOximetry::Parts &parts);
+    bool add(const SdStorage::Session &sd, ReportOximetry::Parts &parts, uint32_t binding, bool changed,
+             const V6::RecordingRow *walked);
+    bool write_blocks(fs::FS &fs, ReportOximetry::Parts &parts, uint32_t binding);
+    bool erase(const SdStorage::Session &sd, const SdStorage::OximetryChange &file);
+    bool commit(const SdStorage::Session &sd, uint32_t ring_files, uint32_t live_files,
+                uint32_t edf_revision, ReportOximetry::Identity &result);
 };
 }

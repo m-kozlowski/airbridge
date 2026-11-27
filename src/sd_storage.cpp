@@ -36,7 +36,6 @@
 #include <esp_heap_caps.h>
 #include "sd_card_epoch.h"
 #include "sd_upload_restore.h"
-#include "oxi_day_registry.h"
 #include "memory_manager.h"
 #include "uart_arbiter.h"
 #include "airsense_state.h"
@@ -1872,16 +1871,6 @@ bool valid_write_path(const char *path) {
     return true;
 }
 
-bool before_remove(fs::FS &fs, const char *path) {
-#if AB_STORAGE_HAS_SDCARD
-    constexpr auto inputs = (1u << unsigned(FileScope::Oximetry)) | (1u << unsigned(FileScope::LiveOximetry));
-    return !(file_scope_mask(path) & inputs) || OxiDayRegistry::discard_seal(fs);
-#else
-    (void)fs; (void)path;
-    return true;
-#endif
-}
-
 #if AB_STORAGE_HAS_SDCARD
 static void set_upload_recovery(const char *path) {
     portENTER_CRITICAL(&status_mux);
@@ -1920,7 +1909,7 @@ const char *Session::publish_file(const char *temporary, const char *path,
             file.close();
             if (!overwrite) { error = "file_exists"; return false; }
             if (fs.exists(backup)) { error = "backup_exists"; return false; }
-            if (!before_remove(fs, path) || !O2Ring::before_replace(fs, path)) return false;
+            if (!O2Ring::before_replace(fs, path)) return false;
         }
         if (!OxiExport::before_publish(fs, path)) { error = "day_revision_write"; return false; }
         if (exists && upload_id && !UploadRestore::arm(fs, upload_id, path)) {
@@ -2043,6 +2032,8 @@ bool Reader::next(Entry &entry, bool &end) {
         strcpy(entry.name, info.fname);
         entry.directory = (info.fattrib & AM_DIR) != 0;
         entry.size = entry.directory ? 0 : info.fsize;
+        entry.fdate = info.fdate;
+        entry.ftime = info.ftime;
         // Match the local FAT timestamp returned by the ESP-IDF VFS stat().
         struct tm t{};
         t.tm_year = 80 + (info.fdate >> 9);

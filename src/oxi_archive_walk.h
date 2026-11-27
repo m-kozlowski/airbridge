@@ -40,6 +40,11 @@ template <class T> struct Items {
     T *p = nullptr;
     size_t count = 0, capacity = 0;
     ~Items() { clear(); }
+    void swap(Items &other) {
+        std::swap(p, other.p);
+        std::swap(count, other.count);
+        std::swap(capacity, other.capacity);
+    }
     void clear() {
         aircannect::Memory::free(p);
         p = nullptr;
@@ -70,6 +75,11 @@ template<class T> void sort_names(Items<T> &items) {
             // Match the full path, including the slash after a source prefix.
             return (*x ? *x : '/') < (*y ? *y : '/');
         });
+}
+inline void sort_sources(Items<Name> &sources, bool path_tree_order) {
+    if (!path_tree_order) sort_names(sources);
+    else if (sources.count > 1) std::sort(sources.p, sources.p + sources.count,
+        [](const Name &a, const Name &b) { return strcmp(a.text, b.text) < 0; });
 }
 inline bool digits(std::string_view s, size_t n) {
     return s.size() == n && s.find_first_not_of("0123456789") == s.npos;

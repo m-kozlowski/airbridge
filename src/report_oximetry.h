@@ -1,6 +1,7 @@
 #pragma once
 
 #include "oxi_archive_walk.h"
+#include "crc.h"
 #include "large_text_buffer.h"
 #include <functional>
 
@@ -15,6 +16,27 @@ struct Recording {
     uint32_t size = 0, step = 0;
     uint16_t hold_ms = 0;
     uint8_t stride = 0;
+    uint32_t bin_revision = 0;
+    uint16_t fdate = 0, ftime = 0;
+    uint32_t content_crc = 0;
+    bool crc_valid = false;
+};
+// Consume only the bytes returned by the importer. An overlapping read
+// contributes its unseen suffix; a gap never becomes a complete digest.
+class OriginalCrc {
+public:
+    void bytes(uint32_t at, const uint8_t *p, uint32_t n) {
+        if (at > covered_ || covered_ - at >= n) return;
+        const auto skip = covered_ - at;
+        sum_ = crc32_ieee_update(sum_, p + skip, n - skip);
+        covered_ += n - skip;
+    }
+    void finish(Recording &r) const {
+        r.crc_valid = covered_ == r.size;
+        r.content_crc = r.crc_valid ? crc32_ieee_finish(sum_) : 0;
+    }
+private:
+    uint32_t covered_ = 0, sum_ = crc32_ieee_initial();
 };
 struct Extent {
     int64_t start = 0, end = 0;
@@ -30,20 +52,27 @@ struct Parts : OxiArchive::Items<Extent> {
 };
 // Only ring_csv calls these. Emit complete recordings in BIN/live, path order.
 bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryChange (&folders)[2],
-                uint32_t rfiles, uint32_t lfiles, uint32_t clocks, bool *capacity_failed);
-bool stage_recording(const Parts &parts);
+                uint32_t rfiles, uint32_t lfiles, uint32_t clocks, bool *capacity_failed,
+                bool *path_tree_order = nullptr);
+bool stage_recording(Parts &parts);
 // Retain sealed extents if the BIN, winning UTC and EDF clock still match.
 bool retain_ring(const Recording &clock, bool &retained);
 bool finish_scan();
-using VisitRecording = std::function<bool(const Parts &)>;
-bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, const VisitRecording &visit);
+using VisitRecording = std::function<bool(Parts &)>;
+using Reparse = std::function<bool(const SdStorage::OximetryChange &, bool, const VisitRecording &)>;
+bool repair_requested();
+bool repair_days(const Reparse &parse);
+bool note_scan_damage();
+bool repair_blocked();
+bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, const VisitRecording &visit,
+               bool path_tree_order = false);
 void discard_scan();
 uint32_t revision();
 struct Identity { uint64_t id = 0; uint32_t version = 0, sequence = 0; };
 Identity identity();
 Identity export_identity();
 // Called only by ring_csv, the sole writer of the published part tables.
-enum class RegistryTurn { Done, More, Failed, Rescan };
+enum class RegistryTurn { Done, Failed, Parked };
 RegistryTurn rebuild_days(const SdStorage::Session &sd);
 // One entry per original, not per chart block. Endpoints compare UTC ranges
 // even when a change of Air10 clock splits the EDF axis within a recording.
