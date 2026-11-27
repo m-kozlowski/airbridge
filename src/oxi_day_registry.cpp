@@ -22,7 +22,8 @@ namespace OxiDayRegistry {
 namespace {
 using namespace SdStorage;
 using namespace ReportOximetry;
-constexpr char ScratchFiles[][36] = {"/airbridge/oxi-index/clocks.tmp", "/airbridge/oxi-index/count.tmp"};
+constexpr char ScratchFiles[][36] = {"/airbridge/oxi-index/clocks.tmp", "/airbridge/oxi-index/inventory.tmp",
+                                     "/airbridge/oxi-index/count.tmp"};
 static_assert(sizeof(DeviceBinding) == 122);
 
 // The ring UTC axis is continuous across EDF clock changes. For live rows,
@@ -99,7 +100,7 @@ static bool remove_scratch(const Session &sd, unsigned first, unsigned last) {
     });
 }
 bool clear_scratch(const Session &sd) {
-    return remove_scratch(sd, 0, unsigned(Scratch::Clocks));
+    return remove_scratch(sd, 0, unsigned(Scratch::Inventory));
 }
 bool clear_count_scratch(const Session &sd) {
     return remove_scratch(sd, unsigned(Scratch::ExportCount), unsigned(Scratch::ExportCount));
@@ -997,7 +998,7 @@ bool Append::inventory(bool clocks, const char *only, bool &different,
                     !strcasecmp(row.source,scope.source) && (!*scope.day || row.folder_date==strtoul(scope.day,nullptr,10)) &&
                     (!*scope.file || !strcasecmp(row.filename,scope.file))) { reread=true; break; }
             }
-            if (!metadata || missing_csv || reread || (!order && row.type==RecordingType::Live && !s.cursor.crc_valid)) {
+            if (!metadata || missing_csv || reread) {
                 different = true;
                 if (clocks) {
                     Turn sd;

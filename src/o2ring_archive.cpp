@@ -160,10 +160,15 @@ bool slices(const Bin &b, Items<Slice> &out, Slice &csv, bool *capacity_failed) 
     return true;
 }
 
+struct BinScratch {
+    ReportOximetry::Part track;
+    char csv_prefix[512], row[112];
+    uint8_t samples[640];
+};
+
 bool check_published_csv(Reader &file, std::string_view signature, std::string_view timing,
-                         std::string_view axis, std::string_view first, bool &rebuild) {
+                         std::string_view axis, std::string_view first, bool &rebuild, char (&block)[512]) {
     rebuild = false;
-    char block[512];
     bool same = true;
     for (uint64_t off = 0; off < file.size();) {
         const auto n = std::min<uint64_t>(sizeof(block), file.size() - off);
@@ -204,7 +209,8 @@ bool check_published_csv(Reader &file, std::string_view signature, std::string_v
 
 bool export_csv(const std::string &base, const char *source, const Bin &b, Turn &sd, Reader &in,
                 const uint8_t *header, const Slice &clock, uint32_t input_revision,
-                uint32_t catalog_revision, bool *capacity_failed, ReportOximetry::OriginalCrc &content) {
+                uint32_t catalog_revision, bool *capacity_failed, ReportOximetry::OriginalCrc &content,
+                BinScratch &scratch) {
     const auto bin = base + ".bin", csv = base + ".csv", part = csv + ".part", backup = csv + ".bak";
     const std::string signature = std::string("# Source=") + source + "/" + b.id + " Version=3 ";
     std::string meta =
@@ -238,12 +244,12 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
     }
     OximetryCsv::RowTimes times;
     if (old.open(sd, csv.c_str())) {
-        char first[112];
+        auto &first = scratch.row;
         if (!csv_row(times, first, b.utc, clock.offset, header + b.layout.offset(0), b.layout)) return false;
         const std::string_view view(meta);
         bool rebuild;
         if (!check_published_csv(old, signature, view.substr(0, timing_end),
-                                 view.substr(axis_start, axis_size), first, rebuild)) return false;
+                                 view.substr(axis_start, axis_size), first, rebuild, scratch.csv_prefix)) return false;
         if (!rebuild) return true;
         old.close();
     } else if (!sd.run([&](fs::FS &fs) { return !fs.exists(csv.c_str()); }))
@@ -272,7 +278,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         if (!out.write(reinterpret_cast<const uint8_t *>(meta.data()) + off, n)) return false;
         bytes += n;
     }
-    uint8_t raw[640];
+    auto &raw = scratch.samples;
     for (uint32_t i = 0; i < b.samples;) {
         if (sd.yield_requested()) {
             if (!flush() || !out.finish(bytes)) return false;
@@ -290,7 +296,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         if (!in.read_at(b.layout.offset(i), raw, n * stride)) return false;
         content.bytes(b.layout.offset(i), raw, n * stride);
         for (size_t j = 0; j < n; ++j, ++i) {
-            char row[112];
+            auto &row = scratch.row;
             const size_t len =
                 csv_row(times, row, b.utc + int64_t(i) * b.interval, clock.offset, raw + j * stride, b.layout);
             if (!len || (used + len > WRITE_CHUNK_BYTES && !flush())) return false;
@@ -304,10 +310,10 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
 }
 
 bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry::Parts *parts,
-             bool &converted, bool *capacity_failed, bool incremental = false) {
+             bool &converted, bool *capacity_failed, bool incremental, BinScratch &scratch) {
     const auto base = root + "/" + std::string(b.id, 8) + "/" + b.id;
     const auto bin = base + ".bin";
-    ReportOximetry::Part track;
+    auto &track = *new (&scratch.track) ReportOximetry::Part{};
     strlcpy(track.source, source, sizeof(track.source));
     if (b.serial) strlcpy(track.serial, source, sizeof(track.serial));
     char addr[17];
@@ -364,7 +370,8 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
             i += count;
         }
     }
-    converted = export_csv(base, source, b, sd, in, header, clock, input_revision, catalog_revision, capacity_failed, content);
+    converted = export_csv(base, source, b, sd, in, header, clock, input_revision, catalog_revision,
+                           capacity_failed, content, scratch);
     if (RingBinLayout::s_header(header)) content.bytes(track.size - sizeof(footer), footer, sizeof(footer));
     if (parts && parts->recordings.count) content.finish(parts->recordings.p[0]);
     return !capacity_failed || !*capacity_failed;
@@ -386,8 +393,14 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
     Items<Bin> bins;
     SourceIdentity identity{strlen(source) != 12 || strspn(source, "0123456789abcdefABCDEF") != 12};
     std::unique_ptr<ClockReplay, decltype(&aircannect::Memory::free)> replay(nullptr, aircannect::Memory::free);
+    std::unique_ptr<BinScratch, decltype(&aircannect::Memory::free)> scratch(nullptr, aircannect::Memory::free);
     auto convert_batch = [&](bool more) {
         if (!bins.count) return true;
+        if (!scratch) {
+            auto *mem = aircannect::Memory::alloc_large(sizeof(BinScratch), false);
+            if (!mem) return no_capacity(capacity_failed);
+            scratch.reset(new (mem) BinScratch);
+        }
         if (replay) {
             if (!replay->apply(bins)) return false;
         } else {
@@ -406,7 +419,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
             bool converted = true;
             ReportOximetry::Parts parts;
             parts.capacity_failed = capacity_failed;
-            if (!convert(root, source, bin, visit ? &parts : nullptr, converted, capacity_failed, incremental) ||
+            if (!convert(root, source, bin, visit ? &parts : nullptr, converted, capacity_failed, incremental, *scratch) ||
                 (visit && !visit(parts))) return false;
             if (!converted) {
                 if (!visit) return false;

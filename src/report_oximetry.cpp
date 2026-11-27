@@ -426,6 +426,7 @@ struct Scan {
     Identities aliases;
     bool *capacity = nullptr;
     OxiDayRegistry::Append append;
+    OxiDayRegistry::ScanPage<OxiDayRegistry::Append::Scope, 8> differences;
     bool visited[2]{};
     bool cold = false;
     bool blocked = false;
@@ -605,12 +606,28 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse) {
                 if ((range.mask & (csv ? 2 : 1)) && !*range.file && !strcasecmp(range.source,r.source) &&
                     (!*range.day || r.folder_date==strtoul(range.day,nullptr,10))) return true;
             }
-            OximetryChange path{};
+            OxiDayRegistry::Append::Scope path{};
+            path.mask = csv ? 2 : 1;
             strlcpy(path.source,r.source,sizeof(path.source));
             strlcpy(path.file,r.filename,sizeof(path.file));
             snprintf(path.day,sizeof(path.day),"%08u",unsigned(r.folder_date));
-            return apply(path,csv);
+            Turn sd;
+            auto &page = s.differences;
+            return (page.used < std::size(page.data) || sd.acquire()) &&
+                   page.append(sd,OxiDayRegistry::Scratch::Inventory,&path,1);
         })) return false;
+        // Conversion (including logging invalid BINs) must not run on top
+        // of the directory walk or while its sealed-path cursor is live.
+        for (size_t i=0; i<s.differences.count; ++i) {
+            OxiDayRegistry::Append::Scope path{};
+            {
+                Turn sd;
+                auto &page = s.differences;
+                if ((i < page.base || i >= page.base + page.used) && !sd.acquire()) return false;
+                if (!page.read(sd,OxiDayRegistry::Scratch::Inventory,i,&path,1)) return false;
+            }
+            if (!apply(path,path.mask == 2)) return false;
+        }
     }
     // Process an affected ring source as one batch. Do not replay all its
     // clock JSONs separately for every BIN selected by a prefix intent.

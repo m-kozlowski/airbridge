@@ -6,7 +6,7 @@
 namespace ReportOximetry { void index_damaged(Identity archive, OxiDayRegistry::V6::Kind kind); }
 
 namespace OxiDayRegistry {
-enum class Scratch { Clocks, ExportCount };
+enum class Scratch { Clocks, Inventory, ExportCount };
 bool scratch_io(const SdStorage::Session &sd, Scratch table, bool write,
                 uint64_t offset, void *data, size_t bytes, bool truncate_first = true);
 bool clear_scratch(const SdStorage::Session &sd);
