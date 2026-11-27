@@ -96,6 +96,12 @@ struct ClockWindow {
     int64_t recording_offset = 0;
 };
 bool clock_window(int64_t esp_seconds, ClockWindow &out, uint32_t samples = 1, uint32_t interval = 1);
+// The same clock projection as clock_window, for one row of a specific
+// catalogue generation. Empty coverage is distinct from not yet inspected.
+struct Alignment {
+    int64_t anchor = 0, first = 0, end = 0, offset = 0;
+};
+bool alignment(uint32_t generation, uint32_t index, Alignment &out);
 
 // Recorder/storage worker only, with SD ownership. Reloads after a filesystem
 // revision (including remount); does not reconstruct a missing existing catalog.

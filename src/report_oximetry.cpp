@@ -429,7 +429,7 @@ struct Scan {
     OxiDayRegistry::Append append;
     OxiDayRegistry::ScanPage<OxiDayRegistry::Append::Scope, 8> differences;
     bool visited[2]{};
-    bool cold = false;
+    bool cold = false, windows_checked = false;
     bool blocked = false;
     RepairRequest ticket{};
 };
@@ -566,9 +566,9 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
         tx.current.inventory_format == Format && verified_axis && !s.ticket.archive;
     const bool exact = !s.cold && !tx.intent_full && !s.ticket.archive && tx.forced.count &&
         tx.current.inventory_format == Format && verified_axis && s.catalog.revision == ring_clocks && s.zone == ring_zone;
-#ifdef AB_OXI_RESTART_PROBE
-    OxiRestartProbe::path(boot ? "inventory" : exact ? "intent" : s.previous ? "rescan" : "rebuild", tx.forced.count);
-#endif
+    bool edf_delta = s.previous && !s.cold && !s.ticket.archive && !tx.intent_full && !tx.forced.count &&
+        catalog.ready && tx.current.edf_windows.generation && tx.current.edf_generation != catalog.generation &&
+        tx.current.utc.generation && s.files[0] == ring_files && s.files[1] == live_files && s.zone == ring_zone;
     auto clocks_for = [&](const char *source) {
         bool different = false;
         return tx.inventory(true, source, different, [&](const RecordingRow &r) {
@@ -579,19 +579,28 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
             return tx.force(all);
         });
     };
+    if (edf_delta) {
+        if (!tx.clock_windows(catalog,&s.differences)) return false;
+        s.windows_checked = true;
+        edf_delta = tx.next.edf_windows.generation != 0;
+    }
+#ifdef AB_OXI_RESTART_PROBE
+    OxiRestartProbe::path(boot ? "inventory" : exact ? "intent" : edf_delta ? "edf-delta" :
+                          s.previous ? "rescan" : "rebuild", tx.forced.count);
+#endif
     if (exact) {
         for (size_t i=0; i<tx.forced.count; ++i) {
             const auto &scope = tx.forced.p[i];
             if ((scope.mask & 1) && !*scope.day && !clocks_for(scope.source)) return false;
         }
-    } else if (!tx.current.inventory_format || s.cold || (rings && !*s.folders[0].day)) {
+    } else if (!edf_delta && (!tx.current.inventory_format || s.cold || (rings && !*s.folders[0].day))) {
         if (!clocks_for(tx.current.inventory_format && !s.cold ? s.folders[0].source : "")) return false;
     }
-    if (!boot && !exact) return true;
+    if (!boot && !exact && !edf_delta) return true;
     auto apply = [&](const SdStorage::OximetryChange &path, bool csv) {
         s.folders[csv] = path;
         s.visited[csv] = false;
-        s.invalidates[csv] = true;
+        s.invalidates[csv] = !edf_delta;
         if (!*path.file) tx.sweep[csv].reset(path);
         if (!parse(path,csv,stage_recording)) return false;
         if (*path.file && s.visited[csv]) return true;
@@ -619,6 +628,8 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
             return (page.used < std::size(page.data) || sd.acquire()) &&
                    page.append(sd,OxiDayRegistry::Scratch::Inventory,&path,1);
         })) return false;
+    }
+    if (boot || edf_delta) {
         // Conversion (including logging invalid BINs) must not run on top
         // of the directory walk or while its sealed-path cursor is live.
         for (size_t i=0; i<s.differences.count; ++i) {
@@ -766,6 +777,12 @@ bool finish_scan() {
     }
     if (s.rings && s.catalog.revision != EdfCatalog::revision()) return false;
     if (!s.rings) s.append.next.edf_generation = s.append.current.edf_generation;
+    if (s.rings && !s.windows_checked && s.catalog.ready &&
+        ((s.catalog.entries && !s.append.next.edf_windows.generation) ||
+         s.append.current.edf_generation != s.catalog.generation ||
+         (s.replaces[0] && s.catalog.revision != ring_clocks))) {
+        if (!s.append.clock_windows(s.catalog,nullptr)) return false;
+    }
     for (size_t i = 0; i < s.append.bindings.count; ++i) {
         auto b = s.append.bindings.p[i];
         s.aliases.resolve(b);

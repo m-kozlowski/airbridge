@@ -4,6 +4,7 @@
 #include "oxi_registry_pages.h"
 
 namespace ReportOximetry { void index_damaged(Identity archive, OxiDayRegistry::V6::Kind kind); }
+namespace EdfCatalog { struct Status; }
 
 namespace OxiDayRegistry {
 enum class Scratch { Clocks, Inventory, ExportCount };
@@ -152,6 +153,9 @@ struct Append {
     bool renamed_timestamp(const ReportOximetry::Recording &file, bool &mismatch);
     bool inventory(bool clocks, const char *source, bool &different,
                    const std::function<bool(const V6::RecordingRow &)> &changed);
+    // With candidates, compare sealed and current clock windows and collect
+    // intersecting BINs. Without it, initialize the map after a full scan.
+    bool clock_windows(const EdfCatalog::Status &catalog, ScanPage<Scope,8> *candidates);
     bool *capacity_failed = nullptr;
     bool note(const char *source, uint32_t binding, int64_t utc, bool add);
     bool finish_usage(OxiArchive::Turn &sd);

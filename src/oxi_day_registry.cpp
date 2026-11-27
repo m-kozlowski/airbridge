@@ -356,6 +356,7 @@ constexpr char PageSeal[] = "/airbridge/oxi-index/seal.v6";
 constexpr char PagePaths[] = "/airbridge/oxi-index/paths.v6";
 constexpr char PageUtc[] = "/airbridge/oxi-index/utc.v6";
 constexpr char PageBindings[] = "/airbridge/oxi-index/bind.v6";
+constexpr char PageWindows[] = "/airbridge/oxi-index/edf.v6";
 constexpr unsigned BindingsPerPage = V6::PayloadBytes / sizeof(DeviceBinding);
 
 template<class F> bool with_file(fs::FS &fs, const char *path, int flags, F op) {
@@ -911,6 +912,129 @@ bool Append::erase(const Session &sd, const OximetryChange &file) {
     return !strcmp(key.source, file.source) || sd.run(erase_key);
 }
 
+// Keep the UTC cursor's page separate from the old and new EDF windows.
+static bool select_ring_window(OxiArchive::Turn &sd, V6::Ref utc, V6::Page &page,
+                               const EdfCatalog::Alignment &a, ScanPage<Append::Scope,8> &selected) {
+    using namespace V6;
+    if (a.end <= a.first || !utc.generation) return true;
+    UtcIndex::Cursor cursor{};
+    const size_t earlier = selected.count;
+    for (;;) {
+        if (sd.yield_requested() && !sd.resume_unchanged()) return false;
+        Interval v{};
+        UtcIndex::Lookup found;
+        if (!sd.run([&](fs::FS &fs) {
+            return with_file(fs, PageUtc, O_RDONLY, [&](int fd) {
+                found = UtcIndex::next(fd, utc, a.first*1000, a.end*1000, cursor, page, v);
+                return found != UtcIndex::Lookup::Error;
+            });
+        })) return false;
+        if (found == UtcIndex::Lookup::Missing) return true;
+        if (v.type != RecordingType::Bin) continue;
+        Append::Scope path{};
+        path.mask = 1;
+        strlcpy(path.source, v.source, sizeof(path.source));
+        strlcpy(path.file, v.filename, sizeof(path.file));
+        snprintf(path.day, sizeof(path.day), "%08u", static_cast<unsigned>(v.folder_date));
+        bool seen = false;
+        // Multiple changed windows can select the same original.
+        for (size_t i=0; !seen && i<earlier; ++i) {
+            Append::Scope old{};
+            if (!selected.read(sd,Scratch::Inventory,i,&old,1)) return false;
+            seen = !strcmp(old.source,path.source) && !strcmp(old.day,path.day) && !strcmp(old.file,path.file);
+        }
+        if (seen) continue;
+        if (earlier) {
+            Append::Scope last{};
+            if (!selected.read(sd,Scratch::Inventory,selected.count-1,&last,1)) return false;
+        }
+        if (!selected.append(sd,Scratch::Inventory,&path,1)) return false;
+    }
+}
+
+bool Append::clock_windows(const EdfCatalog::Status &catalog, ScanPage<Scope,8> *candidates) {
+    using namespace V6;
+    using EdfCatalog::Alignment;
+    static_assert(sizeof(Alignment) == 32);
+    constexpr unsigned per = PayloadBytes / sizeof(Alignment);
+    if (!catalog.ready || catalog.entries > UINT16_MAX) return false;
+    auto &directory = sweep[0].page, &prior = sweep[1].page;
+    OxiArchive::Turn sd;
+    if (!sd.acquire()) return false;
+    auto disk = [&](auto op) {
+        return sd.run([&](fs::FS &fs) { return with_file(fs,PageWindows,O_RDWR|O_CREAT,op); });
+    };
+    bool invalid = false;
+    auto load = [&](int fd, Ref ref, Page &p) {
+        if (ref.generation) return read_page(fd,Kind::EdfWindows,ref,p,&invalid);
+        p.init(Kind::EdfWindows,{},0);
+        return true;
+    };
+    if (!disk([&](int fd) { return load(fd,current.edf_windows,directory) && load(fd,previous.edf_windows,prior); })) {
+        next.edf_windows = {};
+        return invalid; // A torn hint falls back to a full ring scan, not an empty delta.
+    }
+    EdfCatalog::Changes changes{};
+    const bool limited = candidates && EdfCatalog::changes_since(current.edf_generation,changes);
+    if (limited && changes.catalog.revision != catalog.revision) return false;
+    const unsigned old_count = directory.header().count, new_count = catalog.entries;
+    const unsigned total = std::max(old_count,new_count);
+    if ((total + per-1)/per > PayloadBytes/sizeof(Ref)) return false;
+    bool dirty = !current.edf_windows.generation || catalog.entries != old_count;
+    for (unsigned base=0, group=0; base<total; base+=per, ++group) {
+        const unsigned end = std::min(total,base+per);
+        if (limited && end <= std::min(old_count,new_count) &&
+            std::none_of(changes.indexes,changes.indexes+changes.count,
+                         [&](uint32_t i) { return i >= base && i < end; })) continue;
+        auto changed = [&](unsigned i) {
+            return !limited || i >= std::min(old_count,new_count) ||
+                std::find(changes.indexes,changes.indexes+changes.count,i) != changes.indexes+changes.count;
+        };
+        unsigned i=base;
+        while (i<end && !changed(i)) ++i;
+        if (i==end) continue;
+        if (sd.yield_requested() && !sd.resume_unchanged()) return false;
+        Ref pinned{}, earlier{}, target{};
+        directory.get(group*sizeof(Ref),&pinned,sizeof(pinned));
+        prior.get(group*sizeof(Ref),&earlier,sizeof(earlier));
+        if (!disk([&](int fd) { return load(fd,pinned,leaf); })) {
+            next.edf_windows = {};
+            return invalid;
+        }
+        bool edit = false;
+        for (; i<end; ++i) {
+            if (!changed(i)) continue;
+            Alignment before{}, after{};
+            leaf.get((i-base)*sizeof(before),&before,sizeof(before));
+            if (i<catalog.entries && !EdfCatalog::alignment(catalog.generation,i,after)) {
+                // A not-yet-inspected EDF is not an empty interval. Retain
+                // the full scanner's clock_window readiness checks instead.
+                next.edf_windows = {};
+                return true;
+            }
+            if (!memcmp(&before,&after,sizeof(before))) continue;
+            if (candidates && (!select_ring_window(sd,current.utc,node,before,*candidates) ||
+                               !select_ring_window(sd,current.utc,node,after,*candidates))) return false;
+            leaf.put((i-base)*sizeof(after),&after,sizeof(after));
+            edit = true;
+        }
+        if (!edit) continue;
+        if (!spare(group+1,next.version,pinned,earlier,target)) return false;
+        auto h = leaf.header();
+        h.self = target; h.count = per;
+        memcpy(leaf.bytes,&h,sizeof(h)); leaf.finish();
+        if (!disk([&](int fd) { return write_page(fd,leaf); })) return false;
+        directory.put(group*sizeof(Ref),&target,sizeof(target));
+        dirty = true;
+    }
+    if (!dirty) { next.edf_windows=current.edf_windows; return true; }
+    if (!spare(0,next.version,current.edf_windows,previous.edf_windows,next.edf_windows)) return false;
+    auto h = directory.header();
+    h.self = next.edf_windows; h.count = catalog.entries;
+    memcpy(directory.bytes,&h,sizeof(h)); directory.finish();
+    return disk([&](int fd) { return write_page(fd,directory) && !::fsync(fd); });
+}
+
 bool Append::renamed_timestamp(const Recording &file, bool &mismatch) {
     mismatch = false;
     if (intent_full || !current.paths.generation || current.epoch != next.epoch) return true;
@@ -1368,7 +1492,8 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
     if (next.epoch != card_epoch()) return false;
     const bool same = current.version && current.epoch == next.epoch && current.applied_intent == next.applied_intent &&
         current.inventory_format == next.inventory_format && current.edf_generation == next.edf_generation &&
-        current.zone_crc == next.zone_crc && !memcmp(&current.clock_files,&next.clock_files,sizeof(next.clock_files)) &&
+        current.zone_crc == next.zone_crc && current.edf_windows.generation == next.edf_windows.generation &&
+        !memcmp(&current.clock_files,&next.clock_files,sizeof(next.clock_files)) &&
         !bindings_dirty && !utc_dirty && current.paths.address == next.paths.address &&
         current.paths.generation == next.paths.generation &&
         std::none_of(std::begin(dirty_months), std::end(dirty_months), [](uint8_t bits) { return bits != 0; });

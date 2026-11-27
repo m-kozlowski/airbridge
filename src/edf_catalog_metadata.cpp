@@ -363,6 +363,30 @@ void refresh_metadata() {
     SdStorage::release();
 }
 
+static bool project(const Row &row, int64_t anchor, Alignment &out) {
+    out = {};
+    if (row.scanned != ALL_FILES) return false;
+    int64_t native;
+    if (parse_prefix(row.value.file_prefix, native)) {
+        out.offset = native - anchor;
+        out.anchor = anchor;
+        out.first = row.value.start_seconds - out.offset;
+        out.end = row.value.end_seconds - out.offset;
+    }
+    return true;
+}
+
+bool alignment(uint32_t generation, uint32_t index, Alignment &out) {
+    if (!metadata_mutex || xSemaphoreTake(metadata_mutex, portMAX_DELAY) != pdTRUE) return false;
+    out = {};
+    const bool ready = history_ready && catalog_generation == generation && index < row_count &&
+        files_revision == SdStorage::files_revision(SdStorage::FileScope::SessionFiles) &&
+        (rows[index].value.esp_start.source == WiFiSetup::ClockSource::Unknown ||
+         project(rows[index], EdfClockStamp::first_second(rows[index].value.esp_start), out));
+    xSemaphoreGive(metadata_mutex);
+    return ready;
+}
+
 bool clock_window(int64_t utc, ClockWindow &out, uint32_t samples, uint32_t interval) {
     if (!samples || !interval) return false;
     if (!metadata_mutex || xSemaphoreTake(metadata_mutex, portMAX_DELAY) != pdTRUE) return false;
@@ -378,11 +402,10 @@ bool clock_window(int64_t utc, ClockWindow &out, uint32_t samples, uint32_t inte
         const int64_t start = EdfClockStamp::first_second(v.esp_start);
         if (start > utc) out.until = std::min(out.until,start);
         if (start >= limit) continue;
-        if (row.scanned != ALL_FILES) { ready = false; break; }
-        int64_t native;
-        if (!parse_prefix(v.file_prefix,native)) continue;
-        const auto first = start + v.start_seconds - native;
-        const auto end = start + v.end_seconds - native;
+        Alignment a;
+        if (!project(row,start,a)) { ready = false; break; }
+        if (!a.anchor && !a.first && !a.end) continue;
+        const auto first = a.first, end = a.end, native = start + a.offset;
         if (end > utc && end > first && first < limit) {
             const auto lo = std::max(first, utc) - utc, hi = std::min(end, limit) - utc;
             const uint32_t covered = (hi + interval - 1) / interval - (lo + interval - 1) / interval;
@@ -508,6 +531,7 @@ namespace EdfCatalog {
 void publish_session(const SessionMetadata &) {}
 void refresh_metadata() {}
 bool clock_window(int64_t, ClockWindow &, uint32_t, uint32_t) { return false; }
+bool alignment(uint32_t, uint32_t, Alignment &) { return false; }
 void release_page(Page &page) { page = {}; }
 PageResult copy_page(const char *, Page &out, const char *, uint32_t, bool) {
     out = {};
