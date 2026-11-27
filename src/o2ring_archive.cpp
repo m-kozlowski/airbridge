@@ -30,7 +30,7 @@ uint32_t retry_delay = 0, retry_at = 0;
 
 struct Bin : Recording {
     char peer[18]{};
-    bool serial = false, accepted = false;
+    bool serial = false, accepted = false, day_has_asides = false;
     uint32_t bin_revision = 0;
     uint32_t file_size = 0;
     uint16_t fdate = 0, ftime = 0;
@@ -172,20 +172,21 @@ struct BinScratch {
 
 constexpr uint32_t RingCsvRules = 1; // Independent of the Version=3 CSV signature.
 
-bool check_published_csv(Reader &file, std::string_view signature, std::string_view timing,
-                         std::string_view axis, std::string_view first, bool &rebuild, char (&block)[512]) {
-    rebuild = false;
+enum class CsvMatch { Foreign, Current, Stale, Error };
+
+CsvMatch check_published_csv(Reader &file, std::string_view signature, std::string_view timing,
+                             std::string_view axis, std::string_view first, char (&block)[512]) {
     bool same = true;
     for (uint64_t off = 0; off < file.size();) {
         const auto n = std::min<uint64_t>(sizeof(block), file.size() - off);
-        if (!file.read_at(off, reinterpret_cast<uint8_t *>(block), n)) return false;
+        if (!file.read_at(off, reinterpret_cast<uint8_t *>(block), n)) return CsvMatch::Error;
         std::string_view bytes(block, n);
         if (!off) {
             const auto line = bytes.substr(0, bytes.find_first_of("\r\n"));
-            if (line.substr(0, signature.size()) != signature) return true;
+            if (line.substr(0, signature.size()) != signature) return CsvMatch::Foreign;
             const auto clock = line.find(" RingClock="), ble = line.find(" BLE="),
                        sn = line.find(" SN="), pos = line.find(" Axis=");
-            if (!(clock < ble && ble < sn && sn < pos && pos != line.npos)) return true;
+            if (!(clock < ble && ble < sn && sn < pos && pos != line.npos)) return CsvMatch::Foreign;
             // Clock evidence and device identity describe what was known at publication.
             same = line.substr(0, clock) == timing;
             bytes.remove_prefix(pos);
@@ -203,14 +204,14 @@ bool check_published_csv(Reader &file, std::string_view signature, std::string_v
         const auto start = off - bytes.size();
         if (bytes.size() < needed && off < file.size()) {
             const auto tail = std::min<uint64_t>(needed, file.size() - start);
-            if (!file.read_at(start, reinterpret_cast<uint8_t *>(block), tail)) return false;
+            if (!file.read_at(start, reinterpret_cast<uint8_t *>(block), tail)) return CsvMatch::Error;
             bytes = {block, size_t(tail)};
         }
-        if (bytes.substr(0, columns.size()) != columns) return true;
-        rebuild = !same || !axis.empty() || bytes.substr(columns.size(), first.size()) != first;
-        return true;
+        if (bytes.substr(0, columns.size()) != columns) return CsvMatch::Foreign;
+        return !same || !axis.empty() || bytes.substr(columns.size(), first.size()) != first
+            ? CsvMatch::Stale : CsvMatch::Current;
     }
-    return true;
+    return CsvMatch::Foreign;
 }
 
 bool write_csv_part(const std::string &part, const std::string &bin, const std::string &meta,
@@ -286,6 +287,19 @@ bool set_aside(Turn &sd, const std::string &path) {
     }
 }
 
+bool aside_suffix(std::string_view suffix) {
+    for (std::string_view prefix : {".csv.stale", ".csv.bak.stale"}) {
+        if (suffix.substr(0, prefix.size()) != prefix) continue;
+        suffix.remove_prefix(prefix.size());
+        if (suffix.empty()) return true;
+        if (suffix.front() != '.') return false;
+        suffix.remove_prefix(1);
+        return !suffix.empty() && suffix.front() != '0' && digits(suffix, suffix.size()) &&
+               (suffix.size() < 10 || (suffix.size() == 10 && suffix <= "4294967295"));
+    }
+    return false;
+}
+
 bool export_csv(const std::string &base, const char *source, const Bin &b, Turn &sd, Reader &in,
                 const uint8_t *header, const Slice &clock, uint32_t input_revision,
                 uint32_t catalog_revision, bool *capacity_failed, ReportOximetry::OriginalCrc &content,
@@ -309,6 +323,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
     const size_t axis_size = meta.size() - axis_start;
     meta += Columns;
     Reader old;
+    bool have_asides = b.day_has_asides;
     if (old.open(sd, backup.c_str())) {
         std::string prefix(signature.size(), '\0');
         if (old.size() < prefix.size()) return true;
@@ -318,22 +333,45 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         bool exists = false;
         if (!sd.run([&](fs::FS &fs) { exists = fs.exists(csv.c_str()); return true; })) return false;
         if (exists) {
-            if (!sd.mutate(backup.c_str(), [&](fs::FS &fs) { return fs.remove(backup.c_str()); }) &&
-                !set_aside(sd, backup)) return false;
+            if (!sd.mutate(backup.c_str(), [&](fs::FS &fs) { return fs.remove(backup.c_str()); })) {
+                if (!set_aside(sd, backup)) return false;
+                have_asides = true;
+            }
         } else if (sd.publish_file(backup.c_str(), csv.c_str(), false, nullptr)) return false;
     }
-    auto stale_prefix = [&](bool &rebuild) {
+    auto inspect = [&]() {
         OximetryCsv::RowTimes times;
         auto &first = scratch.row;
-        if (!csv_row(times, first, b.utc, clock.offset, header + b.layout.offset(0), b.layout)) return false;
+        if (!csv_row(times, first, b.utc, clock.offset, header + b.layout.offset(0), b.layout)) return CsvMatch::Error;
         const std::string_view view(meta);
         return check_published_csv(old, signature, view.substr(0, timing_end),
-                                   view.substr(axis_start, axis_size), first, rebuild, scratch.csv_prefix);
+                                   view.substr(axis_start, axis_size), first, scratch.csv_prefix);
+    };
+    auto cleanup = [&]() {
+        if (!have_asides) return;
+        const auto dir = base.substr(0, base.rfind('/'));
+        // Do not infer ownership from a collision suffix. Read one candidate
+        // at a time; never remove a foreign file or turn cleanup into a retry.
+        entries(sd, dir, [&](const Reader::Entry &e) {
+            const std::string_view name(e.name);
+            if (sd.yield_requested()) return false;
+            if (e.directory || name.substr(0, 14) != b.id || !aside_suffix(name.substr(14))) return true;
+            const auto path = dir + "/" + e.name;
+            if (old.open(sd, path.c_str())) {
+                const auto match = inspect();
+                old.close();
+                if (match == CsvMatch::Current || match == CsvMatch::Stale)
+                    sd.mutate(path.c_str(), [&](fs::FS &fs) { return fs.remove(path.c_str()); });
+            }
+            return true;
+        });
     };
     bool rebuild = false;
     if (old.open(sd, csv.c_str())) {
-        if (!stale_prefix(rebuild)) return false;
-        if (!rebuild) return true;
+        const auto match = inspect();
+        if (match == CsvMatch::Error) return false;
+        if (match != CsvMatch::Stale) return true;
+        rebuild = true;
         old.close();
     } else if (!sd.run([&](fs::FS &fs) { return !fs.exists(csv.c_str()); }))
         return false;
@@ -344,10 +382,16 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
                        capacity_failed, content, scratch)) {
         error = sd.publish_file(part.c_str(), csv.c_str(), true, backup.c_str());
         if (!error) {
-            if (!rebuild) return true;
-            bool left = false;
-            return sd.run([&](fs::FS &fs) { return path_present(fs, backup.c_str(), left); }) &&
-                   (!left || set_aside(sd, backup));
+            if (rebuild) {
+                bool left = false;
+                if (!sd.run([&](fs::FS &fs) { return path_present(fs, backup.c_str(), left); })) return false;
+                if (left) {
+                    if (!set_aside(sd, backup)) return false;
+                    have_asides = true;
+                }
+            }
+            cleanup();
+            return true;
         }
     }
 
@@ -356,7 +400,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
     if (rebuild && epoch == card_epoch() && input_revision == files_revision(FileScope::Oximetry) &&
         catalog_revision == EdfCatalog::revision()) {
         const auto &stale = error && !strcmp(error, "replace_restore_failed") ? backup : csv;
-        if (old.open(sd, stale.c_str()) && stale_prefix(rebuild) && rebuild) {
+        if (old.open(sd, stale.c_str()) && inspect() == CsvMatch::Stale) {
             old.close();
             set_aside(sd, stale);
         }
@@ -573,10 +617,14 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
     const bool scanned=recording_days(root, day, capacity_failed, [&](const char *date) {
         struct Entry { char text[23]{}; uint32_t size; uint16_t fdate, ftime; };
         Items<Entry> files;
+        bool day_has_asides = false;
         {
             Turn sd;
             if (!sd.acquire() || !entries(sd, root + "/" + date, [&](const Reader::Entry &e) {
                 const std::string_view n(e.name);
+                if (!day_has_asides && !e.directory && n.size() > 18 && n.substr(0, 8) == date &&
+                    (!*file || n.substr(0, 14) == std::string_view(file).substr(0, 14)))
+                    day_has_asides = aside_suffix(n.substr(14));
                 if (e.directory || n.substr(0, 8) != date || n.size() < 18 ||
                     (n.substr(14) != ".bin" && n.substr(14) != ".bin.rev") ||
                     (*file && (strlen(file) != 18 || strncasecmp(file, e.name, 18)))) return true;
@@ -605,6 +653,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
                 })) return false;
             }
             if (name[18] || !b.identify({name, 14})) continue;
+            b.day_has_asides = day_has_asides;
             b.fdate = files.p[f].fdate;
             b.file_size = files.p[f].size;
             b.ftime = files.p[f].ftime;
