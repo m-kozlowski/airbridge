@@ -167,17 +167,21 @@ input::file-selector-button{font:inherit}
   .report-date-controls button{min-width:44px}
 }
 #reportGrid .stat{gap:12px;align-items:baseline}
-.report-result-head{position:relative;display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap}
-.report-result-head h3{margin-bottom:16px}
+.report-result-head{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;margin-bottom:8px}
+.report-result-head h3{margin:0}
+.report-result-caption{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 10px;margin-right:auto}
+#reportResult:has(#reportStatsCard:not([hidden])){padding:6px 0 0;border:0;background:transparent}
+#reportResult:has(#reportStatsCard:not([hidden])) #reportTitle{color:var(--text);font-size:14px;font-weight:600;text-transform:none;letter-spacing:0}
 .report-selection{font-size:12px;color:var(--text-dim);font-variant-numeric:tabular-nums}
-.report-load-state{position:absolute;right:0;bottom:0;display:flex;align-items:center;gap:6px;height:14px;white-space:nowrap;font-size:11px;color:var(--text-dim)}
+.report-load-state{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-dim)}
 .report-load-state .spinner{flex:none;margin:0;width:14px;height:14px;border-width:2px}
 #reportStatsCard{container-type:inline-size}
-#reportScope{margin:0 0 10px}
+#reportScope{margin-inline-start:auto}
+@media(max-width:520px){#reportScope{width:100%}#reportScope button{flex:1;min-height:44px}}
 .report-chart-stack{display:flex;flex-direction:column}
 #reportPlots{display:contents}
-.report-metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin-bottom:12px}
-.report-metric{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:'label label' 'value spark' 'unit delta';grid-template-rows:16px 28px 20px;gap:3px 4px;align-items:center;min-width:0;text-align:left;padding:8px;border:1px solid var(--border);border-top:2px solid var(--metric-color);border-radius:5px;background:var(--bg);color:var(--text);font:inherit}
+.report-metrics{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:8px;margin-bottom:8px}
+.report-metric{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:'label label' 'value spark' 'unit delta';grid-template-rows:16px 28px 20px;gap:3px 4px;align-items:center;min-width:0;text-align:left;padding:8px;border:1px solid var(--border-light);border-top:2px solid var(--metric-color);border-radius:5px;background:var(--card);color:var(--text);font:inherit}
 .report-metric-label{grid-area:label;white-space:nowrap}
 .report-metric-unit{grid-area:unit;white-space:nowrap}
 .report-metric-label,.report-metric-unit{font-size:11px;color:var(--text-dim)}
@@ -186,6 +190,7 @@ input::file-selector-button{font:inherit}
 .report-metric[aria-expanded]:hover,.report-metric[aria-expanded=true]{background:var(--border)}
 .report-metric:focus-visible{outline:2px solid var(--metric-color);outline-offset:2px}
 .report-metric svg{grid-area:spark;justify-self:end;width:48px;height:22px}
+.report-ahi-mix{grid-area:spark;justify-self:end;width:22px;height:22px;border-radius:50%;background:var(--border-light)}
 .report-metric[data-metric=usage] .report-metric-value{grid-column:1/-1}
 .report-metric[data-metric=usage] svg{grid-area:unit;justify-self:start}
 .report-metric-delta,.report-metric-coverage{grid-area:delta;justify-self:end;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -194,15 +199,17 @@ input::file-selector-button{font:inherit}
 .report-history-head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;margin-bottom:6px}
 .report-history circle[data-day]{cursor:pointer}
 .report-trend-action{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:8px;font-size:13px;font-variant-numeric:tabular-nums}
-.report-events{display:flex;flex-wrap:wrap;gap:8px 18px;margin:12px 0 18px;font-size:12px;font-variant-numeric:tabular-nums}
+.report-events{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px;margin:8px 0;font-size:12px;color:var(--text-dim);font-variant-numeric:tabular-nums}
 .report-events span{white-space:nowrap}
-.report-events b{margin-left:6px}
+#reportTotals{display:contents}
+.report-events b{margin-left:4px;color:var(--text)}
+.report-event-count::before{content:'';display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--event-color);margin-inline-end:4px}
 @container(max-width:900px){.report-metrics{grid-template-columns:repeat(3,minmax(0,1fr))}}
 @container(max-width:520px){.report-metrics{grid-template-columns:repeat(2,minmax(0,1fr))}}
-.report-statistics>summary{cursor:pointer;font-size:12px;color:var(--text-dim);padding:4px 0}
+.report-statistics{border-top:1px solid var(--border-light)}
+.report-statistics>summary{cursor:pointer;font-size:13px;color:var(--text);padding:8px 0}
 .report-statistics[open]>summary{margin-bottom:8px}
 .report-stat-source{margin-left:8px;color:var(--text-dim);font-size:10px}
-.report-settings{margin-top:16px}
 .report-sessions{display:flex;align-items:flex-start;height:35px;overflow-x:auto;scrollbar-width:thin}
 .report-chart-picker{font-size:13px;color:var(--text-dim)}
 .report-chart-picker summary{cursor:pointer;padding:6px 0}
@@ -231,7 +238,15 @@ input::file-selector-button{font:inherit}
 .report-calendar-grid span{text-align:center;padding:5px 0;font-size:11px;color:var(--text-dim)}
 .report-calendar-grid button{position:relative;border:0;border-radius:5px;padding:8px 0;background:transparent;color:var(--text);font:inherit;font-size:12px;cursor:pointer}
 .report-calendar-grid button:disabled{color:var(--text-dim);opacity:.35;cursor:default}
-.report-calendar-grid button:not(:disabled)::after{content:'';position:absolute;bottom:2px;left:calc(50% - 2px);width:4px;height:4px;border-radius:50%;background:var(--accent)}
+.report-calendar [data-cpap]::before,.report-calendar [data-oxi]::after{content:'';display:inline-block;width:5px;height:5px;border-radius:50%}
+.report-calendar [data-cpap]::before{background:var(--accent)}
+.report-calendar [data-oxi]::after{background:var(--orchid)}
+.report-calendar-grid button::before,.report-calendar-grid button::after{position:absolute;bottom:2px}
+.report-calendar-grid button::before{right:calc(50% + 1px)}
+.report-calendar-grid button::after{left:calc(50% + 1px)}
+.report-calendar-legend{display:flex;justify-content:center;gap:16px;margin-top:8px;font-size:11px;color:var(--text-dim)}
+.report-calendar-legend span{display:inline-flex;align-items:center;gap:4px}
+.report-calendar-legend [data-oxi]::after{order:-1}
 .report-calendar-grid button[aria-pressed=true]{background:var(--border);font-weight:700}
 .interval-duration{font-size:12px;color:var(--text-dim);white-space:nowrap}
 .interval-range{font-size:14px;font-weight:500;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -691,6 +706,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               <div class="report-calendar" id="reportCalendar" hidden>
                 <div class="report-calendar-head"><button class="btn" id="reportMonthPrevious" aria-label="" data-i18n-aria-label="report.previousMonth" onclick="stepReportMonth(-1)">&lt;</button><span id="reportMonth"></span><button class="btn" id="reportMonthNext" aria-label="" data-i18n-aria-label="report.nextMonth" onclick="stepReportMonth(1)">&gt;</button></div>
                 <div class="report-calendar-grid" id="reportCalendarGrid"></div>
+                <div class="report-calendar-legend"><span data-cpap>CPAP</span><span data-oxi data-i18n="nav.oximetry"></span></div>
               </div>
             </div>
           </div>
@@ -702,15 +718,19 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <p class="report-note" id="reportAvailability" role="status"></p>
         </div>
         <div class="card" aria-busy="false" id="reportResult">
-          <div class="report-result-head"><h3 id="reportTitle"><span data-i18n="report.therapyDay"></span></h3><span class="report-selection" id="reportSelection"></span><span class="report-load-state"><span id="reportLoadState" role="status"></span><span class="spinner" id="reportSpinner"></span></span></div>
-          <p class="report-note" id="reportNote"></p>
-          <div id="reportGrid" class="status-grid"></div>
-          <div id="reportStatsCard" hidden>
+          <div class="report-result-head">
+            <div class="report-result-caption"><h3 id="reportTitle"><span data-i18n="report.therapyDay"></span></h3><span class="report-selection" id="reportSelection"></span></div>
+            <span class="report-load-state"><span id="reportLoadState" role="status"></span><span class="spinner" id="reportSpinner"></span></span>
             <div id="reportScope" class="report-mode" role="group" data-i18n-aria-label="report.statistics" hidden>
               <button id="reportWholeNight" aria-pressed="true" onclick="setReportScope(false)" data-i18n="report.fullNight"></button>
               <button id="reportSubset" aria-pressed="false" onclick="setReportScope(true)" data-i18n="report.selectedSessions"></button>
             </div>
+          </div>
+          <p class="report-note" id="reportNote"></p>
+          <div id="reportGrid" class="status-grid"></div>
+          <div id="reportStatsCard" hidden>
             <div class="report-metrics" id="reportMetrics"></div>
+            <div class="report-events" role="group" data-i18n-aria-label="report.totals"><span data-i18n="report.events"></span><div id="reportTotals"></div></div>
             <div class="report-history" id="reportHistory" hidden>
               <div class="report-history-head"><b id="reportHistoryTitle"></b><span id="reportHistoryBaseline"></span></div>
               <p class="report-note" id="reportHistoryNote" role="status"></p>
@@ -720,9 +740,10 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
                 <button class="btn" id="reportTrendOpen" type="button" onclick="switchReportView(true,reportPlot.periodTrend.day)" data-i18n="report.openNight" disabled></button>
               </div>
             </div>
-            <div class="report-events" id="reportTotals" aria-label="" data-i18n-aria-label="report.totals"></div>
             <div class="report-inline-status"><span role="status" id="reportStatsNote"></span><button class="btn" id="reportStatsRetry" hidden onclick="loadSelectedReportStats()" data-i18n="report.retry"></button></div>
-            <details class="report-statistics" id="reportStatistics"><summary><span data-i18n="report.statistics"></span> · <span id="reportStatsScope"></span></summary><div class="report-table-wrap"><table class="report-table"><thead><tr><th><span data-i18n="report.channel"></span></th><th><span data-i18n="report.minimum"></span></th><th><span data-i18n="report.mean"></span></th><th><span data-i18n="report.median"></span></th><th>P95</th><th><span data-i18n="report.maximum"></span></th></tr></thead><tbody id="reportStats"></tbody></table></div></details>
+            <details class="report-statistics" id="reportStatistics"><summary><span data-i18n="report.statistics"></span> · <span id="reportStatsScope"></span></summary>
+              <div class="report-events" id="reportStatTotals"></div>
+              <div class="report-table-wrap"><table class="report-table"><thead><tr><th><span data-i18n="report.channel"></span></th><th><span data-i18n="report.minimum"></span></th><th><span data-i18n="report.mean"></span></th><th><span data-i18n="report.median"></span></th><th>P95</th><th><span data-i18n="report.maximum"></span></th></tr></thead><tbody id="reportStats"></tbody></table></div></details>
             <details class="report-statistics report-settings" id="reportSettings" hidden><summary><span data-i18n="common.settings"></span></summary><div class="status-grid" id="reportSettingsFields"></div></details>
             <section class="report-night-list" id="reportNightList" hidden><h3 data-i18n="report.nights"></h3><div class="report-night-head" id="reportNightHead" hidden></div><div id="reportNightLinks"></div></section>
           </div>
@@ -2676,7 +2697,7 @@ function renderReportCalendar() {
   const from = Date.UTC(year,month,1)/86400000, to = Date.UTC(year,month+1,1)/86400000;
   document.getElementById('reportMonthPrevious').disabled = !reportCalendar.days.some(d => d.day < from);
   document.getElementById('reportMonthNext').disabled = !reportCalendar.days.some(d => d.day >= to);
-  const days = new Map(reportCalendar.days.map(d => [d.day,d.session_count]));
+  const days = new Map(reportCalendar.days.map(d => [d.day,d]));
   const period=document.getElementById('reportView').value!=='day';
   const selected = document.getElementById('reportDay').value;
   for (let weekday = 0; weekday < 7; weekday++) {
@@ -2688,9 +2709,19 @@ function renderReportCalendar() {
     button.dataset.day = day;
     button.textContent = String(day-from+1);
     button.disabled = period ? !(day>=reportCalendar.days[0]?.day && day<=reportCalendar.days.at(-1)?.day) : !days.has(day);
-    uiText(button, uiMessage('common.value', {value:{date:day*86400000,options:{dateStyle:'full'}}}), 'aria-label');
+    const entry=days.get(day), sources=[];
+    if (entry?.session_count>0) {
+      button.dataset.cpap='';
+      sources.push({items:['CPAP',uiMessage('report.sessionCount',{count:entry.session_count})],separator:': '});
+    }
+    if (entry?.oximetry) {
+      button.dataset.oxi='';
+      sources.push(uiMessage('nav.oximetry'));
+    }
+    const dateLabel={date:day*86400000,options:{dateStyle:'full'}};
+    uiText(button,uiMessage('common.value',{value:{items:[dateLabel,...sources],separator:', '}}),'aria-label');
     button.setAttribute('aria-pressed', String(value === selected));
-    if (days.has(day)) uiText(button, uiMessage('report.sessionCount', {count:days.get(day)}), 'title');
+    if (sources.length) uiText(button,uiMessage('common.value',{value:{items:sources,separator:', '}}),'title');
     button.addEventListener('click', () => {
       document.getElementById('reportDay').value = value;
       closeReportCalendar(); loadReport();
@@ -2722,6 +2753,7 @@ function renderReport(data) {
   uiText(document.getElementById('reportIntervalTitle'), uiMessage('report.maskIntervals'));
   document.getElementById('reportGrid').hidden = false;
   document.getElementById('reportStatsCard').hidden = true;
+  document.getElementById('reportScope').hidden = true;
   const day = data.view === 'day';
   const date = document.getElementById('reportDay');
   date.min = reportDate(0x1000);
@@ -3225,6 +3257,10 @@ function presentReportOximetry() {
   renderReportStats(ox?.device ? [...channels.filter(c=>!['SpO2','Pulse'].includes(c.id)),...(oxygen || [])] : channels);
 }
 
+const reportAhiEvents=['oa','ca','ua','h'];
+const reportEventColors={oa:'cyan',ca:'magenta',ua:'violet',h:'orange',rera:'slate',
+  csr:'violet',csr_start:'violet',csr_end:'violet'};
+
 function reportScopedSummary() {
   const s=reportPlot.summary;
   if (!reportPlot.subset || !reportPlot.hiddenSessions.size) return s;
@@ -3233,14 +3269,14 @@ function reportScopedSummary() {
     ? sessions.reduce((n,x)=>n+read(x),0) : null;
   const hasTime=sessions.some(x=>x.used_seconds>0);
   const used_seconds=hasTime ? sum(x=>x.used_seconds) : null;
-  const counts=Object.fromEntries(['oa','ca','ua','h','rera'].map(k=>[k,used_seconds>0 ? sum(x=>x.counts?.[k]) : null]));
+  const counts=Object.fromEntries([...reportAhiEvents,'rera'].map(k=>[k,used_seconds>0 ? sum(x=>x.counts?.[k]) : null]));
   const rate=keys=>used_seconds>0 && keys.every(k=>Number.isFinite(counts[k]))
     ? keys.reduce((n,k)=>n+counts[k],0)*3600/used_seconds : null;
   const leak=sessions.filter(x=>Number.isFinite(x.leak_high_seconds));
   const scales=new Set(sessions.filter(x=>x.leak_scale).map(x=>x.leak_scale.join(',')));
   const leakKnown=scales.size<=1 && leak.length>0 && sessions.every(x=>'leak_high_seconds' in x)
     && (sessions.length===1 || leak.every(x=>x.leak_scale));
-  return {...s,used_seconds,counts,ahi:rate(['oa','ca','ua','h']),rdi:rate(Object.keys(counts)),
+  return {...s,used_seconds,counts,ahi:rate(reportAhiEvents),rdi:rate(Object.keys(counts)),
     csr_seconds:hasTime ? sum(x=>x.csr_seconds) : null,
     leak_high_seconds:leakKnown ? leak.reduce((n,x)=>n+x.leak_high_seconds,0) : null,channels:reportPlot.selectedStats};
 }
@@ -3378,6 +3414,22 @@ const reportMetrics = [
   {id:'mv',label:'MV',name:'Minute ventilation',unit:'L/min',channel:'MinVent',color:'var(--violet)',digits:2},
 ];
 
+function reportAhiMix(counts) {
+  if (!reportAhiEvents.every(k=>Number.isInteger(counts?.[k]) && counts[k]>=0)) return null;
+  const total=reportAhiEvents.reduce((n,k)=>n+counts[k],0);
+  const pie=document.createElement('span'); pie.className='report-ahi-mix';
+  pie.setAttribute('aria-hidden','true');
+  if (total) {
+    let sum=0;
+    const stops=reportAhiEvents.filter(k=>counts[k]).map(k=>{
+      const from=sum; sum+=counts[k];
+      return 'var(--'+reportEventColors[k]+') '+from/total*100+'% '+sum/total*100+'%';
+    });
+    pie.style.background='conic-gradient('+stops.join(',')+')';
+  }
+  return pie;
+}
+
 function renderReportMetrics(data) {
   const focused = document.activeElement?.dataset.metric;
   const fragment = document.createDocumentFragment();
@@ -3409,17 +3461,18 @@ function renderReportMetrics(data) {
       uiText(coverage,uiMessage('report.metricCoverage',{measured,count:data.last_day-data.first_day+1}));
       tile.append(coverage);
     }
+    const ahiMix=!period && metric.id==='ahi' && Number.isFinite(value) ? reportAhiMix(data.counts) : null;
+    if (ahiMix) tile.append(ahiMix);
     if (interactive && trend) {
-      if (!period) tile.title += '; ' + t('report.baseline', {value:format(trend.baseline), unit:metric.unit, count:trend.baseline_count || 0});
-      if (measured > 1) {
+      if (!period && Number.isFinite(trend.baseline)) tile.title += '; ' + t('report.baseline', {value:format(trend.baseline), unit:metric.unit, count:trend.baseline_count || 0});
+      if ((period || metric.id!=='ahi') && measured > 1) {
         const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
         svg.setAttribute('aria-hidden','true'); drawReportHistory(svg,metric,trend,false); tile.append(svg);
       }
-      if (!period) {
+      if (!period && Number.isFinite(trend.delta)) {
         const delta = document.createElement('span'); delta.className = 'report-metric-delta';
         uiText(delta, uiMessage('report.delta'), 'title');
-        delta.textContent = Number.isFinite(trend.delta)
-          ? (trend.delta > 0 ? '+' : '') + format(trend.delta) : '--';
+        delta.textContent = (trend.delta > 0 ? '+' : '') + format(trend.delta);
         tile.append(delta);
       }
     }
@@ -3666,15 +3719,19 @@ function renderReportSummaryNumbers() {
   document.getElementById('reportWholeNight').setAttribute('aria-pressed',String(!reportPlot.subset));
   document.getElementById('reportSubset').setAttribute('aria-pressed',String(reportPlot.subset));
   renderReportMetrics(data);
-  const totals = document.createDocumentFragment();
-  for (const [label, value] of [...['oa','ca','ua','h','rera'].map(type => [type.toUpperCase(),{number:data.counts?.[type] ?? null}]),
-      ['RDI',{number:data.rdi ?? null}], ['CSR',reportDurationMessage(data.csr_seconds)],
-      ['Leak > ' + (data.leak_threshold ?? '--') + ' L/min',reportDurationMessage(data.leak_high_seconds)]]) {
-    const item = document.createElement('span'); item.textContent = label;
-    const text = document.createElement('b'); uiText(text, uiMessage('common.value', {value}));
-    item.append(text); totals.append(item);
+  const counts=[...reportAhiEvents,'rera'].map(k=>[k.toUpperCase(),{number:data.counts?.[k] ?? null},reportEventColors[k]]);
+  const stats=[['RDI',{items:[{number:data.rdi ?? null},'/h'],separator:' '}], ['CSR',reportDurationMessage(data.csr_seconds)],
+    ['Leak > ' + (data.leak_threshold ?? '--') + ' L/min',reportDurationMessage(data.leak_high_seconds)]];
+  for (const [id,items] of [['reportTotals',counts],['reportStatTotals',stats]]) {
+    const row=document.createDocumentFragment();
+    for (const [label,value,color] of items) {
+      const item=document.createElement('span'); item.textContent=label;
+      if (color) { item.className='report-event-count'; item.style.cssText='--event-color:var(--'+color+')'; }
+      const text=document.createElement('b'); uiText(text,uiMessage('common.value',{value}));
+      item.append(text); row.append(item);
+    }
+    document.getElementById(id).replaceChildren(row);
   }
-  document.getElementById('reportTotals').replaceChildren(totals);
 }
 
 function renderReportStats(channels) {
@@ -4159,12 +4216,9 @@ function reportAxes(channels, view) {
 }
 
 function drawReportEventMarkers(ctx, events, view, x, pad, height, suppressLabels) {
-  const colors = {oa:chartPalette.cyan,ca:chartPalette.magenta,ua:chartPalette.violet,
-    h:chartPalette.orange,rera:chartPalette.slate,csr:chartPalette.violet,
-    csr_start:chartPalette.violet,csr_end:chartPalette.violet};
   const markers = (events || []).filter(event => {
     const type = String(event.type).toLowerCase();
-    return colors[type] && Number.isFinite(event.time_ms) && (event.duration_ms > 0
+    return chartPalette[reportEventColors[type]] && Number.isFinite(event.time_ms) && (event.duration_ms > 0
       ? (type === 'csr' ? event.time_ms > view[0] : event.time_ms >= view[0]) && event.time_ms-event.duration_ms < view[1]
       : event.time_ms >= view[0] && event.time_ms < view[1]);
   }).sort((a,b) => a.time_ms-b.time_ms);
@@ -4172,7 +4226,7 @@ function drawReportEventMarkers(ctx, events, view, x, pad, height, suppressLabel
   ctx.save();
   ctx.lineWidth = 1; ctx.font = '9px sans-serif'; ctx.textAlign = 'left';
   for (const event of markers) {
-    const type = String(event.type).toLowerCase(), color = colors[type];
+    const type = String(event.type).toLowerCase(), color = chartPalette[reportEventColors[type]];
     const end = x(Math.min(view[1],event.time_ms)), start = x(Math.max(view[0],event.time_ms - (event.duration_ms || 0)));
     // EVE marks publication/end; show the preceding duration only when resolved.
     if (end-start >= 4) {
