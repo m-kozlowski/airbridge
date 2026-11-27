@@ -61,7 +61,7 @@ struct RecordingRef {
     uint16_t day;
     uint16_t reserved;
 };
-enum class RecordingType : uint8_t { Bin = 1, Live = 2 };
+enum class RecordingType : uint8_t { Bin = 1, Live = 2, ClockFile = 3 };
 struct RecordingRow {
     int64_t utc_start_ms, utc_end_ms;
     Ref refs;
@@ -139,11 +139,14 @@ struct Root {
     uint32_t version, high_id, edf_generation, month_count;
     Ref bindings, paths, utc, clocks, edf_windows;
     MonthEntry months[128];
+    Ref clock_files; // Separate path tree; clock observations do not have sample blocks.
+    uint32_t inventory_format, zone_crc;
     enum class Install { Stored, OutsideWindow, Invalid };
     Install set_month(MonthEntry entry);
     const MonthEntry *month(uint16_t number) const;
 };
-static_assert(std::is_trivially_copyable_v<Root> && sizeof(Root) == 2128 && sizeof(Root) <= PayloadBytes);
+static_assert(std::is_trivially_copyable_v<Root> && offsetof(Root, clock_files) == 2128 &&
+              sizeof(Root) == 2144 && sizeof(Root) <= PayloadBytes);
 
 // Slot numbers refer to physical pages in this file, never global block
 // ordinals. Generation modulo three is not a slot selector for sparse edits.
@@ -163,9 +166,14 @@ public:
         struct Parent { Ref ref; unsigned slot; } parents[7];
         unsigned depth = 0;
     };
-    struct LeafCursor { Trail trail; Ref root{}; };
+    struct LeafCursor {
+        struct Level { Ref children[46]; uint8_t at, count; } levels[7];
+        Ref root{};
+        unsigned depth = 0;
+        void reset() { root = {}; depth = 0; }
+    };
     // First call seeks strictly after key. At each leaf end pass its last
-    // key; only ancestor slots survive an SD yield, never a file handle.
+    // key. Only unvisited child addresses survive a yield, never a file handle.
     Lookup next_leaf(int fd, Ref head, const RecordingRow &key, LeafCursor &cursor, unsigned &slot) const;
     static int compare(const RecordingRow &a, const RecordingRow &b);
     bool store(int fd, Ref published, uint32_t generation, Ref &staging, const RecordingRow &row);

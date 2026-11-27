@@ -142,6 +142,7 @@ public:
     char failure_path[256] = {};
     ZipEntry *entries = nullptr;
     size_t entry_count = 0, entry_capacity = 0;
+    size_t selected_count = 0;
     uint64_t representation = 0;
     uint64_t representation_size() const override { return representation; }
 
@@ -374,6 +375,7 @@ bool collect(Job &job) {
         }
     }
     // Breadth-first traversal holds one directory handle, not one per level.
+    job.selected_count = job.entry_count;
     for (size_t i = 0; i < job.entry_count; i++) {
         if (!job.entries[i].directory) continue;
         char parent[256];
@@ -412,6 +414,7 @@ const char *mutate(Job &job, uint32_t &changed) {
         const bool renamed = job.session.mutate(job.request.path, destination, [&](fs::FS &fs) {
             if (!check(fs)) return false;
             error = "rename_failed";
+            if (!SdStorage::before_file_edit(fs, job.request.path, destination)) return false;
             if (!fs.rename(job.request.path, destination)) return false;
             SdStorage::file_edited(fs, job.request.path, destination);
             return true;
@@ -423,6 +426,13 @@ const char *mutate(Job &job, uint32_t &changed) {
     // Collect before deleting: malformed selections and allocation failures
     // must not leave a half-deleted tree. Children follow parents in this list.
     if (!collect(job)) return "selection_unavailable";
+    // One intent per selected prefix, not per descendant. The exclusive
+    // session prevents the archive worker acknowledging a half-deleted tree.
+    if (!job.session.run([&](fs::FS &fs) {
+            for (size_t i = 0; i < job.selected_count; ++i)
+                if (!SdStorage::before_file_edit(fs, job.entries[i].path)) return false;
+            return true;
+        })) return "delete_failed";
     const char *error = nullptr;
     for (size_t i = job.entry_count; i > 0; i--) {
         if (job.cancelled.load() || !job.session.valid()) { error = "cancelled"; break; }

@@ -368,26 +368,9 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
 
 bool read_clocks(const std::string &root, const char *source, SourceIdentity &identity, Items<Bin> &bins,
                  ClockReplay *replay, bool *capacity_failed) {
-    const auto clocks = root + "/clock";
-    Items<Name> years;
-    if (!names(clocks, years, true, [](auto n) { return digits(n, 4); }, capacity_failed)) return false;
-    for (size_t y = 0; y < years.count; ++y) {
-        const auto year = clocks + "/" + years.p[y].text;
-        Items<Name> months;
-        if (!names(year, months, true, [](auto n) { return digits(n, 2); }, capacity_failed)) return false;
-        for (size_t m = 0; m < months.count; ++m) {
-            const auto month = year + "/" + months.p[m].text;
-            Items<Name> files;
-            if (!names(month, files, false, [](auto n) {
-                    return n.size() == 18 && digits(n.substr(0, 13), 13) && n.substr(13) == ".json";
-                }, capacity_failed))
-                return false;
-            for (size_t i = 0; i < files.count; ++i)
-                if (!observe(bins, source, identity, month + "/" + files.p[i].text, replay, capacity_failed))
-                    return false;
-        }
-    }
-    return true;
+    return clock_files(root + "/clock", false, capacity_failed, [&](const auto &dir, uint32_t, const FileMeta &f) {
+        return observe(bins, source, identity, dir + "/" + f.text, replay, capacity_failed);
+    });
 }
 
 bool archive_source(const char *source, const char *day, const ReportOximetry::VisitRecording &visit,
@@ -484,10 +467,11 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
     bool tree_order = false;
     if (!ReportOximetry::begin_scan(rings, live, incremental, folders, old_files, old_live, old_clocks,
                                      capacity_failed, &tree_order)) return false;
-    if (!ReportOximetry::repair_days([&](const OximetryChange &file, bool csv, const ReportOximetry::VisitRecording &visit) {
+    auto parse = [&](const OximetryChange &file, bool csv, const ReportOximetry::VisitRecording &visit) {
         return csv ? ReportOximetry::scan_live(file, capacity_failed, visit) :
             archive_source(file.source, file.day, visit, capacity_failed, file.file);
-    })) return false;
+    };
+    if (!ReportOximetry::check_inventory(rings,live,parse) || !ReportOximetry::repair_days(parse)) return false;
     if (rings) {
         const auto &folder = folders[0];
         Items<Name> sources;

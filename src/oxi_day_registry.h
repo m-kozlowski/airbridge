@@ -141,7 +141,12 @@ struct Append {
     uint8_t dirty_months[180 * 12 / 8]{};
     OxiArchive::Items<DeviceBinding> bindings;
     OxiArchive::Items<SourceUsage> usage;
-    bool recount = false;
+    bool recount = false, intent_full = false;
+    struct Scope : SdStorage::OximetryChange { unsigned mask; };
+    OxiArchive::Items<Scope> forced;
+    bool force(Scope scope);
+    bool inventory(bool clocks, const char *source, bool &different,
+                   const std::function<bool(const V6::RecordingRow &)> &changed);
     bool *capacity_failed = nullptr;
     bool note(const char *source, uint32_t binding, int64_t utc, bool add);
     bool finish_usage(OxiArchive::Turn &sd);
@@ -158,6 +163,11 @@ struct Append {
         V6::Page page;
         unsigned slot = 0, count = 0;
         bool positioned = false, ended = false;
+        void reset(const SdStorage::OximetryChange &after = {}) {
+            walk.reset(); cursor = {}; count = slot = 0; positioned = ended = false;
+            strlcpy(cursor.source,after.source,sizeof(cursor.source));
+            cursor.folder_date = strtoul(after.day,nullptr,10);
+        }
     } sweep[2];
     bool reconcile(OxiArchive::Turn &sd, unsigned kind, const SdStorage::OximetryChange &scope,
                    const ReportOximetry::Recording *next_recording, bool *retained_by_entry = nullptr,

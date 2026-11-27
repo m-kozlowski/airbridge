@@ -60,6 +60,7 @@ bool retain_ring(const Recording &clock, bool &retained);
 bool finish_scan();
 using VisitRecording = std::function<bool(Parts &)>;
 using Reparse = std::function<bool(const SdStorage::OximetryChange &, bool, const VisitRecording &)>;
+bool check_inventory(bool &rings, bool &live, const Reparse &parse);
 bool repair_requested();
 bool repair_days(const Reparse &parse);
 bool note_scan_damage();

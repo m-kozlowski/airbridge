@@ -3,6 +3,7 @@
 #include "airsense_state.h"
 #include "memory_manager.h"
 #include "sd_storage.h"
+#include "oxi_export_path.h"
 #include <Arduino.h>
 #include <FS.h>
 #include <algorithm>
@@ -76,6 +77,17 @@ template<class T> void sort_names(Items<T> &items) {
             return (*x ? *x : '/') < (*y ? *y : '/');
         });
 }
+
+struct FileMeta { char text[41]{}; uint16_t fdate, ftime; uint32_t size; };
+template<class Accept> bool file_metadata(const std::string &dir, Items<FileMeta> &files, Accept accept,
+                                         bool *capacity_failed) {
+    Turn sd;
+    return sd.acquire() && entries(sd, dir, [&](const Reader::Entry &e) {
+        if (e.directory || e.size > UINT32_MAX || !accept(std::string_view(e.name))) return true;
+        FileMeta f{{}, e.fdate, e.ftime, uint32_t(e.size)};
+        return strlcpy(f.text, e.name, sizeof(f.text)) < sizeof(f.text) && files.push(f, capacity_failed);
+    });
+}
 inline void sort_sources(Items<Name> &sources, bool path_tree_order) {
     if (!path_tree_order) sort_names(sources);
     else if (sources.count > 1) std::sort(sources.p, sources.p + sources.count,
@@ -111,6 +123,31 @@ bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept,
            bool *capacity_failed = nullptr, const char *only = "") {
     Turn sd;
     return sd.acquire() && names(sd, path, items, dirs, accept, capacity_failed, only);
+}
+
+template<class Visit>
+bool clock_files(const std::string &root, bool sorted, bool *capacity_failed, Visit visit) {
+    Items<Name> years;
+    if (!names(root, years, true, [](auto n) { return digits(n, 4); }, capacity_failed)) return false;
+    if (sorted) sort_names(years);
+    for (size_t y = 0; y < years.count; ++y) {
+        const auto year = root + "/" + years.p[y].text;
+        Items<Name> months;
+        if (!names(year, months, true, [](auto n) { return digits(n, 2); }, capacity_failed)) return false;
+        if (sorted) sort_names(months);
+        for (size_t m = 0; m < months.count; ++m) {
+            const auto month = year + "/" + months.p[m].text;
+            Items<FileMeta> files;
+            if (!file_metadata(month, files, [](auto n) {
+                    return n.size() == 18 && digits(n.substr(0, 13), 13) && n.substr(13) == ".json";
+                }, capacity_failed)) return false;
+            if (sorted) sort_names(files);
+            const uint32_t ym = atoi(years.p[y].text)*100 + atoi(months.p[m].text);
+            for (size_t i = 0; i < files.count; ++i)
+                if (!visit(month, ym, files.p[i])) return false;
+        }
+    }
+    return true;
 }
 
 // No directory handle survives descent into a recording. A ten-year radix

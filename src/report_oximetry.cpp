@@ -8,6 +8,7 @@
 #include "oximetry_csv.h"
 #include "oxi_ble_measurement.h"
 #include "ring_bin_layout.h"
+#include "crc.h"
 #include <algorithm>
 #include <charconv>
 #include <cmath>
@@ -470,7 +471,7 @@ bool begin_scan(bool &rings, bool &live, bool incremental, SdStorage::OximetryCh
         if (s.ticket.archive != s.append.seal.archive || s.append.seal.epoch != s.epoch) s.ticket = {};
         s.previous = s.append.current.version != 0 && !s.append.repairing.rebuild();
         if (path_tree_order) *path_tree_order = s.previous;
-        s.cold = s.previous && (!expected.id || s.append.current.epoch != s.epoch ||
+        s.cold = s.previous && (s.append.intent_full || !expected.id || s.append.current.epoch != s.epoch ||
                                  (s.append.current.paths.generation && !s.append.current.utc.generation));
         if (s.cold) { rings = live = true; incremental = false; }
         s.append.recount = !s.previous || s.cold;
@@ -536,6 +537,87 @@ bool stage_recording(Parts &parts) {
 bool repair_requested() {
     std::lock_guard<std::mutex> lock(identity_mutex);
     return std::any_of(std::begin(repairs), std::end(repairs), [](RepairRequest &r) { return eligible(r,published.id); });
+}
+
+bool check_inventory(bool &rings, bool &live, const Reparse &parse) {
+    using namespace OxiDayRegistry::V6;
+    auto &s = *staging;
+    auto &tx = s.append;
+    EdfCatalog::Status catalog{};
+    EdfCatalog::get_status(catalog);
+    constexpr uint32_t Format = 1;
+    tx.next.inventory_format = Format;
+    tx.next.edf_generation = catalog.generation;
+    tx.next.zone_crc = crc32_ieee(reinterpret_cast<const uint8_t *>(s.zone.data()), s.zone.size());
+    // The recorder may still be loading the same on-card catalogue. Its
+    // publication wakes the existing scan; "not ready" is not a new axis.
+    if (s.cold && !tx.intent_full && !s.ticket.archive && tx.current.epoch == tx.next.epoch &&
+        tx.current.inventory_format == Format && tx.current.edf_generation &&
+        catalog.supported && !catalog.ready && !catalog.error[0]) return false;
+    const bool verified_axis = !tx.current.utc.generation ||
+        (catalog.ready && tx.current.edf_generation == catalog.generation && tx.current.zone_crc == tx.next.zone_crc);
+    const bool boot = s.cold && !tx.intent_full && tx.current.epoch == tx.next.epoch &&
+        (!tx.current.paths.generation || tx.current.utc.generation) &&
+        tx.current.inventory_format == Format && verified_axis && !s.ticket.archive;
+    const bool exact = !s.cold && !tx.intent_full && !s.ticket.archive && tx.forced.count &&
+        tx.current.inventory_format == Format && verified_axis && s.clocks == ring_clocks && s.zone == ring_zone;
+    auto clocks_for = [&](const char *source) {
+        bool different = false;
+        return tx.inventory(true, source, different, [&](const RecordingRow &r) {
+            if (!boot) return true;
+            OxiDayRegistry::Append::Scope all{};
+            all.mask = 1;
+            strlcpy(all.source,r.source,sizeof(all.source));
+            return tx.force(all);
+        });
+    };
+    if (exact) {
+        for (size_t i=0; i<tx.forced.count; ++i) {
+            const auto &scope = tx.forced.p[i];
+            if ((scope.mask & 1) && !*scope.day && !clocks_for(scope.source)) return false;
+        }
+    } else if (!tx.current.inventory_format || s.cold || (rings && !*s.folders[0].day)) {
+        if (!clocks_for(tx.current.inventory_format && !s.cold ? s.folders[0].source : "")) return false;
+    }
+    if (!boot && !exact) return true;
+    auto apply = [&](const SdStorage::OximetryChange &path, bool csv) {
+        s.folders[csv] = s.mutations[csv] = path;
+        s.visited[csv] = false;
+        s.invalidates[csv] = true;
+        if (!*path.file) tx.sweep[csv].reset(path);
+        if (!parse(path,csv,stage_recording)) return false;
+        if (*path.file && s.visited[csv]) return true;
+        Turn sd;
+        return sd.acquire() && (*path.file ? tx.erase(sd,path) : tx.reconcile(sd,csv,path,nullptr));
+    };
+    if (boot) {
+        // Source counts come from the sealed rows, not another pass over the originals.
+        bool different = false;
+        tx.recount = false;
+        if (!tx.inventory(false, "", different, [&](const RecordingRow &r) {
+            const bool csv = r.type == RecordingType::Live;
+            for (size_t i=0; i<tx.forced.count; ++i) {
+                const auto &range = tx.forced.p[i];
+                if ((range.mask & (csv ? 2 : 1)) && !*range.file && !strcasecmp(range.source,r.source) &&
+                    (!*range.day || r.folder_date==strtoul(range.day,nullptr,10))) return true;
+            }
+            OximetryChange path{};
+            strlcpy(path.source,r.source,sizeof(path.source));
+            strlcpy(path.file,r.filename,sizeof(path.file));
+            snprintf(path.day,sizeof(path.day),"%08u",unsigned(r.folder_date));
+            return apply(path,csv);
+        })) return false;
+    }
+    // Process an affected ring source as one batch. Do not replay all its
+    // clock JSONs separately for every BIN selected by a prefix intent.
+    for (size_t i=0; i<tx.forced.count; ++i) {
+        const auto &path = tx.forced.p[i];
+        if (boot && *path.file) continue;
+        for (unsigned k=0; k<2; ++k)
+            if ((path.mask & (1u<<k)) && !apply(path,k)) return false;
+    }
+    rings = live = s.replaces[0] = s.replaces[1] = false;
+    return true;
 }
 
 void index_damaged(Identity archive, OxiDayRegistry::V6::Kind kind) {

@@ -101,6 +101,7 @@ bool valid_write_path(const char *path);
 bool recover_upload(fs::FS &fs, const char *create_only = nullptr);
 // SD worker, after a successful file-browser rename or removal.
 void file_edited(fs::FS &fs, const char *path, const char *destination = nullptr);
+bool before_file_edit(fs::FS &fs, const char *path, const char *destination = nullptr);
 
 // Boot coordinator only, before init or any worker/network/recorder starts.
 // Replaces the card partition table and creates one empty FAT32 partition.
@@ -136,6 +137,7 @@ bool usb_transfer(bool write, uint32_t sector, uint8_t *buffer, size_t size,
 void usb_ejected();
 // SD owner only, after reconciling the archive and syncing its new seal.
 void oximetry_reconciled();
+bool oximetry_needs_reconciliation(); // SD worker only.
 
 // External file changes are scoped to the owners that consume those paths.
 // Recorder/catalog commits and private cache writes retain their own revisions.
@@ -146,6 +148,8 @@ enum class FileScope : uint8_t {
 uint32_t files_revision(FileScope scope = FileScope::All);
 struct OximetryFolder { char source[33]{}, day[9]{}; };
 struct OximetryChange : OximetryFolder { char file[41]{}; };
+OximetryChange oximetry_folder(const char *path);
+uint32_t oximetry_scope_mask(const char *path);
 // Smallest source/day/filename covering every change since the given revision.
 // An empty source requires a full scan, including after USB or a rename.
 OximetryChange oximetry_changes(FileScope scope, uint32_t since);

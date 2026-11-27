@@ -5,7 +5,9 @@
 #include "edf_catalog.h"
 #include "air10_clock.h"
 #include "crc.h"
+#include "debug_log.h"
 #include <FS.h>
+#include "sd_oxi_intent.h"
 #include <algorithm>
 #include <cerrno>
 #include <climits>
@@ -739,7 +741,8 @@ bool Append::finish_usage(OxiArchive::Turn &sd) {
         // staged path tree; filenames are not an ordering of corrected UTC.
         RecordingRow key{};
         strlcpy(key.source, s.source, sizeof(key.source));
-        RecordingIndex::LeafCursor cursor;
+        auto &cursor = sweep[0].walk; // Both input sweeps finished before the recount.
+        cursor.reset();
         uint32_t seen = 0;
         bool end = false;
         while (!end) {
@@ -784,6 +787,21 @@ PageDamage Append::failure() const {
     return {};
 }
 
+static bool includes(const OximetryChange &a, const OximetryChange &b) {
+    return !strcasecmp(a.source,b.source) && (!*a.day || !strcmp(a.day,b.day)) &&
+           (!*a.file || !strcasecmp(a.file,b.file));
+}
+bool Append::force(Scope incoming) {
+    for (size_t i=0; i<forced.count && incoming.mask;) {
+        auto &old = forced.p[i];
+        if (includes(old,incoming)) incoming.mask &= ~old.mask;
+        if (includes(incoming,old)) old.mask &= ~incoming.mask;
+        if (!old.mask) old = forced.p[--forced.count];
+        else ++i;
+    }
+    return !incoming.mask || forced.push(incoming,capacity_failed);
+}
+
 bool Append::start(const Session &sd, Identity expected, bool *capacity_failed, PageDamage requested,
                    uint64_t request_archive) {
     using namespace V6;
@@ -815,11 +833,29 @@ bool Append::start(const Session &sd, Identity expected, bool *capacity_failed, 
         if (repairing.rebuild()) {
             // Keep both roots' month and binding slots pinned until the replacement seal.
             // New path/UTC trees allocate at EOF; do not truncate any published file.
-            current.paths = current.utc = {};
+            current.paths = current.utc = current.clock_files = {};
             next = {};
             next.high_id = current.high_id;
             bindings_dirty = true;
         }
+        const auto pending = OxiIntent::since(fs, current.applied_intent, next.applied_intent,
+            [&](const OxiIntent::Entry &e) {
+                for (const auto *p : {e.path, e.destination}) {
+                    if (!*p) continue;
+                    const unsigned mask = oximetry_scope_mask(p);
+                    if (!mask) continue;
+                    const Scope change{oximetry_folder(p),mask};
+                    if (!*change.source) { intent_full = true; continue; }
+                    if (!force(change)) return false;
+                }
+                return true;
+            });
+        if (pending == OxiIntent::Replay::Error) return false;
+        intent_full |= pending == OxiIntent::Replay::Full;
+        if (intent_full) Log::logf(CAT_OXI, LOG_WARN, "Oximetry intent history incomplete; checking originals\n");
+#if AB_USB_MSC_ENABLED
+        intent_full |= oximetry_needs_reconciliation();
+#endif
         next.epoch = card_epoch();
         if (!next.archive_id || current.epoch != next.epoch) {
             esp_fill_random(&next.archive_id, sizeof(next.archive_id));
@@ -864,6 +900,122 @@ bool Append::erase(const Session &sd, const OximetryChange &file) {
 
 // Merge the ordered originals with the sealed path tree. Only a completed
 // directory walk may consume the tail as missing.
+bool Append::inventory(bool clocks, const char *only, bool &different,
+                       const std::function<bool(const V6::RecordingRow &)> &changed) {
+    using namespace OxiArchive;
+    using namespace V6;
+    using Lookup = RecordingIndex::Lookup;
+    auto &s = sweep[0];
+    s.reset();
+    strlcpy(s.cursor.source, only, sizeof(s.cursor.source));
+    const Ref sealed = clocks ? current.clock_files : current.paths;
+    auto merge = [&](const RecordingRow *input, bool missing_csv) {
+        for (;;) {
+            if (!s.positioned && !s.ended) {
+                if (s.slot == s.count) {
+                    s.ended = !sealed.generation;
+                    if (!s.ended) {
+                        Turn sd;
+                        if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
+                            return with_file(fs, PagePaths, O_RDONLY, [&](int fd) {
+                                RecordingIndex index(s.page, split);
+                                const auto found = index.next_leaf(fd, sealed, s.cursor, s.walk, s.slot);
+                                s.ended = found == Lookup::Missing;
+                                s.count = s.ended ? 0 : s.page.header().count;
+                                return found != Lookup::Error;
+                            });
+                        })) return false;
+                    }
+                }
+                if (!s.ended) {
+                    if (!s.page.get(s.slot++ * sizeof(s.cursor), &s.cursor, sizeof(s.cursor))) return false;
+                    s.ended = *only && strcmp(only, s.cursor.source);
+                    s.positioned = !s.ended;
+                    if (s.positioned && !clocks &&
+                        !note(s.cursor.source,s.cursor.identity_key,s.cursor.utc_start_ms,true)) return false;
+                }
+            }
+            if (!s.positioned && !input) return true;
+            const int order = !s.positioned ? 1 : !input ? -1 : RecordingIndex::compare(s.cursor,*input);
+            const auto &row = order < 0 ? s.cursor : *input;
+            const bool metadata = !order && input->file_size == s.cursor.file_size &&
+                input->fdate == s.cursor.fdate && input->ftime == s.cursor.ftime &&
+                input->bin_revision == s.cursor.bin_revision;
+            bool reread = false;
+            for (size_t i=0; !clocks && i<forced.count; ++i) {
+                const auto &scope = forced.p[i];
+                if ((scope.mask & (row.type==RecordingType::Live ? 2 : 1)) &&
+                    !strcasecmp(row.source,scope.source) && (!*scope.day || row.folder_date==strtoul(scope.day,nullptr,10)) &&
+                    (!*scope.file || !strcasecmp(row.filename,scope.file))) { reread=true; break; }
+            }
+            if (!metadata || missing_csv || reread || (!order && row.type==RecordingType::Live && !s.cursor.crc_valid)) {
+                different = true;
+                if (clocks) {
+                    Turn sd;
+                    if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
+                        return with_file(fs, PagePaths, O_RDWR | O_CREAT, [&](int fd) {
+                            RecordingIndex index(node, split);
+                            return order < 0 ? index.erase(fd,sealed,next.version,next.clock_files,row)
+                                             : index.store(fd,sealed,next.version,next.clock_files,row);
+                        });
+                    })) return false;
+                }
+                if (!changed(row)) return false;
+            }
+            if (order <= 0) s.positioned = false;
+            if (order >= 0) return true;
+        }
+    };
+    Items<Name> sources;
+    if (!names(OximetryCsv::Root,sources,true,O2Ring::valid_source,capacity_failed,only)) return false;
+    sort_sources(sources,true);
+    for (size_t i = 0; i < sources.count; ++i) {
+        const auto source = sources.p[i].text;
+        const auto dir = std::string(OximetryCsv::Root) + "/" + source;
+        RecordingRow row{};
+        strcpy(row.source,source);
+        auto file = [&](const FileMeta &f) {
+            strcpy(row.filename,f.text);
+            row.fdate=f.fdate; row.ftime=f.ftime; row.file_size=f.size;
+        };
+        if (clocks) {
+            row.type = RecordingType::ClockFile;
+            if (!clock_files(dir + "/clock",true,capacity_failed,[&](const auto &, uint32_t ym, const FileMeta &f) {
+                file(f); row.folder_date=ym;
+                return merge(&row,false);
+            })) return false;
+        } else if (!recording_days(dir,"",capacity_failed,[&](const char *day) {
+            Items<FileMeta> files;
+            if (!file_metadata(dir + "/" + day,files,[&](std::string_view name) {
+                if (name.size()==22 && name.substr(18)==".rev") name.remove_suffix(4);
+                return OxiExport::recording(source,day,name) != OxiExport::Kind::Other;
+            },capacity_failed)) return false;
+            if (files.count > 1) std::sort(files.p, files.p + files.count,
+                [](const FileMeta &a, const FileMeta &b) { return strcmp(a.text,b.text)<0; });
+            row.folder_date = strtoul(day,nullptr,10);
+            for (size_t j=0; j<files.count; ++j) {
+                const auto &f = files.p[j];
+                const std::string_view n(f.text);
+                const bool bin = n.size()==18 && n.substr(14)==".bin";
+                if (!bin && !OximetryCsv::live_file(n)) continue;
+                file(f);
+                row.type=bin ? RecordingType::Bin : RecordingType::Live;
+                row.bin_revision=0;
+                size_t k=j+1;
+                if (bin && k<files.count && std::string_view(files.p[k].text)==std::string(f.text)+".rev")
+                    row.bin_revision=files.p[k++].size;
+                const bool missing = bin && (k==files.count ||
+                    std::string_view(files.p[k].text)!=std::string(n.substr(0,14))+".csv");
+                if (!merge(&row,missing)) return false;
+            }
+            return true;
+        })) return false;
+    }
+    const bool ok = merge(nullptr,false);
+    s.reset();
+    return ok;
+}
+
 bool Append::reconcile(OxiArchive::Turn &sd, unsigned kind, const OximetryChange &scope, const Recording *recording,
                        bool *retained_by_entry, const V6::RecordingRow **matched) {
     auto &s = sweep[kind];
@@ -1166,7 +1318,10 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
                     uint32_t edf_revision, Identity &result) {
     using namespace V6;
     if (next.epoch != card_epoch()) return false;
-    const bool same = current.version && current.epoch == next.epoch && !bindings_dirty && !utc_dirty && current.paths.address == next.paths.address &&
+    const bool same = current.version && current.epoch == next.epoch && current.applied_intent == next.applied_intent &&
+        current.inventory_format == next.inventory_format && current.edf_generation == next.edf_generation &&
+        current.zone_crc == next.zone_crc && !memcmp(&current.clock_files,&next.clock_files,sizeof(next.clock_files)) &&
+        !bindings_dirty && !utc_dirty && current.paths.address == next.paths.address &&
         current.paths.generation == next.paths.generation &&
         std::none_of(std::begin(dirty_months), std::end(dirty_months), [](uint8_t bits) { return bits != 0; });
     const auto ok = sd.run([&](fs::FS &fs) {
@@ -1198,7 +1353,7 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
                 for (unsigned bits = dirty_months[i]; bits; bits &= bits - 1)
                     if (!with_month(fs, i * 8 + __builtin_ctz(bits), O_RDWR, sync)) return false;
             return (!utc_dirty || with_file(fs, PageUtc, O_RDWR, sync)) &&
-                   (!next.paths.generation || with_file(fs, PagePaths, O_RDWR, sync));
+                   ((!next.paths.generation && !next.clock_files.generation) || with_file(fs, PagePaths, O_RDWR, sync));
         };
         V6::Seal pub{next.epoch, next.archive_id, {}, 0};
         if (!spare(0, next.version, seal.root, older.root, pub.root)) return false;

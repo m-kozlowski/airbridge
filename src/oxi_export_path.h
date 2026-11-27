@@ -44,9 +44,11 @@ template<class FS> bool before_publish(FS &fs, const char *path) {
 }
 
 namespace O2Ring {
-template<class FS> bool before_replace(FS &fs, const char *path) {
+template<class FS> bool before_install(FS &fs, const char *path, bool replace) {
     const std::string_view name(path);
-    return name.size() < 4 || name.substr(name.size() - 4) != ".bin" ||
-           OxiExport::day_path(name).empty() || OxiExport::advance_revision(fs, std::string(path) + ".rev");
+    if (name.size() < 4 || name.substr(name.size() - 4) != ".bin" || OxiExport::day_path(name).empty()) return true;
+    const auto marker = std::string(path) + ".rev";
+    if (replace) return OxiExport::advance_revision(fs, marker);
+    return !fs.exists(marker.c_str()) || fs.remove(marker.c_str());
 }
 }

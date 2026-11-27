@@ -36,6 +36,7 @@
 #include <esp_heap_caps.h>
 #include "sd_card_epoch.h"
 #include "sd_upload_restore.h"
+#include "sd_oxi_intent.h"
 #include "memory_manager.h"
 #include "uart_arbiter.h"
 #include "airsense_state.h"
@@ -1436,6 +1437,14 @@ uint64_t card_epoch() {
 #endif
 }
 
+bool oximetry_needs_reconciliation() {
+#if AB_USB_MSC_ENABLED
+    return oxi_usb_pending;
+#else
+    return false;
+#endif
+}
+
 void oximetry_reconciled() {
 #if AB_USB_MSC_ENABLED
     if (!oxi_usb_pending) return;
@@ -1546,7 +1555,7 @@ static FolderHistory &folder_history(FileScope scope) {
     return recent[scope == FileScope::RingSamples ? 2 : scope == FileScope::LiveOximetry];
 }
 
-static OximetryChange oximetry_folder(const char *path) {
+OximetryChange oximetry_folder(const char *path) {
     OximetryChange folder;
     constexpr char prefix[] = "/airbridge/oximetry/";
     if (!path || strncasecmp(path, prefix, sizeof(prefix) - 1)) return folder;
@@ -1887,6 +1896,21 @@ bool recover_upload(fs::FS &fs, const char *create_only) {
     return ok || (create_only && !paths_overlap(create_only, pending));
 }
 
+uint32_t oximetry_scope_mask(const char *path) {
+    const auto scopes = file_scope_mask(path);
+    return unsigned(bool(scopes & (1u << unsigned(FileScope::Oximetry)))) |
+           (unsigned(bool(scopes & (1u << unsigned(FileScope::LiveOximetry)))) << 1);
+}
+
+static bool record_edit(fs::FS &fs, OxiIntent::Op op, const char *path, const char *destination = nullptr) {
+    return (!oximetry_scope_mask(path) && (!destination || !oximetry_scope_mask(destination))) ||
+           OxiIntent::append(fs, op, path, destination);
+}
+
+bool before_file_edit(fs::FS &fs, const char *path, const char *destination) {
+    return record_edit(fs, destination ? OxiIntent::Op::Rename : OxiIntent::Op::Remove, path, destination);
+}
+
 void file_edited(fs::FS &fs, const char *path, const char *destination) {
     notify_files_changed(path, destination);
     if (!status.upload_recovery[0]) return;
@@ -1909,8 +1933,12 @@ const char *Session::publish_file(const char *temporary, const char *path,
             file.close();
             if (!overwrite) { error = "file_exists"; return false; }
             if (fs.exists(backup)) { error = "backup_exists"; return false; }
-            if (!O2Ring::before_replace(fs, path)) return false;
         }
+        if (!record_edit(fs, exists ? OxiIntent::Op::Replace : OxiIntent::Op::Create, path)) {
+            error = "oximetry_intent_failed";
+            return false;
+        }
+        if (!O2Ring::before_install(fs, path, exists)) return false;
         if (!OxiExport::before_publish(fs, path)) { error = "day_revision_write"; return false; }
         if (exists && upload_id && !UploadRestore::arm(fs, upload_id, path)) {
             recover_upload(fs);

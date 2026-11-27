@@ -530,28 +530,48 @@ RecordingIndex::Lookup RecordingIndex::next_leaf(int fd, Ref head, const Recordi
                                                   unsigned &slot) const {
     if (!head.generation) return head.address ? Lookup::Error : Lookup::Missing;
     const auto key = path_key(row);
-    auto &trail = cursor.trail;
-    RecordingRow next;
-    if (!cursor.root.generation) {
-        cursor.root = head;
-        if (!descend_path(trail, fd, head, key, node_)) return Lookup::Error;
-        bool equal;
-        slot = path_slot(node_, key, next, equal) + unsigned(equal);
-        if (slot < node_.header().count) return Lookup::Found;
-    } else if (!same(cursor.root, head)) return Lookup::Error;
-    while (trail.depth) {
-        const auto parent = trail.parents[--trail.depth];
-        if (!load_path(fd, parent.ref, node_)) return Lookup::Error;
-        if (parent.slot + 1 >= node_.header().count) continue;
-        PathBranch branch;
-        if (!node_.get((parent.slot+1)*sizeof(branch), &branch, sizeof(branch)) ||
-            !branch.child.generation || branch.child.generation > parent.ref.generation) return Lookup::Error;
-        trail.parents[trail.depth++] = {parent.ref, parent.slot+1};
-        slot = 0;
-        return descend_path(trail, fd, branch.child, {}, node_) && node_.get(0, &next, sizeof(next)) &&
-               path_order(next, key) > 0 ? Lookup::Found : Lookup::Error;
+    bool seek = !cursor.root.generation;
+    if (!seek && !same(cursor.root, head)) return Lookup::Error;
+    Ref ref = seek ? head : Ref{};
+    cursor.root = head;
+    for (;;) {
+        if (!ref.generation) {
+            while (cursor.depth) {
+                auto &l = cursor.levels[cursor.depth-1];
+                if (l.at < l.count) { ref = l.children[l.at++]; break; }
+                --cursor.depth;
+            }
+            if (!ref.generation) return Lookup::Missing;
+        }
+        if (!load_path(fd, ref, node_)) return Lookup::Error;
+        const auto h = node_.header();
+        if (h.kind == Kind::Recordings) {
+            RecordingRow next;
+            slot = 0;
+            if (seek) {
+                bool equal;
+                slot = path_slot(node_, key, next, equal);
+                if (equal) ++slot;
+            }
+            if (slot < h.count) return node_.get(slot*sizeof(next), &next, sizeof(next)) &&
+                path_order(next,key) > 0 ? Lookup::Found : Lookup::Error;
+            ref = {}; seek = false;
+            continue;
+        }
+        if (cursor.depth == sizeof(cursor.levels)/sizeof(cursor.levels[0])) return Lookup::Error;
+        auto &l = cursor.levels[cursor.depth++];
+        static_assert(sizeof(l.children)/sizeof(Ref) == PriorOffset / sizeof(PathBranch));
+        PathBranch b;
+        unsigned begin = 0;
+        if (seek && !path_child(node_, key, begin, b)) return Lookup::Error;
+        l.at = 0; l.count = 0;
+        for (unsigned i = begin; i < h.count; ++i) {
+            if (!node_.get(i*sizeof(b), &b,sizeof(b)) || !b.child.generation ||
+                b.child.generation > h.self.generation) return Lookup::Error;
+            l.children[l.count++] = b.child;
+        }
+        ref = {};
     }
-    return Lookup::Missing;
 }
 
 bool RecordingIndex::store_links(int fd, uint32_t generation, const RecordingRow *prior, RecordingRow &row,
@@ -608,7 +628,8 @@ bool RecordingIndex::store_links(int fd, uint32_t generation, const RecordingRow
 
 bool RecordingIndex::store(int fd, Ref published, uint32_t generation, Ref &head, const RecordingRow &row) {
     if (!generation || published.generation >= generation || (head.generation && head.generation != generation && !same(head, published)) ||
-        &node_ == &split_ || !row.count || !row.refs.generation ||
+        &node_ == &split_ || (row.type == RecordingType::ClockFile ? (row.count || row.refs.generation || row.refs.address)
+                                                                  : (!row.count || !row.refs.generation)) ||
         row.refs.generation > generation || !*row.source || !*row.filename ||
         row.source[sizeof(row.source)-1] || row.filename[sizeof(row.filename)-1]) return false;
     const auto key = path_key(row);
