@@ -190,7 +190,7 @@ struct Append {
     uint8_t dirty_months[180 * 12 / 8]{};
     OxiArchive::Items<DeviceBinding> bindings;
     OxiArchive::Items<SourceUsage> usage;
-    bool recount = false, intent_full = false;
+    bool recount = false, intent_full = false, verified_epoch = false, usb_pending = false;
     struct Scope : SdStorage::OximetryChange {
         uint8_t mask;
         bool remove_tree = false;

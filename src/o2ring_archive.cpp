@@ -377,6 +377,13 @@ bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry
     }
     converted = export_csv(base, source, b, sd, in, header, clock, input_revision, catalog_revision,
                            capacity_failed, content, scratch);
+    if (parts && !converted && !sd.run([&](fs::FS &fs) {
+            // FAT inventory can retry a missing conversion after reset. An old
+            // CSV still at its final or backup name must not pass as current.
+            bool exists;
+            return path_present(fs,(base+".csv").c_str(),exists) && !exists &&
+                   path_present(fs,(base+".csv.bak").c_str(),exists) && !exists;
+        })) return false;
     if (RingBinLayout::s_header(header)) content.bytes(track.size - sizeof(footer), footer, sizeof(footer));
     if (parts && parts->recordings.count) content.finish(parts->recordings.p[0]);
     return !capacity_failed || !*capacity_failed;

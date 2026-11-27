@@ -1462,10 +1462,12 @@ uint64_t card_epoch() {
 #endif
 }
 
-bool oximetry_needs_reconciliation() {
+bool oximetry_needs_reconciliation(uint64_t &origin) {
 #if AB_USB_MSC_ENABLED
+    origin = oxi_usb_pending ? oxi_usb_origin : 0;
     return oxi_usb_pending;
 #else
+    origin = 0;
     return false;
 #endif
 }

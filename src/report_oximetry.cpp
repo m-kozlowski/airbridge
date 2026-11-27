@@ -481,11 +481,12 @@ bool begin_scan(bool &rings, bool &live,
             return false;
         }
         if (!s.append.start(sd, expected, capacity_failed, s.ticket.fault, s.ticket.archive)) return false;
-        if (s.ticket.archive != s.append.seal.archive || s.append.seal.epoch != s.epoch) s.ticket = {};
+        if (s.ticket.archive != s.append.seal.archive ||
+            (s.append.seal.epoch != s.epoch && !s.append.repairing.rebuild())) s.ticket = {};
         s.previous = s.append.current.version != 0 && !s.append.repairing.rebuild();
         if (path_tree_order) *path_tree_order = s.previous;
         s.append.next.csv_rules=csv_rules;
-        s.cold = s.previous && (s.append.current.csv_rules!=csv_rules || s.append.intent_full ||
+        s.cold = s.previous && (s.append.current.csv_rules!=csv_rules || s.append.intent_full || s.append.usb_pending ||
                                  !expected.id || s.append.current.epoch != s.epoch ||
                                  (s.append.current.paths.generation && !s.append.current.utc.generation));
         if (s.cold) rings = live = true;
@@ -568,7 +569,7 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
     tx.next.zone_crc = crc32_ieee(reinterpret_cast<const uint8_t *>(s.zone.data()), s.zone.size());
     // The recorder may still be loading the same on-card catalogue. Its
     // publication wakes the existing scan; "not ready" is not a new axis.
-    if (s.cold && !tx.intent_full && !s.ticket.archive && tx.current.epoch == tx.next.epoch &&
+    if (s.cold && !tx.intent_full && !s.ticket.archive && tx.verified_epoch &&
         inventory && tx.current.edf_generation && tx.bindings.count &&
         catalog.supported && !catalog.ready && !catalog.error[0]) {
         wait_edf = true;
@@ -579,7 +580,7 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
     }
     const bool verified_axis = !tx.bindings.count || !tx.current.utc.generation ||
         (catalog.ready && tx.current.edf_generation == catalog.generation && tx.current.zone_crc == tx.next.zone_crc);
-    const bool boot = s.cold && !tx.intent_full && tx.current.epoch == tx.next.epoch &&
+    const bool boot = s.cold && !tx.intent_full && tx.verified_epoch &&
         (!tx.current.paths.generation || tx.current.utc.generation) &&
         inventory && verified_axis && !s.ticket.archive;
     const bool exact = !s.cold && !tx.intent_full && !s.ticket.archive && tx.forced.count &&
@@ -879,7 +880,7 @@ bool removing_folder(const char *source, const char *day) {
 bool finish_scan(bool conversions_complete) {
     if (!staging) return false;
     auto &s = *staging;
-    if (!conversions_complete) s.append.next.csv_rules=0;
+    if (!conversions_complete) s.append.next.csv_rules=s.append.current.csv_rules;
     OxiArchive::Turn sd;
     if (!sd.acquire() ||
         card_epoch() != s.epoch ||
@@ -1015,7 +1016,7 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     if (result == RegistryTurn::Done) {
         ring_files = s.files[0]; live_files = s.files[1]; ring_clocks = s.catalog.revision; ring_samples = s.samples;
         ring_zone = std::move(s.zone);
-        if (s.append.recount || last_sealed.sequence != s.append.current.version ||
+        if (s.cold || s.append.recount || last_sealed.sequence != s.append.current.version ||
             s.append.repairing.kind == OxiDayRegistry::V6::Kind::Recordings) {
             sealed_sources.swap(s.append.usage);
             OxiSources::ArchiveUpdate choices;

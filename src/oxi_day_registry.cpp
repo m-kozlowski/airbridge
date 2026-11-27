@@ -915,7 +915,7 @@ bool update_candidate(ClockTree &t,const char *source,const char *id,int64_t loc
 
 bool RingClocks::source(const char *name, ClockSource &value, bool &found, bool write) {
     found = false;
-    if (!write && (!tx.next.clocks.generation || tx.intent_full || tx.current.epoch!=tx.next.epoch)) return true;
+    if (!write && (!tx.next.clocks.generation || tx.intent_full || !tx.verified_epoch)) return true;
     OxiArchive::Turn sd;
     return sd.acquire() && clock_tree(tx,sd,write,[&](ClockTree &t) {
         ClockRow r(name,SourceKey,"summary");
@@ -1281,7 +1281,21 @@ bool Append::start(const Session &sd, Identity expected, bool *capacity_failed, 
                         (!older.root.generation || (read_root(fd, older, node) && node.get(0, &previous, sizeof(previous))));
                 })) return false;
         } else if (expected.id) return false;
-        if (requested.rebuild() && seal.archive == request_archive && seal.epoch == card_epoch()) repairing = requested;
+        const auto epoch = card_epoch();
+        verified_epoch = seal.epoch == epoch;
+#if AB_USB_MSC_ENABLED
+        uint64_t origin=0;
+        usb_pending=oximetry_needs_reconciliation(origin);
+        if (usb_pending) {
+            // Destination already sealed: a reset interrupted the NVS acknowledgment.
+            verified_epoch = origin && (origin==seal.epoch || verified_epoch) &&
+                (current.inventory_format==Root::IndexedClocks ||
+                 (current.inventory_format==Root::DirectoryEntries &&
+                  !current.clock_files.generation && !current.bindings.generation));
+            intent_full = !verified_epoch;
+        }
+#endif
+        if (requested.rebuild() && seal.archive == request_archive) repairing = requested;
         if (!repairing.rebuild() && current.bindings.generation && !with_file(fs, PageBindings, O_RDONLY, [&](int fd) {
                 for (auto ref = current.bindings;; ref.address += 3) {
                     if (!read_page(fd, Kind::Bindings, ref, node) || node.header().count > BindingsPerPage) return false;
@@ -1334,11 +1348,8 @@ bool Append::start(const Session &sd, Identity expected, bool *capacity_failed, 
             });
         if (pending == OxiIntent::Replay::Error) return false;
         intent_full |= pending == OxiIntent::Replay::Full;
-        if (intent_full) Log::logf(CAT_OXI, LOG_WARN, "Oximetry intent history incomplete; checking originals\n");
-#if AB_USB_MSC_ENABLED
-        intent_full |= oximetry_needs_reconciliation();
-#endif
-        next.epoch = card_epoch();
+        if (pending == OxiIntent::Replay::Full) Log::logf(CAT_OXI, LOG_WARN, "Oximetry intent history incomplete; checking originals\n");
+        next.epoch = epoch;
         if (!next.archive_id || current.epoch != next.epoch) {
             esp_fill_random(&next.archive_id, sizeof(next.archive_id));
             if (!next.archive_id) next.archive_id = 1;
@@ -1560,13 +1571,17 @@ bool Append::inventory(bool clocks, const char *only,
                     if (!s.ended) {
                         Turn sd;
                         if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
-                            return with_file(fs, PagePaths, O_RDONLY, [&](int fd) {
+                            const bool ok = with_file(fs, PagePaths, O_RDONLY, [&](int fd) {
                                 RecordingIndex index(s.page, split, capacity_failed);
                                 const auto found = index.next_leaf(fd, sealed, s.cursor, s.walk, s.slot);
                                 s.ended = found == Lookup::Missing;
                                 s.count = s.ended ? 0 : s.page.header().count;
                                 return found != Lookup::Error;
                             });
+                            bool exists;
+                            if (!ok && SdStorage::path_present(fs,PagePaths,exists) && !exists)
+                                damage = {Kind::PathIndex,0};
+                            return ok;
                         })) return false;
                     }
                 }
@@ -1977,7 +1992,7 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
             (edf_revision && *edf_revision != EdfCatalog::revision())) return false;
         if (same) {
 #if AB_USB_MSC_ENABLED
-            if (recount) oximetry_reconciled(); // The cold sweep verified the already sealed generation.
+            if (usb_pending) oximetry_reconciled();
 #endif
             return true;
         }
@@ -2017,7 +2032,7 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
             });
         });
 #if AB_USB_MSC_ENABLED
-        if (sealed && recount) oximetry_reconciled();
+        if (sealed && usb_pending) oximetry_reconciled();
 #endif
         return sealed;
     });

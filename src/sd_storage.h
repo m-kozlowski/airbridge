@@ -138,7 +138,7 @@ bool usb_transfer(bool write, uint32_t sector, uint8_t *buffer, size_t size,
 void usb_ejected();
 // SD owner only, after reconciling the archive and syncing its new seal.
 void oximetry_reconciled();
-bool oximetry_needs_reconciliation(); // SD worker only.
+bool oximetry_needs_reconciliation(uint64_t &origin); // SD worker only; zero is not proof of origin.
 
 // External file changes are scoped to the owners that consume those paths.
 // Recorder/catalog commits and private cache writes retain their own revisions.
