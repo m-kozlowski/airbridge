@@ -8,6 +8,7 @@ class FS;
 }
 
 namespace OxiLive {
+inline constexpr char PendingDir[] = "/airbridge/oxi-index/live-pending";
 void init();
 // Called at reception. A null BLE address denotes UDP; otherwise the six
 // bytes are in NimBLE wire order. No filesystem work or waiting here.
@@ -17,7 +18,7 @@ void start_segment(uint32_t tick, int64_t native, WiFiSetup::WallTime esp);
 void end_segment(uint32_t tick);
 // Recorder only, under its existing SD lease and after draining UART.
 void drain(fs::FS &card);
-// Enumerate only the source roots, not historical date directories.
-bool recover_partials();
+// Older firmware left .part files at each source root.
+bool recover_partials(bool include_legacy = true);
 bool open_partial(const char *path);
 }

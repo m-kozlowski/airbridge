@@ -2,7 +2,6 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "oxi_live.h"
 #include "oximetry_csv.h"
-#include "oxi_export_path.h"
 #include "airsense_state.h"
 #include "debug_log.h"
 #include "edf_clock_stamp.h"
@@ -58,7 +57,7 @@ uint32_t media = UINT32_MAX; // Owned by the CSV task, frozen while a chunk is p
 // Only the CSV task submits a chunk. Its paths and buffer stay alive until
 // the recorder acknowledges the write, or the task withdraws it unclaimed.
 struct Chunk {
-    const std::string &part, &final, &parent;
+    const std::string &part, &final;
     const char *bytes; // null publishes the finished file
     size_t count;
     uint32_t offset;
@@ -68,13 +67,7 @@ struct Chunk {
 
     bool direct(fs::FS &fs) {
         if (mount_revision() != media) return false;
-        if (!bytes) {
-            if ((!fs.exists(parent.c_str()) && !fs.mkdir(parent.c_str())) || fs.exists(final.c_str()) ||
-                !OxiExport::before_publish(fs, final.c_str()) || !fs.rename(part.c_str(), final.c_str()))
-                return false;
-            notify_files_changed(final.c_str());
-            return true;
-        }
+        if (!bytes) return false; // Only the background session publishes a final name.
         if (!created && (fs.exists(part.c_str()) || fs.exists(final.c_str()))) return false;
         auto f = fs.open(part.c_str(), created ? "r+" : "w", !created);
         if (!f) return false;
@@ -122,8 +115,9 @@ Result submit(Chunk &chunk) {
     return chunk.ok ? Result::Idle : Result::Error;
 }
 
+bool awaiting_publish = false; // Owned by oxi_csv; the directory survives reset.
 struct Recording {
-    std::string part, final, parent;
+    std::string part, final;
     uint8_t peer[6]{};
     char *buf = nullptr;
     size_t used = 0;
@@ -139,7 +133,7 @@ struct Recording {
     }
     Result flush() {
         if (!used) return Result::Idle;
-        Chunk chunk{part, final, parent, buf, used, committed, created};
+        Chunk chunk{part, final, buf, used, committed, created};
         auto result = submit(chunk);
         if (result != Result::Idle) return result;
         committed += used;
@@ -149,9 +143,20 @@ struct Recording {
     Result finish() {
         auto result = flush();
         if (result != Result::Idle) return result;
-        Chunk rename{part, final, parent, nullptr, 0, committed, created};
-        result = submit(rename);
-        if (result != Result::Idle) return result;
+        if (!recorder.load()) {
+            // Do not hand a rename to drain() if a new EDF segment starts.
+            Session sd;
+            if (!sd.begin(Access::LiveOximetry)) return Result::Busy;
+            Chunk publish{part, final, nullptr, 0, committed, created};
+            const bool ok = media == mount_revision() && publish.background(sd);
+            const bool error = !ok && sd.valid();
+            sd.end();
+            if (!ok) return error ? Result::Error : Result::Busy;
+        } else {
+            // flush() already closed the complete prefix in PendingDir.
+            // No marker, rename or extra sync on the EDF recorder's lease.
+            awaiting_publish = true;
+        }
         clear();
         return Result::Idle;
     }
@@ -170,9 +175,8 @@ struct Recording {
         snprintf(id, sizeof(id), "live-%s-%lld-%08lx.csv", date, (long long)s.epoch_ms(),
                  (unsigned long)esp_random());
         const std::string base = std::string(OximetryCsv::Root) + "/" + source + "/";
-        part = base + id + ".part";
-        parent = base + date;
-        final = parent + "/" + id;
+        part = std::string(PendingDir) + "/" + source + "+" + id + ".part";
+        final = base + date + "/" + id;
         buf = static_cast<char *>(aircannect::Memory::alloc_large(WRITE_CHUNK_BYTES));
         if (!buf) return false;
         used = snprintf(buf, WRITE_CHUNK_BYTES,
@@ -239,10 +243,12 @@ Result step(uint32_t now) {
     if (!recorder.load() && !AirSenseState::live_oximetry_allowed()) return Result::Busy;
     Sample s;
     const bool queued = xQueuePeek(input, &s, 0);
-    if (!queued && !recovered && !recorder.load() && int32_t(now - next_recovery) >= 0 &&
+    if (!queued && (!recovered || awaiting_publish) && !recorder.load() && int32_t(now - next_recovery) >= 0 &&
         AirSenseState::local_background_allowed()) {
-        recovered = recover_partials();
-        if (!recovered) next_recovery = now + 5000;
+        if (recover_partials(!recovered)) {
+            recovered = true;
+            awaiting_publish = false;
+        } else next_recovery = now + 5000;
     }
     const uint32_t segment = segment_at(now).id;
     for (auto &f : files) {
