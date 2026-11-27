@@ -722,11 +722,21 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
         return sd.acquire() && (*path.file ? tx.erase(sd,path) : tx.reconcile(sd,csv,path,nullptr));
     };
     const size_t candidates_end=rows.count;
+    const bool check_ring_csv = boot && tx.current.csv_rules != tx.next.csv_rules;
     if (boot) {
         // Source counts come from the sealed rows, not another pass over the originals.
         tx.recount = false;
         if (!tx.inventory(false, "", [&](const RecordingRow &r, Difference) {
             const bool csv = r.type == RecordingType::Live;
+            if (!csv && check_ring_csv) {
+                if (scanning_source(r.source)) return true;
+                Scope source{};
+                source.mask = 1;
+                strlcpy(source.source,r.source,sizeof(source.source));
+                // Keep narrower journal entries: rename and marker recovery
+                // need their paths even when the conversion covers the source.
+                return tx.forced.push(source,s.capacity);
+            }
             for (size_t i=0; i<tx.forced.count; ++i) {
                 const auto &range = tx.forced.p[i];
                 if ((range.mask & (csv ? 2 : 1)) && !*range.file && !strcasecmp(range.source,r.source) &&
@@ -773,8 +783,10 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
     for (size_t i=0; i<tx.forced.count; ++i) {
         const auto &path = tx.forced.p[i];
         if (boot && *path.file) continue;
-        for (unsigned k=0; k<2; ++k)
+        for (unsigned k=0; k<2; ++k) {
+            if (check_ring_csv && !k && *path.day && scanning_source(path.source)) continue;
             if ((path.mask & (1u<<k)) && !apply(path,k,true)) return false;
+        }
     }
     rings = live = s.replaces[0] = s.replaces[1] = false;
     return true;
