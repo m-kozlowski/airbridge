@@ -1543,8 +1543,8 @@ bool Append::renamed_timestamp(const Recording &file, bool &mismatch) {
 
 // Merge the ordered originals with the sealed path tree. Only a completed
 // directory walk may consume the tail as missing.
-bool Append::inventory(bool clocks, const char *only, bool &different,
-                       const std::function<bool(const V6::RecordingRow &)> &changed) {
+bool Append::inventory(bool clocks, const char *only,
+                       const std::function<bool(const V6::RecordingRow &, Difference)> &changed) {
     using namespace OxiArchive;
     using namespace V6;
     using Lookup = RecordingIndex::Lookup;
@@ -1585,14 +1585,14 @@ bool Append::inventory(bool clocks, const char *only, bool &different,
                 input->fdate == s.cursor.fdate && input->ftime == s.cursor.ftime &&
                 input->bin_revision == s.cursor.bin_revision;
             bool reread = false;
-            for (size_t i=0; !clocks && i<forced.count; ++i) {
+            for (size_t i=0; i<forced.count; ++i) {
                 const auto &scope = forced.p[i];
+                if (clocks != scope.clock_file()) continue;
                 if ((scope.mask & (row.type==RecordingType::Live ? 2 : 1)) &&
                     !strcasecmp(row.source,scope.source) && (!*scope.day || row.folder_date==strtoul(scope.day,nullptr,10)) &&
                     (!*scope.file || !strcasecmp(row.filename,scope.file))) { reread=true; break; }
             }
             if (!metadata || missing_csv || reread) {
-                different = true;
                 if (clocks) {
                     Turn sd;
                     if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
@@ -1603,7 +1603,8 @@ bool Append::inventory(bool clocks, const char *only, bool &different,
                         });
                     })) return false;
                 }
-                if (!changed(row)) return false;
+                if (!changed(row,order>0 ? Difference::Added : order<0 ? Difference::Removed : Difference::Changed))
+                    return false;
             }
             if (order <= 0) s.positioned = false;
             if (order >= 0) return true;

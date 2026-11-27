@@ -602,29 +602,41 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
     order_clocks();
     const bool several=tx.forced.count>1 && tx.forced.p[1].clock_file();
     bool clock_delta=false;
+    using Scope = OxiDayRegistry::Append::Scope;
+    using Difference = OxiDayRegistry::Append::Difference;
+    constexpr auto scratch = OxiDayRegistry::Scratch::Inventory;
+    auto &rows = s.differences;
+    auto load_scope = [&](size_t i, Scope &path) {
+        Turn sd;
+        return ((i>=rows.base && i<rows.base+rows.used) || sd.acquire()) && rows.read(sd,scratch,i,&path,1);
+    };
+    auto new_clock = [&](const Scope &edit, bool multiple, bool &bounded) {
+        const ClockSelection select=[&](const Session &sd,const char *source,std::string_view id) {
+            Scope path{};
+            path.mask=1;
+            strlcpy(path.source,source,sizeof(path.source));
+            id.copy(path.day,8); id.copy(path.file,14); strcpy(path.file+14,".bin");
+            for (size_t k=0; k<tx.forced.count; ++k) {
+                const auto &other=tx.forced.p[k];
+                if ((other.mask & 1) && !strcasecmp(source,other.source) &&
+                    (!*other.day || !strcmp(path.day,other.day)) &&
+                    (!*other.file || !strcasecmp(path.file,other.file))) return true;
+            }
+            bool first=true;
+            return (!multiple || s.clocks.first_selection(sd,source,path.file,first)) &&
+                   (!first || rows.append(sd,scratch,&path,1));
+        };
+        return clock(edit.source,strtoul(edit.day,nullptr,10),edit.file,s.capacity,select,bounded);
+    };
     for (size_t i=0; i<tx.forced.count;) {
         auto edit=tx.forced.p[i];
-        if (!(edit.mask&1) || !edit.clock_file()) { ++i; continue; }
+        // A cold FAT merge sees both this intent and the sealed entry.
+        if (boot || !(edit.mask&1) || !edit.clock_file()) { ++i; continue; }
         bool added=false;
         if (exact && !edit.reset_clocks && tx.next.clocks.generation && !tx.new_clock_entry(edit,added)) return false;
         if (added) {
-            const ClockSelection select=[&](const Session &sd,const char *source,std::string_view id) {
-                OxiDayRegistry::Append::Scope path{};
-                path.mask=1;
-                strlcpy(path.source,source,sizeof(path.source));
-                id.copy(path.day,8); id.copy(path.file,14); strcpy(path.file+14,".bin");
-                for (size_t k=0; k<tx.forced.count; ++k) {
-                    const auto &other=tx.forced.p[k];
-                    if ((other.mask & 1) && !strcasecmp(source,other.source) &&
-                        (!*other.day || !strcmp(path.day,other.day)) &&
-                        (!*other.file || !strcasecmp(path.file,other.file))) return true;
-                }
-                bool first=true;
-                return (!several || s.clocks.first_selection(sd,source,path.file,first)) &&
-                       (!first || s.differences.append(sd,OxiDayRegistry::Scratch::Inventory,&path,1));
-            };
             bool bounded=false;
-            if (!clock(edit.source,strtoul(edit.day,nullptr,10),edit.file,s.capacity,select,bounded)) return false;
+            if (!new_clock(edit,several,bounded)) return false;
             edit.reset_clocks=!bounded;
             if (bounded) { clock_delta=true; tx.forced.p[i].mask=0; ++i; continue; }
         }
@@ -634,18 +646,29 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
         order_clocks();
         i=0; // The widened prefix also consumes other edits in this source.
     }
+    auto invalidate_source = [&](const char *source) {
+        if (!s.clocks.forget(source)) return false;
+        if (!boot) return true;
+        Scope all{};
+        all.mask=1;
+        strlcpy(all.source,source,sizeof(all.source));
+        return tx.force(all);
+    };
     auto clocks_for = [&](const char *source) {
-        bool different = false;
         char invalidated[33]{};
-        return tx.inventory(true, source, different, [&](const RecordingRow &r) {
+        return tx.inventory(true, source, [&](const RecordingRow &r, Difference difference) {
             if (!strcmp(invalidated,r.source)) return true;
+            if (boot && difference==Difference::Added && tx.next.clocks.generation) {
+                Scope path{};
+                path.mask=1;
+                strlcpy(path.source,r.source,sizeof(path.source));
+                snprintf(path.day,sizeof(path.day),"%06u",unsigned(r.folder_date));
+                strlcpy(path.file,r.filename,sizeof(path.file));
+                Turn sd;
+                return (rows.used<std::size(rows.data) || sd.acquire()) && rows.append(sd,scratch,&path,1);
+            }
             strlcpy(invalidated,r.source,sizeof(invalidated));
-            if (!s.clocks.forget(r.source)) return false;
-            if (!boot) return true;
-            OxiDayRegistry::Append::Scope all{};
-            all.mask = 1;
-            strlcpy(all.source,r.source,sizeof(all.source));
-            return tx.force(all);
+            return invalidate_source(r.source);
         });
     };
     if (edf_delta) {
@@ -658,7 +681,8 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
                           s.previous ? "rescan" : "rebuild", tx.forced.count);
 #endif
     for (size_t i=0; i<tx.forced.count; ++i)
-        if ((tx.forced.p[i].mask & 1) && tx.forced.p[i].reset_clocks && !s.clocks.forget(tx.forced.p[i].source))
+        if ((tx.forced.p[i].mask & 1) && tx.forced.p[i].reset_clocks && !(boot && tx.forced.p[i].clock_file()) &&
+            !s.clocks.forget(tx.forced.p[i].source))
             return false;
     if (exact) {
         for (size_t i=0; i<tx.forced.count; ++i) {
@@ -669,6 +693,21 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
         if (!clocks_for(tx.current.inventory_format && !s.cold ? s.folders[0].source : "")) return false;
     }
     if (!boot && !exact && !edf_delta) return true;
+    auto scanning_source = [&](const char *source) {
+        return std::any_of(tx.forced.p,tx.forced.p+tx.forced.count,[&](const auto &r) {
+            return (r.mask&1) && !*r.day && !strcasecmp(r.source,source);
+        });
+    };
+    const size_t observations = boot ? rows.count : 0;
+    for (size_t i=0; i<observations; ++i) {
+        Scope path{};
+        if (!load_scope(i,path)) return false;
+        if (scanning_source(path.source)) continue;
+        bool bounded=false;
+        if (!new_clock(path,observations>1,bounded)) return false;
+        if (bounded) clock_delta=true;
+        else if (!invalidate_source(path.source)) return false;
+    }
     auto apply = [&](const SdStorage::OximetryChange &path, bool csv, bool samples_changed) {
         s.folders[csv] = path;
         s.visited[csv] = false;
@@ -679,11 +718,11 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
         Turn sd;
         return sd.acquire() && (*path.file ? tx.erase(sd,path) : tx.reconcile(sd,csv,path,nullptr));
     };
+    const size_t candidates_end=rows.count;
     if (boot) {
         // Source counts come from the sealed rows, not another pass over the originals.
-        bool different = false;
         tx.recount = false;
-        if (!tx.inventory(false, "", different, [&](const RecordingRow &r) {
+        if (!tx.inventory(false, "", [&](const RecordingRow &r, Difference) {
             const bool csv = r.type == RecordingType::Live;
             for (size_t i=0; i<tx.forced.count; ++i) {
                 const auto &range = tx.forced.p[i];
@@ -696,25 +735,33 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
             strlcpy(path.file,r.filename,sizeof(path.file));
             snprintf(path.day,sizeof(path.day),"%08u",unsigned(r.folder_date));
             Turn sd;
-            auto &page = s.differences;
-            return (page.used < std::size(page.data) || sd.acquire()) &&
-                   page.append(sd,OxiDayRegistry::Scratch::Inventory,&path,1);
+            return (rows.used<std::size(rows.data) || sd.acquire()) && rows.append(sd,scratch,&path,1);
         })) return false;
     }
     if (boot || edf_delta || clock_delta) {
         // Conversion (including logging invalid BINs) must not run on top
         // of the directory walk or while its sealed-path cursor is live.
-        for (size_t i=0; i<s.differences.count; ++i) {
-            OxiDayRegistry::Append::Scope path{};
-            {
-                Turn sd;
-                auto &page = s.differences;
-                if ((i < page.base || i >= page.base + page.used) && !sd.acquire()) return false;
-                if (!page.read(sd,OxiDayRegistry::Scratch::Inventory,i,&path,1)) return false;
+        for (size_t i=observations; i<rows.count; ++i) {
+            Scope path{};
+            if (!load_scope(i,path)) return false;
+            if (boot && i<candidates_end) {
+                // The FAT differences at the tail are in sealed path order.
+                size_t lo=candidates_end, hi=rows.count;
+                bool covered=false;
+                while (lo<hi) {
+                    const size_t mid=lo+(hi-lo)/2;
+                    Scope entry{};
+                    if (!load_scope(mid,entry)) return false;
+                    int cmp=strcmp(entry.source,path.source);
+                    if (!cmp) cmp=strcmp(entry.day,path.day);
+                    if (!cmp) cmp=strcmp(entry.file,path.file);
+                    if (!cmp) { covered=true; break; }
+                    if (cmp<0) lo=mid+1;
+                    else hi=mid;
+                }
+                if (covered) continue;
             }
-            if (clock_delta && std::any_of(tx.forced.p,tx.forced.p+tx.forced.count,[&](const auto &other) {
-                return (other.mask & 1) && !*other.day && !strcasecmp(other.source,path.source);
-            })) continue;
+            if (path.mask==1 && scanning_source(path.source)) continue;
             if (!apply(path,path.mask == 2,boot)) return false;
         }
     }

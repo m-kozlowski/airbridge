@@ -27,6 +27,11 @@ template<class T, size_t N> struct ScanPage {
         return true;
     }
     bool append(const SdStorage::Session &sd, Scratch table, const T *p, size_t n) {
+        // A lookup can leave the cursor before a partially filled tail page.
+        if (n && base + used != count && count % N) {
+            T tail{};
+            if (!read(sd, table, count - 1, &tail, 1)) return false;
+        }
         while (n) {
             if (used == N) {
                 if (!flush(sd, table)) return false;
@@ -197,8 +202,9 @@ struct Append {
     bool force(Scope scope);
     bool new_clock_entry(const Scope &scope, bool &added);
     bool renamed_timestamp(const ReportOximetry::Recording &file, bool &mismatch);
-    bool inventory(bool clocks, const char *source, bool &different,
-                   const std::function<bool(const V6::RecordingRow &)> &changed);
+    enum class Difference { Added, Changed, Removed };
+    bool inventory(bool clocks, const char *source,
+                   const std::function<bool(const V6::RecordingRow &, Difference)> &changed);
     // With candidates, compare sealed and current clock windows and collect
     // intersecting BINs. Without it, initialize the map after a full scan.
     bool clock_windows(const EdfCatalog::Status &catalog, ScanPage<Scope,8> *candidates);
