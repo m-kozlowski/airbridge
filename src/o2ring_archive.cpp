@@ -25,6 +25,7 @@ unsigned pending_work = 0;
 uint32_t observed_catalog = 0;
 bool waiting_for_archive_change = false;
 bool waiting_for_catalog = false;
+EdfCatalog::AlignmentWait metadata_wait;
 uint32_t retry_delay = 0, retry_at = 0;
 
 struct Bin : Recording {
@@ -491,10 +492,11 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
 
 bool scan(bool rings = true, bool live = true, bool incremental = false, bool *capacity_failed = nullptr) {
     waiting_for_catalog = false;
+    metadata_wait = {};
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
     bool tree_order = false;
     if (!ReportOximetry::begin_scan(rings, live, old_files, old_live, observed_catalog,
-                                     capacity_failed, &tree_order)) return false;
+                                     capacity_failed, &tree_order, &metadata_wait)) return false;
     auto parse = [&](const OximetryChange &file, bool csv, const ReportOximetry::VisitRecording &visit) {
         return csv ? ReportOximetry::scan_live(file, capacity_failed, visit) :
             archive_source(file.source, file.day, visit, capacity_failed, file.file, incremental);
@@ -593,6 +595,7 @@ void archive_work(unsigned work) {
              !AirSenseState::local_background_allowed())
         finish_attempt(remaining, Retry::Soon, "sd-unavailable");
     else if (waiting_for_catalog) finish_attempt(remaining, Retry::Catalog, "wait-edf");
+    else if (metadata_wait.pending()) finish_attempt(remaining, Retry::Catalog, "wait-edf-metadata");
     else if (Turn::stop == Turn::Stop::InputsChanged || epoch != card_epoch() || observed_catalog != EdfCatalog::revision() ||
              rings != files_revision(FileScope::Oximetry) || live != files_revision(FileScope::LiveOximetry))
         finish_attempt(remaining, Retry::Soon, "inputs-changed");
@@ -619,6 +622,7 @@ void start_archive() {
     const unsigned work = changed | pending_work;
     // Ready and error both advance the EDF catalogue revision.
     if (waiting_for_catalog && !changed) return;
+    if (!changed && metadata_wait.pending() && !metadata_wait.signalled()) return;
     if (!work || (!changed && int32_t(millis() - retry_at) < 0)) return;
     if (changed) retry_delay = 0;
     files = f;

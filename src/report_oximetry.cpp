@@ -446,13 +446,15 @@ void discard_scan() {
 }
 
 bool begin_scan(bool &rings, bool &live,
-                uint32_t rfiles, uint32_t lfiles, uint32_t &observed_catalog, bool *capacity_failed, bool *path_tree_order) {
+                uint32_t rfiles, uint32_t lfiles, uint32_t &observed_catalog, bool *capacity_failed,
+                bool *path_tree_order, EdfCatalog::AlignmentWait *metadata_wait) {
     if (path_tree_order) *path_tree_order = false;
     staging.reset();
     auto *mem = aircannect::Memory::alloc_large(sizeof(Scan), false);
     if (!mem) return no_capacity(capacity_failed);
     staging.reset(new (mem) Scan{});
     auto &s = *staging;
+    s.append.metadata_wait = metadata_wait;
     const char *zone = getenv("TZ");
     s.zone = zone ? zone : "";
     s.capacity = capacity_failed; s.files[0] = rfiles; s.files[1] = lfiles; s.epoch = card_epoch();

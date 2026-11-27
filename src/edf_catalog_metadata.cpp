@@ -47,6 +47,8 @@ static Row *rows = nullptr;
 static uint32_t row_count = 0, catalog_generation = 0;
 static uint32_t files_revision = 0;
 static bool history_ready = false;
+static uint32_t alignment_notice = 0;
+static void signal_alignment() { __atomic_add_fetch(&alignment_notice, 1, __ATOMIC_RELEASE); }
 
 static StrMetadata str_metadata;
 static uint32_t str_files_revision = 0;
@@ -239,6 +241,7 @@ void catalog_reloaded(uint32_t count, uint32_t generation, bool (*read_entry)(ui
     }
     files_revision = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
     catalog_generation = generation;
+    signal_alignment();
     portENTER_CRITICAL(&live_mux);
     if (live.present && (live.value.closed || live.files_revision != files_revision)) {
         live.present = false;
@@ -256,6 +259,7 @@ void catalog_committed(uint32_t index, const Entry &entry, uint32_t count, uint3
         if (history_ready) set_entry(rows[index], entry, false);
     } else history_ready = false;
     catalog_generation = generation;
+    signal_alignment();
     xSemaphoreGive(metadata_mutex);
 }
 }
@@ -272,6 +276,7 @@ void publish_session(const SessionMetadata &session) {
                 rows[i].scanned = ALL_FILES;
                 rows[i].numeric_start = true;
                 rows[i].retry_at = 0;
+                signal_alignment();
                 break;
             }
         }
@@ -352,9 +357,11 @@ void refresh_metadata() {
         } else if (selected < row_count) {
             const Row result = inspect_file(*storage, selected_row);
             if (xSemaphoreTake(metadata_mutex, portMAX_DELAY) == pdTRUE) {
-                if (reload == reload_revision && selected < row_count &&
-                    files == SdStorage::files_revision(SdStorage::FileScope::SessionFiles))
+                if (reload == reload_revision && selected < row_count && rows[selected].scanned != ALL_FILES &&
+                    files == SdStorage::files_revision(SdStorage::FileScope::SessionFiles)) {
                     rows[selected] = result;
+                    if (result.scanned == ALL_FILES) signal_alignment();
+                }
                 xSemaphoreGive(metadata_mutex);
             }
         }
@@ -376,15 +383,24 @@ static bool project(const Row &row, int64_t anchor, Alignment &out) {
     return true;
 }
 
-bool alignment(uint32_t generation, uint32_t index, Alignment &out) {
-    if (!metadata_mutex || xSemaphoreTake(metadata_mutex, portMAX_DELAY) != pdTRUE) return false;
+AlignmentState alignment(uint32_t generation, uint32_t index, Alignment &out, AlignmentWait &wait) {
+    wait = {generation, index, __atomic_load_n(&alignment_notice, __ATOMIC_ACQUIRE)};
+    if (!metadata_mutex || xSemaphoreTake(metadata_mutex, portMAX_DELAY) != pdTRUE) return AlignmentState::Pending;
+    wait.notice = __atomic_load_n(&alignment_notice, __ATOMIC_RELAXED);
     out = {};
     const bool ready = history_ready && catalog_generation == generation && index < row_count &&
         files_revision == SdStorage::files_revision(SdStorage::FileScope::SessionFiles) &&
         (rows[index].value.esp_start.source == WiFiSetup::ClockSource::Unknown ||
          project(rows[index], EdfClockStamp::first_second(rows[index].value.esp_start), out));
     xSemaphoreGive(metadata_mutex);
-    return ready;
+    if (ready) wait = {};
+    return ready ? AlignmentState::Ready : AlignmentState::Pending;
+}
+
+bool AlignmentWait::signalled() {
+    if (!pending() || notice == __atomic_load_n(&alignment_notice, __ATOMIC_ACQUIRE)) return false;
+    Alignment out;
+    return alignment(generation,index,out,*this) != AlignmentState::Pending;
 }
 
 bool clock_window(int64_t utc, ClockWindow &out, uint32_t samples, uint32_t interval) {
@@ -531,7 +547,8 @@ namespace EdfCatalog {
 void publish_session(const SessionMetadata &) {}
 void refresh_metadata() {}
 bool clock_window(int64_t, ClockWindow &, uint32_t, uint32_t) { return false; }
-bool alignment(uint32_t, uint32_t, Alignment &) { return false; }
+AlignmentState alignment(uint32_t, uint32_t, Alignment &, AlignmentWait &wait) { wait = {}; return AlignmentState::Unsupported; }
+bool AlignmentWait::signalled() { return false; }
 void release_page(Page &page) { page = {}; }
 PageResult copy_page(const char *, Page &out, const char *, uint32_t, bool) {
     out = {};

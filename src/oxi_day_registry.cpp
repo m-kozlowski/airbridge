@@ -1006,11 +1006,12 @@ bool Append::clock_windows(const EdfCatalog::Status &catalog, ScanPage<Scope,8> 
             if (!changed(i)) continue;
             Alignment before{}, after{};
             leaf.get((i-base)*sizeof(before),&before,sizeof(before));
-            if (i<catalog.entries && !EdfCatalog::alignment(catalog.generation,i,after)) {
-                // A not-yet-inspected EDF is not an empty interval. Retain
-                // the full scanner's clock_window readiness checks instead.
-                next.edf_windows = {};
-                return true;
+            if (i<catalog.entries) {
+                EdfCatalog::AlignmentWait local;
+                const auto state = EdfCatalog::alignment(catalog.generation,i,after,
+                                                         metadata_wait ? *metadata_wait : local);
+                if (state == EdfCatalog::AlignmentState::Pending) return false;
+                if (state == EdfCatalog::AlignmentState::Unsupported) { next.edf_windows = {}; return true; }
             }
             if (!memcmp(&before,&after,sizeof(before))) continue;
             if (candidates && (!select_ring_window(sd,current.utc,node,before,*candidates) ||

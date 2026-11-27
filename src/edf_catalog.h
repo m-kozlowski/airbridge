@@ -101,7 +101,13 @@ bool clock_window(int64_t esp_seconds, ClockWindow &out, uint32_t samples = 1, u
 struct Alignment {
     int64_t anchor = 0, first = 0, end = 0, offset = 0;
 };
-bool alignment(uint32_t generation, uint32_t index, Alignment &out);
+enum class AlignmentState { Ready, Pending, Unsupported };
+struct AlignmentWait {
+    uint32_t generation = 0, index = UINT32_MAX, notice = 0;
+    bool pending() const { return index != UINT32_MAX; }
+    bool signalled();
+};
+AlignmentState alignment(uint32_t generation, uint32_t index, Alignment &out, AlignmentWait &wait);
 
 // Recorder/storage worker only, with SD ownership. Reloads after a filesystem
 // revision (including remount); does not reconstruct a missing existing catalog.

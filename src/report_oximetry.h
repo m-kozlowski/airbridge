@@ -4,6 +4,7 @@
 #include "crc.h"
 #include "large_text_buffer.h"
 #include <functional>
+namespace EdfCatalog { struct AlignmentWait; }
 
 namespace ReportOximetry {
 constexpr uint16_t DefaultHold = 1200;
@@ -53,7 +54,7 @@ struct Parts : OxiArchive::Items<Extent> {
 // Only ring_csv calls these. Emit complete recordings in BIN/live, path order.
 bool begin_scan(bool &rings, bool &live,
                 uint32_t rfiles, uint32_t lfiles, uint32_t &observed_catalog, bool *capacity_failed,
-                bool *path_tree_order = nullptr);
+                bool *path_tree_order = nullptr, EdfCatalog::AlignmentWait *metadata_wait = nullptr);
 bool stage_recording(Parts &parts);
 // Retain sealed extents if the BIN, winning UTC and EDF clock still match.
 bool retain_ring(const Recording &clock, bool &retained);
