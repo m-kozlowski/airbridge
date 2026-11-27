@@ -52,7 +52,7 @@ struct Parts : OxiArchive::Items<Extent> {
 };
 // Only ring_csv calls these. Emit complete recordings in BIN/live, path order.
 bool begin_scan(bool &rings, bool &live,
-                uint32_t rfiles, uint32_t lfiles, uint32_t clocks, bool *capacity_failed,
+                uint32_t rfiles, uint32_t lfiles, uint32_t &observed_catalog, bool *capacity_failed,
                 bool *path_tree_order = nullptr);
 bool stage_recording(Parts &parts);
 // Retain sealed extents if the BIN, winning UTC and EDF clock still match.
@@ -74,6 +74,7 @@ uint32_t revision();
 struct Identity { uint64_t id = 0; uint32_t version = 0, sequence = 0; };
 Identity identity();
 Identity export_identity();
+bool needs_catalog();
 // Called only by ring_csv, the sole writer of the published part tables.
 enum class RegistryTurn { Done, Failed, Parked };
 RegistryTurn rebuild_days(const SdStorage::Session &sd);

@@ -420,7 +420,8 @@ std::string ring_zone;
 struct Scan {
     bool previous = false, replaces[2]{}, invalidates[2]{}, rings = false, finished = false;
     SdStorage::OximetryChange folders[2]{};
-    uint32_t files[2]{}, clocks = 0, samples = 0;
+    uint32_t files[2]{}, samples = 0;
+    EdfCatalog::Status catalog{};
     uint64_t epoch = 0;
     std::string zone;
     Identities aliases;
@@ -445,7 +446,7 @@ void discard_scan() {
 }
 
 bool begin_scan(bool &rings, bool &live,
-                uint32_t rfiles, uint32_t lfiles, uint32_t clocks, bool *capacity_failed, bool *path_tree_order) {
+                uint32_t rfiles, uint32_t lfiles, uint32_t &observed_catalog, bool *capacity_failed, bool *path_tree_order) {
     if (path_tree_order) *path_tree_order = false;
     staging.reset();
     auto *mem = aircannect::Memory::alloc_large(sizeof(Scan), false);
@@ -454,7 +455,7 @@ bool begin_scan(bool &rings, bool &live,
     auto &s = *staging;
     const char *zone = getenv("TZ");
     s.zone = zone ? zone : "";
-    s.capacity = capacity_failed; s.files[0] = rfiles; s.files[1] = lfiles; s.clocks = clocks; s.epoch = card_epoch();
+    s.capacity = capacity_failed; s.files[0] = rfiles; s.files[1] = lfiles; s.epoch = card_epoch();
     if (!report_directory) {
         auto *p = aircannect::Memory::alloc_large(sizeof(RegistryRoot), false);
         if (!p) return no_capacity(capacity_failed);
@@ -483,7 +484,9 @@ bool begin_scan(bool &rings, bool &live,
                 if (!s.append.usage.push(sealed_sources.p[i], capacity_failed)) return false;
     }
     if (!s.previous) rings = live = true;
-    const bool same_axis = ring_clocks == clocks && s.zone == ring_zone;
+    EdfCatalog::get_status(s.catalog);
+    observed_catalog = s.catalog.revision;
+    const bool same_axis = ring_clocks == observed_catalog && s.zone == ring_zone;
     rings |= rfiles != ring_files || !same_axis;
     live |= lfiles != live_files;
     s.replaces[0] = rings; s.replaces[1] = live;
@@ -540,8 +543,7 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
     using namespace OxiDayRegistry::V6;
     auto &s = *staging;
     auto &tx = s.append;
-    EdfCatalog::Status catalog{};
-    EdfCatalog::get_status(catalog);
+    const auto &catalog = s.catalog;
     constexpr uint32_t Format = 1;
     tx.next.inventory_format = Format;
     tx.next.edf_generation = catalog.generation;
@@ -549,7 +551,7 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
     // The recorder may still be loading the same on-card catalogue. Its
     // publication wakes the existing scan; "not ready" is not a new axis.
     if (s.cold && !tx.intent_full && !s.ticket.archive && tx.current.epoch == tx.next.epoch &&
-        tx.current.inventory_format == Format && tx.current.edf_generation &&
+        tx.current.inventory_format == Format && tx.current.edf_generation && tx.bindings.count &&
         catalog.supported && !catalog.ready && !catalog.error[0]) {
         wait_edf = true;
 #ifdef AB_OXI_RESTART_PROBE
@@ -557,13 +559,13 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
 #endif
         return false;
     }
-    const bool verified_axis = !tx.current.utc.generation ||
+    const bool verified_axis = !tx.bindings.count || !tx.current.utc.generation ||
         (catalog.ready && tx.current.edf_generation == catalog.generation && tx.current.zone_crc == tx.next.zone_crc);
     const bool boot = s.cold && !tx.intent_full && tx.current.epoch == tx.next.epoch &&
         (!tx.current.paths.generation || tx.current.utc.generation) &&
         tx.current.inventory_format == Format && verified_axis && !s.ticket.archive;
     const bool exact = !s.cold && !tx.intent_full && !s.ticket.archive && tx.forced.count &&
-        tx.current.inventory_format == Format && verified_axis && s.clocks == ring_clocks && s.zone == ring_zone;
+        tx.current.inventory_format == Format && verified_axis && s.catalog.revision == ring_clocks && s.zone == ring_zone;
 #ifdef AB_OXI_RESTART_PROBE
     OxiRestartProbe::path(boot ? "inventory" : exact ? "intent" : s.previous ? "rescan" : "rebuild", tx.forced.count);
 #endif
@@ -709,7 +711,7 @@ bool retain_ring(const Recording &clock, bool &retained) {
     if (!staging || !staging->previous || staging->cold) return true;
     auto &s = *staging;
     if (s.append.repairing.kind != OxiDayRegistry::V6::Kind{}) return true;
-    if (*s.folders[0].file || s.clocks != ring_clocks || s.zone != ring_zone) return true;
+    if (*s.folders[0].file || s.catalog.revision != ring_clocks || s.zone != ring_zone) return true;
     OxiArchive::Turn sd;
     const OxiDayRegistry::V6::RecordingRow *prior = nullptr;
     if (!sd.acquire() || !s.append.reconcile(sd, 0, s.folders[0], &clock, &retained, &prior)) return false;
@@ -745,8 +747,7 @@ bool finish_scan() {
     OxiArchive::Turn sd;
     if (!sd.acquire() ||
         card_epoch() != s.epoch ||
-        s.files[0] != files_revision(FileScope::Oximetry) || s.files[1] != files_revision(FileScope::LiveOximetry) ||
-        s.clocks != EdfCatalog::revision()) return false;
+        s.files[0] != files_revision(FileScope::Oximetry) || s.files[1] != files_revision(FileScope::LiveOximetry)) return false;
     for (unsigned k = 0; k < 2; ++k) {
         if (!s.previous || !s.replaces[k]) continue;
         if (!*s.folders[k].file) {
@@ -763,6 +764,8 @@ bool finish_scan() {
         s.rings = true;
         if (!s.aliases.add(s.append.bindings.p[key-1])) return no_capacity(s.capacity);
     }
+    if (s.rings && s.catalog.revision != EdfCatalog::revision()) return false;
+    if (!s.rings) s.append.next.edf_generation = s.append.current.edf_generation;
     for (size_t i = 0; i < s.append.bindings.count; ++i) {
         auto b = s.append.bindings.p[i];
         s.aliases.resolve(b);
@@ -840,6 +843,11 @@ Identity identity() {
     return current_identity();
 }
 
+bool needs_catalog() {
+    std::lock_guard<std::mutex> lock(identity_mutex);
+    return !current_identity().id || uses_ring_clock;
+}
+
 Identity export_identity() {
     std::lock_guard<std::mutex> lock(identity_mutex);
     const auto archive = current_identity();
@@ -853,17 +861,17 @@ uint32_t revision() { return identity().version; }
 RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     if (!staging) return identity().id ? RegistryTurn::Done : RegistryTurn::Failed;
     auto &s = *staging;
-    if (!s.finished || s.epoch != card_epoch() || (s.rings && s.clocks != EdfCatalog::revision()) ||
+    if (!s.finished || s.epoch != card_epoch() || (s.rings && s.catalog.revision != EdfCatalog::revision()) ||
         s.files[0] != files_revision(FileScope::Oximetry) || s.files[1] != files_revision(FileScope::LiveOximetry))
         return RegistryTurn::Failed;
-    const auto result = s.append.commit(sd, s.files[0], s.files[1], s.clocks, last_sealed)
+    const auto result = s.append.commit(sd, s.files[0], s.files[1], s.rings ? &s.catalog.revision : nullptr, last_sealed)
         ? RegistryTurn::Done : RegistryTurn::Failed;
     if (result == RegistryTurn::Failed && park_repair(s)) {
         staging.reset();
         return RegistryTurn::Parked;
     }
     if (result == RegistryTurn::Done) {
-        ring_files = s.files[0]; live_files = s.files[1]; ring_clocks = s.clocks; ring_samples = s.samples;
+        ring_files = s.files[0]; live_files = s.files[1]; ring_clocks = s.catalog.revision; ring_samples = s.samples;
         ring_zone = std::move(s.zone);
         if (s.append.recount || last_sealed.sequence != s.append.current.version ||
             s.append.repairing.kind == OxiDayRegistry::V6::Kind::Recordings) {

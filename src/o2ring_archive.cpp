@@ -22,6 +22,7 @@ std::atomic<bool> working{false};
 Items<OximetryFolder> failed_folders;
 enum Work : unsigned { ScanRings = 1, ScanLive = 2, RetryCsv = 4, BuildDays = 8, RepairDays = 16 };
 unsigned pending_work = 0;
+uint32_t observed_catalog = 0;
 bool waiting_for_archive_change = false;
 bool waiting_for_catalog = false;
 uint32_t retry_delay = 0, retry_at = 0;
@@ -491,9 +492,8 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
 bool scan(bool rings = true, bool live = true, bool incremental = false, bool *capacity_failed = nullptr) {
     waiting_for_catalog = false;
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
-    const auto old_clocks = EdfCatalog::revision();
     bool tree_order = false;
-    if (!ReportOximetry::begin_scan(rings, live, old_files, old_live, old_clocks,
+    if (!ReportOximetry::begin_scan(rings, live, old_files, old_live, observed_catalog,
                                      capacity_failed, &tree_order)) return false;
     auto parse = [&](const OximetryChange &file, bool csv, const ReportOximetry::VisitRecording &visit) {
         return csv ? ReportOximetry::scan_live(file, capacity_failed, visit) :
@@ -510,8 +510,6 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
                                 capacity_failed, "", incremental)) return false;
     }
     if (live && !ReportOximetry::scan_live({}, capacity_failed, ReportOximetry::stage_recording, tree_order)) return false;
-    if ((rings && (old_files != files_revision(FileScope::Oximetry) || old_clocks != EdfCatalog::revision())) ||
-        (live && old_live != files_revision(FileScope::LiveOximetry))) return false;
     return ReportOximetry::finish_scan();
 }
 
@@ -536,7 +534,6 @@ void archive_work(unsigned work) {
     OxiRestartProbe::begin();
 #endif
     unsigned remaining = 0;
-    const auto clocks = EdfCatalog::revision();
     const auto epoch = card_epoch();
     const auto rings = files_revision(FileScope::Oximetry), live = files_revision(FileScope::LiveOximetry);
     Turn::stop = Turn::Stop::None;
@@ -580,7 +577,7 @@ void archive_work(unsigned work) {
     }
     if (work & (BuildDays | ScanRings | ScanLive | RepairDays)) {
         remaining |= BuildDays;
-        if (!(remaining & (ScanLive | ScanRings | RepairDays)) && clocks == EdfCatalog::revision()) {
+        if (!(remaining & (ScanLive | ScanRings | RepairDays))) {
             Turn sd;
             if (sd.acquire()) {
                 using T = ReportOximetry::RegistryTurn;
@@ -596,7 +593,7 @@ void archive_work(unsigned work) {
              !AirSenseState::local_background_allowed())
         finish_attempt(remaining, Retry::Soon, "sd-unavailable");
     else if (waiting_for_catalog) finish_attempt(remaining, Retry::Catalog, "wait-edf");
-    else if (Turn::stop == Turn::Stop::InputsChanged || epoch != card_epoch() || clocks != EdfCatalog::revision() ||
+    else if (Turn::stop == Turn::Stop::InputsChanged || epoch != card_epoch() || observed_catalog != EdfCatalog::revision() ||
              rings != files_revision(FileScope::Oximetry) || live != files_revision(FileScope::LiveOximetry))
         finish_attempt(remaining, Retry::Soon, "inputs-changed");
     else finish_attempt(remaining, Retry::Failure, remaining & scan_work ? "scan-failed" :
@@ -605,13 +602,14 @@ void archive_work(unsigned work) {
 }
 
 void start_archive() {
-    static uint32_t files = UINT32_MAX, csv = UINT32_MAX, catalog;
+    static uint32_t files = UINT32_MAX, csv = UINT32_MAX;
     if (working.load() || !mounted() || !local_access_allowed() ||
         !AirSenseState::local_background_allowed())
         return;
     const auto f = files_revision(FileScope::Oximetry), c = EdfCatalog::revision();
     const auto l = files_revision(FileScope::LiveOximetry);
-    unsigned changed = (f != files || c != catalog ? ScanRings : 0u) | (l != csv ? ScanLive : 0u);
+    if (c != observed_catalog && !ReportOximetry::needs_catalog()) observed_catalog = c;
+    unsigned changed = (f != files || c != observed_catalog ? ScanRings : 0u) | (l != csv ? ScanLive : 0u);
     if (!(pending_work & BuildDays) && ReportOximetry::repair_requested()) changed |= RepairDays;
     if (waiting_for_archive_change) {
         if (f == files && l == csv) return;
@@ -625,7 +623,7 @@ void start_archive() {
     if (changed) retry_delay = 0;
     files = f;
     csv = l;
-    catalog = c;
+    observed_catalog = c;
     waiting_for_catalog = false;
     working.store(true);
     if (xTaskCreate(

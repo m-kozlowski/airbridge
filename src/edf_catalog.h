@@ -35,6 +35,7 @@ struct Status {
     uint32_t entries;
     uint32_t generation;
     char error[48];
+    uint32_t revision;
 };
 
 struct Changes {

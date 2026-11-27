@@ -463,6 +463,7 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
 void get_status(Status &out) {
     portENTER_CRITICAL(&status_mux);
     out = status;
+    out.revision = status_revision;
     out.ready &= validated_files_revision == SdStorage::files_revision(SdStorage::FileScope::Catalog);
     portEXIT_CRITICAL(&status_mux);
 }
@@ -485,6 +486,7 @@ uint32_t revision() {
 bool changes_since(uint32_t generation, Changes &out) {
     portENTER_CRITICAL(&status_mux);
     out.catalog = status;
+    out.catalog.revision = status_revision;
     out.catalog.ready &= validated_files_revision == SdStorage::files_revision(SdStorage::FileScope::Catalog);
     const uint32_t distance = status.generation - generation;
     const bool complete = out.catalog.ready && distance <= change_count;

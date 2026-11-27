@@ -1363,7 +1363,7 @@ bool Append::write_blocks(fs::FS &fs, Parts &parts, uint32_t binding) {
 }
 
 bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
-                    uint32_t edf_revision, Identity &result) {
+                    const uint32_t *edf_revision, Identity &result) {
     using namespace V6;
     if (next.epoch != card_epoch()) return false;
     const bool same = current.version && current.epoch == next.epoch && current.applied_intent == next.applied_intent &&
@@ -1374,7 +1374,8 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
         std::none_of(std::begin(dirty_months), std::end(dirty_months), [](uint8_t bits) { return bits != 0; });
     const auto ok = sd.run([&](fs::FS &fs) {
         if (next.epoch != card_epoch() || ring_files != files_revision(FileScope::Oximetry) ||
-            live_files != files_revision(FileScope::LiveOximetry) || edf_revision != EdfCatalog::revision()) return false;
+            live_files != files_revision(FileScope::LiveOximetry) ||
+            (edf_revision && *edf_revision != EdfCatalog::revision())) return false;
         if (same) {
 #if AB_USB_MSC_ENABLED
             if (recount) oximetry_reconciled(); // The cold sweep verified the already sealed generation.

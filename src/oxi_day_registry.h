@@ -186,6 +186,6 @@ struct Append {
     bool write_blocks(fs::FS &fs, ReportOximetry::Parts &parts, uint32_t binding);
     bool erase(const SdStorage::Session &sd, const SdStorage::OximetryChange &file);
     bool commit(const SdStorage::Session &sd, uint32_t ring_files, uint32_t live_files,
-                uint32_t edf_revision, ReportOximetry::Identity &result);
+                const uint32_t *edf_revision, ReportOximetry::Identity &result);
 };
 }
