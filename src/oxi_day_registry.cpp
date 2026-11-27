@@ -1592,7 +1592,8 @@ bool Append::inventory(bool clocks, const char *only,
                     !strcasecmp(row.source,scope.source) && (!*scope.day || row.folder_date==strtoul(scope.day,nullptr,10)) &&
                     (!*scope.file || !strcasecmp(row.filename,scope.file))) { reread=true; break; }
             }
-            if (!metadata || missing_csv || reread) {
+            const bool check_csv = row.type==RecordingType::Bin && current.csv_rules!=next.csv_rules;
+            if (!metadata || missing_csv || reread || check_csv) {
                 if (clocks) {
                     Turn sd;
                     if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
@@ -1963,7 +1964,8 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
     if (next.clocks.generation) next.inventory_format=V6::Root::IndexedClocks;
     const bool same = current.version && current.epoch == next.epoch && current.applied_intent == next.applied_intent &&
         current.inventory_format == next.inventory_format && current.edf_generation == next.edf_generation &&
-        current.zone_crc == next.zone_crc && current.edf_windows.generation == next.edf_windows.generation &&
+        current.zone_crc == next.zone_crc && current.csv_rules == next.csv_rules &&
+        current.edf_windows.generation == next.edf_windows.generation &&
         !memcmp(&current.clock_files,&next.clock_files,sizeof(next.clock_files)) &&
         !memcmp(&current.clocks,&next.clocks,sizeof(next.clocks)) &&
         !bindings_dirty && !utc_dirty && current.paths.address == next.paths.address &&

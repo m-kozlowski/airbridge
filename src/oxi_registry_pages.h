@@ -141,13 +141,13 @@ struct Root {
     MonthEntry months[128];
     Ref clock_files; // Separate path tree; clock observations do not have sample blocks.
     enum : uint32_t { DirectoryEntries = 1, IndexedClocks = 2 };
-    uint32_t inventory_format, zone_crc;
+    uint32_t inventory_format, zone_crc, csv_rules;
     enum class Install { Stored, OutsideWindow, Invalid };
     Install set_month(MonthEntry entry);
     const MonthEntry *month(uint16_t number) const;
 };
 static_assert(std::is_trivially_copyable_v<Root> && offsetof(Root, clock_files) == 2128 &&
-              sizeof(Root) == 2144 && sizeof(Root) <= PayloadBytes);
+              offsetof(Root,csv_rules) == 2144 && sizeof(Root) <= PayloadBytes);
 
 // Slot numbers refer to physical pages in this file, never global block
 // ordinals. Generation modulo three is not a slot selector for sparse edits.

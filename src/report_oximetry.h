@@ -54,13 +54,14 @@ struct Parts : OxiArchive::Items<Extent> {
 // Only ring_csv calls these. Emit complete recordings in BIN/live, path order.
 bool begin_scan(bool &rings, bool &live,
                 uint32_t rfiles, uint32_t lfiles, uint32_t &observed_catalog, bool *capacity_failed,
-                bool *path_tree_order = nullptr, EdfCatalog::AlignmentWait *metadata_wait = nullptr);
+                bool *path_tree_order = nullptr, EdfCatalog::AlignmentWait *metadata_wait = nullptr,
+                uint32_t csv_rules = 0);
 bool stage_recording(Parts &parts);
 // Retain sealed extents if the BIN, winning UTC and EDF clock still match.
 bool retain_ring(const Recording &clock, bool &retained);
 bool renamed_timestamp(const Recording &file, bool &mismatch);
 bool removing_folder(const char *source, const char *day);
-bool finish_scan();
+bool finish_scan(bool conversions_complete = true);
 using VisitRecording = std::function<bool(Parts &)>;
 using Reparse = std::function<bool(const SdStorage::OximetryChange &, bool, const VisitRecording &)>;
 using ClockSelection = std::function<bool(const SdStorage::Session &,const char *,std::string_view)>;

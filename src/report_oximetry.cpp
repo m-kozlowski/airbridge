@@ -448,7 +448,7 @@ void discard_scan() {
 
 bool begin_scan(bool &rings, bool &live,
                 uint32_t rfiles, uint32_t lfiles, uint32_t &observed_catalog, bool *capacity_failed,
-                bool *path_tree_order, EdfCatalog::AlignmentWait *metadata_wait) {
+                bool *path_tree_order, EdfCatalog::AlignmentWait *metadata_wait, uint32_t csv_rules) {
     if (path_tree_order) *path_tree_order = false;
     staging.reset();
     auto *mem = aircannect::Memory::alloc_large(sizeof(Scan), false);
@@ -484,7 +484,9 @@ bool begin_scan(bool &rings, bool &live,
         if (s.ticket.archive != s.append.seal.archive || s.append.seal.epoch != s.epoch) s.ticket = {};
         s.previous = s.append.current.version != 0 && !s.append.repairing.rebuild();
         if (path_tree_order) *path_tree_order = s.previous;
-        s.cold = s.previous && (s.append.intent_full || !expected.id || s.append.current.epoch != s.epoch ||
+        s.append.next.csv_rules=csv_rules;
+        s.cold = s.previous && (s.append.current.csv_rules!=csv_rules || s.append.intent_full ||
+                                 !expected.id || s.append.current.epoch != s.epoch ||
                                  (s.append.current.paths.generation && !s.append.current.utc.generation));
         if (s.cold) rings = live = true;
         s.append.recount = !s.previous || s.cold;
@@ -874,9 +876,10 @@ bool removing_folder(const char *source, const char *day) {
     return false;
 }
 
-bool finish_scan() {
+bool finish_scan(bool conversions_complete) {
     if (!staging) return false;
     auto &s = *staging;
+    if (!conversions_complete) s.append.next.csv_rules=0;
     OxiArchive::Turn sd;
     if (!sd.acquire() ||
         card_epoch() != s.epoch ||

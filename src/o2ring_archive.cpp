@@ -170,6 +170,8 @@ struct BinScratch {
     uint8_t samples[640];
 };
 
+constexpr uint32_t RingCsvRules = 1; // Independent of the Version=3 CSV signature.
+
 bool check_published_csv(Reader &file, std::string_view signature, std::string_view timing,
                          std::string_view axis, std::string_view first, bool &rebuild, char (&block)[512]) {
     rebuild = false;
@@ -571,7 +573,7 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
     bool tree_order = false;
     if (!ReportOximetry::begin_scan(rings, live, old_files, old_live, observed_catalog,
-                                     capacity_failed, &tree_order, &metadata_wait)) return false;
+                                     capacity_failed, &tree_order, &metadata_wait, RingCsvRules)) return false;
     auto parse = [&](const OximetryChange &file, bool csv, const ReportOximetry::VisitRecording &visit) {
         return csv ? ReportOximetry::scan_live(file, capacity_failed, visit) :
             archive_source(file.source, file.day, visit, capacity_failed, file.file, incremental);
@@ -587,7 +589,7 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
                                 capacity_failed, "", incremental)) return false;
     }
     if (live && !ReportOximetry::scan_live({}, capacity_failed, ReportOximetry::stage_recording, tree_order)) return false;
-    return ReportOximetry::finish_scan();
+    return ReportOximetry::finish_scan(!failed_folders.count);
 }
 
 enum class Retry { Failure, Soon, Catalog };
