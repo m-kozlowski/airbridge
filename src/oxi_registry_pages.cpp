@@ -359,8 +359,8 @@ bool load_path(int fd, Ref ref, Page &page) {
     });
 }
 
-template<class T, class Compare> unsigned lower_slot(const Page &p, T &row, Compare compare, bool &equal) {
-    unsigned lo = 0, hi = p.header().count;
+template<class T, class Compare> unsigned lower_slot(const Page &p, T &row, Compare compare, bool &equal, unsigned lo=0) {
+    unsigned hi = p.header().count;
     while (lo < hi) {
         const unsigned mid = lo + (hi-lo)/2;
         p.get(mid * sizeof(row), &row, sizeof(row));
@@ -378,7 +378,9 @@ template<class T> unsigned path_slot(const Page &p, const PathKey &key, T &row, 
 
 bool path_child(const Page &page, const PathKey &key, unsigned &slot, PathBranch &b) {
     bool equal;
-    slot = path_slot(page, key, b, equal);
+    // The parent supplies this subtree's lower fence. After dropping its
+    // leftmost child, the stored first key can exceed a later insertion.
+    slot = lower_slot(page,b,[&](const PathBranch &v) { return path_order(v.lower,key); },equal,1);
     if (!equal && slot) --slot;
     return page.get(slot * sizeof(b), &b, sizeof(b)) && b.child.generation &&
            b.child.generation <= page.header().self.generation;
@@ -466,11 +468,17 @@ template<class T> bool path_insert(int fd, Page &left, Page &right, unsigned i,
 }
 }
 
-RecordingIndex::Lookup RecordingIndex::find(int fd, Ref head, RecordingRow &row) const {
+RecordingIndex::Lookup RecordingIndex::find(int fd, Ref head, RecordingRow &row, bool *cached) const {
     if (!head.generation) return head.address ? Lookup::Error : Lookup::Missing;
     const auto key = path_key(row);
     PathTrail trail;
-    if (!descend_path(trail, fd, head, key, node_, capacity_)) return Lookup::Error;
+    if (cached && *cached) {
+        RecordingRow edge;
+        *cached=node_.get(0,&edge,sizeof(edge)) && path_order(edge,key)<=0 &&
+                node_.get((node_.header().count-1)*sizeof(edge),&edge,sizeof(edge)) && path_order(edge,key)>=0;
+    }
+    if ((!cached || !*cached) && !descend_path(trail, fd, head, key, node_, capacity_)) return Lookup::Error;
+    if (cached) *cached=true;
     RecordingRow found;
     bool equal;
     path_slot(node_, key, found, equal);
@@ -692,7 +700,8 @@ bool RecordingIndex::store(int fd, Ref published, uint32_t generation, Ref &head
     return true;
 }
 
-bool RecordingIndex::erase(int fd, Ref published, uint32_t generation, Ref &head, const RecordingRow &row) {
+bool RecordingIndex::erase(int fd, Ref published, uint32_t generation, Ref &head, const RecordingRow &row,
+                           bool source_tail, const RecordingRow *before) {
     if (generation <= published.generation || (head.generation && head.generation != generation && !same(head, published))) return false;
     if (!head.generation) return !head.address;
     Ref ref = head;
@@ -703,11 +712,19 @@ bool RecordingIndex::erase(int fd, Ref published, uint32_t generation, Ref &head
     RecordingRow prior;
     unsigned i = path_slot(node_, key, prior, equal);
     if (!equal) return true;
+    unsigned n=1;
+    if (source_tail) {
+        while (i+n<node_.header().count) {
+            if (!node_.get((i+n)*sizeof(prior),&prior,sizeof(prior))) return false;
+            if (strcmp(prior.source,row.source) || (before && compare(prior,*before)>=0)) break;
+            ++n;
+        }
+    }
     bool remove = true;
     Ref child{};
     for (;;) {
         auto h = node_.header();
-        if (!remove || h.count > 1) {
+        if (!remove || h.count > n) {
             if (!edit_path_page(node_, generation)) return false;
             h = node_.header();
             if (remove) {
@@ -715,9 +732,9 @@ bool RecordingIndex::erase(int fd, Ref published, uint32_t generation, Ref &head
                 auto *start = node_.bytes + sizeof(Envelope) + i*width;
                 // The remaining first branch inherits the old lower fence.
                 const unsigned keep = !i && h.kind == Kind::PathIndex ? sizeof(PathKey) : 0;
-                memmove(start+keep, start+width+keep, (h.count-i-1)*width-keep);
-                memset(start+(h.count-i-1)*width, 0, width);
-                --h.count;
+                memmove(start+keep, start+n*width+keep, (h.count-i-n)*width-keep);
+                memset(start+(h.count-i-n)*width, 0, n*width);
+                h.count-=n;
                 memcpy(node_.bytes, &h, sizeof(h));
             } else node_.put(i*sizeof(PathBranch)+offsetof(PathBranch,child), &child, sizeof(child));
             if (!flush_path(fd,node_)) return false;
@@ -726,6 +743,7 @@ bool RecordingIndex::erase(int fd, Ref published, uint32_t generation, Ref &head
         } else child = {};
         if (!trail.depth) { head = child; return true; }
         const auto p = trail.parents[--trail.depth];
+        n=1;
         ref = p.ref; i = p.slot; remove = !child.generation;
         if (!load_path(fd,ref,node_)) return false;
     }

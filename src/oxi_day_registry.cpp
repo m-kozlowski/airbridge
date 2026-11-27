@@ -822,12 +822,12 @@ struct ClockTree {
     Append &tx;
     int fd;
     V6::RecordingIndex tree{tx.node,tx.split,tx.capacity_failed};
-    ClockLookup lookup(ClockRow &r, bool adjacent = false) {
+    ClockLookup lookup(ClockRow &r, bool adjacent = false, bool *reuse = nullptr) {
         V6::RecordingRow wire;
         memcpy(&wire,&r,sizeof(wire));
         bool cached = false;
-        const auto hit = adjacent ? tree.adjacent(fd,tx.next.clocks,wire,false,tx.node,cached)
-                                  : tree.find(fd,tx.next.clocks,wire);
+        const auto hit = adjacent ? tree.adjacent(fd,tx.next.clocks,wire,false,tx.node,reuse ? *reuse : cached)
+                                  : tree.find(fd,tx.next.clocks,wire,reuse);
         if (hit == ClockLookup::Found) {
             if (wire.type != V6::RecordingType::ClockFact) return ClockLookup::Error;
             memcpy(&r,&wire,sizeof(r));
@@ -840,8 +840,33 @@ struct ClockTree {
         return erase ? tree.erase(fd,tx.current.clocks,tx.next.version,tx.next.clocks,wire)
                      : tree.store(fd,tx.current.clocks,tx.next.version,tx.next.clocks,wire);
     }
+    bool erase_leaf(const ClockRow &from,const ClockRow *before=nullptr) {
+        V6::RecordingRow wire,limit;
+        memcpy(&wire,&from,sizeof(wire));
+        if (before) memcpy(&limit,before,sizeof(limit));
+        return tree.erase(fd,tx.current.clocks,tx.next.version,tx.next.clocks,wire,true,before ? &limit : nullptr);
+    }
+    struct Neighbours {
+        bool cached=false, gap=false, end=false;
+        char upper[41]{};
+    };
+    ClockLookup ordered(ClockRow &r,Neighbours &n) {
+        // A missing group or a long gap before its first key is common.
+        // Remember the upper fence as well as the last matching leaf.
+        if (n.end || (n.gap && strcmp(r.key,n.upper)<0)) return ClockLookup::Missing;
+        const auto hit=lookup(r,false,&n.cached);
+        if (hit!=ClockLookup::Missing) return hit;
+        auto next=r;
+        const auto upper=lookup(next,true,&n.cached);
+        if (upper==ClockLookup::Error) return upper;
+        n.end=upper==ClockLookup::Missing || r.group!=next.group || strcmp(r.source,next.source);
+        n.gap=!n.end;
+        strlcpy(n.upper,next.key,sizeof(n.upper));
+        return hit;
+    }
 };
 template<class F> bool clock_tree(Append &tx, const Session &sd, bool write, F op) {
+    tx.checked_day={}; // Its cached day and block pages are node and split.
     return sd.run([&](fs::FS &fs) {
         return with_file(fs,PagePaths,write ? O_RDWR|O_CREAT : O_RDONLY,[&](int fd) {
             ClockTree tree{tx,fd};
@@ -890,7 +915,7 @@ bool update_candidate(ClockTree &t,const char *source,const char *id,int64_t loc
 
 bool RingClocks::source(const char *name, ClockSource &value, bool &found, bool write) {
     found = false;
-    if (!write && !tx.next.clocks.generation) return true;
+    if (!write && (!tx.next.clocks.generation || tx.intent_full || tx.current.epoch!=tx.next.epoch)) return true;
     OxiArchive::Turn sd;
     return sd.acquire() && clock_tree(tx,sd,write,[&](ClockTree &t) {
         ClockRow r(name,SourceKey,"summary");
@@ -915,6 +940,21 @@ bool RingClocks::source(const char *name, ClockSource &value, bool &found, bool 
 
 bool RingClocks::forget(const char *source) {
     if (!tx.next.clocks.generation) return true;
+    OxiArchive::Turn sd;
+    bool exists=false;
+    const auto dir=std::string(OximetryCsv::Root)+"/"+source;
+    if (!sd.acquire() || !sd.run([&](fs::FS &fs) { return path_present(fs,dir.c_str(),exists); })) return false;
+    if (!exists) {
+        sd.end();
+        return erase_source(source);
+    }
+    return clock_tree(tx,sd,true,[&](ClockTree &t) {
+        return t.save(ClockRow(source,SourceKey,"summary"),true);
+    });
+}
+
+bool RingClocks::erase_source(const char *source) {
+    if (!tx.next.clocks.generation) return true;
     for (;;) {
         bool done=false;
         OxiArchive::Turn sd;
@@ -922,10 +962,120 @@ bool RingClocks::forget(const char *source) {
             ClockRow r(source,0,"");
             const auto hit=t.lookup(r,true);
             done=hit==ClockLookup::Missing || strcmp(source,r.source);
-            return hit!=ClockLookup::Error && (done || t.save(r,true));
+            if (hit==ClockLookup::Error || done) return hit!=ClockLookup::Error;
+            return t.erase_leaf(r);
         })) return false;
         if (done) return true;
     }
+}
+
+bool ClockFold::observe(OxiArchive::Turn &sd,const ClockChoice &fact,std::string_view ids) {
+    auto push=[&](uint64_t key,bool listed) {
+        if (used==std::size(rows) && !flush(sd,false)) return false;
+        rows[used]={fact,key,uint16_t(used),listed};
+        ++used;
+        return true;
+    };
+    return push(fact.when,false) && each_listed_id(ids,[&](std::string_view id) {
+        uint64_t key=0;
+        for (char c:id) key=10*key+c-'0';
+        return push(key,true);
+    });
+}
+
+bool ClockFold::flush(OxiArchive::Turn &sd,bool finish) {
+    std::sort(rows,rows+used,[](const Entry &a,const Entry &b) {
+        if (a.listed!=b.listed) return a.listed<b.listed;
+        return a.key==b.key ? a.order<b.order : a.key<b.key;
+    });
+    unsigned at=0;
+    for (unsigned listed=0; listed<=1; ++listed) {
+        const auto group=listed ? ListedKey : TimeKey;
+        auto row=[&](uint64_t key) {
+            char text[24]{};
+            if (key!=UINT64_MAX) snprintf(text,sizeof(text),"%0*llu",listed ? 14 : 13,(unsigned long long)key);
+            return ClockRow(source,group,text);
+        };
+        if (at==used && !finish) break;
+        bool ending=finish;
+        while ((at<used && rows[at].listed==listed) || ending) {
+            if (sd.yield_requested() && !sd.resume_unchanged()) return false;
+            if (!clock_tree(index.tx,sd,true,[&](ClockTree &t) {
+                bool cached=false;
+                // A chunk never holds the SD session across a handoff.
+                for (unsigned step=0; step<96; ++step) {
+                    if (step && sd.yield_requested()) break;
+                    const bool tail=at==used || rows[at].listed!=listed;
+                    if (tail && !ending) break;
+                    auto wanted=tail ? ClockRow(source,group+1,"") : row(rows[at].key);
+                    ClockRow old=wanted;
+                    const bool behind=!tail && high[listed]!=UINT64_MAX && rows[at].key<=high[listed];
+                    ClockLookup hit;
+                    if (behind) hit=t.lookup(old,false,&cached);
+                    else {
+                        old=row(high[listed]);
+                        hit=t.lookup(old,true,&cached);
+                        if (hit==ClockLookup::Found && old.group==group && !strcmp(old.source,source) &&
+                            (tail || strcmp(old.key,wanted.key)<0)) {
+                            if (!t.erase_leaf(old,&wanted)) return false;
+                            cached=false;
+                            continue;
+                        }
+                        if (hit==ClockLookup::Found && (old.group!=group || strcmp(old.source,source) ||
+                            strcmp(old.key,wanted.key))) hit=ClockLookup::Missing;
+                    }
+                    if (hit==ClockLookup::Error) return false;
+                    if (tail) { ending=false; break; }
+                    const auto key=rows[at].key;
+                    auto fact=rows[at++].fact;
+                    while (at<used && rows[at].listed==listed && rows[at].key==key) {
+                        if (!listed) identity.tied=true;
+                        if (!listed || rows[at].fact.when<fact.when) fact=rows[at].fact;
+                        ++at;
+                    }
+                    if (behind && hit==ClockLookup::Found) {
+                        if (!listed) identity.tied=true;
+                        if (listed && old.when<=fact.when) continue;
+                    }
+                    if (!behind) high[listed]=key;
+                    if (hit==ClockLookup::Found && old.when==fact.when && old.delta==fact.delta &&
+                        !strcmp(old.peer,fact.peer)) continue;
+                    wanted.when=fact.when; wanted.delta=fact.delta;
+                    strlcpy(wanted.peer,fact.peer,sizeof(wanted.peer));
+                    if (!t.save(wanted)) return false;
+                    cached=false;
+                }
+                return true;
+            })) return false;
+        }
+    }
+    used=0;
+    return true;
+}
+
+bool RingClocks::listed(const char *source,size_t count,const std::function<const char *(size_t)> &name,
+                        const std::function<void(size_t,const ClockChoice &)> &apply) {
+    OxiArchive::Turn sd;
+    if (!sd.acquire()) return false;
+    for (size_t i=0; i<count;) {
+        if (sd.yield_requested() && !sd.resume_unchanged()) return false;
+        if (!clock_tree(tx,sd,false,[&](ClockTree &t) {
+            ClockTree::Neighbours range;
+            do {
+                ClockRow r(source,ListedKey,name(i));
+                const auto hit=t.ordered(r,range);
+                if (hit==ClockLookup::Error) return false;
+                if (hit==ClockLookup::Found) {
+                    ClockChoice choice{r.when,r.delta};
+                    strlcpy(choice.peer,r.peer,sizeof(choice.peer));
+                    apply(i,choice);
+                }
+                ++i;
+            } while (i<count && !sd.yield_requested());
+            return true;
+        })) return false;
+    }
+    return true;
 }
 
 bool RingClocks::observe(OxiArchive::Turn &sd, const char *source, ClockSource &identity,
@@ -954,11 +1104,12 @@ bool RingClocks::observe(OxiArchive::Turn &sd, const char *source, ClockSource &
 }
 
 bool RingClocks::choose(const char *source, const char *id, int64_t local, int64_t wall,
-                        ClockChoice &out, bool &listed) {
+                        ClockChoice &out, bool &listed, bool *first_in_time) {
     OxiArchive::Turn sd;
     if (!sd.acquire()) return false;
     ClockRow r(source,ListedKey,id);
     bool inferred=false, done=false;
+    if (first_in_time) *first_in_time=true;
     do {
         if (sd.yield_requested() && !sd.resume_unchanged()) return false;
         if (!clock_tree(tx,sd,false,[&](ClockTree &t) {
@@ -978,6 +1129,7 @@ bool RingClocks::choose(const char *source, const char *id, int64_t local, int64
                     r.when=0; done=true; break;
                 }
                 if (wall-r.delta<r.when/1000) { done=true; break; }
+                if (first_in_time) *first_in_time=false;
             }
             return true;
         })) return false;
@@ -986,11 +1138,30 @@ bool RingClocks::choose(const char *source, const char *id, int64_t local, int64
     return true;
 }
 
-bool RingClocks::candidate(const char *source,const char *id,int64_t local,int64_t wall,int64_t when,bool unlisted) {
+bool RingClocks::candidates(const char *source,size_t count,
+                            const std::function<const O2Ring::Recording *(size_t)> &at) {
     OxiArchive::Turn sd;
-    return sd.acquire() && clock_tree(tx,sd,true,[&](ClockTree &t) {
-        return update_candidate(t,source,id,local,wall,when,unlisted);
-    });
+    if (!sd.acquire()) return false;
+    for (size_t i=0; i<count;) {
+        if (sd.yield_requested() && !sd.resume_unchanged()) return false;
+        if (!clock_tree(tx,sd,true,[&](ClockTree &t) {
+            ClockTree::Neighbours range;
+            do {
+                const auto *b=at(i++);
+                if (!b) continue;
+                ClockRow link(source,CandidateId,b->id);
+                const auto hit=t.ordered(link,range);
+                if (hit==ClockLookup::Error) return false;
+                if (b->listed ? hit==ClockLookup::Missing :
+                    hit==ClockLookup::Found && link.when==b->observed_ms && tx.current.zone_crc==tx.next.zone_crc)
+                    continue;
+                if (!update_candidate(t,source,b->id,b->local_start,b->wall,b->observed_ms,!b->listed)) return false;
+                range={};
+            } while (i<count && !sd.yield_requested());
+            return true;
+        })) return false;
+    }
+    return true;
 }
 
 bool RingClocks::select(OxiArchive::Turn &sd,const char *source,const ClockChoice &fact,
@@ -1028,6 +1199,23 @@ bool RingClocks::select(OxiArchive::Turn &sd,const char *source,const ClockChoic
         if (r.local_start<fact.when/1000 && r.delta-fact.delta<fact.when/1000 &&
             !O2Ring::Recording::member_of(ids,id) && !visit(sd,source,id)) return false;
     }
+}
+
+bool RingClocks::first_selection(const Session &sd,const char *source,std::string_view file,bool &first) {
+    // Mark the prior unlisted candidate (even if just promoted to listed),
+    // or its listed winner. No additional per-BIN set in RAM.
+    return clock_tree(tx,sd,true,[&](ClockTree &t) {
+        ClockRow r(source,CandidateId,file.substr(0,14));
+        auto hit=t.lookup(r);
+        if (hit==ClockLookup::Missing) {
+            r=ClockRow(source,ListedKey,file.substr(0,14));
+            hit=t.lookup(r);
+        }
+        if (hit!=ClockLookup::Found) return false;
+        first=r.reserved!=tx.next.version;
+        r.reserved=tx.next.version;
+        return !first || t.save(r);
+    });
 }
 
 bool Append::new_clock_entry(const Scope &scope,bool &added) {

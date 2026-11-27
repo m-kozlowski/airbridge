@@ -161,7 +161,7 @@ public:
     RecordingIndex(Page &node, Page &split, bool *capacity = nullptr)
         : node_(node), split_(split), capacity_(capacity) {}
     enum class Lookup { Found, Missing, Error };
-    Lookup find(int fd, Ref head, RecordingRow &key) const;
+    Lookup find(int fd, Ref head, RecordingRow &key, bool *cached = nullptr) const;
     // Nearest key strictly before or after the supplied key.
     static Lookup adjacent(int fd, Ref head, RecordingRow &key, bool earlier, Page &page, bool &cached);
     // 7,300 recording rows at the five-year workload: up to two branch
@@ -183,7 +183,9 @@ public:
     Lookup next_leaf(int fd, Ref head, const RecordingRow &key, LeafCursor &cursor, unsigned &slot) const;
     static int compare(const RecordingRow &a, const RecordingRow &b);
     bool store(int fd, Ref published, uint32_t generation, Ref &staging, const RecordingRow &row);
-    bool erase(int fd, Ref published, uint32_t generation, Ref &staging, const RecordingRow &key);
+    // With source_tail, remove this source's remaining rows on the same leaf.
+    bool erase(int fd, Ref published, uint32_t generation, Ref &staging, const RecordingRow &key,
+               bool source_tail = false, const RecordingRow *before = nullptr);
     // Links are emitted in original block order and then EDF day order.
     using NextLink = bool (*)(void *, RecordingRef &);
     bool store_links(int fd, uint32_t generation, const RecordingRow *prior, RecordingRow &row,

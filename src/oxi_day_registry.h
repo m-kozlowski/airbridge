@@ -5,6 +5,7 @@
 
 namespace ReportOximetry { void index_damaged(Identity archive, OxiDayRegistry::V6::Kind kind); }
 namespace EdfCatalog { struct Status; struct AlignmentWait; }
+namespace O2Ring { struct Recording; }
 
 namespace OxiDayRegistry {
 enum class Scratch { Clocks, Inventory, ExportCount };
@@ -147,12 +148,31 @@ struct RingClocks {
     using Select = ReportOximetry::ClockSelection;
     bool source(const char *name, ClockSource &value, bool &found, bool write);
     bool forget(const char *source);
+    bool erase_source(const char *source);
+    bool listed(const char *source, size_t count, const std::function<const char *(size_t)> &name,
+                const std::function<void(size_t,const ClockChoice &)> &apply);
     bool observe(OxiArchive::Turn &sd, const char *source, ClockSource &identity,
                  const ClockChoice &fact, std::string_view ids);
-    bool choose(const char *source, const char *id, int64_t local, int64_t wall, ClockChoice &out, bool &listed);
-    bool candidate(const char *source, const char *id, int64_t local, int64_t wall, int64_t when, bool unlisted);
+    bool choose(const char *source, const char *id, int64_t local, int64_t wall, ClockChoice &out,
+                bool &listed, bool *first_in_time=nullptr);
+    bool candidates(const char *source,size_t count,const std::function<const O2Ring::Recording *(size_t)> &at);
+    bool first_selection(const SdStorage::Session &sd, const char *source, std::string_view file, bool &first);
     bool select(OxiArchive::Turn &sd, const char *source, const ClockChoice &fact,
                 std::string_view ids, const Select &visit);
+};
+
+// Fold the original traversal into two ordered key ranges. Older FileLists
+// can repeat or arrive out of order; only the earliest listed winner counts.
+struct ClockFold {
+    RingClocks &index;
+    const char *source;
+    ClockSource &identity;
+    struct Entry { ClockChoice fact; uint64_t key; uint16_t order; bool listed; };
+    Entry rows[96];
+    unsigned used=0;
+    uint64_t high[2]{UINT64_MAX,UINT64_MAX};
+    bool observe(OxiArchive::Turn &sd, const ClockChoice &fact, std::string_view ids);
+    bool flush(OxiArchive::Turn &sd, bool finish);
 };
 
 // ring_csv's transaction. Only commit() publishes the staged paths and dates.

@@ -474,7 +474,13 @@ bool begin_scan(bool &rings, bool &live,
                 if (eligible(r,expected.id ? expected.id : r.archive) && (!s.ticket.archive || r.fault.rebuild()))
                     s.ticket = r;
         }
-        if (!sd.acquire() || !s.append.start(sd, expected, capacity_failed, s.ticket.fault, s.ticket.archive)) return false;
+        if (!sd.acquire()) return false;
+        if (s.epoch!=card_epoch() || rfiles!=files_revision(FileScope::Oximetry) ||
+            lfiles!=files_revision(FileScope::LiveOximetry)) {
+            OxiArchive::Turn::stop=OxiArchive::Turn::Stop::InputsChanged;
+            return false;
+        }
+        if (!s.append.start(sd, expected, capacity_failed, s.ticket.fault, s.ticket.archive)) return false;
         if (s.ticket.archive != s.append.seal.archive || s.append.seal.epoch != s.epoch) s.ticket = {};
         s.previous = s.append.current.version != 0 && !s.append.repairing.rebuild();
         if (path_tree_order) *path_tree_order = s.previous;
@@ -579,15 +585,28 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
     bool edf_delta = s.previous && !s.cold && !s.ticket.archive && !tx.intent_full && !tx.forced.count &&
         catalog.ready && tx.current.edf_windows.generation && tx.current.edf_generation != catalog.generation &&
         tx.current.utc.generation && s.files[0] == ring_files && s.files[1] == live_files && s.zone == ring_zone;
-    if (tx.intent_full || tx.current.epoch != tx.next.epoch) tx.next.clocks = {};
-    size_t clock_intents=0;
-    for (size_t i=0; i<tx.forced.count; ++i) clock_intents+=tx.forced.p[i].clock_file();
+    // Journal order is publication order, not ring UTC. Apply every clock
+    // before parsing any BIN, including BIN intents between two observations.
+    const auto order_clocks=[&] {
+        for (size_t i=1; i<tx.forced.count; ++i) {
+            auto *p=tx.forced.p+i;
+            if (!p->clock_file()) continue;
+            const auto clock=*p;
+            while (p!=tx.forced.p && (!p[-1].clock_file() || strcmp(p[-1].file,clock.file)>0)) {
+                *p=p[-1];
+                --p;
+            }
+            *p=clock;
+        }
+    };
+    order_clocks();
+    const bool several=tx.forced.count>1 && tx.forced.p[1].clock_file();
     bool clock_delta=false;
     for (size_t i=0; i<tx.forced.count;) {
         auto edit=tx.forced.p[i];
         if (!(edit.mask&1) || !edit.clock_file()) { ++i; continue; }
         bool added=false;
-        if (exact && clock_intents==1 && tx.next.clocks.generation && !tx.new_clock_entry(edit,added)) return false;
+        if (exact && !edit.reset_clocks && tx.next.clocks.generation && !tx.new_clock_entry(edit,added)) return false;
         if (added) {
             const ClockSelection select=[&](const Session &sd,const char *source,std::string_view id) {
                 OxiDayRegistry::Append::Scope path{};
@@ -600,22 +619,28 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
                         (!*other.day || !strcmp(path.day,other.day)) &&
                         (!*other.file || !strcasecmp(path.file,other.file))) return true;
                 }
-                return s.differences.append(sd,OxiDayRegistry::Scratch::Inventory,&path,1);
+                bool first=true;
+                return (!several || s.clocks.first_selection(sd,source,path.file,first)) &&
+                       (!first || s.differences.append(sd,OxiDayRegistry::Scratch::Inventory,&path,1));
             };
-            if (!clock(edit.source,strtoul(edit.day,nullptr,10),edit.file,s.capacity,select,clock_delta)) return false;
-            edit.reset_clocks=false;
-            if (clock_delta) { tx.forced.p[i].mask=0; ++i; continue; }
+            bool bounded=false;
+            if (!clock(edit.source,strtoul(edit.day,nullptr,10),edit.file,s.capacity,select,bounded)) return false;
+            edit.reset_clocks=!bounded;
+            if (bounded) { clock_delta=true; tx.forced.p[i].mask=0; ++i; continue; }
         }
         edit.day[0]=edit.file[0]=0;
         tx.forced.p[i]=tx.forced.p[--tx.forced.count];
         if (!tx.force(edit)) return false;
+        order_clocks();
         i=0; // The widened prefix also consumes other edits in this source.
     }
     auto clocks_for = [&](const char *source) {
         bool different = false;
+        char invalidated[33]{};
         return tx.inventory(true, source, different, [&](const RecordingRow &r) {
-            if (tx.next.clocks.generation && !s.clocks.forget(r.source))
-                return false;
+            if (!strcmp(invalidated,r.source)) return true;
+            strlcpy(invalidated,r.source,sizeof(invalidated));
+            if (!s.clocks.forget(r.source)) return false;
             if (!boot) return true;
             OxiDayRegistry::Append::Scope all{};
             all.mask = 1;
@@ -687,6 +712,9 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_e
                 if ((i < page.base || i >= page.base + page.used) && !sd.acquire()) return false;
                 if (!page.read(sd,OxiDayRegistry::Scratch::Inventory,i,&path,1)) return false;
             }
+            if (clock_delta && std::any_of(tx.forced.p,tx.forced.p+tx.forced.count,[&](const auto &other) {
+                return (other.mask & 1) && !*other.day && !strcasecmp(other.source,path.source);
+            })) continue;
             if (!apply(path,path.mask == 2,boot)) return false;
         }
     }
