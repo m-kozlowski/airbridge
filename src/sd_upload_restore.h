@@ -1,6 +1,7 @@
 #pragma once
 
 #include "crc.h"
+#include "oxi_export_path.h"
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -14,21 +15,45 @@ namespace SdStorage::UploadRestore {
 struct Receipt {
     uint32_t id;
     char target[256];
+    uint32_t target_revision;
     uint32_t crc;
 };
-static_assert(sizeof(Receipt) == 264);
+static_assert(sizeof(Receipt) == 268);
+
+// The marker is the rebuild copy. Only a completed BIN installation may
+// advance it, and replay applies the recorded value rather than incrementing.
+inline bool revision(fs::FS &fs, const char *path, uint32_t &value) {
+    const auto marker = std::string(path) + ".rev";
+    bool present;
+    if (!path_present(fs, marker.c_str(), present)) return false;
+    value = 0;
+    if (!present) return true;
+    auto file = fs.open(marker.c_str());
+    if (!file || file.isDirectory() || file.size() > UINT32_MAX) return false;
+    value = file.size();
+    return true;
+}
+
+inline bool install_revision(fs::FS &fs, const char *path, uint32_t target) {
+    if (!target) return true;
+    uint32_t current;
+    if (!revision(fs, path, current)) return false;
+    if (current == target) return true;
+    return current == target - 1 &&
+           OxiExport::advance_revision(fs, std::string(path) + ".rev");
+}
 
 inline bool location(fs::FS &fs, char (&name)[64], const char *suffix = "") {
     const char *mount = fs.mountpoint();
     return mount && *mount && snprintf(name, sizeof(name), "%s/.upload-restore%s", mount, suffix) < int(sizeof(name));
 }
 
-inline bool arm(fs::FS &fs, uint32_t id, const char *target) {
+inline bool arm(fs::FS &fs, uint32_t id, const char *target, uint32_t target_revision = 0) {
     char pending[64], ready[64];
     struct stat existing;
     if (!location(fs, pending, ".tmp") || !location(fs, ready) ||
         !::stat(ready, &existing) || errno != ENOENT) return false;
-    Receipt receipt{id, {}, 0};
+    Receipt receipt{id, {}, target_revision, 0};
     if (snprintf(receipt.target, sizeof(receipt.target), "%s", target) >= int(sizeof(receipt.target))) return false;
     receipt.crc = crc32_ieee(reinterpret_cast<const uint8_t *>(&receipt), offsetof(Receipt, crc));
     int fd = ::open(pending, O_CREAT | O_WRONLY | O_TRUNC, 0666);
@@ -65,7 +90,7 @@ inline bool recover(fs::FS &fs, char (&pending)[256]) {
         auto final = fs.open(receipt.target);
         if (!final || final.isDirectory() || fs.exists(part)) return false;
         final.close();
-        if (!fs.remove(backup)) return false;
+        if (!install_revision(fs, receipt.target, receipt.target_revision) || !fs.remove(backup)) return false;
     }
     return (!fs.exists(part) || fs.remove(part)) && clear(fs);
 }

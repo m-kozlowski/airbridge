@@ -48,7 +48,7 @@ template<class FS> bool before_install(FS &fs, const char *path, bool replace) {
     const std::string_view name(path);
     if (name.size() < 4 || name.substr(name.size() - 4) != ".bin" || OxiExport::day_path(name).empty()) return true;
     const auto marker = std::string(path) + ".rev";
-    if (replace) return OxiExport::advance_revision(fs, marker);
+    if (replace) return true; // UploadRestore applies the intent's target after installation.
     return !fs.exists(marker.c_str()) || fs.remove(marker.c_str());
 }
 }

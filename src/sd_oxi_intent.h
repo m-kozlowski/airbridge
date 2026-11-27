@@ -18,10 +18,11 @@ struct Entry {
     char path[256], destination[256];
     Op op;
     uint8_t reserved[3];
+    uint32_t target_revision;
     uint32_t crc;
 };
 struct Head { uint64_t sequence; uint32_t magic, crc; };
-static_assert(sizeof(Entry) == 528 && sizeof(Head) == 16);
+static_assert(sizeof(Entry) == 536 && sizeof(Head) == 16);
 
 inline int open_log(fs::FS &fs, int flags) {
     char name[128];
@@ -94,7 +95,8 @@ inline bool settle_marker(fs::FS &fs) {
     return fs.rename(MarkerBackup, marker.c_str());
 }
 
-inline bool append(fs::FS &fs, Op op, const char *path, const char *destination = nullptr, uint8_t pair = 0) {
+inline bool append(fs::FS &fs, Op op, const char *path, const char *destination = nullptr,
+                   uint8_t pair = 0, uint32_t target_revision = 0) {
     Entry e{};
     if (!settle_marker(fs) || !path || strlen(path) >= sizeof(e.path) ||
         (destination && strlen(destination) >= sizeof(e.destination))) return false;
@@ -102,6 +104,7 @@ inline bool append(fs::FS &fs, Op op, const char *path, const char *destination 
     if (destination) strcpy(e.destination, destination);
     e.op = op;
     e.reserved[0] = pair;
+    e.target_revision = target_revision;
     const int fd = open_log(fs, O_CREAT | O_RDWR);
     if (fd < 0) return false;
     uint64_t last;

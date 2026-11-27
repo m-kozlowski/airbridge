@@ -1316,7 +1316,7 @@ bool Append::start(const Session &sd, Identity expected, bool *capacity_failed, 
             next.high_id = current.high_id;
             bindings_dirty = true;
         }
-        if (!OxiIntent::settle_marker(fs)) return false;
+        if (!recover_upload(fs, OximetryCsv::Root) || !OxiIntent::settle_marker(fs)) return false;
         const auto pending = OxiIntent::since(fs, current.applied_intent, next.applied_intent,
             [&](const OxiIntent::Entry &e) {
                 for (const auto *p : {e.path, e.destination}) {

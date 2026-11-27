@@ -1900,10 +1900,11 @@ uint32_t oximetry_scope_mask(const char *path) {
            (unsigned(bool(scopes & (1u << unsigned(FileScope::LiveOximetry)))) << 1);
 }
 
-static bool record_edit(fs::FS &fs, OxiIntent::Op op, const char *path, const char *destination = nullptr) {
+static bool record_edit(fs::FS &fs, OxiIntent::Op op, const char *path,
+                        const char *destination = nullptr, uint32_t target_revision = 0) {
     if (OxiIntent::reserved(path) || OxiIntent::reserved(destination)) return false;
     return (!oximetry_scope_mask(path) && (!destination || !oximetry_scope_mask(destination))) ||
-           OxiIntent::append(fs, op, path, destination);
+           OxiIntent::append(fs, op, path, destination, 0, target_revision);
 }
 
 bool path_present(fs::FS &fs, const char *path, bool &present) {
@@ -1954,13 +1955,26 @@ const char *Session::publish_file(const char *temporary, const char *path,
             if (!overwrite) { error = "file_exists"; return false; }
             if (fs.exists(backup)) { error = "backup_exists"; return false; }
         }
-        if (!record_edit(fs, exists ? OxiIntent::Op::Replace : OxiIntent::Op::Create, path)) {
+        uint32_t target_revision = 0;
+        const std::string_view name(path);
+        const bool replace_bin = exists && name.size() >= 4 && name.substr(name.size() - 4) == ".bin" &&
+                                 !OxiExport::day_path(name).empty();
+        if (replace_bin) {
+            // All BIN replacements use the existing upload recovery transaction.
+            // Do not start a replacement that cannot be recovered after reset.
+            if (!upload_id || !UploadRestore::revision(fs, path, target_revision) || target_revision == UINT32_MAX) {
+                error = "bin_revision_unavailable";
+                return false;
+            }
+            ++target_revision;
+        }
+        if (!record_edit(fs, exists ? OxiIntent::Op::Replace : OxiIntent::Op::Create, path, nullptr, target_revision)) {
             error = "oximetry_intent_failed";
             return false;
         }
         if (!O2Ring::before_install(fs, path, exists)) return false;
         if (!OxiExport::before_publish(fs, path)) { error = "day_revision_write"; return false; }
-        if (exists && upload_id && !UploadRestore::arm(fs, upload_id, path)) {
+        if (exists && upload_id && !UploadRestore::arm(fs, upload_id, path, target_revision)) {
             recover_upload(fs);
             return false;
         }
@@ -1970,11 +1984,17 @@ const char *Session::publish_file(const char *temporary, const char *path,
             error = "replace_restore_failed";
             notify_files_changed(path);
         }
+        bool revision_ready = !installed || UploadRestore::install_revision(fs, path, target_revision);
         if (exists) {
-            const bool cleaned = installed && fs.remove(backup);
-            if (upload_id && (!cleaned || !UploadRestore::clear(fs))) recover_upload(fs);
+            const bool cleaned = installed && revision_ready && fs.remove(backup);
+            if (upload_id && (!cleaned || !UploadRestore::clear(fs)) && recover_upload(fs)) revision_ready = true;
         }
         if (!installed) return false;
+        if (!revision_ready) {
+            error = "bin_revision_write";
+            notify_files_changed(path);
+            return false;
+        }
         notify_files_changed(path);
         return true;
     });
