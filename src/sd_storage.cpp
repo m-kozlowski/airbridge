@@ -8,6 +8,7 @@
 
 #include "board.h"
 #include "debug_log.h"
+#include "oxi_restart_probe.h"
 #include "usb_storage.h"
 
 #if AB_STORAGE_HAS_SDCARD
@@ -249,6 +250,9 @@ uint32_t recorder_waiting = 0;
 TaskHandle_t maintenance_waiter = nullptr;
 bool maintenance_granted = false;
 TaskHandle_t worker = nullptr;
+#ifdef AB_OXI_RESTART_PROBE
+TaskHandle_t executing_for = nullptr; // Only accessed by sd_io.
+#endif
 TaskHandle_t direct_owner = nullptr;
 TaskHandle_t recording_owner = nullptr;
 #if AB_USB_MSC_ENABLED
@@ -627,7 +631,13 @@ void process_request(Request &value) {
             request->success = true;
         }
     } else if (!direct_owner && background_allowed(request->generation) && mounted()) {
+#ifdef AB_OXI_RESTART_PROBE
+        executing_for = request->caller;
+#endif
         request->success = request->operation(storage_card, request->context);
+#ifdef AB_OXI_RESTART_PROBE
+        executing_for = nullptr;
+#endif
     }
 }
 
@@ -760,6 +770,13 @@ void close_handle(uint32_t handle, Session::IoObserver observer = nullptr, void 
     (void)dispatch(request, true);
 }
 }  // namespace
+
+#ifdef AB_OXI_RESTART_PROBE
+void *diagnostic_caller() {
+    auto task = xTaskGetCurrentTaskHandle();
+    return task == worker ? executing_for : task;
+}
+#endif
 
 // These are synchronous FatFs disk transfers, not a timer or a card-detect pin.
 // Confirm a final transfer failure with one status command before declaring loss.
@@ -1988,6 +2005,10 @@ bool Reader::open(const Session &session, const char *path, bool directory) {
     missing_directory_ = false;
 #if AB_STORAGE_HAS_SDCARD
     if (!path) return false;
+#ifdef AB_OXI_RESTART_PROBE
+    auto *probe = OxiRestartProbe::current();
+    if (probe) probe->opening(path, directory);
+#endif
     const bool opened = session.run([&](fs::FS &fs) {
         OpenFile *slot = nullptr;
         unsigned held = 0;
@@ -2004,7 +2025,13 @@ bool Reader::open(const Session &session, const char *path, bool directory) {
             snprintf(native, sizeof(native), "%u:%s", unsigned(local_fat_drive), path);
             auto *cursor = new (std::nothrow) FF_DIR{};
             if (!cursor) return false;
+#ifdef AB_OXI_RESTART_PROBE
+            const uint32_t start = probe ? micros() : 0;
+#endif
             const auto result = f_opendir(cursor, native);
+#ifdef AB_OXI_RESTART_PROBE
+            if (probe) probe->dir_us += uint32_t(micros() - start);
+#endif
             if (result != FR_OK) {
                 missing_directory_ = result == FR_NO_FILE || result == FR_NO_PATH;
                 delete cursor;
@@ -2024,6 +2051,9 @@ bool Reader::open(const Session &session, const char *path, bool directory) {
         return true;
     });
     if (!opened) return false;
+#ifdef AB_OXI_RESTART_PROBE
+    if (directory && probe) OxiRestartProbe::during(*probe);
+#endif
     session_ = session;
     return true;
 #else

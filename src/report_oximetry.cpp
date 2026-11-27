@@ -2,6 +2,7 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "report_oximetry.h"
 #include "oxi_day_registry.h"
+#include "oxi_restart_probe.h"
 #include "debug_log.h"
 #include "edf_catalog.h"
 #include "oxi_sources.h"
@@ -548,7 +549,12 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse) {
     // publication wakes the existing scan; "not ready" is not a new axis.
     if (s.cold && !tx.intent_full && !s.ticket.archive && tx.current.epoch == tx.next.epoch &&
         tx.current.inventory_format == Format && tx.current.edf_generation &&
-        catalog.supported && !catalog.ready && !catalog.error[0]) return false;
+        catalog.supported && !catalog.ready && !catalog.error[0]) {
+#ifdef AB_OXI_RESTART_PROBE
+        OxiRestartProbe::path("wait-edf", tx.forced.count);
+#endif
+        return false;
+    }
     const bool verified_axis = !tx.current.utc.generation ||
         (catalog.ready && tx.current.edf_generation == catalog.generation && tx.current.zone_crc == tx.next.zone_crc);
     const bool boot = s.cold && !tx.intent_full && tx.current.epoch == tx.next.epoch &&
@@ -556,6 +562,9 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse) {
         tx.current.inventory_format == Format && verified_axis && !s.ticket.archive;
     const bool exact = !s.cold && !tx.intent_full && !s.ticket.archive && tx.forced.count &&
         tx.current.inventory_format == Format && verified_axis && s.clocks == ring_clocks && s.zone == ring_zone;
+#ifdef AB_OXI_RESTART_PROBE
+    OxiRestartProbe::path(boot ? "inventory" : exact ? "intent" : s.previous ? "rescan" : "rebuild", tx.forced.count);
+#endif
     auto clocks_for = [&](const char *source) {
         bool different = false;
         return tx.inventory(true, source, different, [&](const RecordingRow &r) {
@@ -861,6 +870,9 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
             uses_ring_clock = s.rings;
             published = last_sealed;
         }
+#ifdef AB_OXI_RESTART_PROBE
+        if (auto *p = OxiRestartProbe::current()) p->confirmed = true;
+#endif
         staging.reset();
         if (!OxiDayRegistry::clear_scratch(sd))
             Log::logf(CAT_OXI, LOG_WARN, "Could not remove temporary archive scan files\n");

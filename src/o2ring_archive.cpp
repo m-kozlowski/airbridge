@@ -4,6 +4,7 @@
 #include "o2ring_csv.h"
 #include "report_oximetry.h"
 #include "oxi_day_registry.h"
+#include "oxi_restart_probe.h"
 #include "oxi_archive_walk.h"
 #include "edf_catalog.h"
 #include "airsense_state.h"
@@ -503,11 +504,17 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
 void finish_attempt(unsigned pending) {
     pending_work = pending;
     retry_delay = !pending ? 0 : std::clamp<uint32_t>(retry_delay * 2, 5000, 300000);
+#ifdef AB_OXI_RESTART_PROBE
+    OxiRestartProbe::finish(pending, retry_delay);
+#endif
     retry_at = millis() + retry_delay;
     working.store(false);
 }
 
 void archive_work(unsigned work) {
+#ifdef AB_OXI_RESTART_PROBE
+    OxiRestartProbe::begin();
+#endif
     unsigned remaining = 0;
     const auto clocks = EdfCatalog::revision();
     bool capacity_failed = false;

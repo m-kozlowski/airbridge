@@ -1,6 +1,7 @@
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "oxi_day_registry.h"
+#include "oxi_restart_probe.h"
 #include "oxi_export_path.h"
 #include "edf_catalog.h"
 #include "air10_clock.h"
@@ -357,6 +358,9 @@ constexpr char PageBindings[] = "/airbridge/oxi-index/bind.v6";
 constexpr unsigned BindingsPerPage = V6::PayloadBytes / sizeof(DeviceBinding);
 
 template<class F> bool with_file(fs::FS &fs, const char *path, int flags, F op) {
+#ifdef AB_OXI_RESTART_PROBE
+    if (auto *p = OxiRestartProbe::current()) ++p->opens;
+#endif
     int fd = open_file(fs, path, flags);
     if (fd < 0) return false;
     const bool ok = op(fd);

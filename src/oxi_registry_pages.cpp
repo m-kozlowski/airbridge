@@ -1,6 +1,7 @@
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "oxi_registry_pages.h"
+#include "oxi_restart_probe.h"
 #include "crc.h"
 #include <algorithm>
 #include <climits>
@@ -307,6 +308,9 @@ static bool checked_read(int fd, Kind kind, Ref ref, Page &page, Check check) {
     page.invalid = {};
     if (!position(fd, uint64_t(ref.address) * PageBytes)) return false;
     const auto n = ::read(fd, page.bytes, PageBytes);
+#ifdef AB_OXI_RESTART_PROBE
+    if (auto *p = OxiRestartProbe::current(); p && n > 0) p->bytes += n;
+#endif
     if (n < 0) return false;
     if (n == PageBytes && check()) return true;
     page.invalid = kind;
@@ -975,6 +979,9 @@ Open read_seals(int fd, Seal &latest, Seal &previous) {
         if (st.st_size < off_t((i + 1) * SectorBytes)) break;
         Sector s;
         const auto n = ::read(fd, &s, sizeof(s));
+#ifdef AB_OXI_RESTART_PROBE
+        if (auto *p = OxiRestartProbe::current(); p && n > 0) p->bytes += n;
+#endif
         if (n != sizeof(s)) return Open::Error;
         if (memcmp(s.magic, "ABOXSL06", 8) || !s.root.generation || (s.root.generation & 1) != i ||
             s.root.address >= 3 || !s.epoch || !s.archive ||
