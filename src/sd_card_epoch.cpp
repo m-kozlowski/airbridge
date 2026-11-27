@@ -19,6 +19,23 @@ struct Record {
 };
 static_assert(sizeof(Record) == 24);
 
+struct UsbWrite {
+    Record origin;
+    uint64_t after;
+};
+static_assert(sizeof(UsbWrite) == 32);
+
+// Legacy one-byte pending records and unreadable markers never authorize reuse.
+bool read_usb(nvs_handle_t handle, UsbWrite &write, bool &pending) {
+    size_t size = sizeof(write);
+    const auto err = nvs_get_blob(handle, "oxi_usb_v1", &write, &size);
+    pending = err != ESP_ERR_NVS_NOT_FOUND &&
+        !(err == ESP_OK && size == 1 && write.origin.card[0] == 0);
+    if (err != ESP_OK || size != sizeof(write)) write = {};
+    return err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND ||
+        err == ESP_ERR_NVS_INVALID_LENGTH || err == ESP_ERR_NVS_TYPE_MISMATCH;
+}
+
 // Even nvs_open can write flash to create the namespace. The SD worker's
 // PSRAM stack is inaccessible with the flash cache disabled.
 template<class F> void on_nvs_stack(F operation) {
@@ -89,29 +106,43 @@ bool mark_uncertain() {
     return ok;
 }
 
-bool mark_usb_write() {
+bool mark_usb_write(const Id &card, uint64_t before) {
     bool ok = false;
     on_nvs_stack([&] {
         nvs_handle_t handle;
         if (nvs_open("sd_storage", NVS_READWRITE, &handle) != ESP_OK) return;
-        const uint8_t pending = 1;
-        ok = nvs_set_blob(handle, "oxi_usb_v1", &pending, sizeof(pending)) == ESP_OK &&
-             save(handle, {});
+        Record current{};
+        size_t size = sizeof(current);
+        const auto err = nvs_get_blob(handle, "card_v1", &current, &size);
+        const bool known = before && err == ESP_OK && size == sizeof(current) &&
+            current.epoch == before && !memcmp(current.card, card, sizeof(Id));
+        UsbWrite write{};
+        bool pending;
+        if (read_usb(handle, write, pending)) {
+            if (!pending && known) write.origin = current;
+            else if (!known || write.after != before || memcmp(write.origin.card, card, sizeof(Id)))
+                write.origin = {};
+            if (!known) current = {};
+            else do { current.epoch = new_epoch(before); } while (current.epoch == write.origin.epoch);
+            write.after = current.epoch;
+            ok = nvs_set_blob(handle, "oxi_usb_v1", &write, sizeof(write)) == ESP_OK &&
+                 save(handle, current);
+        }
         nvs_close(handle);
     });
     return ok;
 }
 
-bool usb_write_pending() {
+bool usb_write_pending(const Id &card, uint64_t mounted_epoch, uint64_t &origin) {
     bool pending = true;
+    origin = 0;
     on_nvs_stack([&] {
         nvs_handle_t handle;
         if (nvs_open("sd_storage", NVS_READWRITE, &handle) != ESP_OK) return;
-        uint8_t value = 1;
-        size_t size = sizeof(value);
-        const auto result = nvs_get_blob(handle, "oxi_usb_v1", &value, &size);
-        pending = result != ESP_ERR_NVS_NOT_FOUND &&
-            (result != ESP_OK || size != sizeof(value) || value);
+        UsbWrite write{};
+        if (read_usb(handle, write, pending) && pending && mounted_epoch &&
+            write.after == mounted_epoch && !memcmp(write.origin.card, card, sizeof(Id)))
+            origin = write.origin.epoch;
         nvs_close(handle);
     });
     return pending;

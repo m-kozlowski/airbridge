@@ -264,6 +264,7 @@ sdmmc_card_t usb_card = {};
 bool usb_host_started = false;
 bool usb_io_pending = false;
 bool usb_write_started = false;
+uint64_t usb_before_epoch = 0;
 bool usb_media_uncertain = false;
 struct {
     Request request;
@@ -301,12 +302,14 @@ bool media_lost = false;
 bool loss_notified = false;
 #if AB_USB_MSC_ENABLED
 bool oxi_usb_pending = false; // Owned by the SD worker, including the registry seal operation.
+uint64_t oxi_usb_origin = 0;
 #endif
 
 bool select_epoch(bool force) {
     const auto result = CardEpoch::mount(local_card_id, force);
 #if AB_USB_MSC_ENABLED
-    oxi_usb_pending = CardEpoch::usb_write_pending();
+    oxi_usb_pending = CardEpoch::usb_write_pending(local_card_id,
+        result.source != CardEpoch::Source::Temporary ? result.value : 0, oxi_usb_origin);
 #endif
     const bool temporary = result.source == CardEpoch::Source::Temporary;
     const char *action = temporary ? "temporary" :
@@ -515,7 +518,7 @@ void process_request(Request &value) {
 #endif
         // The raw write must not reach the card before NVS can survive a reset.
         if (valid && usb_io.write && !usb_write_started)
-            usb_write_started = CardEpoch::mark_usb_write();
+            usb_write_started = CardEpoch::mark_usb_write(local_card_id, usb_before_epoch);
         const bool allowed = valid && (!usb_io.write || usb_write_started);
 #if AB_STORAGE_SPI_SD_ENABLED
         const esp_err_t result = !allowed ? ESP_ERR_INVALID_STATE : usb_io.write
@@ -1186,6 +1189,10 @@ void mount_card(bool known_usb_return) {
     if (!recover_upload(storage_card))
         Log::logf(CAT_STORAGE, LOG_WARN, "Cannot recover SD upload; keeping recovery files\n");
     const bool same_card = select_epoch(mount_revision() != 0 && !known_usb_return);
+#if AB_USB_MSC_ENABLED
+    // The first raw write already rotated the persisted epoch. Still wake file consumers.
+    known_usb_return &= !usb_write_started;
+#endif
     portENTER_CRITICAL(&status_mux);
     status.card_bytes = card_bytes;
     status.total_bytes = total_bytes;
@@ -1256,6 +1263,7 @@ void advance_usb() {
         usb_write_started = false;
         usb_media_uncertain = false;
         portENTER_CRITICAL(&status_mux);
+        usb_before_epoch = local_epoch;
         local_epoch = 0;
         clear_bus_status();
         __atomic_store_n(&status.mounted, false, __ATOMIC_RELEASE);
@@ -1337,7 +1345,7 @@ void advance_usb() {
             usb_sectors = 0;
 #endif
         }
-        mount_card(!usb_write_started && !usb_media_uncertain && !usb_failed);
+        mount_card(!usb_media_uncertain && !usb_failed);
         if (!mounted()) {
             if (!usb_write_started && !usb_media_uncertain) CardEpoch::mark_uncertain();
             usb_media_uncertain = true;
