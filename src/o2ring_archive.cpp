@@ -213,54 +213,11 @@ bool check_published_csv(Reader &file, std::string_view signature, std::string_v
     return true;
 }
 
-bool export_csv(const std::string &base, const char *source, const Bin &b, Turn &sd, Reader &in,
-                const uint8_t *header, const Slice &clock, uint32_t input_revision,
-                uint32_t catalog_revision, bool *capacity_failed, ReportOximetry::OriginalCrc &content,
-                BinScratch &scratch) {
-    const auto bin = base + ".bin", csv = base + ".csv", part = csv + ".part", backup = csv + ".bak";
-    const std::string signature = std::string("# Source=") + source + "/" + b.id + " Version=3 ";
-    std::string meta =
-        signature + "StartUTC=" + std::to_string(b.utc) + " Samples=" + std::to_string(b.samples) +
-        " Interval=" + std::to_string(b.interval) +
-        " OffsetSeconds=" + std::to_string(clock.offset);
-    if (b.bin_revision) meta += " BinRevision=" + std::to_string(b.bin_revision);
-    const size_t timing_end = meta.size();
-    meta += " RingClock=";
-    meta += b.listed ? "listed" : b.observed_ms ? "inferred" : "unconfirmed";
-    meta += " BLE=";
-    meta += b.peer;
-    meta += " SN=";
-    if (b.serial) meta += source;
-    const size_t axis_start = meta.size();
-    meta += " Axis=0:" + std::to_string(clock.offset) + (clock.paired ? ":edf\r\n" : ":zone\r\n");
-    const size_t axis_size = meta.size() - axis_start;
-    meta += Columns;
-    Reader old;
-    if (old.open(sd, backup.c_str())) {
-        std::string prefix(signature.size(), '\0');
-        if (old.size() < prefix.size()) return true;
-        if (!old.read_at(0, reinterpret_cast<uint8_t *>(prefix.data()), prefix.size())) return false;
-        old.close();
-        if (prefix != signature) return true;
-        bool exists = false;
-        if (!sd.run([&](fs::FS &fs) { exists = fs.exists(csv.c_str()); return true; })) return false;
-        if (exists) {
-            if (!sd.mutate(backup.c_str(), [&](fs::FS &fs) { return fs.remove(backup.c_str()); })) return false;
-        } else if (sd.publish_file(backup.c_str(), csv.c_str(), false, nullptr)) return false;
-    }
+bool write_csv_part(const std::string &part, const std::string &bin, const std::string &meta,
+                    const Bin &b, Turn &sd, Reader &in, const Slice &clock, uint32_t input_revision,
+                    uint32_t catalog_revision, bool *capacity_failed, ReportOximetry::OriginalCrc &content,
+                    BinScratch &scratch) {
     OximetryCsv::RowTimes times;
-    if (old.open(sd, csv.c_str())) {
-        auto &first = scratch.row;
-        if (!csv_row(times, first, b.utc, clock.offset, header + b.layout.offset(0), b.layout)) return false;
-        const std::string_view view(meta);
-        bool rebuild;
-        if (!check_published_csv(old, signature, view.substr(0, timing_end),
-                                 view.substr(axis_start, axis_size), first, rebuild, scratch.csv_prefix)) return false;
-        if (!rebuild) return true;
-        old.close();
-    } else if (!sd.run([&](fs::FS &fs) { return !fs.exists(csv.c_str()); }))
-        return false;
-
     Writer out;
     if (!out.open(sd, part.c_str())) return false;
     size_t used = 0;
@@ -309,8 +266,102 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         }
     }
     in.close();
-    return flush() && out.finish(bytes) &&
-           !sd.publish_file(part.c_str(), csv.c_str(), true, backup.c_str());
+    return flush() && out.finish(bytes);
+}
+
+bool set_aside(Turn &sd, const std::string &path) {
+    const auto first = path + ".stale";
+    for (uint32_t i = 0;; ++i) {
+        const auto dest = i ? first + "." + std::to_string(i) : first;
+        bool occupied = false;
+        if (!sd.mutate(path.c_str(), dest.c_str(), [&](fs::FS &fs) {
+            if (!path_present(fs, dest.c_str(), occupied)) return false;
+            if (occupied) return true;
+            if (!OxiExport::before_publish(fs, path.c_str()) || !fs.rename(path.c_str(), dest.c_str())) return false;
+            notify_files_changed(path.c_str(), dest.c_str());
+            return true;
+        })) return false;
+        if (!occupied) return true;
+        if (i == UINT32_MAX) return false;
+    }
+}
+
+bool export_csv(const std::string &base, const char *source, const Bin &b, Turn &sd, Reader &in,
+                const uint8_t *header, const Slice &clock, uint32_t input_revision,
+                uint32_t catalog_revision, bool *capacity_failed, ReportOximetry::OriginalCrc &content,
+                BinScratch &scratch) {
+    const auto bin = base + ".bin", csv = base + ".csv", part = csv + ".part", backup = csv + ".bak";
+    const std::string signature = std::string("# Source=") + source + "/" + b.id + " Version=3 ";
+    std::string meta =
+        signature + "StartUTC=" + std::to_string(b.utc) + " Samples=" + std::to_string(b.samples) +
+        " Interval=" + std::to_string(b.interval) +
+        " OffsetSeconds=" + std::to_string(clock.offset);
+    if (b.bin_revision) meta += " BinRevision=" + std::to_string(b.bin_revision);
+    const size_t timing_end = meta.size();
+    meta += " RingClock=";
+    meta += b.listed ? "listed" : b.observed_ms ? "inferred" : "unconfirmed";
+    meta += " BLE=";
+    meta += b.peer;
+    meta += " SN=";
+    if (b.serial) meta += source;
+    const size_t axis_start = meta.size();
+    meta += " Axis=0:" + std::to_string(clock.offset) + (clock.paired ? ":edf\r\n" : ":zone\r\n");
+    const size_t axis_size = meta.size() - axis_start;
+    meta += Columns;
+    Reader old;
+    if (old.open(sd, backup.c_str())) {
+        std::string prefix(signature.size(), '\0');
+        if (old.size() < prefix.size()) return true;
+        if (!old.read_at(0, reinterpret_cast<uint8_t *>(prefix.data()), prefix.size())) return false;
+        old.close();
+        if (prefix != signature) return true;
+        bool exists = false;
+        if (!sd.run([&](fs::FS &fs) { exists = fs.exists(csv.c_str()); return true; })) return false;
+        if (exists) {
+            if (!sd.mutate(backup.c_str(), [&](fs::FS &fs) { return fs.remove(backup.c_str()); }) &&
+                !set_aside(sd, backup)) return false;
+        } else if (sd.publish_file(backup.c_str(), csv.c_str(), false, nullptr)) return false;
+    }
+    auto stale_prefix = [&](bool &rebuild) {
+        OximetryCsv::RowTimes times;
+        auto &first = scratch.row;
+        if (!csv_row(times, first, b.utc, clock.offset, header + b.layout.offset(0), b.layout)) return false;
+        const std::string_view view(meta);
+        return check_published_csv(old, signature, view.substr(0, timing_end),
+                                   view.substr(axis_start, axis_size), first, rebuild, scratch.csv_prefix);
+    };
+    bool rebuild = false;
+    if (old.open(sd, csv.c_str())) {
+        if (!stale_prefix(rebuild)) return false;
+        if (!rebuild) return true;
+        old.close();
+    } else if (!sd.run([&](fs::FS &fs) { return !fs.exists(csv.c_str()); }))
+        return false;
+
+    const auto epoch = card_epoch();
+    const char *error = nullptr;
+    if (write_csv_part(part, bin, meta, b, sd, in, clock, input_revision, catalog_revision,
+                       capacity_failed, content, scratch)) {
+        error = sd.publish_file(part.c_str(), csv.c_str(), true, backup.c_str());
+        if (!error) {
+            if (!rebuild) return true;
+            bool left = false;
+            return sd.run([&](fs::FS &fs) { return path_present(fs, backup.c_str(), left); }) &&
+                   (!left || set_aside(sd, backup));
+        }
+    }
+
+    // A yield may have replaced the destination. Withdraw only our proven
+    // stale output, never an unrecognized file or a conversion for new inputs.
+    if (rebuild && epoch == card_epoch() && input_revision == files_revision(FileScope::Oximetry) &&
+        catalog_revision == EdfCatalog::revision()) {
+        const auto &stale = error && !strcmp(error, "replace_restore_failed") ? backup : csv;
+        if (old.open(sd, stale.c_str()) && stale_prefix(rebuild) && rebuild) {
+            old.close();
+            set_aside(sd, stale);
+        }
+    }
+    return false; // convert checks both public/recoverable names before accepting the BIN.
 }
 
 bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry::Parts *parts,
