@@ -1726,6 +1726,14 @@ bool Session::begin(Access access, const char *read_root) {
 #endif
 }
 
+uint32_t Session::admission_retry_ms() const {
+#if AB_STORAGE_HAS_SDCARD
+    return !worker ? 0 : generation_ ? 1000 : 100;
+#else
+    return 0;
+#endif
+}
+
 void Session::end() {
 #if AB_STORAGE_HAS_SDCARD
     if (!generation_) return;

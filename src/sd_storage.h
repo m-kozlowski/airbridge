@@ -218,6 +218,9 @@ public:
         admission_notify_ = notify;
         admission_context_ = context;
     }
+    // After a refused background begin: max wait for the hint before
+    // refreshing the ticket. Zero means recorder-only (no SD executor).
+    uint32_t admission_retry_ms() const;
 
     // Runs on the caller, never the executor. WaitingForReader is an intentional
     // pause, unlike a queued/slow SD operation. Complete marks successful I/O.

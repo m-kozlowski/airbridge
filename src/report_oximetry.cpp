@@ -536,7 +536,7 @@ bool repair_requested() {
     return std::any_of(std::begin(repairs), std::end(repairs), [](RepairRequest &r) { return eligible(r,published.id); });
 }
 
-bool check_inventory(bool &rings, bool &live, const Reparse &parse) {
+bool check_inventory(bool &rings, bool &live, const Reparse &parse, bool &wait_edf) {
     using namespace OxiDayRegistry::V6;
     auto &s = *staging;
     auto &tx = s.append;
@@ -551,6 +551,7 @@ bool check_inventory(bool &rings, bool &live, const Reparse &parse) {
     if (s.cold && !tx.intent_full && !s.ticket.archive && tx.current.epoch == tx.next.epoch &&
         tx.current.inventory_format == Format && tx.current.edf_generation &&
         catalog.supported && !catalog.ready && !catalog.error[0]) {
+        wait_edf = true;
 #ifdef AB_OXI_RESTART_PROBE
         OxiRestartProbe::path("wait-edf", tx.forced.count);
 #endif

@@ -23,6 +23,7 @@ Items<OximetryFolder> failed_folders;
 enum Work : unsigned { ScanRings = 1, ScanLive = 2, RetryCsv = 4, BuildDays = 8, RepairDays = 16 };
 unsigned pending_work = 0;
 bool waiting_for_archive_change = false;
+bool waiting_for_catalog = false;
 uint32_t retry_delay = 0, retry_at = 0;
 
 struct Bin : Recording {
@@ -283,9 +284,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         if (sd.yield_requested()) {
             if (!flush() || !out.finish(bytes)) return false;
             in.close();
-            const auto files = files_revision();
-            sd.end();
-            if (!sd.acquire() || files_revision() != files ||
+            if (!sd.resume_unchanged() ||
                 files_revision(FileScope::Oximetry) != input_revision ||
                 EdfCatalog::revision() != catalog_revision || !in.open(sd, bin.c_str()) ||
                 !out.open(sd, part.c_str(), bytes))
@@ -490,6 +489,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
 }
 
 bool scan(bool rings = true, bool live = true, bool incremental = false, bool *capacity_failed = nullptr) {
+    waiting_for_catalog = false;
     const auto old_files = files_revision(FileScope::Oximetry), old_live = files_revision(FileScope::LiveOximetry);
     const auto old_clocks = EdfCatalog::revision();
     bool tree_order = false;
@@ -499,7 +499,8 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
         return csv ? ReportOximetry::scan_live(file, capacity_failed, visit) :
             archive_source(file.source, file.day, visit, capacity_failed, file.file, incremental);
     };
-    if (!ReportOximetry::check_inventory(rings,live,parse) || !ReportOximetry::repair_days(parse)) return false;
+    if (!ReportOximetry::check_inventory(rings,live,parse,waiting_for_catalog) ||
+        !ReportOximetry::repair_days(parse)) return false;
     if (rings) {
         Items<Name> sources;
         if (!names(Root, sources, true, valid_source, capacity_failed)) return false;
@@ -514,11 +515,17 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
     return ReportOximetry::finish_scan();
 }
 
-void finish_attempt(unsigned pending) {
+enum class Retry { Failure, Soon, Catalog };
+
+void finish_attempt(unsigned pending, Retry retry = Retry::Failure, const char *reason = "done") {
     pending_work = pending;
-    retry_delay = !pending ? 0 : std::clamp<uint32_t>(retry_delay * 2, 5000, 300000);
+    if (!pending || retry == Retry::Catalog) retry_delay = 0;
+    else if (retry != Retry::Failure) retry_delay = 100;
+    else retry_delay = std::clamp<uint32_t>(retry_delay * 2, 5000, 300000);
 #ifdef AB_OXI_RESTART_PROBE
-    OxiRestartProbe::finish(pending, retry_delay);
+    OxiRestartProbe::finish(pending, retry_delay, reason);
+#else
+    (void)reason;
 #endif
     retry_at = millis() + retry_delay;
     working.store(false);
@@ -530,6 +537,9 @@ void archive_work(unsigned work) {
 #endif
     unsigned remaining = 0;
     const auto clocks = EdfCatalog::revision();
+    const auto epoch = card_epoch();
+    const auto rings = files_revision(FileScope::Oximetry), live = files_revision(FileScope::LiveOximetry);
+    Turn::stop = Turn::Stop::None;
     bool capacity_failed = false;
     const unsigned scan_work = work & (ScanRings | ScanLive | RepairDays);
     if (scan_work && !scan(work & ScanRings, work & ScanLive, true, &capacity_failed)) {
@@ -580,7 +590,17 @@ void archive_work(unsigned work) {
         }
     }
     remaining |= failed_folders.count ? RetryCsv : 0u;
-    finish_attempt(remaining);
+    if (!remaining) finish_attempt(0);
+    else if (Turn::stop == Turn::Stop::NoExecutor) finish_attempt(remaining, Retry::Failure, "no-sd-executor");
+    else if (Turn::stop == Turn::Stop::AccessLost || !mounted() || !local_access_allowed() ||
+             !AirSenseState::local_background_allowed())
+        finish_attempt(remaining, Retry::Soon, "sd-unavailable");
+    else if (waiting_for_catalog) finish_attempt(remaining, Retry::Catalog, "wait-edf");
+    else if (Turn::stop == Turn::Stop::InputsChanged || epoch != card_epoch() || clocks != EdfCatalog::revision() ||
+             rings != files_revision(FileScope::Oximetry) || live != files_revision(FileScope::LiveOximetry))
+        finish_attempt(remaining, Retry::Soon, "inputs-changed");
+    else finish_attempt(remaining, Retry::Failure, remaining & scan_work ? "scan-failed" :
+                        remaining & BuildDays ? "seal-failed" : "csv-failed");
 }
 }
 
@@ -599,11 +619,14 @@ void start_archive() {
         waiting_for_archive_change = false;
     }
     const unsigned work = changed | pending_work;
+    // Ready and error both advance the EDF catalogue revision.
+    if (waiting_for_catalog && !changed) return;
     if (!work || (!changed && int32_t(millis() - retry_at) < 0)) return;
     if (changed) retry_delay = 0;
     files = f;
     csv = l;
     catalog = c;
+    waiting_for_catalog = false;
     working.store(true);
     if (xTaskCreate(
             [](void *arg) {
@@ -612,7 +635,7 @@ void start_archive() {
                 vTaskDelete(nullptr);
             },
             "ring_csv", 6144, reinterpret_cast<void *>(uintptr_t(work)), 1, nullptr) != pdPASS) {
-        finish_attempt(work);
+        finish_attempt(work, Retry::Failure, "task-create");
     }
 }
 }

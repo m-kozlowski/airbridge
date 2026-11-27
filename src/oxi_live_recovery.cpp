@@ -8,11 +8,23 @@
 namespace {
 using namespace OxiArchive;
 using namespace OximetryCsv;
+struct RecoveryTurn : Session {
+    ~RecoveryTurn() { end(); }
+    bool acquire() {
+        const auto start = millis();
+        while (mounted() && local_access_allowed() && AirSenseState::local_background_allowed() &&
+               millis() - start < 1500) {
+            if (begin()) return true;
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        return false;
+    }
+};
 bool partial_name(std::string_view s) {
     return s.size() == 45 && s.substr(40) == ".part" && live_file(s.substr(0, 40));
 }
 
-bool publish_partial(Turn &sd, const std::string &part, const std::string &source, const std::string &id) {
+bool publish_partial(Session &sd, const std::string &part, const std::string &source, const std::string &id) {
     if (OxiLive::open_partial(part.c_str())) return true;
     const auto final = std::string(Root) + "/" + source + "/" + id.substr(5, 8) + "/" + id;
     Reader file;
@@ -57,7 +69,7 @@ bool publish_partial(Turn &sd, const std::string &part, const std::string &sourc
 }
 
 bool drain_directory(const std::string &directory, const std::string &legacy_source) {
-    Turn sd;
+    RecoveryTurn sd;
     return sd.acquire() && entries(sd, directory, [&](const Reader::Entry &e) {
         if (sd.yield_requested()) return false;
         if (e.directory) return true;
@@ -78,7 +90,10 @@ bool OxiLive::recover_partials(bool include_legacy) {
     if (!drain_directory(PendingDir, {})) return false;
     if (!include_legacy) return true;
     Items<Name> sources;
-    if (!names(Root, sources, true, live_source)) return false;
+    {
+        RecoveryTurn sd;
+        if (!sd.acquire() || !names(sd, Root, sources, true, live_source)) return false;
+    }
     for (size_t i = 0; i < sources.count; ++i) {
         const auto source = sources.p[i].text;
         if (!drain_directory(std::string(Root) + "/" + source, source)) return false;

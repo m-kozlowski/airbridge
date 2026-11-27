@@ -1125,9 +1125,7 @@ bool Append::reconcile(OxiArchive::Turn &sd, unsigned kind, const OximetryChange
         }
         s.positioned = false;
         if (sd.yield_requested()) {
-            const auto revision = files_revision();
-            sd.end();
-            if (!sd.acquire() || next.epoch != card_epoch() || files_revision() != revision) return false;
+            if (!sd.resume_unchanged() || next.epoch != card_epoch()) return false;
         }
     }
 }

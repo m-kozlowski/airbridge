@@ -54,7 +54,7 @@ void path(const char *name, unsigned count) {
     mode = name;
     intents = count;
 }
-void finish(unsigned pending, uint32_t retry_ms) {
+void finish(unsigned pending, uint32_t retry_ms, const char *reason) {
     if (!current()) return;
     const auto end = millis();
     const auto m = aircannect::Memory::status();
@@ -68,8 +68,8 @@ void finish(unsigned pending, uint32_t retry_ms) {
     Log::logf(CAT_OXI, LOG_DEBUG, "ring_csv t=%u heap before=%u/%u during=%u/%u sampled=%u after=%u/%u\n",
               start_ms, before_free, before_largest, counts.mid_free, counts.mid_largest,
               unsigned(counts.sampled), unsigned(m.heap_free), unsigned(m.heap_max_alloc));
-    Log::logf(CAT_OXI, LOG_DEBUG, "ring_csv t=%u min_stack_free_B=%u retry_ms=%u\n",
-              start_ms, unsigned(uxTaskGetStackHighWaterMark(nullptr)), retry_ms);
+    Log::logf(CAT_OXI, LOG_DEBUG, "ring_csv t=%u min_stack_free_B=%u sd_wait_ms=%u retry_ms=%u reason=%s\n",
+              start_ms, unsigned(uxTaskGetStackHighWaterMark(nullptr)), counts.sd_wait_ms, retry_ms, reason);
 }
 }
 #endif
