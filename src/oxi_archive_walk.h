@@ -45,11 +45,13 @@ struct Turn : Session {
         return false;
     }
     bool resume_unchanged() {
-        const auto before = files_revision();
+        const auto rings = files_revision(FileScope::Oximetry);
+        const auto live = files_revision(FileScope::LiveOximetry);
         const auto epoch = card_epoch();
         end();
         if (!acquire()) return false;
-        if (before == files_revision() && epoch == card_epoch()) return true;
+        if (epoch == card_epoch() && rings == files_revision(FileScope::Oximetry) &&
+            live == files_revision(FileScope::LiveOximetry)) return true;
         stop = Stop::InputsChanged;
         return false;
     }
