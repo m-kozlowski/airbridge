@@ -639,6 +639,14 @@ struct ArtifactCleanup {
     aircannect::LargeTextBuffer legacy{MAX_SESSION_COUNT * sizeof(CleanupLegacy), 0};
 } artifact_cleanup;
 
+// One forced pass per unchanged source/file generation. Owner GC writes do not
+// rearm it, otherwise an unreclaimable card could loop forever.
+struct SpaceCleanup {
+    uint64_t epoch = 0;
+    uint32_t data = 0, files = 0;
+    bool attempted = false, pending = false;
+} space_cleanup;
+
 struct CachedPublication {
     ReportArtifact::Document document;
     uint16_t day = 0, period = 0;
@@ -2324,7 +2332,23 @@ bool artifact_headroom(const SdStorage::Session &session, uint16_t day, const Jo
     const uint64_t reserve = 1440ull * (Air10Edf::record_size(Air10Edf::brp_schema(true)) +
         Air10Edf::record_size(Air10Edf::pld_schema()) + Air10Edf::record_size(Air10Edf::sad_schema())) +
         366ull * Air10Edf::record_size(Air10Edf::str_schema()) + 65536;
-    return storage.total_bytes > storage.used_bytes && storage.total_bytes - storage.used_bytes >= needed + reserve;
+    if (storage.total_bytes > storage.used_bytes && storage.total_bytes - storage.used_bytes >= needed + reserve) return true;
+    const uint32_t data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
+    const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Reports);
+    const uint64_t epoch = SdStorage::card_epoch();
+    if (!space_cleanup.attempted || space_cleanup.data != data || space_cleanup.files != files ||
+        space_cleanup.epoch != epoch) {
+        space_cleanup = {epoch, data, files, true, true};
+        clear_cleanup_proofs();
+        cleanup_snapshot.phase = CleanupSnapshot::Loaded;
+        index_cleanup.files = UINT32_MAX;
+        artifact_cleanup.files = UINT32_MAX;
+        Log::logf(CAT_REPORT, LOG_INFO, "Report reclaim before preparation: free=%llu required=%llu\n",
+            static_cast<unsigned long long>(storage.total_bytes > storage.used_bytes ? storage.total_bytes - storage.used_bytes : 0),
+            static_cast<unsigned long long>(needed + reserve));
+    }
+    if (space_cleanup.pending) job.storage_yielded = true;
+    return false;
 }
 
 bool prepare_period(const SdStorage::Session &session, Job &job) {
@@ -4254,6 +4278,10 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
     xSemaphoreTake(mutex, portMAX_DELAY);
     for (auto &job : jobs) {
         if (job.state == JobState::Free) continue;
+        // Space reclamation parks queued builders after releasing their RAM
+        // assembly. Delivered/undelivered results still pin their graphs.
+        if (space_cleanup.pending && job.state == JobState::Queued && !job.build &&
+            !job.preparation && !job.summary && !job.history) continue;
         if (!evictable(job)) busy = true;
     }
     xSemaphoreGive(mutex);
@@ -4372,7 +4400,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
             if (!duplicate && !identity.append(reinterpret_cast<const char *>(anchor.digest), sizeof(anchor.digest))) return false;
         }
         if (!ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(identity.c_str()), identity.length(), key)) return false;
-        bool checked = cleanup_proof(day, key);
+        bool checked = !space_cleanup.pending && cleanup_proof(day, key);
         uint8_t invalid_key[32];
         if (!checked) {
             // Invalid means preserve, not verified. A file-change notification
@@ -4382,7 +4410,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
             if (!identity.append(reinterpret_cast<const char *>(revision), sizeof(revision)) ||
                 !ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(identity.c_str()), identity.length(), invalid_key))
                 return false;
-            checked = cleanup_proof(day, invalid_key);
+            checked = !space_cleanup.pending && cleanup_proof(day, invalid_key);
         }
         auto &pending = artifact_cleanup.day;
         if (!pending || pending->epoch != __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE))
@@ -4599,8 +4627,14 @@ bool work_once() {
     observe_report_jobs(true);
     Job *foreground = nullptr, *days = nullptr, *backfill = nullptr;
     xSemaphoreTake(mutex, portMAX_DELAY);
-    for (auto &candidate : jobs)
+    for (auto &candidate : jobs) {
         if (candidate.state != JobState::Free && reusable(candidate)) reset_job(candidate);
+        else if (space_cleanup.pending && candidate.state == JobState::Queued) {
+            // Their scratch can be collected only after releasing resume state.
+            candidate.build.reset();
+            clear_assembly(candidate);
+        }
+    }
     // Scheduling and queued promotion must agree before a job starts running.
     // Buffer destruction above stays outside this short admission boundary.
     portENTER_CRITICAL(&status_mux);
@@ -4622,7 +4656,7 @@ bool work_once() {
     const bool protected_backfill = (foreground || days) && backfill &&
         (backfill_due || foreground_turns >= FOREGROUND_BURST);
     const bool protected_foreground = days && foreground && days_turns >= FOREGROUND_BURST;
-    Job *job = discover_backfill ? nullptr : protected_backfill ? backfill : protected_foreground ? foreground :
+    Job *job = space_cleanup.pending || discover_backfill ? nullptr : protected_backfill ? backfill : protected_foreground ? foreground :
         days ? days : foreground ? foreground : backfill;
     if (job) {
         job->state = JobState::Running;
@@ -4645,7 +4679,7 @@ bool work_once() {
         publish(State::Blocked, blocked);
         return false;
     }
-    if (!job && !dirty() && !index_commit_pending && !retired_index.bytes && !index_cleanup_pending() && !artifact_cleanup_pending() && published_index_artifacts == status.artifact_revision &&
+    if (!job && !space_cleanup.pending && !dirty() && !index_commit_pending && !retired_index.bytes && !index_cleanup_pending() && !artifact_cleanup_pending() && published_index_artifacts == status.artifact_revision &&
         (!backfill_enabled || (!backfill_before && backfill_period >= sizeof(PERIODS) / sizeof(PERIODS[0])) ||
         (background_retry && int32_t(millis() - background_retry) < 0))) { session.end(); publish(State::Ready); return false; }
     session.set_io_observer(observe_report_io, job);
@@ -4674,7 +4708,7 @@ bool work_once() {
     }
     JobTiming timing(job);
     const auto finish_backfill_turn = [&](bool complete = false) {
-        if (!protected_backfill) return;
+        if (!job || !protected_backfill) return;
         // SD peers can interrupt even a reserved report turn. Charge its
         // admitted time across retries, including a grant lost to reopen work.
         backfill_work_ms += std::min(BACKGROUND_TURN_MS, uint32_t(millis() - job->turn_started_ms));
@@ -4763,6 +4797,24 @@ bool work_once() {
         session.end();
         defer_job(job, "gc_snapshot");
         return again;
+    }
+    if (!job && space_cleanup.pending) {
+        // Forced collection precedes both backfill and the parked request's
+        // final headroom decision; no retry timer or new worker is needed.
+        session.set_io_observer(observe_report_io);
+        bool progressed = true;
+        if (index_cleanup_pending()) progressed = maintenance_work(session, MaintenancePhase::IndexGc, cleanup_indexes);
+        else if (artifact_cleanup_pending()) progressed = maintenance_work(session, MaintenancePhase::ArtifactGc, cleanup_artifacts);
+        if (!index_cleanup_pending() && !artifact_cleanup_pending()) {
+            space_cleanup.pending = false;
+            space_cleanup.data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
+            space_cleanup.files = SdStorage::files_revision(SdStorage::FileScope::Reports);
+            space_cleanup.epoch = SdStorage::card_epoch();
+        }
+        const bool yielded = session.yield_requested();
+        session.end();
+        publish(space_cleanup.pending ? State::Building : State::Ready);
+        return progressed || yielded;
     }
     if (!job) {
         if (session.yield_requested()) {
