@@ -240,8 +240,9 @@ uint32_t daily_update = 0;
 
 // GC proofs are independent of the two-year values LRU. A missing proof only
 // costs another scan; allocation failure or a larger archive never permits deletion.
-struct CleanupProof { uint16_t day; uint8_t key[32]; };
-static_assert(sizeof(CleanupProof) == 34, "day plus full SHA-256");
+// A truncated SHA-256 is only a RAM skip hint, never deletion authority.
+struct CleanupProof { uint16_t day; uint8_t key[16]; };
+static_assert(sizeof(CleanupProof) == 18, "day plus 128-bit skip key");
 constexpr size_t MAX_CLEANUP_DAYS = 1825;
 aircannect::LargeTextBuffer cleanup_proofs{MAX_CLEANUP_DAYS * sizeof(CleanupProof), 0};
 
@@ -904,25 +905,27 @@ bool catalog_day(const char *text, uint16_t &out) {
 
 bool fingerprint(const SdStorage::Session &session, IndexedSession &entry) {
     entry.key = {};
-    return session.run([&](fs::FS &fs) {
-        for (uint8_t i = 0; i < 5; ++i) {
-            char path[96];
-            source_path(entry, i, "edf", path);
-            SdStorage::FileInfo info;
-            if (!SdStorage::file_info(path, info)) return false;
-            if (info.present && !info.directory) {
-                entry.key.sizes[i] = info.size;
-                entry.key.modified[i] = uint32_t(info.fdate) << 16 | info.ftime;
-                entry.key.present |= 1u << i;
-            }
-            source_path(entry, i, "crc", path);
-            fs::File file = fs.open(path, FILE_READ);
-            if (file && file.size() == 8 &&
-                file.read(entry.key.sidecars[i], 8) == 8) entry.key.checksums |= 1u << i;
-            file.close();
+    for (uint8_t i = 0; i < 5; ++i) {
+        char path[96];
+        source_path(entry, i, "edf", path);
+        SdStorage::FileInfo info;
+        if (!session.run([&](fs::FS &) { return SdStorage::file_info(path, info); })) return false;
+        if (info.present && !info.directory) {
+            entry.key.sizes[i] = info.size;
+            entry.key.modified[i] = uint32_t(info.fdate) << 16 | info.ftime;
+            entry.key.present |= 1u << i;
         }
-        return true;
-    });
+        source_path(entry, i, "crc", path);
+        SdStorage::Reader reader;
+        if (!reader.open(session, path)) {
+            if (!reader.missing()) return false;
+            continue;
+        }
+        if (reader.size() != 8) continue;
+        if (!reader.read_at(0, entry.key.sidecars[i], 8)) return false;
+        entry.key.checksums |= 1u << i;
+    }
+    return true;
 }
 
 bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) {
@@ -4092,7 +4095,18 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
             if (!duplicate && !identity.append(reinterpret_cast<const char *>(anchor.digest), sizeof(anchor.digest))) return false;
         }
         if (!ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(identity.c_str()), identity.length(), key)) return false;
-        const bool checked = cleanup_proof(day, key);
+        bool checked = cleanup_proof(day, key);
+        uint8_t invalid_key[32];
+        if (!checked) {
+            // Invalid means preserve, not verified. A file-change notification
+            // may repair a broken reference without changing its source key.
+            uint8_t revision[4];
+            SdStorage::put_le32(revision, artifact_cleanup.files);
+            if (!identity.append(reinterpret_cast<const char *>(revision), sizeof(revision)) ||
+                !ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(identity.c_str()), identity.length(), invalid_key))
+                return false;
+            checked = cleanup_proof(day, invalid_key);
+        }
         auto &pending = artifact_cleanup.day;
         if (!pending || pending->epoch != __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE))
             pending.reset(new (std::nothrow) DayCleanup(session, day));
@@ -4121,7 +4135,8 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
                 unsigned(foreground_wait() || __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE)));
             return false;
         }
-        if (!checked && result == ReportArtifact::Lookup::Ready) cleanup_proof(day, key, true);
+        if (!checked && (result == ReportArtifact::Lookup::Ready || result == ReportArtifact::Lookup::Invalid))
+            cleanup_proof(day, result == ReportArtifact::Lookup::Ready ? key : invalid_key, true);
         if (result == ReportArtifact::Lookup::Invalid) {
             CleanupTrace::stopped("unverified");
             Log::logf(CAT_REPORT, LOG_DEBUG, "Report cleanup preserved day=%.8s; replacement or references not verified\n",
