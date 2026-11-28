@@ -72,17 +72,14 @@ bool fingerprint(const uint8_t *bytes, size_t length, uint8_t out[32]) {
     return mbedtls_sha256(bytes, length, out, 0) == 0;
 }
 
-Lookup lookup(const SdStorage::Session &session, const char *prefix,
-              const uint8_t key[32], Publication &out) {
+Lookup lookup_reference(const SdStorage::Session &session, const char *prefix,
+                        const uint8_t key[32], Publication &out) {
     out = {};
     char path[PATH_BYTES];
     if (!reference_path(prefix, key, path)) return Lookup::Failed;
-    bool exists = false;
-    if (!session.run([&](fs::FS &fs) { exists = fs.exists(path); return true; })) return Lookup::Failed;
-    if (!exists) return Lookup::Missing;
     uint8_t bytes[REFERENCE_BYTES];
     SdStorage::Reader reader;
-    if (!reader.open(session, path)) return Lookup::Failed;
+    if (!reader.open(session, path)) return reader.missing() ? Lookup::Missing : Lookup::Failed;
     if (reader.size() != sizeof(bytes)) return Lookup::Invalid;
     if (!reader.read_at(0, bytes, sizeof(bytes))) return Lookup::Failed;
     if (memcmp(bytes, "ABAREF01", 8) || memcmp(bytes + 12, key, 32) ||
@@ -91,12 +88,24 @@ Lookup lookup(const SdStorage::Session &session, const char *prefix,
     out.bytes = SdStorage::get_le32(bytes + 8);
     memcpy(out.digest, bytes + 44, 32);
     memcpy(out.source, bytes + 76, 32);
-    reader.close();
+    return Lookup::Ready;
+}
+
+Lookup validate_content(const SdStorage::Session &session, const char *prefix, const Publication &out) {
+    char path[PATH_BYTES];
+    uint8_t bytes[HEADER_BYTES];
+    SdStorage::Reader reader;
     if (!content_path(prefix, out.digest, path) || !reader.open(session, path)) return Lookup::Failed;
     if (reader.size() != out.bytes || !reader.read_at(0, bytes, HEADER_BYTES)) return Lookup::Invalid;
     if (memcmp(bytes, "ABTILE01", 8) || SdStorage::get_le16(bytes + 8) != VERSION ||
         SdStorage::get_le32(bytes + 12) != out.bytes || memcmp(bytes + 20, out.source, 32)) return Lookup::Invalid;
     return Lookup::Ready;
+}
+
+Lookup lookup(const SdStorage::Session &session, const char *prefix,
+              const uint8_t key[32], Publication &out) {
+    const auto found = lookup_reference(session, prefix, key, out);
+    return found == Lookup::Ready ? validate_content(session, prefix, out) : found;
 }
 
 namespace {
@@ -146,12 +155,10 @@ bool document_content(const SdStorage::Session &session, const char *prefix,
 Lookup document_head(const SdStorage::Session &session, const char *prefix, unsigned slot,
                      Document &out, char (&path)[PATH_BYTES]) {
     snprintf(path, sizeof(path), "%s.head%u", prefix, slot);
-    bool exists = false;
-    if (!session.run([&](fs::FS &fs) { exists = fs.exists(path); return true; })) return Lookup::Failed;
-    if (!exists) return Lookup::Missing;
     SdStorage::Reader reader;
     uint8_t bytes[84];
-    if (!reader.open(session, path) || !reader.read_at(0, bytes, sizeof(bytes))) return Lookup::Failed;
+    if (!reader.open(session, path)) return reader.missing() ? Lookup::Missing : Lookup::Failed;
+    if (!reader.read_at(0, bytes, sizeof(bytes))) return Lookup::Failed;
     if (reader.size() != sizeof(bytes) || memcmp(bytes, "ABDOC001", 8) ||
         crc32_ieee(bytes, 80) != SdStorage::get_le32(bytes + 80)) return Lookup::Invalid;
     out.generation = SdStorage::get_le32(bytes + 8);
@@ -165,10 +172,14 @@ Lookup document_head(const SdStorage::Session &session, const char *prefix, unsi
 
 Lookup lookup_document(const SdStorage::Session &session, const char *prefix,
                        const uint8_t *key, Document &out, char (&path)[PATH_BYTES],
-                       Document *replaced = nullptr) {
+                       Document *replaced = nullptr, Document *verified_heads = nullptr) {
     Document heads[2];
     const Lookup a = document_head(session, prefix, 0, heads[0], path);
     const Lookup b = document_head(session, prefix, 1, heads[1], path);
+    if (verified_heads) {
+        verified_heads[0] = a == Lookup::Ready ? heads[0] : Document{};
+        verified_heads[1] = b == Lookup::Ready ? heads[1] : Document{};
+    }
     int chosen = -1;
     for (unsigned i = 0; i < 2; ++i) {
         if ((i ? b : a) != Lookup::Ready || (key && memcmp(key, heads[i].key, 32))) continue;
@@ -186,9 +197,9 @@ Lookup lookup_document(const SdStorage::Session &session, const char *prefix,
 }  // namespace
 
 Lookup document_lookup(const SdStorage::Session &session, const char *prefix,
-                       const uint8_t *key, Document &out) {
+                       const uint8_t *key, Document &out, Document *heads) {
     char path[PATH_BYTES];
-    return lookup_document(session, prefix, key, out, path);
+    return lookup_document(session, prefix, key, out, path, nullptr, heads);
 }
 
 Lookup document_slot(const SdStorage::Session &session, const char *prefix,

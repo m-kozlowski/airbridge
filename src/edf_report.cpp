@@ -3478,19 +3478,20 @@ bool retain_index_refs(const JsonDocument &json) {
 struct DayCleanup {
     struct File {
         char name[128] = {};
+        uint8_t source[32] = {};
         uint32_t bytes = 0;
         bool keep = false, discard = false, leaf = false, legacy = false;
         uint16_t period = 0;
-        bool replacement = false, empty_manifest = false;
+        bool replacement = false, empty_manifest = false, verified = false;
     };
-    enum Phase { Sources, Inventory, Heads, Documents, RemoveHeads, RemoveBodies, Shards };
-    Phase phase = Sources;
+    enum Phase { Inventory, Sources, Heads, Documents, RemoveHeads, RemoveBodies, Shards };
+    Phase phase = Inventory;
     size_t cursor = 0, sources = 0, entry_offset = 0;
     aircannect::LargeTextBuffer partial_document{MAX_BODY, 0};
     int shard_index = -1, source_kind = -1;
     uint8_t shards[32] = {};
     bool current_checked = false;
-    ReportArtifact::Document current;
+    ReportArtifact::Document current, current_heads[2];
     SdStorage::Session session;
     uint16_t day;
     void advance(Phase next) { phase = next; cursor = 0; }
@@ -3571,6 +3572,25 @@ struct DayCleanup {
             if (strcmp(files[mid].name, name) < 0) lo = mid + 1; else hi = mid;
         }
         return lo < count && !strcmp(files[lo].name, name) ? files + lo : nullptr;
+    }
+    ReportArtifact::Lookup checked_reference(const char *prefix, const uint8_t key[32],
+                                            ReportArtifact::Publication &publication) {
+        using ReportArtifact::Lookup;
+        const auto found = ReportArtifact::lookup_reference(session, prefix, key, publication);
+        if (found != Lookup::Ready) return found;
+        char text[65], name[80];
+        aircannect::hex_encode(publication.digest, 32, text, sizeof(text), aircannect::HexCase::Lower);
+        snprintf(name, sizeof(name), "%s.abt", text);
+        auto *tile = find(name);
+        if (!tile || tile->bytes != publication.bytes) return Lookup::Invalid;
+        if (tile->verified)
+            return memcmp(tile->source, publication.source, sizeof(tile->source)) ? Lookup::Invalid : Lookup::Ready;
+        const auto checked = ReportArtifact::validate_content(session, prefix, publication);
+        if (checked == Lookup::Ready) {
+            memcpy(tile->source, publication.source, sizeof(tile->source));
+            tile->verified = true;
+        }
+        return checked;
     }
     bool content(const uint8_t digest[32], uint32_t bytes, bool document, bool keep) {
         char text[65], name[80];
@@ -3693,6 +3713,25 @@ struct DayCleanup {
         char prefix[96]; uint8_t key[32];
         publication_prefix(day, prefix);
         Request request; request.day = day;
+        if (phase == Inventory) {
+            for (; shard_index < 256; ++shard_index) {
+                char name[3] = {};
+                if (shard_index >= 0) {
+                    if (!(shards[shard_index / 8] & (1u << (shard_index % 8)))) continue;
+                    snprintf(name, sizeof(name), "%02x", unsigned(shard_index));
+                }
+                if (!inventory(name)) return Lookup::Failed;
+            }
+            for (auto &at = cursor; at < artifact_cleanup.legacy.length(); at += sizeof(CleanupLegacy)) {
+                CleanupLegacy legacy; memcpy(&legacy, artifact_cleanup.legacy.c_str() + at, sizeof(legacy));
+                if (legacy.day != day) continue;
+                auto *file = append();
+                if (!file) return Lookup::Failed;
+                strcpy(file->name, legacy.name); file->bytes = legacy.bytes; file->legacy = true;
+            }
+            std::sort(files, files + count, [](const File &a, const File &b) { return strcmp(a.name, b.name) < 0; });
+            advance(Sources);
+        }
         if (phase == Sources) {
             if (!current.bytes) {
                 while (cursor < index_count && !selected(index[cursor], day, day)) ++cursor;
@@ -3701,7 +3740,7 @@ struct DayCleanup {
                 // its latest manifest; days with sources require a current key.
                 CleanupTrace::at("publication_lookup", prefix);
                 if ((has_sources && !publication_key(request, key)) ||
-                    ReportArtifact::document_lookup(session, prefix, has_sources ? key : nullptr, current) != Lookup::Ready)
+                    ReportArtifact::document_lookup(session, prefix, has_sources ? key : nullptr, current, current_heads) != Lookup::Ready)
                     return Lookup::Invalid;
             }
             std::unique_ptr<CacheHeader> header(new (std::nothrow) CacheHeader);
@@ -3722,31 +3761,18 @@ struct DayCleanup {
                     if (!artifact_identity(index[i], kind, name, identity))
                         return active() ? Lookup::Invalid : Lookup::Failed;
                     CleanupTrace::at("lookup_tiles", name);
-                    if (ReportArtifact::lookup(session, name, identity, publication) != Lookup::Ready)
+                    if (checked_reference(name, identity, publication) != Lookup::Ready)
                         return active() ? Lookup::Invalid : Lookup::Failed;
+                    char text[65], reference[128];
+                    aircannect::hex_encode(identity, 32, text, sizeof(text), aircannect::HexCase::Lower);
+                    snprintf(reference, sizeof(reference), "%s.%s.ref", strrchr(name, '/') + 1, text);
+                    auto *file = find(reference);
+                    if (!file || !content(publication.digest, publication.bytes, false, true)) return Lookup::Invalid;
+                    file->verified = true;
                 }
                 source_kind = -1;
                 ++sources;
             }
-            advance(Inventory);
-        }
-        if (phase == Inventory) {
-            for (; shard_index < 256; ++shard_index) {
-                char name[3] = {};
-                if (shard_index >= 0) {
-                    if (!(shards[shard_index / 8] & (1u << (shard_index % 8)))) continue;
-                    snprintf(name, sizeof(name), "%02x", unsigned(shard_index));
-                }
-                if (!inventory(name)) return Lookup::Failed;
-            }
-            for (auto &at = cursor; at < artifact_cleanup.legacy.length(); at += sizeof(CleanupLegacy)) {
-                CleanupLegacy legacy; memcpy(&legacy, artifact_cleanup.legacy.c_str() + at, sizeof(legacy));
-                if (legacy.day != day) continue;
-                auto *file = append();
-                if (!file) return Lookup::Failed;
-                strcpy(file->name, legacy.name); file->bytes = legacy.bytes; file->legacy = true;
-            }
-            std::sort(files, files + count, [](const File &a, const File &b) { return strcmp(a.name, b.name) < 0; });
             advance(Heads);
         }
         // Heads and references are parsed once before any deletion. Retained
@@ -3773,7 +3799,10 @@ struct DayCleanup {
                     CleanupTrace::at("read_head", directory, file.name);
                     char name[224]; snprintf(name, sizeof(name), "%s/%.*s", directory, int(n - 6), file.name);
                     ReportArtifact::Document document;
-                    const auto state = ReportArtifact::document_slot(session, name, file.name[n - 1] - '0', document);
+                    const unsigned slot = file.name[n - 1] - '0';
+                    const bool cached = !strncmp(file.name, "day.head", 8) && n == 9 && current_heads[slot].bytes;
+                    if (cached) document = current_heads[slot];
+                    const auto state = cached ? Lookup::Ready : ReportArtifact::document_slot(session, name, slot, document);
                     if (state != Lookup::Ready) return state == Lookup::Failed ? state : Lookup::Invalid;
                     if (!content(document.digest, document.bytes, true, !file.discard)) return Lookup::Invalid;
                     if (!strncmp(file.name, "period-", 7)) {
@@ -3797,12 +3826,14 @@ struct DayCleanup {
                         if (auto *leaf = find(body)) leaf->leaf = true;
                     }
                 } else if (n > 69 && !strcmp(file.name + n - 4, ".ref") && file.name[n - 69] == '.') {
+                    // Sources already checked this current reference and its tile.
+                    if (file.verified && !file.discard) continue;
                     CleanupTrace::at("read_reference", directory, file.name);
                     uint8_t identity[32]; size_t decoded;
                     if (!aircannect::hex_decode(file.name + n - 68, 64, identity, sizeof(identity), decoded)) return Lookup::Invalid;
                     char name[224]; snprintf(name, sizeof(name), "%s/%.*s", directory, int(n - 69), file.name);
                     ReportArtifact::Publication publication;
-                    const auto state = ReportArtifact::lookup(session, name, identity, publication);
+                    const auto state = checked_reference(name, identity, publication);
                     if (state != Lookup::Ready) return state == Lookup::Failed ? state : Lookup::Invalid;
                     if (!content(publication.digest, publication.bytes, false, !file.discard)) return Lookup::Invalid;
                 }
@@ -3827,6 +3858,7 @@ struct DayCleanup {
                 if (file.leaf) { file.discard = true; continue; }
                 if (strlen(file.name) == 68 && !strcmp(file.name + 64, ".abt") &&
                     strspn(file.name, "0123456789abcdef") == 64 && file.bytes >= ReportArtifact::HEADER_BYTES) {
+                    if (file.verified) { file.discard = true; continue; }
                     uint8_t header[ReportArtifact::HEADER_BYTES];
                     if (!read(file, header, sizeof(header))) return Lookup::Failed;
                     if (!memcmp(header, "ABTILE01", 8) && SdStorage::get_le16(header + 8) == ReportArtifact::VERSION &&

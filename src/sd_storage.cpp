@@ -329,12 +329,25 @@ struct OpenFile {
     uint32_t id = 0;
     uint32_t owner = 0;
     FF_DIR *directory = nullptr;
+    FIL *input = nullptr;
+    bool readable() { return input || (file && !file.isDirectory()); }
+    bool seek(uint32_t offset) {
+        return input ? f_lseek(input, offset) == FR_OK && f_tell(input) == offset : file.seek(offset);
+    }
+    size_t read(uint8_t *out, size_t size, bool &ok) {
+        ok = true;
+        if (!input) return file.read(out, size);
+        UINT count = 0;
+        ok = f_read(input, out, size, &count) == FR_OK;
+        return count;
+    }
     void close() {
         if (directory) {
             f_closedir(directory);
             delete directory;
             directory = nullptr;
         }
+        if (input) { f_close(input); delete input; input = nullptr; }
         file.close();
         id = owner = 0;
     }
@@ -1928,13 +1941,32 @@ bool path_present(fs::FS &fs, const char *path, bool &present) {
     return present || errno == ENOENT || errno == ENOTDIR;
 }
 
+#if AB_STORAGE_HAS_SDCARD
+bool fat_path(const char *path, char (&native)[258]) {
+    if (!path || local_fat_drive >= FF_VOLUMES || path[0] != '/' ||
+        strlen(path) >= sizeof(native) - 2) return false;
+    snprintf(native, sizeof(native), "%u:%s", unsigned(local_fat_drive), path);
+    return true;
+}
+
+int64_t fat_modified(uint16_t date, uint16_t time) {
+    tm value{};
+    value.tm_year = ((date >> 9) & 127) + 80;
+    value.tm_mon = ((date >> 5) & 15) - 1;
+    value.tm_mday = date & 31;
+    value.tm_hour = time >> 11;
+    value.tm_min = (time >> 5) & 63;
+    value.tm_sec = (time & 31) * 2;
+    value.tm_isdst = -1;
+    return mktime(&value);
+}
+#endif
+
 bool file_info(const char *path, FileInfo &out) {
     out = {};
 #if AB_STORAGE_HAS_SDCARD
     char native[258];
-    if (!path || local_fat_drive >= FF_VOLUMES || path[0] != '/' ||
-        strlen(path) >= sizeof(native) - 2) return false;
-    snprintf(native, sizeof(native), "%u:%s", unsigned(local_fat_drive), path);
+    if (!fat_path(path, native)) return false;
     FILINFO info{};
     const auto result = f_stat(native, &info);
     if (result == FR_NO_FILE || result == FR_NO_PATH) return true;
@@ -2073,9 +2105,9 @@ bool Session::ensure_parent(const char *path, bool notify) const {
 #endif
 }
 
-bool Reader::open(const Session &session, const char *path, bool directory) {
+bool Reader::open(const Session &session, const char *path, bool directory, bool read_modified) {
     close();
-    missing_directory_ = false;
+    missing_directory_ = missing_ = false;
 #if AB_STORAGE_HAS_SDCARD
     if (!path) return false;
 #ifdef AB_OXI_RESTART_PROBE
@@ -2093,9 +2125,7 @@ bool Reader::open(const Session &session, const char *path, bool directory) {
         if (!slot) return false;
         if (directory) {
             char native[258];
-            if (local_fat_drive >= FF_VOLUMES || path[0] != '/' || strlen(path) >= sizeof(native) - 2)
-                return false;
-            snprintf(native, sizeof(native), "%u:%s", unsigned(local_fat_drive), path);
+            if (!fat_path(path, native)) return false;
             auto *cursor = new (std::nothrow) FF_DIR{};
             if (!cursor) return false;
 #ifdef AB_OXI_RESTART_PROBE
@@ -2106,7 +2136,7 @@ bool Reader::open(const Session &session, const char *path, bool directory) {
             if (probe) probe->dir_us += uint32_t(micros() - start);
 #endif
             if (result != FR_OK) {
-                missing_directory_ = result == FR_NO_FILE || result == FR_NO_PATH;
+                missing_directory_ = missing_ = result == FR_NO_FILE || result == FR_NO_PATH;
                 delete cursor;
                 return false;
             }
@@ -2115,11 +2145,25 @@ bool Reader::open(const Session &session, const char *path, bool directory) {
             size_ = modified_ = 0;
             return true;
         }
-        fs::File file = fs.open(path, FILE_READ);
-        if (!file || file.isDirectory() != directory) return false;
-        size_ = file.size();
-        modified_ = file.getLastWrite();
-        handle_ = retain_file(*slot, file, session.generation_);
+        char native[258];
+        if (!fat_path(path, native)) return false;
+        auto *input = new (std::nothrow) FIL{};
+        if (!input) return false;
+        const auto result = f_open(input, native, FA_READ);
+        if (result != FR_OK) {
+            missing_ = result == FR_NO_FILE || result == FR_NO_PATH;
+            delete input;
+            return false;
+        }
+        modified_ = 0;
+        if (read_modified) {
+            FILINFO info{};
+            if (f_stat(native, &info) != FR_OK) { f_close(input); delete input; return false; }
+            modified_ = fat_modified(info.fdate, info.ftime);
+        }
+        size_ = f_size(input);
+        slot->input = input;
+        handle_ = retain_file(*slot, {}, session.generation_);
         physical_offset_ = 0;
         return true;
     });
@@ -2151,15 +2195,7 @@ bool Reader::next(Entry &entry, bool &end) {
         entry.fdate = info.fdate;
         entry.ftime = info.ftime;
         // Match the local FAT timestamp returned by the ESP-IDF VFS stat().
-        struct tm t{};
-        t.tm_year = 80 + (info.fdate >> 9);
-        t.tm_mon = ((info.fdate >> 5) & 15) - 1;
-        t.tm_mday = info.fdate & 31;
-        t.tm_hour = info.ftime >> 11;
-        t.tm_min = (info.ftime >> 5) & 63;
-        t.tm_sec = (info.ftime & 31) * 2;
-        t.tm_isdst = -1;
-        entry.modified = mktime(&t);
+        entry.modified = fat_modified(info.fdate, info.ftime);
         return true;
     });
 #else
@@ -2172,9 +2208,9 @@ bool Reader::seek(uint64_t offset) {
     if (!handle_ || offset > size_ || offset > UINT32_MAX) return false;
     const bool sought = session_.run([&](fs::FS &) {
         OpenFile *reader = find_file(handle_);
-        if (!reader || !reader->file || reader->file.isDirectory()) return false;
+        if (!reader || !reader->readable()) return false;
         physical_offset_ = UINT64_MAX;
-        if (!reader->file.seek(static_cast<uint32_t>(offset))) return false;
+        if (!reader->seek(static_cast<uint32_t>(offset))) return false;
         physical_offset_ = offset;
         return true;
     });
@@ -2194,16 +2230,17 @@ bool Reader::read_at(uint64_t offset, uint8_t *data, size_t length) {
     size_t count = 0;
     const bool complete = session_.run([&](fs::FS &) {
         OpenFile *reader = find_file(handle_);
-        if (!reader || !reader->file || reader->file.isDirectory()) return false;
+        if (!reader || !reader->readable()) return false;
         if (physical_offset_ != offset) {
             physical_offset_ = UINT64_MAX;
-            if (!reader->file.seek(static_cast<uint32_t>(offset))) return false;
+            if (!reader->seek(static_cast<uint32_t>(offset))) return false;
             physical_offset_ = offset;
         }
         positioned = true;
-        if (length) count = reader->file.read(data, length);
-        physical_offset_ = count == length ? offset + count : UINT64_MAX;
-        return count == length;
+        bool ok = true;
+        if (length) count = reader->read(data, length, ok);
+        physical_offset_ = ok && count == length ? offset + count : UINT64_MAX;
+        return ok && count == length;
     });
     if (positioned) offset_ = offset + count;
     return complete && session_.valid();
@@ -2222,10 +2259,11 @@ size_t Reader::read(uint8_t *data, size_t length) {
         const bool read = session_.run([&](fs::FS &) {
             OpenFile *reader = find_file(handle_);
             if (!reader) return false;
-            const size_t consumed = reader->file.read(data + total, count);
+            bool ok = true;
+            const size_t consumed = reader->read(data + total, count, ok);
             if (physical_offset_ != UINT64_MAX)
-                physical_offset_ = consumed == count ? physical_offset_ + consumed : UINT64_MAX;
-            return consumed == count;
+                physical_offset_ = ok && consumed == count ? physical_offset_ + consumed : UINT64_MAX;
+            return ok && consumed == count;
         });
         if (!read) break;
         total += count;

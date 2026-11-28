@@ -210,7 +210,7 @@ public:
                 vTaskDelay(pdMS_TO_TICKS(10));
     }
 
-    bool open_input(const char *path, bool directory = false) {
+    bool open_input(const char *path, bool directory = false, bool read_modified = false) {
         close_input();
         if (!mutating(request.kind)) {
             for (;;) {
@@ -219,7 +219,7 @@ public:
                 vTaskDelay(pdMS_TO_TICKS(10));
             }
         }
-        return input.open(session, path, directory);
+        return input.open(session, path, directory, read_modified);
     }
 
     bool checkpoint() {
@@ -355,7 +355,7 @@ bool list(Job &job, aircannect::LargeTextBuffer &json) {
 bool collect(Job &job) {
     const char *selection = job.request.selection;
     if (!*selection) {
-        if (job.open_input(job.request.path)) {
+        if (job.open_input(job.request.path, false, true)) {
             const bool added = job.add(job.request.path, job.input.size(), false, job.input.modified());
             job.close_input();
             return added;
@@ -367,7 +367,7 @@ bool collect(Job &job) {
             const size_t length = end ? size_t(end - selection) : strlen(selection);
             char path[256];
             if (!child_path(job.request.path, selection, length, path)) return job.fail("invalid_child_path");
-            const bool regular = job.open_input(path);
+            const bool regular = job.open_input(path, false, true);
             if (!job.add(path, regular ? job.input.size() : 0, !regular,
                          regular ? job.input.modified() : 0)) return false;
             job.close_input();

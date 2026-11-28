@@ -27,6 +27,11 @@ enum class Lookup : uint8_t { Missing, Ready, Invalid, Failed };
 // Calls require an owner worker with a valid storage session, never HTTP/RX.
 Lookup lookup(const SdStorage::Session &session, const char *prefix,
               const uint8_t fingerprint[32], Publication &out);
+// GC may reuse content validation within one unchanged sweep. A reference
+// alone is not a validated publication: its referenced content must also pass.
+Lookup lookup_reference(const SdStorage::Session &session, const char *prefix,
+                        const uint8_t fingerprint[32], Publication &out);
+Lookup validate_content(const SdStorage::Session &session, const char *prefix, const Publication &publication);
 bool fingerprint(const uint8_t *bytes, size_t length, uint8_t out[32]);
 
 struct Document {
@@ -38,7 +43,7 @@ struct Document {
 // and may fall back to the other head, updating document on success. A non-null
 // key forbids fallback to a publication of different sources.
 Lookup document_lookup(const SdStorage::Session &session, const char *prefix,
-                       const uint8_t *key, Document &out);
+                       const uint8_t *key, Document &out, Document *heads = nullptr);
 // Retention traverses both committed generations, never just the newest one.
 Lookup document_slot(const SdStorage::Session &session, const char *prefix,
                      unsigned slot, Document &out);

@@ -60,7 +60,7 @@ inline bool inspect(const Session &sd, const std::string &source, const std::str
                     Kind kind, bool csv_only, File &f, bool &eligible) {
     eligible = false;
     Reader local;
-    if (!local.open(sd, f.local.c_str())) return false;
+    if (!local.open(sd, f.local.c_str(), false, true)) return false;
     f.size = local.size();
     f.stamp = {f.size, local.modified(), 0, 0};
     if (kind == Kind::Csv) {

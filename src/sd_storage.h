@@ -300,7 +300,10 @@ public:
     ~Reader() { close(); }
     Reader(const Reader &) = delete;
     Reader &operator=(const Reader &) = delete;
-    bool open(const Session &session, const char *path, bool directory = false);
+    // Timestamps are opt-in; report/cache readers only need bytes and length.
+    bool open(const Session &session, const char *path, bool directory = false,
+              bool read_modified = false);
+    bool missing() const { return missing_; }
     // Only a missing FAT path, not a failed admission, allocation or read.
     bool directory_missing() const { return missing_directory_; }
     bool next(Entry &entry, bool &end);
@@ -324,7 +327,7 @@ private:
     uint64_t offset_ = 0;
     // Stream position can differ from credited offset after a short read.
     uint64_t physical_offset_ = UINT64_MAX;
-    bool missing_directory_ = false;
+    bool missing_directory_ = false, missing_ = false;
 };
 
 // One output and two background inputs, plus one input per interactive reader.
