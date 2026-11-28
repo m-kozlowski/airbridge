@@ -68,9 +68,11 @@ bool index_discard(const SdStorage::Session &session, const uint8_t digest[32],
 // Read an unreferenced root body once, verifying its content hash. Missing
 // means protected by a head; Invalid means malformed, Failed means retry.
 // The owner must still establish that this body is an index before removal.
+// Resume retains a prefix only for the same digest/bytes; the caller pins that
+// identity. Current root heads are rechecked on every call and before deletion.
 Lookup index_candidate(const SdStorage::Session &session, const uint8_t digest[32],
                        uint32_t bytes, aircannect::LargeTextBuffer &out,
-                       bool (*cancelled)(void *) = nullptr, void *context = nullptr);
+                       bool (*cancelled)(void *) = nullptr, void *context = nullptr, bool resume = false);
 
 // One source, one record traversal, all selected tracks. Scratch lives in PSRAM
 // and is independent of duration. Base transposition and x4 passes read the

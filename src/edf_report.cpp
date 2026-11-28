@@ -576,8 +576,14 @@ uint32_t published_index_data = 0, published_index_artifacts = UINT32_MAX;
 bool index_commit_pending = false;
 ReportArtifact::Document retired_index;
 uint32_t retired_index_files = 0;
+uint32_t cleanup_write_revision = 0;
 struct IndexCleanup {
-    uint32_t files = UINT32_MAX;
+    uint32_t files = UINT32_MAX, data = 0, artifacts = UINT32_MAX, mount = 0, writes = 0;
+    uint64_t epoch = 0;
+    size_t root_offset = 0, shard_offset = 0;
+    uint32_t progress = 0;
+    ReportArtifact::Document candidate;
+    aircannect::LargeTextBuffer body{MAX_BODY, 0};
     uint16_t shard = 0;
     uint8_t present[32] = {};
     bool discovered = false;
@@ -594,7 +600,6 @@ struct CleanupLegacy {
     char name[33] = {};
 };
 struct DayCleanup;
-uint32_t cleanup_write_revision = 0;
 struct ArtifactCleanup {
     uint32_t writes = 0, mount = 0;
     uint64_t epoch = 0;
@@ -2625,68 +2630,100 @@ ReportArtifact::Lookup index_shape(const aircannect::LargeTextBuffer &body) {
 }
 
 bool index_cleanup_pending() {
-    return index_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
+    return index_cleanup.writes != cleanup_write_revision ||
+        index_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
+        index_cleanup.data != __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE) ||
+        index_cleanup.artifacts != status.artifact_revision ||
+        index_cleanup.epoch != SdStorage::card_epoch() || index_cleanup.mount != SdStorage::mount_revision() ||
         !index_cleanup.discovered || index_cleanup.shard < 256;
 }
 
 bool cleanup_indexes(const SdStorage::Session &session) {
     auto *context = const_cast<SdStorage::Session *>(&session);
     if (cleanup_cancelled(context)) return false;
-    if (index_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports)) {
-        index_cleanup = {};
+    const uint32_t data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
+    if (index_cleanup.writes != cleanup_write_revision ||
+        index_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
+        index_cleanup.data != data || index_cleanup.artifacts != status.artifact_revision ||
+        index_cleanup.epoch != SdStorage::card_epoch() || index_cleanup.mount != SdStorage::mount_revision()) {
+        index_cleanup.~IndexCleanup();
+        new (&index_cleanup) IndexCleanup;
         index_cleanup.files = SdStorage::files_revision(SdStorage::FileScope::Reports);
+        index_cleanup.writes = cleanup_write_revision;
+        index_cleanup.data = data;
+        index_cleanup.artifacts = status.artifact_revision;
+        index_cleanup.epoch = SdStorage::card_epoch();
+        index_cleanup.mount = SdStorage::mount_revision();
+    }
+    auto &work = index_cleanup;
+    if (work.candidate.bytes) {
+        const size_t before = work.body.length();
+        auto state = ReportArtifact::index_candidate(session, work.candidate.digest, work.candidate.bytes,
+            work.body, cleanup_cancelled, context, true);
+        if (work.body.length() > before) ++work.progress;
+        if (state == ReportArtifact::Lookup::Ready) {
+            // Four-byte bodies are rebuild counters; live heads are protected.
+            const uint32_t generation = work.body.length() == 4 ?
+                SdStorage::get_le32(reinterpret_cast<const uint8_t *>(work.body.c_str())) : 0;
+            if (!generation || generation >= rebuild_generation) state = index_shape(work.body);
+        }
+        if (state == ReportArtifact::Lookup::Failed) return false;
+        if (state == ReportArtifact::Lookup::Ready) {
+            if (cleanup_cancelled(context) || !discard_index(session, work.candidate.digest)) return false;
+            // Deletion changes enumeration ordinals. Revisit the shard rather
+            // than skipping its next file; discard also rechecks current heads.
+            work.shard_offset = 0;
+        } else ++work.shard_offset;
+        work.candidate = {};
+        aircannect::LargeTextBuffer empty(MAX_BODY, 0);
+        work.body.swap(empty);
+        ++work.progress;
+        return true;
     }
     SdStorage::Reader directory;
     SdStorage::Reader::Entry entry;
-    bool end = false;
-    if (!index_cleanup.discovered) {
-        memset(index_cleanup.present, 0, sizeof(index_cleanup.present));
-        if (!directory.open(session, CACHE_DIR, true)) {
-            if (!session.run([](fs::FS &fs) { return !fs.exists(CACHE_DIR); })) return false;
-            end = true;
-        }
-        while (!end) {
-            if (cleanup_cancelled(context) || !directory.next(entry, end)) return false;
-            if (end) break;
-            const char *name = strrchr(entry.name, '/');
-            name = name ? name + 1 : entry.name;
-            if (!entry.directory || strlen(name) != 2 || strspn(name, "0123456789abcdef") != 2) continue;
-            uint32_t shard;
-            if (aircannect::parse_hex(name, 2, shard)) index_cleanup.present[shard / 8] |= 1u << (shard % 8);
-        }
-        directory.close();
-        index_cleanup.discovered = true;
-    }
-    while (index_cleanup.shard < 256 && !(index_cleanup.present[index_cleanup.shard / 8] & (1u << (index_cleanup.shard % 8))))
-        ++index_cleanup.shard;
-    if (index_cleanup.shard == 256) return true;
     char path[96];
-    snprintf(path, sizeof(path), "%s/%02x", CACHE_DIR, unsigned(index_cleanup.shard));
-    if (!directory.open(session, path, true)) return false;
-    end = false;
-    while (!end) {
-        if (cleanup_cancelled(context) || !directory.next(entry, end)) return false;
-        if (end) break;
-        const char *name = strrchr(entry.name, '/');
-        name = name ? name + 1 : entry.name;
-        if (entry.directory || strlen(name) != 68 || strcmp(name + 64, ".abp") ||
-            strspn(name, "0123456789abcdef") != 64 || !entry.size || entry.size > MAX_BODY) continue;
-        uint8_t digest[32]; size_t decoded = 0;
-        if (!aircannect::hex_decode(name, 64, digest, sizeof(digest), decoded) || digest[0] != index_cleanup.shard) continue;
-        aircannect::LargeTextBuffer body(MAX_BODY, 0);
-        auto state = ReportArtifact::index_candidate(session, digest, entry.size, body, cleanup_cancelled, context);
-        if (state == ReportArtifact::Lookup::Ready) {
-            // The only four-byte root document in v1 is the rebuild counter.
-            // Both live counter heads remain protected by index_candidate.
-            const uint32_t generation = body.length() == 4 ?
-                SdStorage::get_le32(reinterpret_cast<const uint8_t *>(body.c_str())) : 0;
-            if (!generation || generation >= rebuild_generation) state = index_shape(body);
-        }
-        if (state == ReportArtifact::Lookup::Failed) return false;
-        if (state != ReportArtifact::Lookup::Ready) continue;
-        if (cleanup_cancelled(context) || !discard_index(session, digest)) return false;
+    if (work.discovered) {
+        while (work.shard < 256 && !(work.present[work.shard / 8] & (1u << (work.shard % 8))))
+            ++work.shard;
+        if (work.shard == 256) return true;
+        snprintf(path, sizeof(path), "%s/%02x", CACHE_DIR, unsigned(work.shard));
+    } else snprintf(path, sizeof(path), "%s", CACHE_DIR);
+    bool end = false;
+    if (!directory.open(session, path, true)) {
+        if (work.discovered || !session.run([](fs::FS &fs) { return !fs.exists(CACHE_DIR); })) return false;
+        end = true;
     }
-    ++index_cleanup.shard;
+    auto &offset = work.discovered ? work.shard_offset : work.root_offset;
+    const size_t resume = offset;
+    size_t position = 0;
+    while (!end) {
+        if (!session.valid() || !AirSenseState::local_background_allowed() ||
+            foreground_wait() || __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE)) return false;
+        if (position > resume && cleanup_cancelled(context)) return false;
+        if (!directory.next(entry, end)) return false;
+        if (end) break;
+        if (position++ < resume) continue;
+        const char *name = strrchr(entry.name, '/'); name = name ? name + 1 : entry.name;
+        if (!work.discovered) {
+            uint32_t shard;
+            if (entry.directory && strlen(name) == 2 && strspn(name, "0123456789abcdef") == 2 &&
+                aircannect::parse_hex(name, 2, shard)) work.present[shard / 8] |= 1u << (shard % 8);
+        } else if (!entry.directory && strlen(name) == 68 && !strcmp(name + 64, ".abp") &&
+                   strspn(name, "0123456789abcdef") == 64 && entry.size && entry.size <= MAX_BODY) {
+            size_t decoded = 0;
+            if (aircannect::hex_decode(name, 64, work.candidate.digest, 32, decoded) &&
+                work.candidate.digest[0] == work.shard) {
+                work.candidate.bytes = entry.size;
+                ++work.progress;
+                return true;
+            }
+        }
+        offset = position;
+        ++work.progress;
+    }
+    if (!work.discovered) work.discovered = true;
+    else { ++work.shard; work.shard_offset = 0; }
     return true;
 }
 
@@ -3216,7 +3253,7 @@ void report_progress(const Job &job, aircannect::JobProgressPoint point, bool pa
 uint64_t maintenance_cursor(MaintenancePhase phase) {
     switch (phase) {
         case MaintenancePhase::Index: return index_scan.next;
-        case MaintenancePhase::IndexGc: return uint64_t(index_cleanup.shard) * 2 + index_cleanup.discovered;
+        case MaintenancePhase::IndexGc: return (uint64_t(index_cleanup.shard) << 32) + index_cleanup.progress;
         case MaintenancePhase::ArtifactGc: return (uint64_t(artifact_cleanup.next) << 32) +
             artifact_cleanup.grants_with_progress + artifact_cleanup.discovered;
         default: return 0;

@@ -340,7 +340,7 @@ bool index_discard(const SdStorage::Session &session, const uint8_t digest[32],
 }
 
 Lookup index_candidate(const SdStorage::Session &session, const uint8_t digest[32],
-                       uint32_t bytes, aircannect::LargeTextBuffer &out, bool (*cancelled)(void *), void *context) {
+                       uint32_t bytes, aircannect::LargeTextBuffer &out, bool (*cancelled)(void *), void *context, bool resume) {
     const auto state = root_reference(session, digest);
     if (state == Lookup::Ready) return Lookup::Missing;
     if (state != Lookup::Missing) return Lookup::Failed;
@@ -351,7 +351,7 @@ Lookup index_candidate(const SdStorage::Session &session, const uint8_t digest[3
     Document candidate;
     candidate.bytes = bytes;
     memcpy(candidate.digest, digest, 32);
-    if (document_content(session, "/airbridge/report/index", candidate, out, *scratch, cancelled, context)) return Lookup::Ready;
+    if (document_content(session, "/airbridge/report/index", candidate, out, *scratch, cancelled, context, resume)) return Lookup::Ready;
     return !session.valid() || out.overflowed() || (cancelled && cancelled(context)) ? Lookup::Failed : Lookup::Invalid;
 }
 
