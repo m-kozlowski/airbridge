@@ -1974,7 +1974,10 @@ static bool audit_slice() {
             if (!absent) return false;
             audit.listed = true;
         }
-        for (int i = 0; !audit.listed && i < 8; ++i) {
+        // Reopening replays the accepted prefix. Count only new names so a
+        // cooperative turn always advances; each next still checks the lease
+        // and can be revoked immediately for therapy, USB or card loss.
+        for (int i = 0; !audit.listed && i < 8;) {
             SdStorage::Reader::Entry entry{};
             bool end = false;
             if (!audit.reader.next(entry, end)) { end_audit_read(); return false; }
@@ -1982,6 +1985,7 @@ static bool audit_slice() {
             if (++audit.index <= audit.processed) continue;
             if (!audit_item(entry)) return false;
             audit.processed = audit.index;
+            ++i;
         }
         return true;
     }

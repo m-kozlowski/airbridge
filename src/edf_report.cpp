@@ -596,7 +596,11 @@ struct CleanupLegacy {
 struct DayCleanup;
 uint32_t cleanup_write_revision = 0;
 struct ArtifactCleanup {
-    uint32_t writes = 0;
+    uint32_t writes = 0, mount = 0;
+    uint64_t epoch = 0;
+    unsigned discovery_slot = 0;
+    size_t discovery_offset = 0;
+    aircannect::LargeTextBuffer discovery_body{MAX_BODY, 0};
     std::unique_ptr<DayCleanup> day;
     uint32_t files = UINT32_MAX, data = 0, artifacts = UINT32_MAX;
     size_t next = 0;
@@ -4000,7 +4004,10 @@ struct DayCleanup {
 };
 
 bool artifact_cleanup_pending() {
-    return !artifact_cleanup.complete || artifact_cleanup.writes != cleanup_write_revision || artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
+    return !artifact_cleanup.complete || artifact_cleanup.epoch != SdStorage::card_epoch() ||
+        artifact_cleanup.mount != SdStorage::mount_revision() ||
+        artifact_cleanup.writes != cleanup_write_revision ||
+        artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
         artifact_cleanup.data != __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE) ||
         artifact_cleanup.artifacts != status.artifact_revision;
 }
@@ -4020,11 +4027,15 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
     xSemaphoreGive(mutex);
     if (busy) return !CleanupTrace::stopped("retained_job");
     const uint32_t data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
-    if (artifact_cleanup.writes != cleanup_write_revision ||
+    if (artifact_cleanup.epoch != SdStorage::card_epoch() ||
+        artifact_cleanup.mount != SdStorage::mount_revision() ||
+        artifact_cleanup.writes != cleanup_write_revision ||
         artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) || artifact_cleanup.data != data ||
         artifact_cleanup.artifacts != status.artifact_revision) {
         artifact_cleanup.~ArtifactCleanup();
         new (&artifact_cleanup) ArtifactCleanup;
+        artifact_cleanup.epoch = SdStorage::card_epoch();
+        artifact_cleanup.mount = SdStorage::mount_revision();
         artifact_cleanup.writes = cleanup_write_revision;
         artifact_cleanup.files = SdStorage::files_revision(SdStorage::FileScope::Reports);
         artifact_cleanup.data = data;
@@ -4032,22 +4043,36 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
     }
     if (!artifact_cleanup.discovered) {
         CleanupTrace::at("read_indexes", CACHE_DIR);
-        artifact_cleanup.days.clear(); artifact_cleanup.anchors.clear(); artifact_cleanup.legacy.clear();
         // Read the two small root documents once per sweep, not once per day.
-        for (unsigned slot = 0; slot < 2; ++slot) {
+        for (auto &slot = artifact_cleanup.discovery_slot; slot < 2; ++slot) {
             ReportArtifact::Document document;
             const auto found = ReportArtifact::document_slot(session, "/airbridge/report/index", slot, document);
             if (found == ReportArtifact::Lookup::Missing) continue;
-            aircannect::LargeTextBuffer body(MAX_BODY, 0);
-            if (found != ReportArtifact::Lookup::Ready ||
-                !ReportArtifact::document_read(session, "/airbridge/report/index", document, body, nullptr, false,
-                    cleanup_cancelled, context) ||
-                index_shape(body) != ReportArtifact::Lookup::Ready) return false;
+            auto &body = artifact_cleanup.discovery_body;
+            if (found != ReportArtifact::Lookup::Ready) return false;
+            const size_t before = body.length();
+            const bool read = ReportArtifact::document_read(session, "/airbridge/report/index", document,
+                body, nullptr, false, cleanup_cancelled, context, true);
+            if (body.length() > before) ++artifact_cleanup.grants_with_progress;
+            if (!read || index_shape(body) != ReportArtifact::Lookup::Ready) return false;
             aircannect::JsonAllocator allocator(false); JsonDocument json(&allocator);
             if (deserializeJson(json, body.c_str(), body.length())) return false;
-            if (!retain_index_refs(json)) return false;
+            const size_t accepted = artifact_cleanup.anchors.length();
+            if (!retain_index_refs(json)) {
+                artifact_cleanup.anchors.truncate(accepted);
+                return false;
+            }
+            aircannect::LargeTextBuffer empty(MAX_BODY, 0);
+            body.swap(empty);
         }
-        if (!DayCleanup::retained(Action::Days, 0, retain_index_refs)) return false;
+        if (artifact_cleanup.discovery_slot == 2) {
+            const size_t accepted = artifact_cleanup.anchors.length();
+            if (!DayCleanup::retained(Action::Days, 0, retain_index_refs)) {
+                artifact_cleanup.anchors.truncate(accepted);
+                return false;
+            }
+            ++artifact_cleanup.discovery_slot;
+        }
         SdStorage::Reader directory;
         CleanupTrace::at("discover_days", CACHE_DIR);
         SdStorage::Reader::Entry entry; bool end = false;
@@ -4055,9 +4080,17 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
             if (!session.run([](fs::FS &fs) { return !fs.exists(CACHE_DIR); })) return false;
             end = true;
         }
+        size_t position = 0;
+        const size_t resume = artifact_cleanup.discovery_offset;
         while (!end) {
-            if (cleanup_cancelled(context) || !directory.next(entry, end)) return false;
+            // Replay an accepted prefix without spending another peer turn on
+            // it. Revocation and foreground readers still interrupt each step.
+            if (!session.valid() || !AirSenseState::local_background_allowed() ||
+                foreground_wait() || __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE)) return false;
+            if (position > resume && cleanup_cancelled(context)) return false;
+            if (!directory.next(entry, end)) return false;
             if (end) break;
+            if (position++ < resume) continue;
             const char *name = strrchr(entry.name, '/'); name = name ? name + 1 : entry.name;
             uint16_t day;
             if (entry.directory && catalog_day(name, day) &&
@@ -4072,6 +4105,8 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
                     break;
                 }
             }
+            artifact_cleanup.discovery_offset = position;
+            ++artifact_cleanup.grants_with_progress;
         }
         artifact_cleanup.discovered = true;
         if (CleanupTrace::current) Log::logf(CAT_REPORT, LOG_DEBUG, "Report artifact_gc discovery=%lums\n",
