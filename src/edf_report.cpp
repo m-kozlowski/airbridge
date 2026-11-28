@@ -4473,7 +4473,7 @@ bool work_once() {
             publish(State::Error, "index_unavailable");
             return job != nullptr;
         }
-        return false;
+        return yielding && !preempted && index_failure != IndexFailure::WaitingCatalog;
     }
     if (reported_index_error) {
         Log::logf(CAT_REPORT, LOG_INFO, "EDF index recovered\n");
@@ -4484,7 +4484,7 @@ bool work_once() {
             maintenance_wait("storage_busy");
             session.end();
             publish(State::WaitingStorage, "storage_busy");
-            return false;
+            return true;
         }
         if (discover_backfill) {
             // Discover one candidate with the existing owner path, even while
@@ -4521,10 +4521,13 @@ bool work_once() {
         const bool collecting = !more && !retired_index.bytes && !index_cleanup_pending() &&
             published_index_artifacts == status.artifact_revision && artifact_cleanup_pending() &&
             maintenance_work(session, MaintenancePhase::ArtifactGc, cleanup_artifacts);
+        // Rejoin FIFO immediately after a cooperative handoff. A refused begin
+        // sleeps on the existing admission hint; no demand exists after end().
+        const bool yielded = session.yield_requested();
         session.end();
         finish_maintenance_progress();
         publish(State::Ready);
-        return more || (cleaning && index_cleanup_pending()) || (collecting && artifact_cleanup_pending());
+        return yielded || more || (cleaning && index_cleanup_pending()) || (collecting && artifact_cleanup_pending());
     }
     xSemaphoreTake(mutex, portMAX_DELAY);
     const uint32_t current_data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
