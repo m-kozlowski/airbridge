@@ -705,7 +705,7 @@ void release_lost_card() {
     __atomic_store_n(&media_lost, false, __ATOMIC_RELEASE);
 }
 
-constexpr size_t IO_TASK_STACK = 5120;
+constexpr size_t IO_TASK_STACK = 6144;
 
 void io_task(void *) {
     uint32_t logged_stack_minimum = UINT32_MAX;
