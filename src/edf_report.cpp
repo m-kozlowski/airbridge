@@ -4633,6 +4633,8 @@ bool work_once() {
             // Their scratch can be collected only after releasing resume state.
             candidate.build.reset();
             clear_assembly(candidate);
+            candidate.body.~Payload();
+            new (&candidate.body) Payload;
         }
     }
     // Scheduling and queued promotion must agree before a job starts running.
