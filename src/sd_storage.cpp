@@ -1496,6 +1496,16 @@ uint64_t card_epoch() {
 #endif
 }
 
+bool card_identity(uint8_t (&out)[16]) {
+    memset(out, 0, sizeof(out));
+#if AB_STORAGE_HAS_SDCARD
+    if (!mounted() || !local_access_allowed()) return false;
+    memcpy(out, local_card_id, sizeof(out));
+    for (uint8_t byte : out) if (byte) return true;
+#endif
+    return false;
+}
+
 bool oximetry_needs_reconciliation(uint64_t &origin) {
 #if AB_USB_MSC_ENABLED
     origin = oxi_usb_pending ? oxi_usb_origin : 0;

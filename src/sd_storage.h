@@ -122,6 +122,8 @@ bool mounted();
 uint32_t mount_revision();  // Successful mounts, including return from USB.
 // Persistent identity for derived data. Zero never validates a persisted result.
 uint64_t card_epoch();
+// SD worker only, inside Session::run. Unknown identity never permits reuse.
+bool card_identity(uint8_t (&out)[16]);
 // Recorder has checked this mount for an interrupted segment; zero while open.
 void recorder_usb_ready(uint64_t epoch);
 fs::FS *filesystem();

@@ -7,6 +7,10 @@
 
 namespace ReportArtifact {
 
+// Increment when document/checkpoint or numeric producer semantics change,
+// including changes that keep the public tile wire VERSION unchanged.
+constexpr uint16_t PRODUCER_VERSION = 1;
+
 struct Selection {
     uint16_t id;
     uint16_t signal;

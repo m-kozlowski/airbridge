@@ -72,6 +72,7 @@ Result::Result(Result &&other) noexcept
 #include "hex_util.h"
 #include "report_edf.h"
 #include "report_artifact_builder.h"
+#include "crc.h"
 #include "report_oximetry.h"
 #include "settings_defs.h"
 #include <Arduino.h>
@@ -246,7 +247,21 @@ static_assert(sizeof(CleanupProof) == 18, "day plus 128-bit skip key");
 constexpr size_t MAX_CLEANUP_DAYS = 1825;
 aircannect::LargeTextBuffer cleanup_proofs{MAX_CLEANUP_DAYS * sizeof(CleanupProof), 0};
 
-bool cleanup_proof(uint16_t day, const uint8_t *key, bool remember = false) {
+std::array<uint8_t, (MAX_CLEANUP_DAYS + 7) / 8> cleanup_ready{};
+// Versions of GC interpretation and document/checkpoint producers. Change this
+// when a producer changes semantics without changing its public wire version.
+constexpr uint32_t CLEANUP_POLICY = 1;
+constexpr const char *CLEANUP_SNAPSHOT = "/airbridge/report-gc.bin";
+constexpr const char *CLEANUP_PART = "/airbridge/report-gc.part";
+struct CleanupSnapshot {
+    uint8_t card[16] = {}, header[116] = {};
+    uint32_t mount = UINT32_MAX, generation = 0, crc = 0;
+    size_t offset = 0, bytes = 0;
+    enum Phase { Unloaded, Loading, Loaded, Writing, Verifying, Finished } phase = Unloaded;
+    bool disabled = false;
+} cleanup_snapshot;
+
+bool cleanup_proof(uint16_t day, const uint8_t *key, bool remember = false, bool ready = false) {
     size_t empty = cleanup_proofs.length();
     for (size_t at = 0; at < cleanup_proofs.length(); at += sizeof(CleanupProof)) {
         CleanupProof proof; memcpy(&proof, cleanup_proofs.c_str() + at, sizeof(proof));
@@ -260,6 +275,12 @@ bool cleanup_proof(uint16_t day, const uint8_t *key, bool remember = false) {
     if (!key && empty == cleanup_proofs.length()) return false;
     CleanupProof proof{};
     if (key) { proof.day = day; memcpy(proof.key, key, sizeof(proof.key)); }
+    const size_t slot = empty / sizeof(CleanupProof);
+    if (slot < MAX_CLEANUP_DAYS) {
+        const uint8_t mask = 1u << (slot % 8);
+        if (key && ready) cleanup_ready[slot / 8] |= mask;
+        else cleanup_ready[slot / 8] &= ~mask;
+    }
     if (empty == cleanup_proofs.length())
         return remember && cleanup_proofs.append(reinterpret_cast<const char *>(&proof), sizeof(proof));
     memcpy(const_cast<char *>(cleanup_proofs.c_str()) + empty, &proof, sizeof(proof));
@@ -269,6 +290,7 @@ bool cleanup_proof(uint16_t day, const uint8_t *key, bool remember = false) {
 void clear_cleanup_proofs() {
     aircannect::LargeTextBuffer empty(MAX_CLEANUP_DAYS * sizeof(CleanupProof), 0);
     cleanup_proofs.swap(empty);
+    cleanup_ready.fill(0);
 }
 
 void invalidate_day(uint16_t day = 0) {
@@ -2071,7 +2093,11 @@ bool dataset(const SdStorage::Session &session, bool explicit_rebuild) {
     // publication. Only explicit REINDEX starts a new artifact namespace.
     // Its persisted epoch binding makes repeated work turns idempotent.
     const auto &bound = generation == ReportArtifact::Lookup::Ready ? rebuild : document;
-    if (explicit_rebuild) clear_cleanup_proofs();
+    if (explicit_rebuild) {
+        clear_cleanup_proofs();
+        cleanup_snapshot.disabled = true;
+        cleanup_snapshot.phase = CleanupSnapshot::Loaded;
+    }
     if (explicit_rebuild && (memcmp(bound.key, key, sizeof(key)) || !rebuild_generation)) {
         if (rebuild_generation == UINT32_MAX) return false;
         uint8_t value[4];
@@ -2119,6 +2145,169 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
     }
     return identity.good() && ReportArtifact::fingerprint(
         reinterpret_cast<const uint8_t *>(identity.c_str()), identity.length(), key);
+}
+
+// This optional file only defers collection. Failure discards its hints; it
+// never makes a report valid or gives GC permission to remove anything.
+bool load_cleanup_snapshot(const SdStorage::Session &session) {
+    auto &saved = cleanup_snapshot;
+    const uint32_t mount = SdStorage::mount_revision();
+    if (saved.mount != mount) {
+        uint8_t card[16] = {};
+        const bool known = session.run([&](fs::FS &) { return SdStorage::card_identity(card); });
+        if (saved.mount != UINT32_MAX && (!known || memcmp(saved.card, card, sizeof(card)))) {
+            clear_cleanup_proofs();
+            saved = {};
+        }
+        memcpy(saved.card, card, sizeof(card));
+        saved.mount = mount;
+        if (!known) saved.disabled = true;
+    }
+    if (saved.phase >= CleanupSnapshot::Loaded) return true;
+    const auto discard = [&]() {
+        clear_cleanup_proofs();
+        saved.generation = 0;
+        saved.phase = CleanupSnapshot::Loaded;
+        return true;
+    };
+    if (saved.disabled) return discard();
+    if (!*dataset_id) return discard();
+    SdStorage::Reader reader;
+    if (!reader.open(session, CLEANUP_SNAPSHOT)) return discard();
+    if (saved.phase == CleanupSnapshot::Unloaded) {
+        if (reader.read(saved.header, sizeof(saved.header)) != sizeof(saved.header)) return discard();
+        const auto *h = saved.header;
+        const uint32_t count = SdStorage::get_le32(h + 28);
+        if (memcmp(h, "ABGCH001", 8) || SdStorage::get_le32(h + 8) != CLEANUP_POLICY ||
+            SdStorage::get_le32(h + 12) != STATS_CACHE_VERSION ||
+            SdStorage::get_le32(h + 16) != (uint32_t(ReportArtifact::VERSION) << 16 | ReportArtifact::PRODUCER_VERSION) ||
+            SdStorage::get_le32(h + 20) != rebuild_generation || count > MAX_CLEANUP_DAYS ||
+            memcmp(h + 32, saved.card, 16) || memcmp(h + 48, dataset_id, 64)) return discard();
+        saved.bytes = count * sizeof(CleanupProof);
+        saved.generation = SdStorage::get_le32(h + 24);
+        saved.offset = 0;
+        saved.crc = crc32_ieee_update(crc32_ieee_initial(), h, 112);
+        clear_cleanup_proofs();
+        saved.phase = CleanupSnapshot::Loading;
+    }
+    if (reader.size() != sizeof(saved.header) + saved.bytes ||
+        !reader.seek(sizeof(saved.header) + saved.offset)) return discard();
+    uint8_t block[504]; // Complete 18-byte entries, no second history-sized buffer.
+    const uint32_t began = millis();
+    const size_t first = saved.offset;
+    while (saved.offset < saved.bytes) {
+        if (!session.valid() || !AirSenseState::local_background_allowed()) return false;
+        if (saved.offset != first && (session.yield_requested() || uint32_t(millis() - began) >= 50)) return false;
+        const size_t take = std::min(sizeof(block), saved.bytes - saved.offset);
+        if (reader.read(block, take) != take ||
+            !cleanup_proofs.append(reinterpret_cast<const char *>(block), take)) return discard();
+        saved.crc = crc32_ieee_update(saved.crc, block, take);
+        saved.offset += take;
+    }
+    if (crc32_ieee_finish(saved.crc) != SdStorage::get_le32(saved.header + 112)) return discard();
+    for (size_t i = 0; i < saved.bytes / sizeof(CleanupProof); ++i) {
+        const auto *p = reinterpret_cast<const uint8_t *>(cleanup_proofs.c_str()) + i * sizeof(CleanupProof);
+        const uint16_t day = SdStorage::get_le16(p);
+        if (day == UINT16_MAX) return discard();
+        if (day) cleanup_ready[i / 8] |= 1u << (i % 8);
+    }
+    saved.phase = CleanupSnapshot::Loaded;
+    return true;
+}
+
+// Serialize only Ready entries; Invalid stays a RAM-only, revision-bound hint.
+void cleanup_snapshot_block(size_t at, uint8_t *out, size_t count) {
+    memcpy(out, cleanup_proofs.c_str() + at, count);
+    for (size_t i = 0; i < count; i += sizeof(CleanupProof)) {
+        const size_t slot = (at + i) / sizeof(CleanupProof);
+        if (!(cleanup_ready[slot / 8] & (1u << (slot % 8)))) memset(out + i, 0, sizeof(CleanupProof));
+    }
+}
+
+bool save_cleanup_snapshot(const SdStorage::Session &session) {
+    auto &saved = cleanup_snapshot;
+    if (saved.phase == CleanupSnapshot::Finished) return true;
+    const auto failed = [&]() { saved.phase = CleanupSnapshot::Finished; return true; };
+    uint8_t card[16] = {};
+    if (!session.run([&](fs::FS &) { return SdStorage::card_identity(card); }) ||
+        memcmp(card, saved.card, sizeof(card)) || saved.generation == UINT32_MAX) return failed();
+    uint8_t block[504];
+    if (saved.phase == CleanupSnapshot::Loaded) {
+        memset(saved.header, 0, sizeof(saved.header));
+        auto *h = saved.header;
+        memcpy(h, "ABGCH001", 8);
+        SdStorage::put_le32(h + 8, CLEANUP_POLICY);
+        SdStorage::put_le32(h + 12, STATS_CACHE_VERSION);
+        SdStorage::put_le32(h + 16, uint32_t(ReportArtifact::VERSION) << 16 | ReportArtifact::PRODUCER_VERSION);
+        SdStorage::put_le32(h + 20, rebuild_generation);
+        SdStorage::put_le32(h + 24, ++saved.generation);
+        SdStorage::put_le32(h + 28, cleanup_proofs.length() / sizeof(CleanupProof));
+        memcpy(h + 32, card, sizeof(card));
+        memcpy(h + 48, dataset_id, 64);
+        saved.bytes = cleanup_proofs.length();
+        uint32_t crc = crc32_ieee_update(crc32_ieee_initial(), h, 112);
+        for (size_t at = 0; at < saved.bytes; at += sizeof(block)) {
+            const size_t take = std::min(sizeof(block), saved.bytes - at);
+            cleanup_snapshot_block(at, block, take);
+            crc = crc32_ieee_update(crc, block, take);
+        }
+        SdStorage::put_le32(h + 112, crc32_ieee_finish(crc));
+        SdStorage::Writer writer;
+        if (!writer.open(session, CLEANUP_PART) || !writer.write(h, sizeof(saved.header)) ||
+            !writer.finish(sizeof(saved.header))) return failed();
+        saved.offset = 0;
+        saved.phase = CleanupSnapshot::Writing;
+    }
+    const uint32_t began = millis();
+    if (saved.phase == CleanupSnapshot::Writing) {
+        SdStorage::Writer writer;
+        if (!writer.open(session, CLEANUP_PART, sizeof(saved.header) + saved.offset, true)) return failed();
+        const size_t first = saved.offset;
+        while (saved.offset < saved.bytes) {
+            if (!session.valid() || !AirSenseState::local_background_allowed() ||
+                (saved.offset != first && (session.yield_requested() || uint32_t(millis() - began) >= 50))) {
+                if (!writer.finish(sizeof(saved.header) + saved.offset)) return failed();
+                return false;
+            }
+            const size_t take = std::min(sizeof(block), saved.bytes - saved.offset);
+            cleanup_snapshot_block(saved.offset, block, take);
+            if (!writer.write(block, take)) return failed();
+            saved.offset += take;
+        }
+        if (!writer.finish(sizeof(saved.header) + saved.offset)) return failed();
+        saved.offset = 0;
+        saved.crc = crc32_ieee_initial();
+        saved.phase = CleanupSnapshot::Verifying;
+    }
+    SdStorage::Reader reader;
+    if (!reader.open(session, CLEANUP_PART) || reader.size() != sizeof(saved.header) + saved.bytes) return failed();
+    if (!reader.seek(saved.offset)) return failed();
+    const size_t first = saved.offset;
+    while (saved.offset < reader.size()) {
+        if (!session.valid() || !AirSenseState::local_background_allowed()) return failed();
+        if (saved.offset != first && (session.yield_requested() || uint32_t(millis() - began) >= 50)) return false;
+        const size_t take = std::min(sizeof(block), size_t(reader.size() - saved.offset));
+        if (reader.read(block, take) != take) return failed();
+        // Compare exact bytes, including the CRC field, before installation.
+        for (size_t i = 0; i < take; ++i) {
+            const size_t pos = saved.offset + i;
+            uint8_t expected = 0;
+            if (pos < sizeof(saved.header)) expected = saved.header[pos];
+            else {
+                const size_t offset = pos - sizeof(saved.header), slot = offset / sizeof(CleanupProof);
+                if (cleanup_ready[slot / 8] & (1u << (slot % 8))) expected = uint8_t(cleanup_proofs.c_str()[offset]);
+            }
+            if (block[i] != expected) return failed();
+        }
+        saved.offset += take;
+    }
+    reader.close();
+    session.mutate(CLEANUP_PART, CLEANUP_SNAPSHOT, [&](fs::FS &fs) {
+        return (!fs.exists(CLEANUP_SNAPSHOT) || fs.remove(CLEANUP_SNAPSHOT)) && fs.rename(CLEANUP_PART, CLEANUP_SNAPSHOT);
+    });
+    // An interrupted replacement may lose this optional file; startup falls
+    // back to collection. It never rolls back report heads or source data.
+    return failed();
 }
 
 bool artifact_headroom(const SdStorage::Session &session, uint16_t day, const Job &job) {
@@ -3334,6 +3523,10 @@ void observe_report_io(void *context, SdStorage::IoEvent event, const char *path
             char date[9]; memcpy(date, path + prefix, 8); date[8] = 0;
             uint16_t day;
             if (catalog_day(date, day)) {
+                if (cleanup_snapshot.phase < CleanupSnapshot::Loaded) {
+                    cleanup_snapshot.disabled = true;
+                    clear_cleanup_proofs();
+                }
                 cleanup_proof(day, nullptr);
                 ++cleanup_write_revision;
             }
@@ -4052,6 +4245,7 @@ bool artifact_cleanup_pending() {
 
 bool cleanup_artifacts(const SdStorage::Session &session) {
     CleanupTrace trace;
+    if (!load_cleanup_snapshot(session)) return session.valid() && AirSenseState::local_background_allowed();
     auto *context = const_cast<SdStorage::Session *>(&session);
     if (cleanup_cancelled(context)) return false;
     // Result bodies can contain selectors into older graphs. Never invalidate
@@ -4070,6 +4264,8 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
         artifact_cleanup.writes != cleanup_write_revision ||
         artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) || artifact_cleanup.data != data ||
         artifact_cleanup.artifacts != status.artifact_revision) {
+        if (cleanup_snapshot.phase >= CleanupSnapshot::Writing)
+            cleanup_snapshot.phase = CleanupSnapshot::Loaded;
         artifact_cleanup.~ArtifactCleanup();
         new (&artifact_cleanup) ArtifactCleanup;
         artifact_cleanup.epoch = SdStorage::card_epoch();
@@ -4217,7 +4413,8 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
             return false;
         }
         if (!checked && (result == ReportArtifact::Lookup::Ready || result == ReportArtifact::Lookup::Invalid))
-            cleanup_proof(day, result == ReportArtifact::Lookup::Ready ? key : invalid_key, true);
+            cleanup_proof(day, result == ReportArtifact::Lookup::Ready ? key : invalid_key, true,
+                result == ReportArtifact::Lookup::Ready);
         if (result == ReportArtifact::Lookup::Invalid) {
             CleanupTrace::stopped("unverified");
             Log::logf(CAT_REPORT, LOG_DEBUG, "Report cleanup preserved day=%.8s; replacement or references not verified\n",
@@ -4228,6 +4425,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
     }
     if (artifact_cleanup.next == artifact_cleanup.days.length()) {
         if (cleanup_cancelled(context)) return false;
+        if (!save_cleanup_snapshot(session)) return session.valid() && AirSenseState::local_background_allowed();
         aircannect::LargeTextBuffer days(MAX_SESSION_COUNT * sizeof(uint16_t), 0), anchors(2 * MAX_BODY, 0);
         aircannect::LargeTextBuffer legacy(MAX_SESSION_COUNT * sizeof(CleanupLegacy), 0);
         days.swap(artifact_cleanup.days); anchors.swap(artifact_cleanup.anchors); legacy.swap(artifact_cleanup.legacy);
@@ -4559,6 +4757,12 @@ bool work_once() {
     if (reported_index_error) {
         Log::logf(CAT_REPORT, LOG_INFO, "EDF index recovered\n");
         reported_index_error = nullptr;
+    }
+    if (!recovered_index && !load_cleanup_snapshot(session)) {
+        const bool again = session.valid() && AirSenseState::local_background_allowed();
+        session.end();
+        defer_job(job, "gc_snapshot");
+        return again;
     }
     if (!job) {
         if (session.yield_requested()) {
