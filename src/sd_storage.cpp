@@ -365,7 +365,7 @@ void close_files(uint32_t owner = 0) {
     if (!owner || writer.owner == owner) writer.close();
 }
 
-void revoke_sessions() {
+void revoke_sessions(bool preserve_waiters = false) {
     close_files();
     for (Lease &session : sessions)
         __atomic_store_n(&session.generation, 0, __ATOMIC_RELEASE);
@@ -373,9 +373,11 @@ void revoke_sessions() {
     __atomic_store_n(&exclusive_waiter, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&protected_background, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&reader_blocked_write, false, __ATOMIC_RELEASE);
-    for (auto &waiting : background_waiters) waiting = {};
-    background_queue_full = false;
-    __atomic_store_n(&first_background_waiter, 0, __ATOMIC_RELEASE);
+    if (!preserve_waiters) {
+        for (auto &waiting : background_waiters) waiting = {};
+        background_queue_full = false;
+        __atomic_store_n(&first_background_waiter, 0, __ATOMIC_RELEASE);
+    }
     background_resume_pending = false;
 }
 
@@ -635,7 +637,9 @@ void process_request(Request &value) {
         if (local_access_allowed() && mounted() && !direct_owner &&
             (request->kind == Request::Acquire || !active_sessions) &&
             (!idle || idle_acquire_allowed())) {
-            if (!idle) revoke_sessions();
+            // Maintenance must leave queued peers registered for release wakeups.
+            // Therapy acquisition, USB and card loss still revoke their demand.
+            if (!idle) revoke_sessions(request->kind == Request::TryAcquire && background_allowed());
             __atomic_store_n(&direct_owner, request->caller, __ATOMIC_RELEASE);
             request->success = true;
         }

@@ -3536,11 +3536,6 @@ static PendingResult sync_pending() {
     routine_processing = true;
     if (post_processing_cancelled()) return PendingResult::Deferred;
 
-    // SD contention must not cause a ZEN/SSD probe loop before any useful work.
-    const bool catch_up_pending = routine_str.active || !have_synced_generation ||
-        synced_device_generation != identity.generation || synced_files_revision != SdStorage::files_revision(SdStorage::FileScope::Recording);
-    if (!SdStorage::try_acquire(catch_up_pending)) return PendingResult::Deferred;
-    SdStorage::release();
     const uint32_t device = identity.generation;
     uint32_t generation = 0, saved_day = 0, after = 0;
     if (!read_u32_variable("ZEN", generation)) return PendingResult::Failed;
