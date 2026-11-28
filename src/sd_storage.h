@@ -24,7 +24,7 @@ enum class Bus : uint8_t { None, Sdmmc, Spi };
 // Firmware is exclusive and remains valid under the ResMed owner's OTA claim.
 // Only ResmedOta may request it; ordinary sessions still stop during raw UART.
 enum class Access : uint8_t { Background, ReadOnly, Exclusive, Firmware, LiveOximetry };
-enum class IoEvent : uint8_t { Waiting, WaitingForReader, Complete };
+enum class IoEvent : uint8_t { Waiting, WaitingForReader, Complete, BeforeWrite };
 
 struct SpiError {
     bool valid = false;
@@ -232,6 +232,7 @@ public:
 
     // Runs on the caller, never the executor. WaitingForReader is an intentional
     // pause, unlike a queued/slow SD operation. Complete marks successful I/O.
+    // BeforeWrite runs on the caller before a mutation attempt, for both paths.
     // Only observe owner state; do not submit SD work here.
     // The context must outlive this session's I/O, including live-handle close.
     using IoObserver = void (*)(void *context, IoEvent event, const char *write_path);

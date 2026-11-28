@@ -231,14 +231,44 @@ struct CachedDay {
     uint16_t day = 0;
     bool has_values = false, artifacts_checked = false;
     uint8_t artifact_key[32] = {};
-    uint8_t cleanup_key[32] = {};
-    bool cleanup_checked = false;
 };
 // Two annual selections; lazy growth, no per-day SD files or internal bulk fallback.
 constexpr size_t MAX_CACHED_DAYS = 2 * 366;
 CachedDay *daily_cache = nullptr;
 size_t daily_capacity = 0;
 uint32_t daily_update = 0;
+
+// GC proofs are independent of the two-year values LRU. A missing proof only
+// costs another scan; allocation failure or a larger archive never permits deletion.
+struct CleanupProof { uint16_t day; uint8_t key[32]; };
+static_assert(sizeof(CleanupProof) == 34, "day plus full SHA-256");
+constexpr size_t MAX_CLEANUP_DAYS = 1825;
+aircannect::LargeTextBuffer cleanup_proofs{MAX_CLEANUP_DAYS * sizeof(CleanupProof), 0};
+
+bool cleanup_proof(uint16_t day, const uint8_t *key, bool remember = false) {
+    size_t empty = cleanup_proofs.length();
+    for (size_t at = 0; at < cleanup_proofs.length(); at += sizeof(CleanupProof)) {
+        CleanupProof proof; memcpy(&proof, cleanup_proofs.c_str() + at, sizeof(proof));
+        if (!proof.day) empty = at;
+        if (proof.day != day) continue;
+        if (key && !remember) return !memcmp(proof.key, key, sizeof(proof.key));
+        empty = at;
+        break;
+    }
+    if (key && !remember) return false;
+    if (!key && empty == cleanup_proofs.length()) return false;
+    CleanupProof proof{};
+    if (key) { proof.day = day; memcpy(proof.key, key, sizeof(proof.key)); }
+    if (empty == cleanup_proofs.length())
+        return remember && cleanup_proofs.append(reinterpret_cast<const char *>(&proof), sizeof(proof));
+    memcpy(const_cast<char *>(cleanup_proofs.c_str()) + empty, &proof, sizeof(proof));
+    return false;
+}
+
+void clear_cleanup_proofs() {
+    aircannect::LargeTextBuffer empty(MAX_CLEANUP_DAYS * sizeof(CleanupProof), 0);
+    cleanup_proofs.swap(empty);
+}
 
 void invalidate_day(uint16_t day = 0) {
     if (!day) {
@@ -247,6 +277,7 @@ void invalidate_day(uint16_t day = 0) {
         daily_capacity = 0;
         return;
     }
+    cleanup_proof(day, nullptr);
     for (size_t i = 0; i < daily_capacity; ++i)
         if (daily_cache[i].day == day) daily_cache[i].day = 0;
 }
@@ -562,7 +593,9 @@ struct CleanupLegacy {
     char name[33] = {};
 };
 struct DayCleanup;
+uint32_t cleanup_write_revision = 0;
 struct ArtifactCleanup {
+    uint32_t writes = 0;
     std::unique_ptr<DayCleanup> day;
     uint32_t files = UINT32_MAX, data = 0, artifacts = UINT32_MAX;
     size_t next = 0;
@@ -664,7 +697,7 @@ void remember_publication(uint16_t day, uint16_t period, const ReportArtifact::D
         entry->document = document;
         entry->state = ReportArtifact::Lookup::Ready;
     }
-    if (auto *entry = cached_day_entry(day, false)) entry->cleanup_checked = false;
+    cleanup_proof(day, nullptr);
 }
 
 ReportArtifact::Lookup lookup_publication(const SdStorage::Session &session,
@@ -2025,6 +2058,7 @@ bool dataset(const SdStorage::Session &session, bool explicit_rebuild) {
     // publication. Only explicit REINDEX starts a new artifact namespace.
     // Its persisted epoch binding makes repeated work turns idempotent.
     const auto &bound = generation == ReportArtifact::Lookup::Ready ? rebuild : document;
+    if (explicit_rebuild) clear_cleanup_proofs();
     if (explicit_rebuild && (memcmp(bound.key, key, sizeof(key)) || !rebuild_generation)) {
         if (rebuild_generation == UINT32_MAX) return false;
         uint8_t value[4];
@@ -3246,6 +3280,21 @@ void observe_report_jobs(bool force, bool retained, const Job *io_job, const SdS
 void observe_report_io(void *context, SdStorage::IoEvent event, const char *path) {
     auto *job = static_cast<Job *>(context);
     auto *work = job ? nullptr : maintenance_io;
+    if (event == SdStorage::IoEvent::BeforeWrite) {
+        // The callback runs on this worker before even a failed write attempt.
+        // Root documents have no day; their changed anchors enter the proof key.
+        constexpr size_t prefix = sizeof("/airbridge/report/") - 1;
+        if (path && !strncmp(path, "/airbridge/report/", prefix) && strlen(path + prefix) >= 8 &&
+            (!path[prefix + 8] || path[prefix + 8] == '/')) {
+            char date[9]; memcpy(date, path + prefix, 8); date[8] = 0;
+            uint16_t day;
+            if (catalog_day(date, day)) {
+                cleanup_proof(day, nullptr);
+                ++cleanup_write_revision;
+            }
+        }
+        return;
+    }
     if (event == SdStorage::IoEvent::Complete) {
         if (work && work->observing) {
             ++work->steps;
@@ -3916,7 +3965,7 @@ struct DayCleanup {
 };
 
 bool artifact_cleanup_pending() {
-    return !artifact_cleanup.complete || artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
+    return !artifact_cleanup.complete || artifact_cleanup.writes != cleanup_write_revision || artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
         artifact_cleanup.data != __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE) ||
         artifact_cleanup.artifacts != status.artifact_revision;
 }
@@ -3936,12 +3985,12 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
     xSemaphoreGive(mutex);
     if (busy) return !CleanupTrace::stopped("retained_job");
     const uint32_t data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
-    if (artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) || artifact_cleanup.data != data ||
+    if (artifact_cleanup.writes != cleanup_write_revision ||
+        artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) || artifact_cleanup.data != data ||
         artifact_cleanup.artifacts != status.artifact_revision) {
-        if (artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports))
-            for (size_t i = 0; i < daily_capacity; ++i) daily_cache[i].cleanup_checked = false;
         artifact_cleanup.~ArtifactCleanup();
         new (&artifact_cleanup) ArtifactCleanup;
+        artifact_cleanup.writes = cleanup_write_revision;
         artifact_cleanup.files = SdStorage::files_revision(SdStorage::FileScope::Reports);
         artifact_cleanup.data = data;
         artifact_cleanup.artifacts = status.artifact_revision;
@@ -3997,7 +4046,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
         uint16_t day; memcpy(&day, artifact_cleanup.days.c_str() + artifact_cleanup.next, sizeof(day));
         // A new night's publication must not rescan every old day. Source
         // identity, root dependencies and owner publication invalidate this
-        // proof; external edits/remount clear it for every cached day above.
+        // proof. External cache additions may wait for an owner write or REINDEX.
         Request request; request.day = day;
         uint8_t key[32];
         aircannect::LargeTextBuffer identity(MAX_BODY, INTERNAL_WORK);
@@ -4011,8 +4060,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
             if (!duplicate && !identity.append(reinterpret_cast<const char *>(anchor.digest), sizeof(anchor.digest))) return false;
         }
         if (!ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(identity.c_str()), identity.length(), key)) return false;
-        const auto *cached = cached_day_entry(day, false);
-        const bool checked = cached && cached->cleanup_checked && !memcmp(cached->cleanup_key, key, sizeof(key));
+        const bool checked = cleanup_proof(day, key);
         auto &pending = artifact_cleanup.day;
         if (!pending || pending->epoch != __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE))
             pending.reset(new (std::nothrow) DayCleanup(session, day));
@@ -4041,10 +4089,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
                 unsigned(foreground_wait() || __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE)));
             return false;
         }
-        if (auto *entry = cached_day_entry(day, true)) {
-            memcpy(entry->cleanup_key, key, sizeof(key));
-            entry->cleanup_checked = true;
-        }
+        if (!checked && result == ReportArtifact::Lookup::Ready) cleanup_proof(day, key, true);
         if (result == ReportArtifact::Lookup::Invalid) {
             CleanupTrace::stopped("unverified");
             Log::logf(CAT_REPORT, LOG_DEBUG, "Report cleanup preserved day=%.8s; replacement or references not verified\n",

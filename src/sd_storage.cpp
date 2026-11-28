@@ -1840,6 +1840,10 @@ bool Session::mutate(const char *path, const char *destination,
 #if AB_STORAGE_HAS_SDCARD
     if (!path || !*path || access_ == Access::ReadOnly || !operation || !valid() ||
         xTaskGetCurrentTaskHandle() == worker) return false;
+    if (io_observer_) {
+        io_observer_(io_context_, IoEvent::BeforeWrite, path);
+        if (destination) io_observer_(io_context_, IoEvent::BeforeWrite, destination);
+    }
     Request request = {};
     request.kind = Request::Run;
     request.operation = operation;

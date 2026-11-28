@@ -457,7 +457,7 @@ static bool run_aborted(void *context) {
 }
 
 static void export_storage_wait(void *context, SdStorage::IoEvent event, const char *path) {
-    if (event == SdStorage::IoEvent::Complete) return;
+    if (event == SdStorage::IoEvent::Complete || event == SdStorage::IoEvent::BeforeWrite) return;
     auto &run = *static_cast<RunContext *>(context);
     check_export_progress(run, event == SdStorage::IoEvent::WaitingForReader ? "sd_reader_wait" :
         path ? "sd_write_wait" : "sd_io_wait", &event);
