@@ -213,8 +213,9 @@ struct Append {
     bool clock_windows(const EdfCatalog::Status &catalog, ScanPage<Scope,8> *candidates);
     EdfCatalog::AlignmentWait *metadata_wait = nullptr;
     bool *capacity_failed = nullptr;
-    bool export_full = false;
-    uint32_t export_files = 0, export_unknown = 0;
+    OxiExport::Changes export_changes;
+    bool export_full = false, exports_inventoried = false, export_projection_failed = false;
+    uint32_t export_files = 0, export_unknown = 0, export_inventory_files = 0;
     void export_path(const char *path);
     bool finish_exports(bool cold);
     bool note(const char *source, uint32_t binding, int64_t utc, bool add);

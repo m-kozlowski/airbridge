@@ -218,4 +218,83 @@ bool recording_days(const std::string &root, const char *day, bool *capacity_fai
     }
     return true;
 }
+// Share each source listing between day enumeration and revision metadata.
+// Four calendar years fit in less memory than the general ten-year radix.
+// Unusual eight-digit folder names retain the general iterator's behaviour.
+template<class Visit>
+bool recording_days_with_revisions(const std::string &root, const char *day,
+                                    bool *capacity_failed, Visit visit) {
+    auto single = [&](const char *date) {
+        Turn sd;
+        Reader marker;
+        if (!sd.acquire()) return false;
+        uint32_t revision = 0;
+        const auto path = root + "/" + date + ".rev";
+        if (marker.open(sd,path.c_str())) {
+            if (marker.size()>UINT32_MAX) return false;
+            revision=marker.size();
+        } else if (!sd.run([&](fs::FS &fs) { return !fs.exists(path.c_str()); })) return false;
+        marker.close(); sd.end();
+        return visit(date,revision);
+    };
+    if (*day) return single(day);
+    constexpr unsigned Dates=4*12*31;
+    struct Window {
+        uint8_t groups[313]{}, days[(Dates+7)/8]{};
+        uint32_t revisions[Dates]{};
+    };
+    static_assert(sizeof(Window)<=8192);
+    auto *mem=aircannect::Memory::alloc_large(sizeof(Window),false);
+    if (!mem) return no_capacity(capacity_failed);
+    std::unique_ptr<Window,decltype(&aircannect::Memory::free)> w(new(mem) Window{},aircannect::Memory::free);
+    int loaded=-1;
+    bool unusual=false;
+    auto list=[&](bool first) {
+        Turn sd;
+        return sd.acquire() && entries(sd,root,[&](const Reader::Entry &e) {
+            const std::string_view name(e.name);
+            const bool marker=name.size()==12 && !strcasecmp(e.name+8,".rev");
+            if (e.directory && marker && digits(name.substr(0,8),8)) { unusual=true; return true; }
+            if ((!e.directory && !marker) || (e.directory && name.size()!=8) ||
+                !digits(name.substr(0,8),8)) return true;
+            const unsigned number=strtoul(e.name,nullptr,10), year=number/10000;
+            const unsigned month=number/100%100, date=number%100;
+            if (!month || month>12 || !date || date>31) { unusual=true; return true; }
+            const unsigned group=year/4, slot=((year%4)*12+month-1)*31+date-1;
+            if (first) {
+                w->groups[group/8] |= 1u<<(group%8);
+                if (loaded<0) loaded=group;
+            }
+            if (unsigned(loaded)==group) {
+                if (e.directory) w->days[slot/8] |= 1u<<(slot%8);
+                else {
+                    if (e.size>UINT32_MAX) return false;
+                    w->revisions[slot]=e.size;
+                }
+            }
+            return true;
+        });
+    };
+    if (!list(true)) return false;
+    if (unusual) {
+        w.reset();
+        return recording_days(root,day,capacity_failed,single);
+    }
+    for (unsigned group=0; group<2500; ++group) {
+        if (!(w->groups[group/8] & (1u<<(group%8)))) continue;
+        if (int(group)!=loaded) {
+            loaded=group;
+            memset(w->days,0,sizeof(w->days));
+            memset(w->revisions,0,sizeof(w->revisions));
+            if (!list(false)) return false;
+        }
+        for (unsigned slot=0; slot<Dates; ++slot) if (w->days[slot/8] & (1u<<(slot%8))) {
+            char date[9];
+            snprintf(date,sizeof(date),"%04u%02u%02u",group*4+slot/(12*31),slot/31%12+1,slot%31+1);
+            if (!visit(date,w->revisions[slot])) return false;
+        }
+    }
+    return true;
+}
+
 }

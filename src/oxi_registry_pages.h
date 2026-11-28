@@ -144,13 +144,15 @@ struct Root {
     enum : uint32_t { DirectoryEntries = 1, IndexedClocks = 2 };
     uint32_t inventory_format, zone_crc, csv_rules;
     Ref export_days;
-    OxiExport::Changes export_changes;
+    // Tail of the same on-disk root page, not part of each in-memory root.
+    static constexpr unsigned ExportChangesOffset = 2160;
     enum class Install { Stored, OutsideWindow, Invalid };
     Install set_month(MonthEntry entry);
     const MonthEntry *month(uint16_t number) const;
 };
 static_assert(std::is_trivially_copyable_v<Root> && offsetof(Root, clock_files) == 2128 &&
-              offsetof(Root,csv_rules) == 2144 && sizeof(Root) <= PayloadBytes);
+              offsetof(Root,csv_rules) == 2144 && sizeof(Root) == Root::ExportChangesOffset &&
+              Root::ExportChangesOffset + sizeof(OxiExport::Changes) <= PayloadBytes);
 
 // Slot numbers refer to physical pages in this file, never global block
 // ordinals. Generation modulo three is not a slot selector for sparse edits.

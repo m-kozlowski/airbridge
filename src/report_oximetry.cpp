@@ -25,7 +25,7 @@ constexpr uint32_t LiveBlock = 96 * 1024;
 uint32_t ring_files = 0, live_files = 0, ring_clocks = 0, ring_samples = 0;
 std::mutex identity_mutex;
 Identity published;
-using RegistryRoot = OxiDayRegistry::V6::Root;
+struct RegistryRoot : OxiDayRegistry::V6::Root { OxiExport::Changes export_changes; };
 Items<OxiDayRegistry::SourceUsage> sealed_sources; // Only ring_csv reads or replaces this list.
 std::unique_ptr<RegistryRoot, decltype(&aircannect::Memory::free)> report_directory(nullptr, aircannect::Memory::free);
 struct RepairRequest {
@@ -1061,7 +1061,9 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
             published_exports = s.append.export_files;
             published_export_unknown = s.append.export_unknown;
             published_clocks = ring_clocks;
-            *report_directory = s.append.current.version == last_sealed.sequence ? s.append.current : s.append.next;
+            static_cast<OxiDayRegistry::V6::Root &>(*report_directory) =
+                s.append.current.version == last_sealed.sequence ? s.append.current : s.append.next;
+            report_directory->export_changes = s.append.export_changes;
             for (auto &r : repairs)
                 if (r.archive == s.ticket.archive && r.fault.day == s.append.repairing.day &&
                     r.fault.kind == s.append.repairing.kind) r = {};
