@@ -3,6 +3,7 @@
 #include "oxi_archive_walk.h"
 #include "oxi_export_path.h"
 #include "crc.h"
+#include "oxi_export_changes.h"
 
 namespace OxiExport {
 using SdStorage::Session;
@@ -106,69 +107,156 @@ inline bool inspect(const Session &sd, const std::string &source, const std::str
     return true;
 }
 
+// Per-account progress is derived from the existing file receipts. Losing
+// or damaging this checkpoint costs a full inventory, never a lost upload.
+struct Progress {
+    static constexpr unsigned Pending = 16, Days = 32;
+    struct Checkpoint {
+        uint32_t magic = 0, policy = 0;
+        uint64_t archive = 0;
+        uint32_t generation = 0, count = 0;
+        char device[40]{};
+        Day pending[Pending]{};
+        uint32_t crc = 0;
+    } checkpoint;
+    View view;
+    Day days[Days]{};
+    unsigned count = 0;
+    bool full = true, ready = false, overflow = false;
+
+    void add(const Day &day) {
+        for (unsigned i=0; i<count; ++i) if (days[i]==day) return;
+        if (count==Days) { full=true; return; }
+        days[count++]=day;
+    }
+    void pending(const Day &day) {
+        for (unsigned i=0; i<checkpoint.count; ++i) if (checkpoint.pending[i]==day) return;
+        if (checkpoint.count==Pending) { overflow=true; return; }
+        checkpoint.pending[checkpoint.count++]=day;
+    }
+    void begin(const Session &sd,const std::string &account,uint32_t policy) {
+        ready=changes(view);
+        const auto state=read(sd,account+"/ox.progress",checkpoint);
+        const bool valid=state==Read::Ok && checkpoint.magic==0x3158504f && checkpoint.policy==policy &&
+            checkpoint.count<=Pending && memchr(checkpoint.device,0,sizeof(checkpoint.device)) &&
+            checkpoint.crc==crc32_ieee(reinterpret_cast<const uint8_t *>(&checkpoint),offsetof(Checkpoint,crc));
+        full=!ready || !valid || checkpoint.archive!=view.archive ||
+            checkpoint.generation<view.changes.floor || checkpoint.generation>view.generation;
+        if (!full) {
+            for (unsigned i=0; i<checkpoint.count; ++i) {
+                const auto &d=checkpoint.pending[i];
+                if (!memchr(d.source,0,sizeof(d.source)) || !O2Ring::valid_source(d.source) ||
+                    d.date<10000000 || d.date>99999999) { full=true; break; }
+                add(d);
+            }
+            for (unsigned i=0; i<view.changes.count; ++i) {
+                const auto &e=view.changes.entries[i];
+                if (e.generation>checkpoint.generation) add(e.day);
+            }
+        }
+        if (full) { count=0; checkpoint.device[0]=0; }
+        checkpoint.count=0;
+        checkpoint.policy=policy;
+    }
+    bool finish(const Session &sd,const std::string &account,bool count_only) {
+        if (count_only || !ready || overflow ||
+            (!full && !count && checkpoint.generation==view.generation)) return true;
+        View now;
+        if (!changes(now) || now.archive!=view.archive || now.generation!=view.generation) return false;
+        checkpoint.magic=0x3158504f;
+        checkpoint.archive=view.archive; checkpoint.generation=view.generation;
+        checkpoint.crc=crc32_ieee(reinterpret_cast<const uint8_t *>(&checkpoint),offsetof(Checkpoint,crc));
+        return save(sd,account+"/ox.progress",checkpoint);
+    }
+};
+
 // Do not hold a directory reader across an upload or a storage yield.
 template<class Visit, class Stop>
 bool walk_smb(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop) {
     using namespace OxiArchive;
-    Items<Name> sources;
-    if (!names(sd, OximetryCsv::Root, sources, true, O2Ring::valid_source)) return false;
-    for (size_t s = 0; s < sources.count; ++s) {
-        const std::string source = sources.p[s].text;
-        const std::string base = std::string(OximetryCsv::Root) + "/" + source;
-        struct Day { char text[9]; bool directory; uint64_t rev; };
-        Items<Day> dates;
-        if (stop() || !entries(sd, base, [&](const Reader::Entry &entry) {
-            std::string_view d(entry.name);
-            if (!entry.directory) {
-                if (d.size() != 12 || d.substr(8) != ".rev") return true;
-                d = d.substr(0, 8);
-            }
-            if (!digits(d, 8)) return true;
-            Day day{{}, entry.directory, entry.directory ? 0 : entry.size};
-            d.copy(day.text, 8);
-            return dates.push(day);
-        })) return false;
-        if (dates.count > 1) std::sort(dates.p, dates.p + dates.count,
-            [](const Day &a, const Day &b) {
-                const int cmp = strcmp(a.text, b.text);
-                return cmp ? cmp > 0 : a.directory > b.directory;
-            });
-        for (size_t d = 0; d < dates.count; ++d) {
-            if (!dates.p[d].directory) continue;
-            const std::string date = dates.p[d].text, dir = base + "/" + date;
-            const auto state = account + "/ox/" + source + "/" + date;
-            const uint64_t rev = d + 1 < dates.count && date == dates.p[d+1].text ? dates.p[d+1].rev : 0;
-            uint64_t saved;
+    auto *mem=aircannect::Memory::alloc_large(sizeof(Progress),sizeof(Progress)<=4096);
+    if (!mem) return false;
+    std::unique_ptr<Progress,decltype(&aircannect::Memory::free)> progress(new(mem) Progress{},aircannect::Memory::free);
+    progress->begin(sd,account,0);
+    auto walk_day=[&](const Day &day,uint64_t rev,bool force) {
+        const std::string source=day.source;
+        char number[9]; snprintf(number,sizeof(number),"%08u",unsigned(day.date));
+        const std::string date=number, dir=std::string(OximetryCsv::Root)+"/"+source+"/"+date;
+        const auto state=account+"/ox/"+source+"/"+date;
+        uint64_t saved;
+        if (stop()) return false;
+        const auto prior=read(sd,state+".done",saved);
+        if (prior==Read::Error) return false;
+        if (!force && rev && prior==Read::Ok && saved==rev) return true;
+        struct Filename { char text[41]; };
+        Items<Filename> files;
+        if (!names(sd,dir,files,false,[&](auto n) { return recording(source,date,n)!=Kind::Other; })) return false;
+        bool complete=true;
+        for (size_t i=0; i<files.count; ++i) {
             if (stop()) return false;
-            const auto day = read(sd, state + ".done", saved);
-            if (day == Read::Error) return false;
-            if (rev && day == Read::Ok && saved == rev) continue;
-            struct Filename { char text[41]; };
-            Items<Filename> files;
-            if (!names(sd, dir, files, false, [&](auto n) {
-                auto k = recording(source, date, n);
-                return k != Kind::Other;
-            })) return false;
-            for (size_t i = 0; i < files.count; ++i) {
-                if (stop()) return false;
-                const std::string name = files.p[i].text;
-                File f{dir + "/" + name, source + "/" + date + "/" + name, state + "/" + name, 0, {}};
-                bool eligible;
-                if (!inspect(sd, source, name, recording(source, date, name), false, f, eligible))
-                    return false;
-                if (!eligible) continue;
-                File::Stamp confirmed{};
-                auto receipt = read(sd, f.receipt + ".done", confirmed);
-                if (receipt == Read::Error) return false;
-                if (receipt == Read::Ok && confirmed == f.stamp) continue;
-                if (!visit(f) || (!check_only && !save(sd, f.receipt + ".done", f.stamp))) return false;
+            const std::string name=files.p[i].text;
+            const auto kind=recording(source,date,name);
+            if (kind==Kind::Bin) {
+                const auto csv=name.substr(0,name.size()-4)+".csv";
+                bool found=false;
+                for (size_t j=0; j<files.count; ++j) found |= csv==files.p[j].text;
+                complete &= found;
             }
-            if (!check_only && rev) {
-                uint64_t now;
-                if (!revision(sd, dir, now) || now != rev || !save(sd, state + ".done", rev)) return false;
+            File f{dir+"/"+name,source+"/"+date+"/"+name,state+"/"+name,0,{}};
+            bool eligible;
+            if (!inspect(sd,source,name,kind,false,f,eligible)) return false;
+            if (!eligible) { complete=false; continue; }
+            File::Stamp confirmed{};
+            const auto receipt=read(sd,f.receipt+".done",confirmed);
+            if (receipt==Read::Error) return false;
+            if (receipt==Read::Ok && confirmed==f.stamp) continue;
+            if (!visit(f) || (!check_only && !save(sd,f.receipt+".done",f.stamp))) return false;
+        }
+        if (!complete) progress->pending(day);
+        if (!check_only && complete && rev) {
+            uint64_t now;
+            if (!revision(sd,dir,now) || now!=rev || !save(sd,state+".done",rev)) return false;
+        }
+        return true;
+    };
+    if (!progress->full) {
+        for (unsigned i=0; i<progress->count; ++i) {
+            const auto &day=progress->days[i];
+            char date[9]; snprintf(date,sizeof(date),"%08u",unsigned(day.date));
+            uint64_t rev;
+            if (!revision(sd,std::string(OximetryCsv::Root)+"/"+day.source+"/"+date,rev) || !walk_day(day,rev,true)) return false;
+        }
+    } else {
+        Items<Name> sources;
+        if (!names(sd,OximetryCsv::Root,sources,true,O2Ring::valid_source)) return false;
+        for (size_t s=0; s<sources.count; ++s) {
+            const auto source=sources.p[s].text;
+            const std::string base=std::string(OximetryCsv::Root)+"/"+source;
+            struct Date { char text[9]; bool directory; uint64_t rev; };
+            Items<Date> dates;
+            if (stop() || !entries(sd,base,[&](const Reader::Entry &entry) {
+                std::string_view d(entry.name);
+                if (!entry.directory) {
+                    if (d.size()!=12 || d.substr(8)!=".rev") return true;
+                    d=d.substr(0,8);
+                }
+                if (!digits(d,8)) return true;
+                Date day{{},entry.directory,entry.directory ? 0 : entry.size};
+                d.copy(day.text,8);
+                return dates.push(day);
+            })) return false;
+            if (dates.count>1) std::sort(dates.p,dates.p+dates.count,[](const Date &a,const Date &b) {
+                const int cmp=strcmp(a.text,b.text);
+                return cmp ? cmp>0 : a.directory>b.directory;
+            });
+            for (size_t d=0; d<dates.count; ++d) {
+                if (!dates.p[d].directory) continue;
+                Day day{}; strcpy(day.source,source); day.date=strtoul(dates.p[d].text,nullptr,10);
+                const uint64_t rev=d+1<dates.count && !strcmp(dates.p[d].text,dates.p[d+1].text) ? dates.p[d+1].rev : 0;
+                if (!walk_day(day,rev,true)) return false;
             }
         }
     }
-    return true;
+    return !stop() && progress->finish(sd,account,check_only);
 }
 }

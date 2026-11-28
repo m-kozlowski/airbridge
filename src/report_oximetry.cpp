@@ -416,6 +416,7 @@ bool outside(const Recording &rec, const SdStorage::OximetryChange &folder) {
 }
 
 Identity last_sealed;
+uint32_t published_exports = 0, published_export_unknown = 0;
 std::string ring_zone;
 struct Scan {
     bool previous = false, replaces[2]{}, invalidates[2]{}, rings = false, finished = false;
@@ -481,6 +482,8 @@ bool begin_scan(bool &rings, bool &live,
             return false;
         }
         if (!s.append.start(sd, expected, capacity_failed, s.ticket.fault, s.ticket.archive)) return false;
+        s.append.export_full |= expected.id &&
+            published_export_unknown != files_revision(FileScope::OximetryExportUnknown);
         if (s.ticket.archive != s.append.seal.archive ||
             (s.append.seal.epoch != s.epoch && !s.append.repairing.rebuild())) s.ticket = {};
         s.previous = s.append.current.version != 0 && !s.append.repairing.rebuild();
@@ -929,6 +932,7 @@ bool finish_scan(bool conversions_complete) {
             s.append.bindings.p[i] = b;
         }
     }
+    if (!s.append.finish_exports(s.cold || !s.previous)) return false;
     s.finished = true; s.capacity = s.append.capacity_failed = nullptr;
     return true;
 }
@@ -1003,6 +1007,17 @@ bool needs_catalog() {
     return !current_identity().id || uses_ring_clock;
 }
 
+bool export_changes(OxiExport::View &out) {
+    std::lock_guard<std::mutex> lock(identity_mutex);
+    const auto archive=current_identity();
+    out={};
+    if (!archive.id || !report_directory || (uses_ring_clock && published_clocks!=EdfCatalog::revision()) ||
+        published_rings!=files_revision(FileScope::Oximetry) || published_live!=files_revision(FileScope::LiveOximetry) ||
+        published_exports!=files_revision(FileScope::OximetryExport)) return false;
+    out.archive=archive.id; out.generation=archive.sequence; out.changes=report_directory->export_changes;
+    return out.changes.format==1 && out.changes.count<=OxiExport::Changes::Limit;
+}
+
 Identity export_identity() {
     std::lock_guard<std::mutex> lock(identity_mutex);
     const auto archive = current_identity();
@@ -1043,6 +1058,8 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
             published_epoch = s.epoch;
             published_rings = ring_files; published_live = live_files;
             published_samples = ring_samples;
+            published_exports = s.append.export_files;
+            published_export_unknown = s.append.export_unknown;
             published_clocks = ring_clocks;
             *report_directory = s.append.current.version == last_sealed.sequence ? s.append.current : s.append.next;
             for (auto &r : repairs)
@@ -1210,4 +1227,5 @@ int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t 
     return 409;
 }
 }
+namespace OxiExport { bool changes(View &out) { return ReportOximetry::export_changes(out); } }
 #endif

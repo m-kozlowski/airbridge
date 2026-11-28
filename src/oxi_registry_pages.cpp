@@ -648,7 +648,7 @@ bool RecordingIndex::store_links(int fd, uint32_t generation, const RecordingRow
 bool RecordingIndex::store(int fd, Ref published, uint32_t generation, Ref &head, const RecordingRow &row) {
     if (!generation || published.generation >= generation || (head.generation && head.generation != generation && !same(head, published)) ||
         &node_ == &split_ || (row.type != RecordingType::ClockFact &&
-        ((row.type == RecordingType::ClockFile ? (row.count || row.refs.generation || row.refs.address)
+        (((row.type == RecordingType::ClockFile || row.type == RecordingType::ExportDay) ? (row.count || row.refs.generation || row.refs.address)
                                               : (!row.count || !row.refs.generation)) ||
          row.refs.generation > generation)) || !*row.source || !*row.filename ||
         row.source[sizeof(row.source)-1] || row.filename[sizeof(row.filename)-1]) return false;

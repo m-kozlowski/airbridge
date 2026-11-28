@@ -120,6 +120,8 @@ public:
     // receipts: source ascending, folder date descending, filename ascending.
     Lookup after(const SdStorage::Session &sd, V6::RecordingRow &key, ReportOximetry::Original &out,
                  uint32_t first = 0, uint32_t last = UINT32_MAX);
+    Lookup in_day(const SdStorage::Session &sd, const OxiExport::Day &day,
+                  V6::RecordingRow &key, ReportOximetry::Original &out);
     Lookup overlap(const SdStorage::Session &sd, V6::UtcIndex::Cursor &cursor, int64_t from, int64_t to,
                    ReportOximetry::Original &out, uint32_t &token);
 private:
@@ -204,12 +206,17 @@ struct Append {
     bool renamed_timestamp(const ReportOximetry::Recording &file, bool &mismatch);
     enum class Difference { Added, Changed, Removed };
     bool inventory(bool clocks, const char *source,
-                   const std::function<bool(const V6::RecordingRow &, Difference)> &changed);
+                   const std::function<bool(const V6::RecordingRow &, Difference)> &changed,
+                   bool exports = false, const char *only_day = "");
     // With candidates, compare sealed and current clock windows and collect
     // intersecting BINs. Without it, initialize the map after a full scan.
     bool clock_windows(const EdfCatalog::Status &catalog, ScanPage<Scope,8> *candidates);
     EdfCatalog::AlignmentWait *metadata_wait = nullptr;
     bool *capacity_failed = nullptr;
+    bool export_full = false;
+    uint32_t export_files = 0, export_unknown = 0;
+    void export_path(const char *path);
+    bool finish_exports(bool cold);
     bool note(const char *source, uint32_t binding, int64_t utc, bool add);
     bool finish_usage(OxiArchive::Turn &sd);
     PageDamage failure() const;

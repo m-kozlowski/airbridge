@@ -86,6 +86,7 @@ struct Counted {
 struct Receipts {
     const Session &sd;
     const std::string &account;
+    const OxiExport::Progress &progress;
     struct Day {
         Folder f;
         uint64_t revision = 0;
@@ -106,7 +107,11 @@ struct Receipts {
         const auto receipt = OxiExport::read(sd, account + "/ox/" + path + ".done", saved);
         if (receipt == OxiExport::Read::Error) return nullptr;
         auto &d = cache[slot++ % 4];
-        d = {Folder(o), rev, rev && receipt == OxiExport::Read::Ok && saved == rev};
+        bool force=progress.full;
+        OxiExport::Day candidate{}; strcpy(candidate.source,o.source);
+        candidate.date=strtoul(std::string(day(o)).c_str(),nullptr,10);
+        for (unsigned i=0; i<progress.count; ++i) force |= progress.days[i]==candidate;
+        d = {Folder(o), rev, !force && rev && receipt == OxiExport::Read::Ok && saved == rev};
         return &d;
     }
     bool inspect(Candidate &c) {
@@ -155,8 +160,8 @@ struct Receipts {
     }
 };
 
-struct CatalogWork { OxiDayRegistry::ExportCatalog catalog; Counted counted; };
-static_assert(sizeof(CatalogWork) < 13*1024);
+struct CatalogWork { OxiDayRegistry::ExportCatalog catalog; Counted counted; OxiExport::Progress progress; };
+static_assert(sizeof(CatalogWork) < 17*1024);
 
 bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry::Identity id,
                   std::string_view pref, const char *from, const char *to, bool count_only,
@@ -171,9 +176,42 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     if (!mem) return false;
     std::unique_ptr<CatalogWork, decltype(&aircannect::Memory::free)> work(new(mem) CatalogWork{},aircannect::Memory::free);
     auto &catalog = work->catalog;
+    auto &progress=work->progress;
+    auto policy=crc32_ieee_initial();
+    for (const auto text : {pref,std::string_view(from),std::string_view(to)}) {
+        policy=crc32_ieee_update(policy,reinterpret_cast<const uint8_t *>(text.data()),text.size());
+        const uint8_t delimiter=0;
+        policy=crc32_ieee_update(policy,&delimiter,1);
+    }
+    progress.begin(sd,account,crc32_ieee_finish(policy));
+    if (!progress.full && !progress.count) return !stop();
     if (!catalog.open(sd,id)) return false;
+    if (!progress.full) {
+        for (unsigned i=0; i<progress.view.changes.count && !progress.full; ++i) {
+            const auto &e=progress.view.changes.entries[i];
+            if (e.generation<=progress.checkpoint.generation || e.to<=e.from) continue;
+            UtcIndex::Cursor cursor{};
+            for (;;) {
+                if (stop()) return false;
+                Original other{}; uint32_t token;
+                const auto hit=catalog.overlap(sd,cursor,e.from,e.to,other,token);
+                if (hit==Lookup::Error) return false;
+                if (hit==Lookup::Missing) break;
+                OxiExport::Day d{}; strcpy(d.source,other.source);
+                d.date=strtoul(std::string(day(other)).c_str(),nullptr,10);
+                progress.add(d);
+                if (progress.full) break;
+            }
+        }
+        std::sort(progress.days,progress.days+progress.count,[](const auto &a,const auto &b) {
+            const auto order=strcmp(a.source,b.source);
+            return order ? order<0 : a.date>b.date;
+        });
+    }
     char selected[sizeof(Original::device)]{};
-    if (pref != "auto") {
+    if (pref != "auto" && !progress.full && *progress.checkpoint.device)
+        strlcpy(selected,progress.checkpoint.device,sizeof(selected));
+    else if (pref != "auto") {
         bool ambiguous = false;
         RecordingRow key{};
         for (;;) {
@@ -190,10 +228,19 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         }
         if (ambiguous || !*selected) return !stop();
     }
-    Receipts receipts{sd,account,{}};
+    strlcpy(progress.checkpoint.device,selected,sizeof(progress.checkpoint.device));
+    Receipts receipts{sd,account,progress,{}};
     Receipts::Day folder;
     bool complete = true;
-    auto finish = [&] { return !*folder.f.source || count_only || !complete || receipts.finish(folder); };
+    auto finish = [&] {
+        if (!*folder.f.source) return true;
+        if (!complete) {
+            OxiExport::Day d{}; strcpy(d.source,folder.f.source); d.date=strtoul(folder.f.date,nullptr,10);
+            progress.pending(d);
+        }
+        return count_only || !complete || receipts.finish(folder);
+    };
+    unsigned date_index=0;
     RecordingRow key{};
     const uint32_t first = *from ? strtoul(from,nullptr,10) : 0;
     const uint32_t last = *from ? strtoul(to,nullptr,10) : UINT32_MAX;
@@ -201,7 +248,14 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         for (;;) {
             if (stop()) return false;
             Candidate c{};
-            const auto got = catalog.after(sd,key,c,first,last);
+            auto got=Lookup::Missing;
+            if (progress.full) got=catalog.after(sd,key,c,first,last);
+            else while (date_index<progress.count) {
+                const auto &d=progress.days[date_index];
+                if (d.date>=first && d.date<=last) got=catalog.in_day(sd,d,key,c);
+                if (got!=Lookup::Missing) break;
+                ++date_index; key={};
+            }
             if (got == Lookup::Missing) return finish();
             if (got != Lookup::Found) return false;
             if (!folder.f.matches(c)) {
@@ -247,7 +301,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         }
     }();
     if (work->counted.spilled && !OxiDayRegistry::clear_count_scratch(sd)) return false;
-    return ok;
+    return ok && !stop() && progress.finish(sd,account,count_only);
 }
 }
 

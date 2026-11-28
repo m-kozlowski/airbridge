@@ -112,6 +112,8 @@ uint32_t file_scope_mask(const char *path) {
         const char *sub = !strncasecmp(path, prefix, sizeof(prefix) - 1)
             ? strchr(path + sizeof(prefix) - 1, '/') : nullptr;
         const bool clock = sub && !strncasecmp(sub, "/clock", 6) && (!sub[6] || sub[6] == '/');
+        if (!clock && !*oximetry_folder(path).day)
+            mask |= 1u << unsigned(FileScope::OximetryExportUnknown);
         if (!clock && (!ext || !strcasecmp(ext, ".bin"))) mask |= 1u << unsigned(FileScope::RingSamples);
         if (!ext || (!strcasecmp(ext, ".csv") && !strncasecmp(strrchr(path, '/') + 1, "live-", 5)))
             mask |= 1u << unsigned(FileScope::LiveOximetry);
@@ -1208,7 +1210,8 @@ void mount_card(bool known_usb_return) {
     for (size_t i = 0; i < size_t(FileScope::Count); ++i) {
         const auto scope = FileScope(i);
         if (known_usb_return && same_card && (scope == FileScope::Oximetry || scope == FileScope::LiveOximetry ||
-            scope == FileScope::RingSamples || scope == FileScope::OximetryExport)) continue;
+            scope == FileScope::RingSamples || scope == FileScope::OximetryExport ||
+            scope == FileScope::OximetryExportUnknown)) continue;
         ++file_mutation_revision[i];
     }
     __atomic_store_n(&status.mounted, true, __ATOMIC_RELEASE);
@@ -1903,7 +1906,10 @@ uint32_t oximetry_scope_mask(const char *path) {
 static bool record_edit(fs::FS &fs, OxiIntent::Op op, const char *path,
                         const char *destination = nullptr, uint32_t target_revision = 0) {
     if (OxiIntent::reserved(path) || OxiIntent::reserved(destination)) return false;
-    return (!oximetry_scope_mask(path) && (!destination || !oximetry_scope_mask(destination))) ||
+    return (!(file_scope_mask(path) & (1u << unsigned(FileScope::OximetryExport))) &&
+            !oximetry_scope_mask(path) && (!destination ||
+            (!(file_scope_mask(destination) & (1u << unsigned(FileScope::OximetryExport))) &&
+             !oximetry_scope_mask(destination)))) ||
            OxiIntent::append(fs, op, path, destination, 0, target_revision);
 }
 
@@ -1920,7 +1926,9 @@ bool path_present(fs::FS &fs, const char *path, bool &present) {
 
 bool before_file_edit(fs::FS &fs, const char *path, const char *destination) {
     if (OxiIntent::reserved(path) || OxiIntent::reserved(destination)) return false;
-    if (!oximetry_scope_mask(path) && (!destination || !oximetry_scope_mask(destination))) return true;
+    if (!((file_scope_mask(path) | (destination ? file_scope_mask(destination) : 0)) &
+          (1u << unsigned(FileScope::OximetryExport))) &&
+        !oximetry_scope_mask(path) && (!destination || !oximetry_scope_mask(destination))) return true;
     auto bin = [](const char *p) {
         const char *ext = p ? strrchr(p,'.') : nullptr;
         return ext && !strcasecmp(ext,".bin") && (oximetry_scope_mask(p) & 1);

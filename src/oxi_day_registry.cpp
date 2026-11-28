@@ -465,6 +465,11 @@ bool update_interval(Append &tx, fs::FS &fs, const V6::RecordingRow *before, con
     using namespace V6;
     const Interval old = before ? Interval::from(*before) : Interval{};
     const Interval added = after ? Interval::from(*after) : Interval{};
+    for (const auto *row : {before,after}) if (row) {
+        OxiExport::Day day{};
+        strcpy(day.source,row->source); day.date=row->folder_date;
+        tx.next.export_changes.add(day,tx.next.version,row->utc_start_ms,row->utc_end_ms);
+    }
     if (!tx.recount && !(before && after && old.start == added.start && old.binding == added.binding &&
                          !strcmp(old.source, added.source))) {
         if (before && !tx.note(old.source, old.binding, old.start, false)) return false;
@@ -685,6 +690,27 @@ ExportCatalog::Lookup ExportCatalog::after(const Session &sd, V6::RecordingRow &
             if (!*row.filename && !seek(false)) return false;
             key = row;
             return resolve(fs, V6::Interval::from(row), out);
+        });
+    });
+    if (!ok) ReportOximetry::index_damaged(archive_,path_page_.invalid);
+    return ok ? result : Lookup::Error;
+}
+
+ExportCatalog::Lookup ExportCatalog::in_day(const Session &sd, const OxiExport::Day &day,
+                                            V6::RecordingRow &key, Original &out) {
+    if (!paths_.generation) return Lookup::Missing;
+    if (strcmp(key.source,day.source) || key.folder_date!=day.date) {
+        key={}; strcpy(key.source,day.source); key.folder_date=day.date; cached_path_=false;
+    }
+    Lookup result=Lookup::Error;
+    const bool ok=sd.run([&](fs::FS &fs) {
+        return with_file(fs,PagePaths,O_RDONLY,[&](int fd) {
+            auto row=key;
+            result=V6::RecordingIndex::adjacent(fd,paths_,row,false,path_page_,cached_path_);
+            if (result!=Lookup::Found) return result==Lookup::Missing;
+            if (strcmp(row.source,day.source) || row.folder_date!=day.date) { result=Lookup::Missing; return true; }
+            key=row;
+            return resolve(fs,V6::Interval::from(row),out);
         });
     });
     if (!ok) ReportOximetry::index_damaged(archive_,path_page_.invalid);
@@ -1316,11 +1342,13 @@ bool Append::start(const Session &sd, Identity expected, bool *capacity_failed, 
             next.high_id = current.high_id;
             bindings_dirty = true;
         }
+        next.version = seal.root.generation + 1;
         if (!recover_upload(fs, OximetryCsv::Root) || !OxiIntent::settle_marker(fs)) return false;
         const auto pending = OxiIntent::since(fs, current.applied_intent, next.applied_intent,
             [&](const OxiIntent::Entry &e) {
                 for (const auto *p : {e.path, e.destination}) {
                     if (!*p) continue;
+                    export_path(p);
                     const unsigned mask = oximetry_scope_mask(p);
                     if (!mask) continue;
                     Scope change{oximetry_folder(p),uint8_t(mask)};
@@ -1555,14 +1583,16 @@ bool Append::renamed_timestamp(const Recording &file, bool &mismatch) {
 // Merge the ordered originals with the sealed path tree. Only a completed
 // directory walk may consume the tail as missing.
 bool Append::inventory(bool clocks, const char *only,
-                       const std::function<bool(const V6::RecordingRow &, Difference)> &changed) {
+                       const std::function<bool(const V6::RecordingRow &, Difference)> &changed,
+                       bool exports, const char *only_day) {
     using namespace OxiArchive;
     using namespace V6;
     using Lookup = RecordingIndex::Lookup;
     auto &s = sweep[0];
     s.reset();
     strlcpy(s.cursor.source, only, sizeof(s.cursor.source));
-    const Ref sealed = clocks ? current.clock_files : current.paths;
+    if (*only_day) s.cursor.folder_date = strtoul(only_day,nullptr,10);
+    const Ref sealed = exports ? current.export_days : clocks ? current.clock_files : current.paths;
     auto merge = [&](const RecordingRow *input, bool missing_csv) {
         for (;;) {
             if (!s.positioned && !s.ended) {
@@ -1587,9 +1617,10 @@ bool Append::inventory(bool clocks, const char *only,
                 }
                 if (!s.ended) {
                     if (!s.page.get(s.slot++ * sizeof(s.cursor), &s.cursor, sizeof(s.cursor))) return false;
-                    s.ended = *only && strcmp(only, s.cursor.source);
+                    s.ended = (*only && strcmp(only, s.cursor.source)) ||
+                        (*only_day && s.cursor.folder_date != strtoul(only_day,nullptr,10));
                     s.positioned = !s.ended;
-                    if (s.positioned && !clocks &&
+                    if (s.positioned && !clocks && !exports &&
                         !note(s.cursor.source,s.cursor.identity_key,s.cursor.utc_start_ms,true)) return false;
                 }
             }
@@ -1609,13 +1640,14 @@ bool Append::inventory(bool clocks, const char *only,
             }
             const bool check_csv = row.type==RecordingType::Bin && current.csv_rules!=next.csv_rules;
             if (!metadata || missing_csv || reread || check_csv) {
-                if (clocks) {
+                if (clocks || exports) {
                     Turn sd;
                     if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
                         return with_file(fs, PagePaths, O_RDWR | O_CREAT, [&](int fd) {
                             RecordingIndex index(node, split, capacity_failed);
-                            return order < 0 ? index.erase(fd,sealed,next.version,next.clock_files,row)
-                                             : index.store(fd,sealed,next.version,next.clock_files,row);
+                            auto &head = exports ? next.export_days : next.clock_files;
+                            return order < 0 ? index.erase(fd,sealed,next.version,head,row)
+                                             : index.store(fd,sealed,next.version,head,row);
                         });
                     })) return false;
                 }
@@ -1644,7 +1676,7 @@ bool Append::inventory(bool clocks, const char *only,
                 file(f); row.folder_date=ym;
                 return merge(&row,false);
             })) return false;
-        } else if (!recording_days(dir,"",capacity_failed,[&](const char *day) {
+        } else if (!recording_days(dir,only_day,capacity_failed,[&](const char *day) {
             Items<FileMeta> files;
             if (!file_metadata(dir + "/" + day,files,[&](std::string_view name) {
                 if (name.size()==22 && name.substr(18)==".rev") name.remove_suffix(4);
@@ -1653,6 +1685,32 @@ bool Append::inventory(bool clocks, const char *only,
             if (files.count > 1) std::sort(files.p, files.p + files.count,
                 [](const FileMeta &a, const FileMeta &b) { return strcmp(a.text,b.text)<0; });
             row.folder_date = strtoul(day,nullptr,10);
+            if (exports) {
+                if (!files.count) return true; // The ordered tail removes a vanished day.
+                auto crc = crc32_ieee_initial();
+                for (size_t j=0; j<files.count; ++j) {
+                    const auto &f=files.p[j];
+                    crc=crc32_ieee_update(crc,reinterpret_cast<const uint8_t *>(f.text),strlen(f.text)+1);
+                    const uint32_t metadata[]{f.size,uint32_t(f.fdate)<<16 | f.ftime};
+                    crc=crc32_ieee_update(crc,reinterpret_cast<const uint8_t *>(metadata),sizeof(metadata));
+                }
+                row.type=RecordingType::ExportDay;
+                strcpy(row.filename,".export");
+                row.file_size=crc32_ieee_finish(crc);
+                Turn sd;
+                if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
+                    const auto path=dir+"/"+day+".rev";
+                    bool present;
+                    if (!path_present(fs,path.c_str(),present)) return false;
+                    if (!present) { row.bin_revision=0; return true; }
+                    auto marker=fs.open(path.c_str());
+                    if (!marker || marker.isDirectory() || marker.size()>UINT32_MAX) return false;
+                    row.bin_revision=marker.size();
+                    return true;
+                })) return false;
+                sd.end();
+                return merge(&row,false);
+            }
             for (size_t j=0; j<files.count; ++j) {
                 const auto &f = files.p[j];
                 const std::string_view n(f.text);
@@ -1972,6 +2030,107 @@ bool Append::write_blocks(fs::FS &fs, Parts &parts, uint32_t binding) {
     return true;
 }
 
+void Append::export_path(const char *path) {
+    if (!path || !strcmp(path,"/") || !strcasecmp(path,"/airbridge")) { export_full=true; return; }
+    if (strncasecmp(path,"/airbridge/oximetry",19)) return;
+    const auto *tail=strlen(path)>20 ? strchr(path+20,'/') : nullptr;
+    if (tail && !strncmp(tail,"/clock",6) && (!tail[6] || tail[6]=='/')) return;
+    std::string name(path);
+    if (name.size()>4 && name.substr(name.size()-4)==".rev" &&
+        name.size()>12 && name[name.size()-13]=='/') name.resize(name.size()-4);
+    const auto scope=SdStorage::oximetry_folder(name.c_str());
+    if (!*scope.source || !*scope.day) { export_full=true; return; }
+    OxiExport::Day day{};
+    strcpy(day.source,scope.source); day.date=strtoul(scope.day,nullptr,10);
+    next.export_changes.add(day,next.version);
+}
+
+bool Append::finish_exports(bool cold) {
+    using namespace V6;
+    export_files=files_revision(FileScope::OximetryExport);
+    export_unknown=files_revision(FileScope::OximetryExportUnknown);
+    {
+        OxiArchive::Turn sd;
+        if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
+            uint64_t last;
+            const auto replay=OxiIntent::since(fs,next.applied_intent,last,[&](const OxiIntent::Entry &e) {
+                export_path(e.path); if (*e.destination) export_path(e.destination);
+                return true;
+            });
+            if (replay==OxiIntent::Replay::Error) return false;
+            export_full |= replay==OxiIntent::Replay::Full;
+            next.applied_intent=last;
+            return true;
+        })) return false;
+    }
+    OxiExport::Day touched[OxiExport::Changes::Limit];
+    unsigned touched_count=0;
+    for (unsigned i=0; i<next.export_changes.count; ++i) {
+        const auto &e=next.export_changes.entries[i];
+        if (e.generation==next.version) touched[touched_count++]=e.day;
+    }
+    export_full |= intent_full || next.export_changes.format!=1;
+    const bool full=cold || export_full || next.export_changes.floor==next.version;
+    if (export_full || bindings_dirty) next.export_changes.reset(next.version);
+    auto changed=[&](const RecordingRow &row,Difference) {
+        OxiExport::Day day{};
+        strcpy(day.source,row.source); day.date=row.folder_date;
+        next.export_changes.add(day,next.version);
+        return true;
+    };
+    bool inventoried=true;
+    if (full) inventoried=inventory(false,"",changed,true);
+    else {
+        // A local commit has at most Limit changed days. Projection reads
+        // happen before sealing, and never from an export callback.
+        for (unsigned i=0; i<touched_count && inventoried; ++i) {
+            const auto &day=touched[i];
+            char date[9]; snprintf(date,sizeof(date),"%08u",unsigned(day.date));
+            inventoried=inventory(false,day.source,changed,true,date);
+        }
+    }
+    if (!inventoried) {
+        // This projection contains only replaceable FAT metadata. Publish a
+        // fresh tree only after a complete walk, forcing every account full.
+        // Original indexes and the previously sealed root remain untouched.
+        const auto saved=current.export_days;
+        current.export_days={}; next.export_days={};
+        next.export_changes.reset(next.version);
+        inventoried=inventory(false,"",changed,true);
+        current.export_days=saved;
+        if (!inventoried) return false;
+    }
+    if (next.export_changes.floor!=next.version) {
+        // CSV-only edits still need the original's UTC windows. Deleted and
+        // moved originals are looked up in both roots, never reconstructed
+        // from the filename date or EDF report pages.
+        for (unsigned i=0; i<next.export_changes.count; ++i) {
+            const auto e=next.export_changes.entries[i];
+            if (e.generation!=next.version || e.from || e.to) continue;
+            OxiArchive::Turn sd;
+            if (!sd.acquire() || !sd.run([&](fs::FS &fs) {
+                return with_file(fs,PagePaths,O_RDONLY,[&](int fd) {
+                    for (const auto root : {current.paths,next.paths}) {
+                        if (!root.generation) continue;
+                        RecordingRow row{}; strcpy(row.source,e.day.source); row.folder_date=e.day.date;
+                        bool cached=false;
+                        for (;;) {
+                            const auto got=RecordingIndex::adjacent(fd,root,row,false,node,cached);
+                            if (got==RecordingIndex::Lookup::Error) return false;
+                            if (got==RecordingIndex::Lookup::Missing || strcmp(row.source,e.day.source) ||
+                                row.folder_date!=e.day.date) break;
+                            next.export_changes.add(e.day,next.version,row.utc_start_ms,row.utc_end_ms);
+                        }
+                    }
+                    return true;
+                });
+            })) return false;
+            if (next.export_changes.floor==next.version) break;
+        }
+    }
+    return export_files==files_revision(FileScope::OximetryExport);
+}
+
 bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
                     const uint32_t *edf_revision, Identity &result) {
     using namespace V6;
@@ -1980,6 +2139,8 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
     const bool same = current.version && current.epoch == next.epoch && current.applied_intent == next.applied_intent &&
         current.inventory_format == next.inventory_format && current.edf_generation == next.edf_generation &&
         current.zone_crc == next.zone_crc && current.csv_rules == next.csv_rules &&
+        !memcmp(&current.export_days,&next.export_days,sizeof(next.export_days)) &&
+        !memcmp(&current.export_changes,&next.export_changes,sizeof(next.export_changes)) &&
         current.edf_windows.generation == next.edf_windows.generation &&
         !memcmp(&current.clock_files,&next.clock_files,sizeof(next.clock_files)) &&
         !memcmp(&current.clocks,&next.clocks,sizeof(next.clocks)) &&
@@ -1987,7 +2148,8 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
         current.paths.generation == next.paths.generation &&
         std::none_of(std::begin(dirty_months), std::end(dirty_months), [](uint8_t bits) { return bits != 0; });
     const auto ok = sd.run([&](fs::FS &fs) {
-        if (next.epoch != card_epoch() || ring_files != files_revision(FileScope::Oximetry) ||
+        if (next.epoch != card_epoch() || export_files != files_revision(FileScope::OximetryExport) ||
+            ring_files != files_revision(FileScope::Oximetry) ||
             live_files != files_revision(FileScope::LiveOximetry) ||
             (edf_revision && *edf_revision != EdfCatalog::revision())) return false;
         if (same) {
@@ -2016,7 +2178,8 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
                 for (unsigned bits = dirty_months[i]; bits; bits &= bits - 1)
                     if (!with_month(fs, i * 8 + __builtin_ctz(bits), O_RDWR, sync)) return false;
             return (!utc_dirty || with_file(fs, PageUtc, O_RDWR, sync)) &&
-                   ((!next.paths.generation && !next.clock_files.generation && !next.clocks.generation) ||
+                   ((!next.paths.generation && !next.clock_files.generation && !next.clocks.generation &&
+                     !next.export_days.generation) ||
                     with_file(fs, PagePaths, O_RDWR, sync));
         };
         V6::Seal pub{next.epoch, next.archive_id, {}, 0};

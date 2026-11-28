@@ -144,7 +144,7 @@ bool oximetry_needs_reconciliation(uint64_t &origin); // SD worker only; zero is
 // Recorder/catalog commits and private cache writes retain their own revisions.
 enum class FileScope : uint8_t {
     All, Catalog, Recording, Reports, Export, Firmware, SessionFiles, Str, Oximetry, LiveOximetry,
-    OximetryExport, RingSamples, Count
+    OximetryExport, RingSamples, OximetryExportUnknown, Count
 };
 uint32_t files_revision(FileScope scope = FileScope::All);
 struct OximetryFolder { char source[33]{}, day[9]{}; };
