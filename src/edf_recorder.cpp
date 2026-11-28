@@ -1094,6 +1094,22 @@ static bool str_contains_day(const char *therapy_day) {
 
 enum class LocalStrRead : uint8_t { Missing, Ready, Failed, Cancelled };
 
+// A proof belongs to one routine pass and one mounted version of root STR.
+// Keep only validated bounds; individual records are still checked on read.
+struct StrValidation {
+    uint64_t epoch = 0;
+    uint32_t mount = 0, revision = 0, records = 0;
+    uint16_t first = 0, last = 0, gap = UINT16_MAX;
+    bool valid = false;
+
+    bool current() const {
+        return valid && epoch == SdStorage::card_epoch() &&
+            mount == SdStorage::mount_revision() &&
+            revision == SdStorage::files_revision(SdStorage::FileScope::Str);
+    }
+};
+static StrValidation str_validation;
+
 static uint16_t str_scalar(const uint8_t *record, const char *tag) {
     const auto &schema = Air10Edf::str_schema();
     size_t offset = 0;
@@ -1147,10 +1163,44 @@ static LocalStrRead read_local_str(uint16_t wanted, uint8_t *record,
     gap = UINT16_MAX;
     errno = 0;
     fs::File file = storage->open("/STR.edf", FILE_READ);
-    if (!file) return errno == ENOENT ? LocalStrRead::Missing : LocalStrRead::Failed;
+    if (!file) {
+        str_validation = {};
+        return errno == ENOENT ? LocalStrRead::Missing : LocalStrRead::Failed;
+    }
     const auto &schema = Air10Edf::str_schema();
     const size_t header_size = Air10Edf::header_size(schema);
     const size_t record_size = Air10Edf::record_size(schema);
+    if (routine_processing && str_validation.current()) {
+        const auto proof = str_validation;
+        last = proof.last;
+        gap = proof.gap <= wanted ? proof.gap : UINT16_MAX;
+        if (file.size() != header_size + proof.records * record_size) {
+            str_validation = {};
+            file.close();
+            return LocalStrRead::Failed;
+        }
+        if (!record) { file.close(); return LocalStrRead::Ready; }
+        if (wanted < proof.first || uint32_t(wanted - proof.first) >= proof.records) {
+            file.close();
+            return LocalStrRead::Missing;
+        }
+        const bool cancelled = post_processing_cancelled();
+        const bool valid = !cancelled &&
+            file.seek(header_size + uint32_t(wanted - proof.first) * record_size) &&
+            file.read(record, record_size) == record_size &&
+            valid_str_record(record, record_size, wanted);
+        file.close();
+        if (!valid) {
+            str_validation = {};
+            return cancelled ? LocalStrRead::Cancelled : LocalStrRead::Failed;
+        }
+        return str_scalar(record, "THD") != UINT16_MAX ? LocalStrRead::Ready : LocalStrRead::Missing;
+    }
+    str_validation = {};
+    StrValidation proof;
+    proof.epoch = SdStorage::card_epoch();
+    proof.mount = SdStorage::mount_revision();
+    proof.revision = SdStorage::files_revision(SdStorage::FileScope::Str);
     uint32_t records = 0;
     uint16_t first = 0;
     uint8_t *header = static_cast<uint8_t *>(aircannect::Memory::alloc_large(header_size));
@@ -1165,13 +1215,19 @@ static LocalStrRead read_local_str(uint16_t wanted, uint8_t *record,
         if (!valid) break;
         const bool filled = str_scalar(work, "THD") != UINT16_MAX;
         if (filled) last = day;
-        else if (day <= wanted && gap == UINT16_MAX) gap = day;
+        else if (proof.gap == UINT16_MAX) proof.gap = day;
         if (record && day == wanted && filled) { memcpy(record, work, record_size); found = true; }
     }
     aircannect::Memory::free(header);
     aircannect::Memory::free(work);
     file.close();
     if (!valid) return result == LocalStrRead::Cancelled ? result : LocalStrRead::Failed;
+    gap = proof.gap <= wanted ? proof.gap : UINT16_MAX;
+    proof.first = first;
+    proof.last = last;
+    proof.records = records;
+    proof.valid = true;
+    if (routine_processing && proof.current()) str_validation = proof;
     return !record || found ? LocalStrRead::Ready : LocalStrRead::Missing;
 }
 
@@ -3341,7 +3397,20 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         bool catalog_changed = false;
         bool pending_resolved = false;
         if (summary_ready && record) {
-            summary_ready = update_str_file(record, latest, identity, &file_changed);
+            // unchanged means the collected bytes came directly from this
+            // validated file version, not merely an equal digest.
+            bool unchanged = str_collected.cursor.unchanged && str_validation.current();
+            if (!unchanged && str_validation.current()) {
+                const size_t size = Air10Edf::record_size(Air10Edf::str_schema());
+                auto *saved = static_cast<uint8_t *>(aircannect::Memory::alloc_large(size));
+                uint16_t last = 0, gap = UINT16_MAX;
+                const auto local = saved ? read_local_str(day, saved, last, gap) : LocalStrRead::Failed;
+                unchanged = local == LocalStrRead::Ready && !memcmp(saved, record, size);
+                summary_ready = local == LocalStrRead::Ready || local == LocalStrRead::Missing;
+                aircannect::Memory::free(saved);
+            }
+            if (summary_ready && !unchanged)
+                summary_ready = update_str_file(record, latest, identity, &file_changed);
             if (!summary_ready) trace.result = "publish_failed";
             // A content token survives retries after STR was published but the
             // catalog was not. Consumers compare digests, never order them.
@@ -3557,6 +3626,7 @@ static PendingResult sync_pending() {
         if (after != generation) return PendingResult::Deferred;
         if (saved_day >= 0x1000 && saved_day < UINT16_MAX) {
             if (!SdStorage::try_acquire(true)) return PendingResult::Deferred;
+            str_validation = {};
             uint16_t last = 0, gap = UINT16_MAX;
             const auto local = read_local_str(saved_day, nullptr, last, gap);
             SdStorage::release();
