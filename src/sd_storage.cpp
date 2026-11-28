@@ -1924,6 +1924,29 @@ bool path_present(fs::FS &fs, const char *path, bool &present) {
     return present || errno == ENOENT || errno == ENOTDIR;
 }
 
+bool file_info(const char *path, FileInfo &out) {
+    out = {};
+#if AB_STORAGE_HAS_SDCARD
+    char native[258];
+    if (!path || local_fat_drive >= FF_VOLUMES || path[0] != '/' ||
+        strlen(path) >= sizeof(native) - 2) return false;
+    snprintf(native, sizeof(native), "%u:%s", unsigned(local_fat_drive), path);
+    FILINFO info{};
+    const auto result = f_stat(native, &info);
+    if (result == FR_NO_FILE || result == FR_NO_PATH) return true;
+    if (result != FR_OK) return false;
+    out.present = true;
+    out.directory = (info.fattrib & AM_DIR) != 0;
+    out.size = out.directory ? 0 : info.fsize;
+    out.fdate = info.fdate;
+    out.ftime = info.ftime;
+    return true;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
 bool before_file_edit(fs::FS &fs, const char *path, const char *destination) {
     if (OxiIntent::reserved(path) || OxiIntent::reserved(destination)) return false;
     if (!((file_scope_mask(path) | (destination ? file_scope_mask(destination) : 0)) &

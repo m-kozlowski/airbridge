@@ -107,8 +107,6 @@ constexpr const char *CACHE_DIR = "/airbridge/report";
 constexpr const char *SUFFIXES[] = {"BRP", "PLD", "SAD", "EVE", "CSL"};
 char dataset_id[65] = {};
 uint32_t rebuild_generation = 0;
-uint64_t str_source_size = UINT64_MAX;
-uint32_t str_source_modified = 0;
 
 struct ChannelSpec {
     const char *id, *label, *unit, *signal;
@@ -138,7 +136,7 @@ constexpr size_t CHANNEL_COUNT = sizeof(CHANNELS) / sizeof(CHANNELS[0]);
 // Sidecars are identity inputs, not recomputed source-data checksums.
 struct SourceKey {
     uint64_t sizes[5] = {};
-    uint32_t modified[5] = {};
+    uint32_t modified[5] = {};  // Raw FAT fdate:ftime, never a TZ-derived epoch.
     uint8_t sidecars[5][8] = {};
     uint8_t present = 0, checksums = 0;
 
@@ -599,8 +597,6 @@ struct IndexScan {
     uint32_t started_ms = 0, resumes = 0;
     size_t next = 0;
     bool new_dataset = false;
-    uint64_t str_size = UINT64_MAX;
-    uint32_t str_modified = 0;
 } index_scan;
 bool cache_usage_known = false;
 uint64_t cache_bytes = 0;
@@ -879,15 +875,15 @@ bool fingerprint(const SdStorage::Session &session, IndexedSession &entry) {
         for (uint8_t i = 0; i < 5; ++i) {
             char path[96];
             source_path(entry, i, "edf", path);
-            fs::File file = fs.open(path, FILE_READ);
-            if (file && !file.isDirectory()) {
-                entry.key.sizes[i] = file.size();
-                entry.key.modified[i] = static_cast<uint32_t>(file.getLastWrite());
+            SdStorage::FileInfo info;
+            if (!SdStorage::file_info(path, info)) return false;
+            if (info.present && !info.directory) {
+                entry.key.sizes[i] = info.size;
+                entry.key.modified[i] = uint32_t(info.fdate) << 16 | info.ftime;
                 entry.key.present |= 1u << i;
             }
-            file.close();
             source_path(entry, i, "crc", path);
-            file = fs.open(path, FILE_READ);
+            fs::File file = fs.open(path, FILE_READ);
             if (file && file.size() == 8 &&
                 file.read(entry.key.sidecars[i], 8) == 8) entry.key.checksums |= 1u << i;
             file.close();
@@ -928,18 +924,6 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
         if (!dataset(session, job && job->request.action == Action::Reindex)) {
             index_error = "dataset_identity"; return false;
         }
-        uint64_t str_size = UINT64_MAX;
-        uint32_t str_modified = 0;
-        if (!session.run([&](fs::FS &fs) {
-            bool present = false;
-            if (!SdStorage::path_present(fs, "/STR.edf", present)) return false;
-            if (!present) return true;
-            fs::File file = fs.open("/STR.edf", FILE_READ);
-            if (!file || file.isDirectory()) return false;
-            str_size = file.size();
-            str_modified = static_cast<uint32_t>(file.getLastWrite());
-            return true;
-        })) { index_error = "str_fingerprint"; return false; }
         const size_t old_count = index_count;
         index_error = "session_limit";
         if (changes.catalog.entries > MAX_SESSION_COUNT) return false;
@@ -961,9 +945,6 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
         index_scan = {true, full, !index_ready || changes.catalog.entries < old_count, false,
                       changes.catalog.generation, files, invalidation, millis(), 0, 0};
         index_scan.new_dataset = old_generation != rebuild_generation;
-        index_scan.str_size = str_size;
-        index_scan.str_modified = str_modified;
-        index_scan.summary_changed |= str_size != str_source_size || str_modified != str_source_modified;
         index_ready = false;
     } else ++index_scan.resumes;
     const size_t count = index_scan.full ? index_count : changes.count;
@@ -1034,8 +1015,6 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
     }
     const bool detail_changed = index_scan.detail_changed, summary_changed = index_scan.summary_changed;
     if (summary_changed) invalidate_str();
-    str_source_size = index_scan.str_size;
-    str_source_modified = index_scan.str_modified;
     catalog_generation = changes.catalog.generation;
     file_revision = files;
     indexed_invalidation = invalidation;
@@ -2079,9 +2058,6 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
     const uint16_t first = request.view == View::Day ? (last > 13 ? last - 13 : 0) : first_day(request, last);
     identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 4u : 3u, dataset_id, first, last, request.period,
                    static_cast<unsigned long>(rebuild_generation));
-    // USB editors need not update the recorder's per-session STR digest.
-    identity.print(":str:%llu:%lu", static_cast<unsigned long long>(str_source_size),
-                   static_cast<unsigned long>(str_source_modified));
     for (size_t i = 0; i < index_count; ++i) {
         const auto &entry = index[i];
         if (!selected(entry, first, last)) continue;

@@ -101,6 +101,14 @@ bool valid_write_path(const char *path);
 bool recover_upload(fs::FS &fs, const char *create_only = nullptr);
 // SD worker, after a successful file-browser rename or removal.
 bool path_present(fs::FS &fs, const char *path, bool &present);
+struct FileInfo {
+    uint64_t size = 0;
+    uint16_t fdate = 0, ftime = 0;
+    bool present = false, directory = false;
+};
+// Raw FAT metadata, independent of TZ. Requires SD ownership (Session::run).
+// Missing paths succeed with present=false; other filesystem errors fail.
+bool file_info(const char *path, FileInfo &out);
 bool file_edited(fs::FS &fs, const char *path, const char *destination = nullptr, bool changed = true);
 bool before_file_edit(fs::FS &fs, const char *path, const char *destination = nullptr);
 
