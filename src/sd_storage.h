@@ -173,9 +173,10 @@ void notify_str_changed();
 // consumer; acquisition invalidates all previously admitted background work.
 bool acquire();
 // Maintenance never revokes an auxiliary session. reserve_next keeps the next
-// free slot for this caller after a miss, through all steps of its maintenance
-// pass. finish_maintenance releases an admitted pass; an ungranted reservation
-// remains for retry. cancel_acquire abandons it even before admission.
+// free slot for this caller after a miss. Finish each admitted local SD step
+// before UART work; an ungranted reservation remains for retry of that step.
+// finish_maintenance releases it after admission; cancel_acquire abandons it
+// even before admission.
 // Background owners checkpoint; admitted readers finish before maintenance.
 bool try_acquire(bool reserve_next = false);
 // Metadata-only opportunistic access: queued work, FIFO turns and reservations
