@@ -197,6 +197,8 @@ static char session_directory[40] = {};
 static AirSenseState::Identity recording_identity;
 static bool identification_verified = false;
 static uint32_t identification_device = 0;
+static uint64_t identification_epoch = 0;
+static uint32_t identification_mount = 0, identification_files = 0;
 static uint32_t identification_crc = 0;
 
 static WaveClock wave_clock = {};
@@ -3316,14 +3318,24 @@ static void clear_str_collection() {
 
 static bool ensure_identification(const AirSenseState::Identity &identity) {
     auto &collected = str_collected;
-    if (collected.identification_ready) {
-        if (identification_verified && identification_device == identity.generation) return true;
-        collected.identification_ready = collected.identification_checked = false;
+    if (identification_verified && identification_device == identity.generation &&
+        identification_epoch == SdStorage::card_epoch() &&
+        identification_mount == SdStorage::mount_revision() &&
+        identification_files == SdStorage::files_revision(SdStorage::FileScope::Recording)) {
+        collected.identification_ready = true;
+        return true;
     }
+    if (collected.identification_ready)
+        collected.identification_ready = collected.identification_checked = false;
     if (!collected.identification_checked) {
         if (!SdStorage::try_acquire(true)) { post_processing_yielded = true; return false; }
         const bool current = identification_verified && identification_device == identity.generation &&
             storage->exists("/Identification.tgt") && storage->exists("/Identification.crc");
+        if (current) {
+            identification_epoch = SdStorage::card_epoch();
+            identification_mount = SdStorage::mount_revision();
+            identification_files = SdStorage::files_revision(SdStorage::FileScope::Recording);
+        }
         SdStorage::release();
         SdStorage::finish_maintenance();
         collected.identification_checked = true;
@@ -3339,6 +3351,11 @@ static bool ensure_identification(const AirSenseState::Identity &identity) {
     if (!SdStorage::try_acquire(true)) { post_processing_yielded = true; return false; }
     const bool success = !post_processing_cancelled() && collected.current(identity) &&
         write_identification(collected.identification, collected.identification_size);
+    if (success) {
+        identification_epoch = SdStorage::card_epoch();
+        identification_mount = SdStorage::mount_revision();
+        identification_files = SdStorage::files_revision(SdStorage::FileScope::Recording);
+    }
     SdStorage::release();
     SdStorage::finish_maintenance();
     if (success) {
@@ -3520,55 +3537,59 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         }
         str_collected.generation_checked = true;
     }
-    // Preserve durable pending work until the post-publication ZEN agrees.
-    const uint32_t cleanup_started = millis();
-    if (!SdStorage::try_acquire(true)) { post_processing_yielded = true; return false; }
-    if (!str_collected.current(identity) || post_processing_cancelled()) {
-        SdStorage::release();
-        SdStorage::finish_maintenance();
-        clear_str_collection();
-        post_processing_yielded = true;
-        return false;
-    }
-    EdfCatalog::Status catalog;
-    EdfCatalog::get_status(catalog);
-    if (!catalog.ready || catalog.generation != str_collected.catalog_generation) {
-        str_collected.published = str_collected.generation_checked = false;
-        SdStorage::release();
-        SdStorage::finish_maintenance();
-        post_processing_yielded = true;
-        return false;
-    }
-    EdfCatalog::Entry *entries = nullptr;
-    uint32_t count = 0;
-    success = EdfCatalog::snapshot_day(day_text, entries, count);
-    bool pending_resolved = false;
-    for (uint32_t i = 0; success && summary_ready && i < count; i++) {
-        char path[80];
-        pending_path(entries[i].file_prefix, path, sizeof(path));
-        if (storage->exists(path)) {
-            success = storage->remove(path);
-            if (success) {
-                pending_resolved = true;
-                portENTER_CRITICAL(&status_mux);
-                if (status.pending_str) status.pending_str--;
-                portEXIT_CRITICAL(&status_mux);
-            } else {
-                trace.result = "journal_failed";
+    // A routine no-change pass has no journal to clean. save_pending updates
+    // the count before publication, including a journal created in this turn.
+    if (required || status.pending_str) {
+        // Preserve durable pending work until the post-publication ZEN agrees.
+        const uint32_t cleanup_started = millis();
+        if (!SdStorage::try_acquire(true)) { post_processing_yielded = true; return false; }
+        if (!str_collected.current(identity) || post_processing_cancelled()) {
+            SdStorage::release();
+            SdStorage::finish_maintenance();
+            clear_str_collection();
+            post_processing_yielded = true;
+            return false;
+        }
+        EdfCatalog::Status catalog;
+        EdfCatalog::get_status(catalog);
+        if (!catalog.ready || catalog.generation != str_collected.catalog_generation) {
+            str_collected.published = str_collected.generation_checked = false;
+            SdStorage::release();
+            SdStorage::finish_maintenance();
+            post_processing_yielded = true;
+            return false;
+        }
+        EdfCatalog::Entry *entries = nullptr;
+        uint32_t count = 0;
+        success = EdfCatalog::snapshot_day(day_text, entries, count);
+        bool pending_resolved = false;
+        for (uint32_t i = 0; success && summary_ready && i < count; i++) {
+            char path[80];
+            pending_path(entries[i].file_prefix, path, sizeof(path));
+            if (storage->exists(path)) {
+                success = storage->remove(path);
+                if (success) {
+                    pending_resolved = true;
+                    portENTER_CRITICAL(&status_mux);
+                    if (status.pending_str) status.pending_str--;
+                    portEXIT_CRITICAL(&status_mux);
+                } else {
+                    trace.result = "journal_failed";
+                }
             }
         }
+        if (success && pending_resolved && count) {
+            uint32_t latest = 0;
+            for (uint32_t i = 1; i < count; ++i)
+                if (strcmp(entries[i].file_prefix, entries[latest].file_prefix) > 0) latest = i;
+            summary_export_entry = entries[latest];
+            summary_export_pending = true;
+        }
+        aircannect::Memory::free(entries);
+        SdStorage::release();
+        SdStorage::finish_maintenance();
+        sd_ms += millis() - cleanup_started;
     }
-    if (success && pending_resolved && count) {
-        uint32_t latest = 0;
-        for (uint32_t i = 1; i < count; ++i)
-            if (strcmp(entries[i].file_prefix, entries[latest].file_prefix) > 0) latest = i;
-        summary_export_entry = entries[latest];
-        summary_export_pending = true;
-    }
-    aircannect::Memory::free(entries);
-    SdStorage::release();
-    SdStorage::finish_maintenance();
-    sd_ms += millis() - cleanup_started;
     Log::logf(CAT_EDF, LOG_DEBUG,
         "STR refresh day=%.4s-%.2s-%.2s source=%s result=%s read=%lums sd=%lums\n",
         day_text, day_text + 4, day_text + 6, reason, success ? trace.result : "journal_failed",
@@ -3659,7 +3680,8 @@ enum class PendingResult : uint8_t { Idle, More, Deferred, Failed };
 static PendingResult sync_pending() {
     AirSenseState::Identity identity;
     if (!AirSenseState::identity(identity)) return PendingResult::Deferred;
-    if (str_collected.day && !str_collected.current(identity)) {
+    if (str_collected.day && (!str_collected.current(identity) ||
+        (status.pending_str && !str_collected.pending_prefix[0]))) {
         clear_str_collection();
         SdStorage::cancel_acquire();
     }
