@@ -603,7 +603,8 @@ struct DayCleanup;
 struct ArtifactCleanup {
     uint32_t writes = 0, mount = 0;
     uint64_t epoch = 0;
-    unsigned discovery_slot = 0;
+    unsigned discovery_slot = 0, body_slot = 2;
+    ReportArtifact::Document body_document;
     size_t discovery_offset = 0;
     aircannect::LargeTextBuffer discovery_body{MAX_BODY, 0};
     std::unique_ptr<DayCleanup> day;
@@ -4084,9 +4085,17 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
         for (auto &slot = artifact_cleanup.discovery_slot; slot < 2; ++slot) {
             ReportArtifact::Document document;
             const auto found = ReportArtifact::document_slot(session, "/airbridge/report/index", slot, document);
-            if (found == ReportArtifact::Lookup::Missing) continue;
             auto &body = artifact_cleanup.discovery_body;
-            if (found != ReportArtifact::Lookup::Ready) return false;
+            if (found != ReportArtifact::Lookup::Ready && found != ReportArtifact::Lookup::Missing) return false;
+            if (found == ReportArtifact::Lookup::Missing || artifact_cleanup.body_slot != slot ||
+                artifact_cleanup.body_document.bytes != document.bytes ||
+                memcmp(artifact_cleanup.body_document.digest, document.digest, sizeof(document.digest))) {
+                aircannect::LargeTextBuffer empty(MAX_BODY, 0);
+                body.swap(empty);
+                artifact_cleanup.body_slot = slot;
+                artifact_cleanup.body_document = document;
+            }
+            if (found == ReportArtifact::Lookup::Missing) continue;
             const size_t before = body.length();
             const bool read = ReportArtifact::document_read(session, "/airbridge/report/index", document,
                 body, nullptr, false, cleanup_cancelled, context, true);
