@@ -701,13 +701,28 @@ void release_lost_card() {
     __atomic_store_n(&media_lost, false, __ATOMIC_RELEASE);
 }
 
+constexpr size_t IO_TASK_STACK = 5120;
+
 void io_task(void *) {
+    uint32_t logged_stack_minimum = UINT32_MAX;
     while (true) {
         release_lost_card();
         advance_usb();
         notify_background_waiter();
         Request *request = next_request();
-        if (!request) { ulTaskNotifyTake(pdTRUE, portMAX_DELAY); continue; }
+        if (!request) {
+            if (Log::get_cat_level(CAT_STORAGE) >= LOG_DEBUG) {
+                const auto minimum = uxTaskGetStackHighWaterMark(nullptr);
+                if (minimum < logged_stack_minimum) {
+                    logged_stack_minimum = minimum;
+                    Log::logf(CAT_STORAGE, LOG_DEBUG,
+                        "Worker stack minimum free=%u/%u bytes\n",
+                        unsigned(minimum), unsigned(IO_TASK_STACK));
+                }
+            }
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
         process_request(*request);
         if (request->done) xSemaphoreGive(request->done);
     }
@@ -719,13 +734,12 @@ bool init_worker() {
     if (!interactive_requests) interactive_requests = xQueueCreate(4, sizeof(Request *));
     if (!background_requests) background_requests = xQueueCreate(4, sizeof(Request *));
     if (!requests || !interactive_requests || !background_requests) return false;
-    constexpr size_t stack_bytes = 5120;
     BaseType_t created = pdFAIL;
     if (aircannect::Memory::psram_available())
-        created = xTaskCreatePinnedToCoreWithCaps(io_task, "sd_io", stack_bytes,
+        created = xTaskCreatePinnedToCoreWithCaps(io_task, "sd_io", IO_TASK_STACK,
             nullptr, 1, &worker, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS)
-        created = xTaskCreatePinnedToCore(io_task, "sd_io", stack_bytes,
+        created = xTaskCreatePinnedToCore(io_task, "sd_io", IO_TASK_STACK,
             nullptr, 1, &worker, 0);
     if (created != pdPASS) worker = nullptr;
     return worker != nullptr;
