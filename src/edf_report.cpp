@@ -255,9 +255,9 @@ constexpr const char *CLEANUP_SNAPSHOT = "/airbridge/report-gc.bin";
 constexpr const char *CLEANUP_PART = "/airbridge/report-gc.part";
 struct CleanupSnapshot {
     uint8_t card[16] = {}, header[116] = {};
-    uint32_t mount = UINT32_MAX, generation = 0, crc = 0;
+    uint32_t mount = UINT32_MAX, generation = 0, crc = 0, installed_crc = 0;
     size_t offset = 0, bytes = 0;
-    enum Phase { Unloaded, Loading, Loaded, Writing, Verifying, Finished } phase = Unloaded;
+    enum Phase { Unloaded, Loading, Loaded, Comparing, Writing, Verifying, Finished } phase = Unloaded;
     bool disabled = false;
 } cleanup_snapshot;
 
@@ -2235,7 +2235,15 @@ void cleanup_snapshot_block(size_t at, uint8_t *out, size_t count) {
 bool save_cleanup_snapshot(const SdStorage::Session &session) {
     auto &saved = cleanup_snapshot;
     if (saved.phase == CleanupSnapshot::Finished) return true;
-    const auto failed = [&]() { saved.phase = CleanupSnapshot::Finished; return true; };
+    const auto failed = [&]() {
+        if (saved.phase == CleanupSnapshot::Comparing) {
+            saved.offset = 0;
+            saved.phase = CleanupSnapshot::Writing;
+            return false;
+        }
+        saved.phase = CleanupSnapshot::Finished;
+        return true;
+    };
     uint8_t card[16] = {};
     if (!session.run([&](fs::FS &) { return SdStorage::card_identity(card); }) ||
         memcmp(card, saved.card, sizeof(card)) || saved.generation == UINT32_MAX) return failed();
@@ -2260,14 +2268,17 @@ bool save_cleanup_snapshot(const SdStorage::Session &session) {
             crc = crc32_ieee_update(crc, block, take);
         }
         SdStorage::put_le32(h + 112, crc32_ieee_finish(crc));
-        SdStorage::Writer writer;
-        if (!writer.open(session, CLEANUP_PART) || !writer.write(h, sizeof(saved.header)) ||
-            !writer.finish(sizeof(saved.header))) return failed();
         saved.offset = 0;
-        saved.phase = CleanupSnapshot::Writing;
+        saved.crc = crc32_ieee_initial();
+        saved.phase = CleanupSnapshot::Comparing;
     }
     const uint32_t began = millis();
     if (saved.phase == CleanupSnapshot::Writing) {
+        if (!saved.offset) {
+            SdStorage::Writer header;
+            if (!header.open(session, CLEANUP_PART) || !header.write(saved.header, sizeof(saved.header)) ||
+                !header.finish(sizeof(saved.header))) return failed();
+        }
         SdStorage::Writer writer;
         if (!writer.open(session, CLEANUP_PART, sizeof(saved.header) + saved.offset, true)) return failed();
         const size_t first = saved.offset;
@@ -2287,8 +2298,10 @@ bool save_cleanup_snapshot(const SdStorage::Session &session) {
         saved.crc = crc32_ieee_initial();
         saved.phase = CleanupSnapshot::Verifying;
     }
+    const bool comparing = saved.phase == CleanupSnapshot::Comparing;
     SdStorage::Reader reader;
-    if (!reader.open(session, CLEANUP_PART) || reader.size() != sizeof(saved.header) + saved.bytes) return failed();
+    if (!reader.open(session, comparing ? CLEANUP_SNAPSHOT : CLEANUP_PART) ||
+        reader.size() != sizeof(saved.header) + saved.bytes) return failed();
     if (!reader.seek(saved.offset)) return failed();
     const size_t first = saved.offset;
     while (saved.offset < reader.size()) {
@@ -2296,9 +2309,16 @@ bool save_cleanup_snapshot(const SdStorage::Session &session) {
         if (saved.offset != first && (session.yield_requested() || uint32_t(millis() - began) >= 50)) return false;
         const size_t take = std::min(sizeof(block), size_t(reader.size() - saved.offset));
         if (reader.read(block, take) != take) return failed();
-        // Compare exact bytes, including the CRC field, before installation.
+        // Check the installed file too: RAM knowledge cannot detect USB edits.
+        // Generation differs only when publishing; its stored CRC must still pass.
+        if (comparing && !saved.offset) saved.installed_crc = SdStorage::get_le32(block + 112);
         for (size_t i = 0; i < take; ++i) {
             const size_t pos = saved.offset + i;
+            if (comparing) {
+                if (pos >= 112 && pos < 116) continue;
+                saved.crc = crc32_ieee_update(saved.crc, block + i, 1);
+                if (pos >= 24 && pos < 28) continue;
+            }
             uint8_t expected = 0;
             if (pos < sizeof(saved.header)) expected = saved.header[pos];
             else {
@@ -2310,6 +2330,11 @@ bool save_cleanup_snapshot(const SdStorage::Session &session) {
         saved.offset += take;
     }
     reader.close();
+    if (comparing) {
+        if (crc32_ieee_finish(saved.crc) != saved.installed_crc) return failed();
+        saved.phase = CleanupSnapshot::Finished;
+        return true;
+    }
     session.mutate(CLEANUP_PART, CLEANUP_SNAPSHOT, [&](fs::FS &fs) {
         return (!fs.exists(CLEANUP_SNAPSHOT) || fs.remove(CLEANUP_SNAPSHOT)) && fs.rename(CLEANUP_PART, CLEANUP_SNAPSHOT);
     });
@@ -4292,7 +4317,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
         artifact_cleanup.writes != cleanup_write_revision ||
         artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) || artifact_cleanup.data != data ||
         artifact_cleanup.artifacts != status.artifact_revision) {
-        if (cleanup_snapshot.phase >= CleanupSnapshot::Writing)
+        if (cleanup_snapshot.phase >= CleanupSnapshot::Comparing)
             cleanup_snapshot.phase = CleanupSnapshot::Loaded;
         artifact_cleanup.~ArtifactCleanup();
         new (&artifact_cleanup) ArtifactCleanup;
