@@ -26,7 +26,7 @@ struct Publication {
 
 enum class Lookup : uint8_t { Missing, Ready, Invalid, Failed };
 
-// Prefix: an owner-generated /airbridge/report/YYYYMMDD/session_KIND path.
+// Prefix: an owner-generated /airbridge/report-v2/YYYY/MM/YYYYMMDD/session_KIND path.
 // Fingerprint: cheap source size/sidecar identity, distinct from content SHA256.
 // Calls require an owner worker with a valid storage session, never HTTP/RX.
 Lookup lookup(const SdStorage::Session &session, const char *prefix,

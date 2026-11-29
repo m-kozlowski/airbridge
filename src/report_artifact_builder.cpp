@@ -5,6 +5,7 @@
 #include "debug_log.h"
 #include "hex_util.h"
 #include "memory_manager.h"
+#include "report_paths.h"
 #include <FS.h>
 #include <mbedtls/sha256.h>
 #include <algorithm>
@@ -15,6 +16,8 @@
 #include <new>
 
 namespace ReportArtifact {
+namespace Paths = EdfReport::Paths;
+
 struct Digest {
     mbedtls_sha256_context context;
     bool ready;
@@ -251,17 +254,9 @@ static bool publish_document(const SdStorage::Session &session, const char *pref
     auto &path = scratch->path;
     auto &part = scratch->part;
     if (!document_path(prefix, out.digest, path) || !named_path(prefix, "document.part", part)) return false;
+    if (!session.ensure_parent(path, false)) return false;
     bool exists = false;
     if (!session.mutate(part, path, [&](fs::FS &fs) {
-        if ((!fs.exists("/airbridge") && !fs.mkdir("/airbridge")) ||
-            (!fs.exists("/airbridge/report") && !fs.mkdir("/airbridge/report"))) return false;
-        char directory[PATH_BYTES];
-        snprintf(directory, sizeof(directory), "%s", prefix);
-        *strrchr(directory, '/') = 0;
-        if (!fs.exists(directory) && !fs.mkdir(directory)) return false;
-        snprintf(directory, sizeof(directory), "%s", path);
-        *strrchr(directory, '/') = 0;
-        if (!fs.exists(directory) && !fs.mkdir(directory)) return false;
         exists = fs.exists(path);
         return true;
     })) return false;
@@ -309,12 +304,12 @@ bool document_publish(const SdStorage::Session &session, const char *prefix,
 
 bool index_publish(const SdStorage::Session &session, const uint8_t key[32],
                    const uint8_t *data, size_t length, Document &out, Document &retired) {
-    return publish_document(session, "/airbridge/report/index", key, data, length, out, &retired);
+    return publish_document(session, Paths::index, key, data, length, out, &retired);
 }
 
 static Lookup root_reference(const SdStorage::Session &session, const uint8_t digest[32]) {
     char path[PATH_BYTES];
-    for (const char *prefix : {"/airbridge/report/index", "/airbridge/report/dataset", "/airbridge/report/rebuild"}) {
+    for (const char *prefix : {Paths::index, Paths::dataset, Paths::rebuild}) {
         for (unsigned slot = 0; slot < 2; ++slot) {
             Document retained;
             const auto state = document_head(session, prefix, slot, retained, path);
@@ -331,9 +326,9 @@ bool index_discard(const SdStorage::Session &session, const uint8_t digest[32],
     if (state == Lookup::Ready) return true;
     if (state != Lookup::Missing) return false;
     char path[PATH_BYTES];
-    if (!document_path("/airbridge/report/index", digest, path)) return false;
+    if (!document_path(Paths::index, digest, path)) return false;
     // Root documents can retain dependencies outside the document's own path.
-    return session.mutate("/airbridge/report", [&](fs::FS &fs) {
+    return session.mutate(Paths::root, [&](fs::FS &fs) {
         if (cancelled && cancelled(context)) return false;
         return !fs.exists(path) || fs.remove(path);
     });
@@ -351,7 +346,7 @@ Lookup index_candidate(const SdStorage::Session &session, const uint8_t digest[3
     Document candidate;
     candidate.bytes = bytes;
     memcpy(candidate.digest, digest, 32);
-    if (document_content(session, "/airbridge/report/index", candidate, out, *scratch, cancelled, context, resume)) return Lookup::Ready;
+    if (document_content(session, Paths::index, candidate, out, *scratch, cancelled, context, resume)) return Lookup::Ready;
     return !session.valid() || out.overflowed() || (cancelled && cancelled(context)) ? Lookup::Failed : Lookup::Invalid;
 }
 
@@ -949,16 +944,9 @@ bool Producer::begin(const char *prefix, const uint8_t key[32], const ReportEdf:
     if (!layout(w.metadata) || !encode(w.metadata, w.output, sizeof(w.output)) ||
         !w.source.add(w.output, w.metadata.header_bytes)) return w.fail("artifact_layout");
     if (!named_path(prefix, "samples.part", w.spool_path) || !named_path(prefix, "tiles.part", w.part_path)) return w.fail("artifact_path");
-    char directory[96];
-    snprintf(directory, sizeof(directory), "%s", prefix);
-    char *end = strrchr(directory, '/');
-    if (!end) return w.fail("artifact_path");
-    *end = 0;
-    if (!w.session.mutate(w.spool_path, [&](fs::FS &fs) {
-        return (fs.exists("/airbridge") || fs.mkdir("/airbridge")) &&
-            (fs.exists("/airbridge/report") || fs.mkdir("/airbridge/report")) &&
-            (fs.exists(directory) || fs.mkdir(directory));
-    }) || !w.writer.open(w.session, w.spool_path)) return w.fail("spool_open");
+    if (!strchr(prefix, '/')) return w.fail("artifact_path");
+    if (!w.session.ensure_parent(w.spool_path, false) ||
+        !w.writer.open(w.session, w.spool_path)) return w.fail("spool_open");
     w.writer_open = true;
     return true;
 }

@@ -1947,6 +1947,7 @@ let reportDataRevision = null, reportArtifactRevision = null, reportDataEpoch = 
 const reportReads = {};
 let reportArchiveRevision = 0, reportArchiveId = null;
 const reportCalendar = {days:[], month:null, cache:null, epoch:0};
+const reportIndexCacheKey = 'current-index-v2';
 const reportPeriodDays = [1,7,30,90,180,365];
 // Origin-local therapy data. Failure/denial of IndexedDB only loses persistence,
 // never access to the live API or the bounded RAM cache.
@@ -2798,11 +2799,11 @@ async function loadArtifactReport(view, selection, generation, signal) {
   const offline = lastStatus.report_available !== true;
   let days = reportCalendar.cache;
   if (!days) {
-    if (offline) days = await reportCachedBinary('current-index');
+    if (offline) days = await reportCachedBinary(reportIndexCacheKey);
     else {
       days = await edfReportRequest('days','action=days',generation,signal);
       if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
-      await reportStoreBinary('current-index',days);
+      await reportStoreBinary(reportIndexCacheKey,days);
     }
   }
   if (!days?.dataset) throw new Error('report_no_cached_index');
@@ -3018,7 +3019,7 @@ async function refreshReportOximetry() {
       !currentReportArchive(index) || index.archive !== reportArchiveRevision) return;
   reportCalendar.cache = index;
   reportCalendar.days = reportArchiveDates(index);
-  await reportStoreBinary('current-index',index);
+  await reportStoreBinary(reportIndexCacheKey,index);
   renderReportAvailability();
   if (!summary.day && index.oximetry_days?.length) { loadReport(true); return; }
   summary.archiveIndex = index.oximetry_days?.includes(summary.day) ? index : null;

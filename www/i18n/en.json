@@ -558,6 +558,7 @@
   "error.report_invalid_date": "Choose a valid date",
   "error.report_invalid_samples": "Invalid report samples.",
   "error.report_no_cached_index": "No cached report index; local storage is unavailable",
+  "error.recording_headroom": "Not enough space to prepare this report while keeping room for recording.",
   "error.report_not_idle": "Sleep Report is available in standby.",
   "error.report_period_changed": "The report period changed on the device during this request. Refresh to read again.",
   "error.report_period_not_cached": "This period is not cached",

@@ -94,7 +94,9 @@ uint32_t file_scope_mask(const char *path) {
         {"/airbridge/sources.bin", reports | sessions},
         {"/airbridge/sources.part", reports | sessions},
         {"/airbridge/pending", recording},
-        {"/airbridge/report", reports},
+        {"/airbridge/report-v2", reports},
+        {"/airbridge/report-v2-gc.bin", reports},
+        {"/airbridge/report-v2-gc.part", reports},
         {"/airbridge/resmed-firmware", firmware},
     };
     uint32_t mask = 1u << unsigned(FileScope::All);

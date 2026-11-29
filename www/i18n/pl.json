@@ -560,6 +560,7 @@
   "error.report_invalid_date": "Wybierz poprawną datę",
   "error.report_invalid_samples": "Nieprawidłowe próbki raportu.",
   "error.report_no_cached_index": "Brak zapisanego indeksu raportów; karta SD jest niedostępna",
+  "error.recording_headroom": "Za mało miejsca na przygotowanie raportu z zachowaniem rezerwy na nagrania.",
   "error.report_not_idle": "Raport snu jest dostępny w trybie czuwania.",
   "error.report_period_changed": "Okres raportu zmienił się na urządzeniu podczas odczytu. Odśwież, aby odczytać ponownie.",
   "error.report_period_not_cached": "Ten okres nie jest zapisany w pamięci podręcznej",
