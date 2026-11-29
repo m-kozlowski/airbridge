@@ -173,6 +173,12 @@ struct Bank {
     uint8_t digest[32] = {};
     bool foreign = false, torn = false;
 };
+struct BankRead {
+    char path[PATH_BYTES];
+    DayRecord row;
+    SdStorage::Reader reader;
+};
+
 struct BankWalk {
     Bank banks[2];
     Digest rows, whole;
@@ -190,15 +196,16 @@ struct BankWalk {
             crc32_ieee(bytes, 60) == SdStorage::get_le32(bytes + 60);
     }
     void next() { ++walk_phase; offset = 0; validated_header = false; rows.reset(); whole.reset(); }
-    Lookup step_walk(const SdStorage::Session &session, const char *prefix, DayVisitor visitor,
-                void *context, uint8_t *block, bool (*cancelled)(void *), SdStorage::Reader *retained = nullptr) {
+    Lookup step_read(const SdStorage::Session &session, const char *prefix, DayVisitor visitor,
+                void *context, uint8_t *block, size_t capacity, bool (*cancelled)(void *),
+                BankRead &io, bool retained) {
         if (walk_phase == 4) return Lookup::Ready;
         if (cancelled && cancelled(context)) return Lookup::Failed;
         const unsigned slot = walk_phase & 1;
         auto &bank = banks[slot];
         if (walk_phase >= 2 && bank.state != Lookup::Ready) { next(); return Lookup::Missing; }
-        char path[PATH_BYTES]; SdStorage::Reader temporary;
-        auto &reader = retained ? *retained : temporary;
+        auto &path = io.path;
+        auto &reader = io.reader;
         if (!bank_path(prefix, slot, path)) return Lookup::Failed;
         if (!reader && !reader.open(session, path)) {
             if (walk_phase >= 2 || !reader.missing()) return Lookup::Failed;
@@ -234,11 +241,11 @@ struct BankWalk {
         if (cancelled && cancelled(context)) return Lookup::Failed;
         if (!reader.seek(DAY_HEADER + uint64_t(offset) * DAY_ROW)) return Lookup::Failed;
         if (offset < bank.count) {
-            const size_t count = std::min<size_t>(SdStorage::READ_CHUNK_BYTES / DAY_ROW, bank.count - offset);
+            const size_t count = std::min<size_t>(capacity / DAY_ROW, bank.count - offset);
             const size_t bytes = count * DAY_ROW;
             if (reader.read(block, bytes) != bytes) return Lookup::Failed;
             for (size_t i = 0; i < count; ++i) {
-                DayRecord row;
+                auto &row = io.row;
                 if (!decode_row(block + i * DAY_ROW, row)) {
                     if (walk_phase >= 2) return Lookup::Invalid;
                     bank.state = Lookup::Invalid; next(); return Lookup::Missing;
@@ -268,14 +275,23 @@ struct BankWalk {
         next();
         return walk_phase == 4 ? Lookup::Ready : Lookup::Missing;
     }
+    Lookup step_walk(const SdStorage::Session &session, const char *prefix, DayVisitor visitor,
+                void *context, uint8_t *block, bool (*cancelled)(void *)) {
+        BankRead io;
+        return step_read(session, prefix, visitor, context, block,
+            SdStorage::READ_CHUNK_BYTES, cancelled, io, false);
+    }
     Lookup walk(const SdStorage::Session &session, const char *prefix, DayVisitor visitor,
-                void *context, uint8_t *block, bool (*cancelled)(void *), SdStorage::Reader *retained = nullptr) {
+                void *context, uint8_t *block, bool (*cancelled)(void *), BankRead *retained = nullptr,
+                size_t capacity = SdStorage::READ_CHUNK_BYTES) {
         const unsigned slot = walk_phase & 1;
         if (banks[slot].state == Lookup::Failed) return Lookup::Failed;
         const auto phase = walk_phase;
-        const auto result = step_walk(session, prefix, visitor, context, block, cancelled, retained);
+        const auto result = retained ?
+            step_read(session, prefix, visitor, context, block, capacity, cancelled, *retained, true) :
+            step_walk(session, prefix, visitor, context, block, cancelled);
         if (retained && (phase != walk_phase || result == Lookup::Failed || result == Lookup::Invalid))
-            retained->close();
+            retained->reader.close();
         if (result == Lookup::Failed && session.valid() && !session.yield_requested() &&
             (!cancelled || !cancelled(context)))
             banks[slot].state = Lookup::Failed;
@@ -314,16 +330,32 @@ bool search_row(const DayRecord &row, void *opaque) {
     }
     return true;
 }
-Lookup find_day(const SdStorage::Session &session, const char *prefix, DaySearch &search, uint8_t *block) {
+struct DaySearchWork {
     BankWalk walk;
-    SdStorage::Reader reader;
+    DaySearch candidate;
+    BankRead io;
+};
+constexpr size_t DAY_SEARCH_BYTES = (sizeof(DaySearchWork) + alignof(DaySearchWork) - 1) &
+    ~(alignof(DaySearchWork) - 1);
+static_assert(DAY_SEARCH_BYTES + DAY_ROW <= SdStorage::READ_CHUNK_BYTES,
+    "day search and rows share the existing read allocation");
+
+Lookup find_day(const SdStorage::Session &session, const char *prefix, DaySearch &search, uint8_t *block) {
+    // The caller owns the allocation; destruction releases only the reader.
+    auto *storage = new (block) DaySearchWork;
+    const auto destroy = [](DaySearchWork *work) { work->~DaySearchWork(); };
+    std::unique_ptr<DaySearchWork, decltype(destroy)> workspace(storage, destroy);
+    auto &walk = storage->walk;
+    auto &candidate = storage->candidate;
+    block += DAY_SEARCH_BYTES;
     uint32_t selected = 0;
     for (unsigned slot = 0; slot < 2; ++slot) {
-        DaySearch candidate;
+        candidate = {};
         candidate.identity = search.identity; candidate.key = search.key;
         candidate.digest = search.digest; candidate.document = search.document;
         do {
-            const auto state = walk.walk(session, prefix, search_row, &candidate, block, nullptr, &reader);
+            const auto state = walk.walk(session, prefix, search_row, &candidate, block, nullptr,
+                &storage->io, SdStorage::READ_CHUNK_BYTES - DAY_SEARCH_BYTES);
             if (state == Lookup::Failed) return state;
         } while (walk.walk_phase == slot);
         const auto &bank = walk.banks[slot];
@@ -646,7 +678,7 @@ Lookup lookup(const SdStorage::Session &session, const char *prefix,
 namespace {
 struct DocumentScratch {
     char path[PATH_BYTES], part[PATH_BYTES];
-    uint8_t block[SdStorage::READ_CHUNK_BYTES];
+    alignas(DaySearchWork) uint8_t block[SdStorage::READ_CHUNK_BYTES];
 };
 static_assert(sizeof(DocumentScratch) <= 4608, "bounded document scratch fallback");
 
