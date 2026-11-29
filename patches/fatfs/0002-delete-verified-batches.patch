@@ -1,0 +1,218 @@
+--- a/ff.c
++++ b/ff.c
+@@ -21,6 +21,7 @@
+ 
+ #include <string.h>
+ #include "ff.h"			/* Declarations of FatFs API */
++#include "fatfs_cleanup.h"
+ #include "diskio.h"		/* Declarations of device I/O functions */
+ 
+ 
+@@ -5053,6 +5054,25 @@
+ 	return FR_OK;
+ }
+ 
++/* Detach first when another entry keeps the chain alive. */
++static FRESULT unlink_entry (FF_DIR* dir, FFOBJID* object, DWORD cluster, BYTE shared, BYTE sfn_first)
++{
++    FATFS* fs = dir->obj.fs;
++    FRESULT res = FR_OK;
++    if (sfn_first) {
++        res = move_window(fs, dir->sect);
++        if (res == FR_OK) {
++            dir->dir[DIR_Name] = DDEM;
++            fs->wflag = 1;
++            res = sync_window(fs);
++        }
++    }
++    if (res == FR_OK) res = dir_remove(dir);
++    if (res == FR_OK && cluster && !shared) res = remove_chain(object, cluster, 0);
++    if (res == FR_OK) res = sync_fs(fs);
++    return res;
++}
++
+ static FRESULT unlink_object (
+ 	const TCHAR* path,		/* File or directory to remove */
+ 	const TCHAR* keeper,		/* Optional exact keeper for alias-only API */
+@@ -5152,27 +5172,12 @@
+ 				res = move_window(fs, dj.sect);
+ 				if (res == FR_OK) res = known_alias(&dj, &sdj, peers, peer_count, &shared);
+ 			}
+-			if (res == FR_OK && shared) {
+-				/* Persist removal of the cluster-owning SFN first. Deleting LFN
+-				   slots first can leave an alias discoverable only by its short
+-				   name after a cut across a directory-sector boundary. */
+-				res = move_window(fs, dj.sect);
+-				if (res == FR_OK) {
+-					dj.dir[DIR_Name] = DDEM;
+-					fs->wflag = 1;
+-					res = sync_window(fs);
+-				}
+-			}
+ 			if (res == FR_OK) {
+-				res = dir_remove(&dj);			/* Remove the directory entry */
+-				if (res == FR_OK && dclst != 0 && !shared) { /* Free only an unshared chain */
+ #if FF_FS_EXFAT
+-					res = remove_chain(&obj, dclst, 0);
++				res = unlink_entry(&dj, &obj, dclst, shared, shared);
+ #else
+-					res = remove_chain(&dj.obj, dclst, 0);
+-#endif
+-				}
+-				if (res == FR_OK) res = sync_fs(fs);
++				res = unlink_entry(&dj, &dj.obj, dclst, shared, shared);
++#endif
+ 			}
+ 		}
+ 		FREE_NAMBUF();
+@@ -5202,6 +5207,150 @@
+ FRESULT f_unlink_known (const TCHAR* path, const TCHAR* const* peers, UINT count)
+ {
+ 	return unlink_object(path, 0, peers, count, 1);
++}
++
++
++/* One directory traversal resolves all selected chains before any deletion. */
++static FRESULT finish_batch_scan (FF_DELETE_BATCH* batch)
++{
++    UINT i;
++    batch->position = 0;
++    if (batch->scanning < batch->peer_count) {
++        ++batch->scanning;
++        return FR_OK;
++    }
++    for (i = 0; i < batch->count; ++i)
++        if (!batch->files[i].seen) return FR_INVALID_OBJECT;
++    batch->phase = 2;
++    return FR_OK;
++}
++
++static FRESULT delete_batch_locked (FF_DIR* dir, FF_DELETE_BATCH* batch)
++{
++    FATFS* fs;
++    FRESULT res;
++    UINT i, j, steps;
++    DWORD cluster;
++    DEF_NAMBUF
++
++    res = validate(&dir->obj, &fs);
++    if (res != FR_OK) LEAVE_FF(fs, res);
++    INIT_NAMBUF(fs);
++    if (!batch->count || batch->count > FF_DELETE_BATCH_MAX || batch->phase > 3) {
++        res = FR_INVALID_PARAMETER;
++    } else if (batch->phase == 0) {
++        for (i = 0; i < batch->count; ++i) {
++            FF_DELETE_ITEM* item = &batch->files[i];
++            item->references = 0; item->seen = 0;
++            if (item->slot >= SS(fs) || item->slot % SZDIRE) res = FR_INVALID_PARAMETER;
++            for (j = 0; j < i; ++j) {
++                if (item->sector == batch->files[j].sector && item->slot == batch->files[j].slot)
++                    res = FR_INVALID_PARAMETER;
++            }
++        }
++        batch->parent = dir->obj.sclust;
++        batch->volume = dir->obj.id;
++        batch->filesystem = fs;
++        batch->position = batch->removed = batch->scanning = batch->visited = 0;
++        batch->phase = 1;
++    } else if (batch->filesystem != fs || batch->volume != dir->obj.id ||
++        (batch->phase != 1 && batch->parent != dir->obj.sclust)) {
++        res = FR_INVALID_OBJECT;
++    }
++#if FF_FS_EXFAT
++    if (fs->fs_type == FS_EXFAT) res = FR_INVALID_PARAMETER;
++#endif
++    if (res == FR_OK && batch->phase == 1) {
++        if (batch->position && batch->parents[batch->scanning] != dir->obj.sclust)
++            res = FR_INVALID_OBJECT;
++        batch->parents[batch->scanning] = dir->obj.sclust;
++        for (i = 0; i < batch->scanning; ++i)
++            if (batch->parents[i] == dir->obj.sclust) break;
++        if (res == FR_OK && i < batch->scanning) {
++            res = finish_batch_scan(batch);
++            FREE_NAMBUF();
++            LEAVE_FF(fs, res);
++        }
++        if (res == FR_OK) res = dir_sdi(dir, batch->position);
++        for (steps = 0; res == FR_OK && steps < 64; ++steps) {
++            res = DIR_READ_FILE(dir);
++            if (res == FR_NO_FILE) {
++                res = finish_batch_scan(batch);
++                break;
++            }
++            if (res != FR_OK) break;
++            ++batch->visited;
++            cluster = ld_clust(fs, dir->dir);
++            for (i = 0; i < batch->count; ++i) {
++                FF_DELETE_ITEM* item = &batch->files[i];
++                if (cluster && cluster == item->cluster) ++item->references;
++                if (dir->sect != item->sector || (UINT)(dir->dir - fs->win) != item->slot) continue;
++                if ((dir->obj.attr & (AM_DIR | AM_RDO)) || cluster != item->cluster ||
++                    ld_dword(dir->dir + DIR_FileSize) != item->bytes) {
++                    res = FR_INVALID_OBJECT;
++                    break;
++                }
++                item->position = dir->dptr;
++                item->lfn = dir->blk_ofs;
++                item->seen = 1;
++            }
++            if (res != FR_OK) break;
++            batch->position = dir->dptr + SZDIRE;
++            res = dir_next(dir, 0);
++            if (res == FR_NO_FILE) {
++                res = finish_batch_scan(batch);
++                break;
++            }
++        }
++    } else if (res == FR_OK && batch->phase == 2) {
++        FF_DELETE_ITEM* item = &batch->files[batch->removed];
++        res = dir_sdi(dir, item->position);
++        if (res == FR_OK) res = move_window(fs, dir->sect);
++        if (res == FR_OK && (dir->sect != item->sector ||
++            (UINT)(dir->dir - fs->win) != item->slot || dir->dir[DIR_Name] == DDEM ||
++            dir->dir[DIR_Name] == 0 || (dir->dir[DIR_Attr] & (AM_DIR | AM_RDO)) ||
++            ld_clust(fs, dir->dir) != item->cluster ||
++            ld_dword(dir->dir + DIR_FileSize) != item->bytes)) res = FR_INVALID_OBJECT;
++#if FF_FS_LOCK
++        if (res == FR_OK) res = chk_share(dir, 2);
++#endif
++        if (res == FR_OK) {
++            dir->blk_ofs = item->lfn;
++            res = unlink_entry(dir, &dir->obj, item->cluster, item->references > 1, 1);
++        }
++        if (res == FR_OK) {
++            for (i = 0; i < batch->count; ++i)
++                if (item->cluster && batch->files[i].cluster == item->cluster)
++                    --batch->files[i].references;
++            if (++batch->removed == batch->count) batch->phase = 3;
++        }
++    }
++    if (res != FR_OK) batch->phase = 4;
++    FREE_NAMBUF();
++    LEAVE_FF(fs, res);
++}
++
++FRESULT f_delete_batch_step (const TCHAR* directory, const TCHAR* const* peers,
++                             UINT peer_count, FF_DELETE_BATCH* batch)
++{
++    FF_DIR dir;
++    FRESULT res, closed;
++    if (!batch || peer_count > 16 || (peer_count && !peers) ||
++        (batch->phase && batch->peer_count != peer_count)) return FR_INVALID_PARAMETER;
++    if (!batch->phase) batch->peer_count = peer_count;
++    if (batch->phase == 1 && batch->scanning > peer_count) return FR_INVALID_PARAMETER;
++    res = f_opendir(&dir, batch->phase == 1 && batch->scanning ? peers[batch->scanning - 1] : directory);
++    if ((res == FR_NO_PATH || res == FR_NO_FILE) && batch->phase == 1 && batch->scanning) {
++        res = finish_batch_scan(batch);
++        if (res != FR_OK) batch->phase = 4;
++        return res;
++    }
++    if (res != FR_OK) { batch->phase = 4; return res; }
++    res = delete_batch_locked(&dir, batch);
++    closed = f_closedir(&dir);
++    if (res == FR_OK) res = closed;
++    if (res != FR_OK) batch->phase = 4;
++    return res;
+ }
+ 
+ 

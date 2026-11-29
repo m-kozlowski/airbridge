@@ -41,7 +41,9 @@ def configure(env):
     output = generated / "ff.c"
     if not output.exists() or output.read_bytes() != content:
         output.write_bytes(content)
-    core = env.BuildLibrary(env.subst("$BUILD_DIR/fatfs-core"), str(generated))
+    core_env = env.Clone()
+    core_env.AppendUnique(CPPPATH=[str(project / "include")])
+    core = core_env.BuildLibrary(env.subst("$BUILD_DIR/fatfs-core"), str(generated))
     env.Prepend(LIBS=core)
 
 
