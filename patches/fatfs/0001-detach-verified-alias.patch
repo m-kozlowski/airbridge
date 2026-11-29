@@ -1,0 +1,152 @@
+--- a/ff.c
++++ b/ff.c
+@@ -5000,14 +5000,70 @@
+ /* Delete a File/Directory                                               */
+ /*-----------------------------------------------------------------------*/
+ 
+-FRESULT f_unlink (
+-	const TCHAR* path		/* Pointer to the file or directory path */
++/* Inspect only the target's parent and the known protocol paths' parents.
++   A lost LFN still leaves a normal SFN entry here. Never recurse. */
++static FRESULT known_alias (
++	FF_DIR* target, FF_DIR* cursor, const TCHAR* const* peers, UINT count, BYTE* shared
++)
++{
++	FATFS* fs = target->obj.fs;
++	DWORD seen[17];
++	UINT used = 0, i, j;
++	FRESULT res;
++	DWORD cluster = ld_clust(fs, target->dir), parent;
++
++	*shared = 0;
++	if (count > 16 || (count && !peers)) return FR_INVALID_PARAMETER;
++#if FF_FS_EXFAT
++	if (fs->fs_type == FS_EXFAT) return FR_INVALID_PARAMETER;
++#endif
++	if (!cluster) return FR_OK;
++	for (i = 0; i <= count; ++i) {
++		cursor->obj.fs = fs;
++		if (i == 0) {
++			parent = target->obj.sclust;
++		} else {
++			/* Peers are absolute paths on the target's mounted volume. */
++			if (!peers[i - 1] || peers[i - 1][0] != '/') return FR_INVALID_PARAMETER;
++			res = follow_path(cursor, peers[i - 1]);
++			if (res == FR_NO_PATH) continue;
++			if (res != FR_OK && res != FR_NO_FILE) return res;
++			parent = cursor->obj.sclust;
++		}
++		for (j = 0; j < used && seen[j] != parent; ++j) ;
++		if (j != used) continue;
++		seen[used++] = parent;
++		cursor->obj.sclust = parent;
++		res = dir_sdi(cursor, 0);
++		if (res != FR_OK) return res;
++		for (;;) {
++			res = DIR_READ_FILE(cursor);
++			if (res == FR_NO_FILE) break;
++			if (res != FR_OK) return res;
++			if ((cursor->sect != target->sect || cursor->dptr != target->dptr)
++				&& ld_clust(fs, cursor->dir) == cluster) {
++				*shared = 1;
++				return FR_OK;
++			}
++			res = dir_next(cursor, 0);
++			if (res == FR_NO_FILE) break;
++			if (res != FR_OK) return res;
++		}
++	}
++	return FR_OK;
++}
++
++static FRESULT unlink_object (
++	const TCHAR* path,		/* File or directory to remove */
++	const TCHAR* keeper,		/* Optional exact keeper for alias-only API */
++	const TCHAR* const* peers, UINT peer_count, BYTE inspect_parents
+ )
+ {
+ 	FRESULT res;
+ 	FATFS *fs;
+ 	FF_DIR dj, sdj;
+ 	DWORD dclst = 0;
++	BYTE shared = keeper != 0;
+ #if FF_FS_EXFAT
+ 	FFOBJID obj;
+ #endif
+@@ -5069,9 +5125,47 @@
+ 					}
+ 				}
+ 			}
++			if (res == FR_OK && keeper) {
++				/* Only a distinct entry on this volume may keep the chain alive.
++				   Resolve both names under the same filesystem lock. An SFN and
++				   its LFN are one entry, not a second owner of the chain. */
++				int drive = get_ldnumber(&keeper);
++				if (drive < 0 || FatFs[drive] != fs || dclst == 0
++#if FF_FS_EXFAT
++					|| fs->fs_type == FS_EXFAT
++#endif
++				) {
++					res = FR_INVALID_PARAMETER;
++				} else {
++					sdj.obj.fs = fs;
++					res = follow_path(&sdj, keeper);
++					if (res == FR_OK && ((sdj.fn[NSFLAG] & (NS_NONAME | NS_DOT))
++						|| (sdj.sect == dj.sect && sdj.dptr == dj.dptr)
++						|| ld_clust(fs, sdj.dir) != dclst
++						|| ((sdj.obj.attr ^ dj.obj.attr) & AM_DIR))) {
++						res = FR_INVALID_PARAMETER;
++					}
++				}
++			}
++			if (res == FR_OK && inspect_parents) {
++				/* follow_path(keeper) may have changed the directory window. */
++				res = move_window(fs, dj.sect);
++				if (res == FR_OK) res = known_alias(&dj, &sdj, peers, peer_count, &shared);
++			}
++			if (res == FR_OK && shared) {
++				/* Persist removal of the cluster-owning SFN first. Deleting LFN
++				   slots first can leave an alias discoverable only by its short
++				   name after a cut across a directory-sector boundary. */
++				res = move_window(fs, dj.sect);
++				if (res == FR_OK) {
++					dj.dir[DIR_Name] = DDEM;
++					fs->wflag = 1;
++					res = sync_window(fs);
++				}
++			}
+ 			if (res == FR_OK) {
+ 				res = dir_remove(&dj);			/* Remove the directory entry */
+-				if (res == FR_OK && dclst != 0) {	/* Remove the cluster chain if exist */
++				if (res == FR_OK && dclst != 0 && !shared) { /* Free only an unshared chain */
+ #if FF_FS_EXFAT
+ 					res = remove_chain(&obj, dclst, 0);
+ #else
+@@ -5088,6 +5182,27 @@
+ }
+ 
+ 
++
++
++/* The ordinary API keeps its original deletion semantics. */
++FRESULT f_unlink (const TCHAR* path)
++{
++	return unlink_object(path, 0, 0, 0, 0);
++}
++
++/* AirBridge: remove only a duplicate entry, never its shared FAT chain. */
++FRESULT f_unlink_alias (const TCHAR* path, const TCHAR* keeper)
++{
++	if (!keeper) return FR_INVALID_PARAMETER;
++	return unlink_object(path, keeper, 0, 0, 0);
++}
++
++
++/* AirBridge: preserve chains referenced in the known protocol directories. */
++FRESULT f_unlink_known (const TCHAR* path, const TCHAR* const* peers, UINT count)
++{
++	return unlink_object(path, 0, peers, count, 1);
++}
+ 
+ 
+ /*-----------------------------------------------------------------------*/

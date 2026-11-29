@@ -111,6 +111,11 @@ struct FileInfo {
 bool file_info(const char *path, FileInfo &out);
 bool file_edited(fs::FS &fs, const char *path, const char *destination = nullptr, bool changed = true);
 bool before_file_edit(fs::FS &fs, const char *path, const char *destination = nullptr);
+// SD worker only, with exclusive access to these protocol paths. Check every
+// known alternate name before freeing a chain; I/O errors abort deletion.
+// Does not discover aliases from historical arbitrary browser moves.
+bool remove_file(const char *path, const char *const *peers, size_t count);
+
 
 // Boot coordinator only, before init or any worker/network/recorder starts.
 // Replaces the card partition table and creates one empty FAT32 partition.

@@ -2015,6 +2015,22 @@ bool file_info(const char *path, FileInfo &out) {
 #endif
 }
 
+#if AB_STORAGE_HAS_SDCARD
+extern "C" FRESULT f_unlink_known(const TCHAR *path, const TCHAR *const *peers, UINT count);
+#endif
+
+bool remove_file(const char *path, const char *const *peers, size_t count) {
+#if AB_STORAGE_HAS_SDCARD
+    char native[258];
+    if (!fat_path(path, native) || count > 16 || (count && !peers)) return false;
+    const auto result = f_unlink_known(native, peers, static_cast<UINT>(count));
+    return result == FR_OK || result == FR_NO_FILE || result == FR_NO_PATH;
+#else
+    (void)path; (void)peers; (void)count;
+    return false;
+#endif
+}
+
 bool before_file_edit(fs::FS &fs, const char *path, const char *destination) {
     if (OxiIntent::reserved(path) || OxiIntent::reserved(destination)) return false;
     if (!((file_scope_mask(path) | (destination ? file_scope_mask(destination) : 0)) &
