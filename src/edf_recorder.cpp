@@ -2188,6 +2188,10 @@ static void reconcile_in_standby() {
         if (!audit_can_continue()) break;
         const uint32_t before = audit.progress;
         if (!audit_slice()) {
+            if (EdfCatalog::Sources::stale()) {
+                reset_audit();
+                break;
+            }
             if (audit_can_continue()) {
                 EdfCatalog::Sources::fail();
                 audit.retry_at = millis() + 5000;
