@@ -5034,8 +5034,18 @@ bool work_once() {
 }
 
 void worker(void *) {
+    uint32_t logged_stack_minimum = UINT32_MAX;
     while (true) {
-        if (work_once()) continue;
+        const bool more = work_once();
+        if (Log::get_cat_level(CAT_REPORT) >= LOG_DEBUG) {
+            const auto minimum = uxTaskGetStackHighWaterMark(nullptr);
+            if (minimum < logged_stack_minimum) {
+                logged_stack_minimum = minimum;
+                Log::logf(CAT_REPORT, LOG_DEBUG,
+                    "Report worker stack minimum free=%u/8192 bytes\n", unsigned(minimum));
+            }
+        }
+        if (more) continue;
         Status publication;
         get_status(publication);
         bool pending = false;
