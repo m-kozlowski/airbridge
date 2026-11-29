@@ -56,6 +56,7 @@ inline bool arm(fs::FS &fs, uint32_t id, const char *target, uint32_t target_rev
     Receipt receipt{id, {}, target_revision, 0};
     if (snprintf(receipt.target, sizeof(receipt.target), "%s", target) >= int(sizeof(receipt.target))) return false;
     receipt.crc = crc32_ieee(reinterpret_cast<const uint8_t *>(&receipt), offsetof(Receipt, crc));
+    if (!remove_file("/.upload-restore.tmp")) return false;
     int fd = ::open(pending, O_CREAT | O_WRONLY | O_TRUNC, 0666);
     if (fd < 0) return false;
     bool ok = ::write(fd, &receipt, sizeof(receipt)) == sizeof(receipt) && !::fsync(fd);
@@ -63,8 +64,7 @@ inline bool arm(fs::FS &fs, uint32_t id, const char *target, uint32_t target_rev
 }
 
 inline bool clear(fs::FS &fs) {
-    char ready[64];
-    return location(fs, ready) && !::unlink(ready);
+    return remove_file("/.upload-restore");
 }
 
 inline bool recover(fs::FS &fs, char (&pending)[256]) {
@@ -90,8 +90,10 @@ inline bool recover(fs::FS &fs, char (&pending)[256]) {
         auto final = fs.open(receipt.target);
         if (!final || final.isDirectory() || fs.exists(part)) return false;
         final.close();
-        if (!install_revision(fs, receipt.target, receipt.target_revision) || !fs.remove(backup)) return false;
+        const char *peers[] = {receipt.target, part};
+        if (!install_revision(fs, receipt.target, receipt.target_revision) || !remove_file(backup, peers, 2)) return false;
     }
-    return (!fs.exists(part) || fs.remove(part)) && clear(fs);
+    const char *peers[] = {receipt.target, backup};
+    return remove_file(part, peers, 2) && clear(fs);
 }
 }

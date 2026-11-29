@@ -695,7 +695,8 @@ struct DumpOutput {
         writer.close();
         if (private_created && !committed)
             input.session.mutate(temporary, [&](fs::FS &fs) {
-                return !fs.exists(temporary) || fs.remove(temporary);
+                const char *peers[] = {path};
+                return SdStorage::remove_file(temporary, peers, 1);
             });
     }
 

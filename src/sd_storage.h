@@ -109,12 +109,14 @@ struct FileInfo {
 // Raw FAT metadata, independent of TZ. Requires SD ownership (Session::run).
 // Missing paths succeed with present=false; other filesystem errors fail.
 bool file_info(const char *path, FileInfo &out);
+// Current mounted FAT volume; caller must hold SD ownership.
+bool fat_path(const char *path, char (&native)[258]);
 bool file_edited(fs::FS &fs, const char *path, const char *destination = nullptr, bool changed = true);
 bool before_file_edit(fs::FS &fs, const char *path, const char *destination = nullptr);
-// SD worker only, with exclusive access to these protocol paths. Check every
+// SD owner only, with exclusive access to these protocol paths. Check every
 // known alternate name before freeing a chain; I/O errors abort deletion.
 // Does not discover aliases from historical arbitrary browser moves.
-bool remove_file(const char *path, const char *const *peers, size_t count);
+bool remove_file(const char *path, const char *const *peers = nullptr, size_t count = 0);
 
 
 // Boot coordinator only, before init or any worker/network/recorder starts.

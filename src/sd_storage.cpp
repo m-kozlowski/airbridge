@@ -37,6 +37,7 @@
 #include <esp_heap_caps.h>
 #include "sd_card_epoch.h"
 #include "sd_upload_restore.h"
+#include "storage_cleanup.h"
 #include "sd_oxi_intent.h"
 #include "memory_manager.h"
 #include "uart_arbiter.h"
@@ -88,12 +89,15 @@ uint32_t file_scope_mask(const char *path) {
         {"/Identification.tgt", sources}, {"/Identification.crc", sources},
         {"/Identification.tgt.part", sources}, {"/Identification.crc.part", sources},
         {"/Identification.tgt.bak", sources}, {"/Identification.crc.bak", sources},
+        {"/airbridge/catalog", catalog | sources},
         {"/airbridge/catalog.bin", catalog | sources},
         {"/airbridge/catalog.bin.part", catalog | sources},
         {"/airbridge/catalog.bin.bak", catalog | sources},
         {"/airbridge/sources.bin", reports | sessions},
         {"/airbridge/sources.part", reports | sessions},
         {"/airbridge/pending", recording},
+        {"/airbridge/strjobs", recording},
+        {"/airbridge/exports", exports},
         {"/airbridge/report-v2", reports},
         {"/airbridge/report-v2-gc.bin", reports},
         {"/airbridge/report-v2-gc.part", reports},
@@ -2031,6 +2035,37 @@ bool remove_file(const char *path, const char *const *peers, size_t count) {
 #endif
 }
 
+#if AB_STORAGE_HAS_SDCARD
+bool cleanup_select(CleanupBatch &batch, const FIL &verified) {
+    auto &plan = batch.plan;
+    if (plan.phase || plan.count == FF_DELETE_BATCH_MAX || !verified.obj.fs) return false;
+    if (!plan.count) {
+        batch.files = files_revision(); batch.mount = mount_revision();
+    }
+    if (batch.files != files_revision() || batch.mount != mount_revision()) return false;
+    const auto slot = verified.dir_ptr - verified.obj.fs->win;
+    for (unsigned i = 0; i < plan.count; ++i)
+        if (plan.files[i].sector == verified.dir_sect && plan.files[i].slot == slot) return false;
+    auto &item = plan.files[plan.count++];
+    item.sector = verified.dir_sect; item.slot = slot;
+    item.cluster = verified.obj.sclust; item.bytes = verified.obj.objsize;
+    return true;
+}
+
+CleanupResult cleanup_step(const char *directory, CleanupBatch &batch,
+                           const char *const *peers, size_t count) {
+    char native[258];
+    if (!fat_path(directory, native) || count > 16 || (count && !peers) ||
+        batch.files != files_revision() || batch.mount != mount_revision()) {
+        batch.plan.phase = 4;
+        return CleanupResult::Failed;
+    }
+    if (f_delete_batch_step(native, peers, count, &batch.plan) != FR_OK)
+        return CleanupResult::Failed;
+    return batch.plan.phase == 3 ? CleanupResult::Done : CleanupResult::More;
+}
+#endif
+
 bool before_file_edit(fs::FS &fs, const char *path, const char *destination) {
     if (OxiIntent::reserved(path) || OxiIntent::reserved(destination)) return false;
     if (!((file_scope_mask(path) | (destination ? file_scope_mask(destination) : 0)) &
@@ -2101,7 +2136,8 @@ const char *Session::publish_file(const char *temporary, const char *path,
         }
         bool revision_ready = !installed || UploadRestore::install_revision(fs, path, target_revision);
         if (exists) {
-            const bool cleaned = installed && revision_ready && fs.remove(backup);
+            const char *peers[] = {path, temporary};
+            const bool cleaned = installed && revision_ready && remove_file(backup, peers, 2);
             if (upload_id && (!cleaned || !UploadRestore::clear(fs)) && recover_upload(fs)) revision_ready = true;
         }
         if (!installed) return false;
@@ -2360,6 +2396,7 @@ bool Writer::open(const Session &session, const char *path, uint64_t append_at,
             }
         }
 
+        if (!append_at && !truncate_tail && !remove_file(path)) return false;
         fs::File file = mode == Mode::Readback
             ? fs.open(path, append_at || truncate_tail ? "r+" : "w+")
             : fs.open(path, append_at || truncate_tail ? FILE_APPEND : FILE_WRITE);

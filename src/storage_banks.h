@@ -36,18 +36,24 @@ struct Bank {
     uint8_t digest[32] = {};
     bool foreign = false, torn = false;
 };
-template<class Traits>
+struct SessionIo {
+    using Session = SdStorage::Session;
+    using Reader = SdStorage::Reader;
+    using Writer = SdStorage::Writer;
+};
+
+template<class Traits, class Io = SessionIo>
 struct Read {
     using Row = typename Traits::Row;
     static constexpr size_t PATH_BYTES = Traits::PATH_BYTES;
     char path[PATH_BYTES];
     Row row;
-    SdStorage::Reader reader;
+    typename Io::Reader reader;
 };
 
-template<class Traits>
+template<class Traits, class Io = SessionIo>
 struct Buffer {
-    using BankRead = Read<Traits>;
+    using BankRead = Read<Traits, Io>;
     static constexpr size_t ROW_BYTES = Traits::ROW_BYTES;
     static constexpr size_t capacity = (SdStorage::READ_CHUNK_BYTES - sizeof(BankRead)) &
         ~(alignof(BankRead) - 1);
@@ -59,13 +65,13 @@ struct Buffer {
     Buffer &operator=(const Buffer &) = delete;
 };
 
-template<class Traits>
+template<class Traits, class Io = SessionIo>
 struct Walk {
     using Lookup = typename Traits::State;
     using Row = typename Traits::Row;
     using Visitor = bool (*)(const Row &, void *);
     using Bank = StorageBanks::Bank<Lookup>;
-    using BankRead = Read<Traits>;
+    using BankRead = Read<Traits, Io>;
     static constexpr size_t HEADER_BYTES = 64, ROW_BYTES = Traits::ROW_BYTES, FOOTER_BYTES = 32;
     static constexpr uint32_t MAX_ROWS = Traits::MAX_ROWS;
     Bank banks[2];
@@ -84,7 +90,7 @@ struct Walk {
             crc32_ieee(bytes, 60) == SdStorage::get_le32(bytes + 60);
     }
     void next() { ++walk_phase; offset = 0; validated_header = false; rows.reset(); whole.reset(); }
-    Lookup step_read(const SdStorage::Session &session, const char *prefix, Visitor visitor,
+    Lookup step_read(const typename Io::Session &session, const char *prefix, Visitor visitor,
                 void *context, uint8_t *block, size_t capacity, bool (*cancelled)(void *),
                 BankRead &io, bool retained) {
         if (walk_phase == 4) return Lookup::Ready;
@@ -163,7 +169,7 @@ struct Walk {
         next();
         return walk_phase == 4 ? Lookup::Ready : Lookup::Missing;
     }
-    Lookup walk(const SdStorage::Session &session, const char *prefix, Visitor visitor,
+    Lookup walk(const typename Io::Session &session, const char *prefix, Visitor visitor,
                 void *context, uint8_t *block, bool (*cancelled)(void *), BankRead &io,
                 size_t capacity, bool retained = false) {
         const unsigned slot = walk_phase & 1;
@@ -192,17 +198,30 @@ Lookup bank_failure(const Bank<Lookup> (&banks)[2]) {
 }
 
 
-template<class Traits>
-struct Rewrite : Walk<Traits> {
-    using Base = Walk<Traits>;
+template<class Row, bool Enabled>
+struct AppendRows {
+    constexpr bool appending() const { return false; }
+};
+template<class Row>
+struct AppendRows<Row, true> {
+    using Append = bool (*)(uint32_t, Row &, void *);
+    Append append = nullptr;
+    uint32_t append_count = 0;
+    bool appending() const { return append != nullptr; }
+};
+
+template<class Traits, class Io = SessionIo, bool Bulk = false>
+struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
+    using Base = Walk<Traits, Io>;
     using typename Base::Lookup;
     using typename Base::Row;
     using typename Base::Visitor;
     using typename Base::BankRead;
-    using Base::HEADER_BYTES; using Base::ROW_BYTES;
+    using Base::HEADER_BYTES; using Base::ROW_BYTES; using Base::MAX_ROWS;
     using Base::banks; using Base::rows; using Base::whole;
     using Base::offset; using Base::walk_phase; using Base::validated_header;
     using Base::reset_walk; using Base::walk;
+    using Append = bool (*)(uint32_t, Row &, void *);
     uint8_t header[HEADER_BYTES] = {};
     uint32_t count = 0, written = 0;
     uint16_t pending_rows = 0, pending_input = 0;
@@ -213,18 +232,18 @@ struct Rewrite : Walk<Traits> {
         memset(header, 0, sizeof(header)); count = written = 0; pending_rows = pending_input = 0;
         source = -1; phase = Begin;
     }
-    bool chunk(const SdStorage::Session &session, const char *prefix, Visitor keep,
+    bool chunk(const typename Io::Session &session, const char *prefix, Visitor keep,
                void *context, uint8_t *block, BankRead &io, size_t capacity, bool copying, bool (*cancelled)(void *), const Row *added) {
         const auto &bank = banks[source];
         if (offset >= bank.count) return true;
         auto &path = io.path;
         if (copying && added && pending_input) {
             if (pending_rows) {
-                SdStorage::Writer writer;
+                typename Io::Writer writer;
                 const size_t bytes = size_t(pending_rows) * ROW_BYTES;
                 if (!Traits::path(prefix, unsigned(source ^ 1), path) ||
                     !writer.open(session, path, HEADER_BYTES + uint64_t(written) * ROW_BYTES, true,
-                        SdStorage::Writer::Mode::Sequential, cancelled, context) || !writer.write(block, bytes)) return false;
+                        Io::Writer::Mode::Sequential, cancelled, context) || !writer.write(block, bytes)) return false;
                 writer.close();
                 if (!whole.add(block, bytes)) return false;
                 written += pending_rows;
@@ -255,10 +274,10 @@ struct Rewrite : Walk<Traits> {
             return true;
         }
         if (copying && used) {
-            SdStorage::Writer writer;
+            typename Io::Writer writer;
             if (!Traits::path(prefix, unsigned(source ^ 1), path) ||
                 !writer.open(session, path, HEADER_BYTES + uint64_t(written) * ROW_BYTES, true,
-                    SdStorage::Writer::Mode::Sequential, cancelled, context) ||
+                    Io::Writer::Mode::Sequential, cancelled, context) ||
                 !writer.write(block, used)) return false;
             writer.close();
             if (!whole.add(block, used)) return false;
@@ -270,17 +289,36 @@ struct Rewrite : Walk<Traits> {
         offset += n;
         return true;
     }
-    bool step(const SdStorage::Session &session, const char *prefix, Visitor keep,
+    static void encode_header(uint8_t *header, const char *prefix, uint32_t generation,
+                              uint32_t count, const uint8_t hash[32]) {
+        memset(header, 0, HEADER_BYTES);
+        memcpy(header, Traits::MAGIC, 8);
+        SdStorage::put_le16(header + 8, Traits::VERSION); SdStorage::put_le16(header + 10, ROW_BYTES);
+        SdStorage::put_le32(header + 12, generation); SdStorage::put_le32(header + 16, count);
+        SdStorage::put_le32(header + 20, Traits::identity(prefix)); memcpy(header + 24, hash, 32);
+        SdStorage::put_le32(header + 60, crc32_ieee(header, 60));
+    }
+    bool step(const typename Io::Session &session, const char *prefix, Visitor keep,
               void *context, uint8_t *block, BankRead &io, size_t capacity,
               bool (*cancelled)(void *), const Row *added = nullptr) {
+        const bool adding = added || this->appending();
+        if constexpr (Bulk) if (this->append_count > MAX_ROWS) return false;
         if (phase == Done) return true;
-        if (!added && cancelled && cancelled(context)) return false;
+        if (!adding && cancelled && cancelled(context)) return false;
         if (phase == Begin) {
             if (walk_phase < 2) {
-                walk(session, prefix, nullptr, context, block, added ? nullptr : cancelled, io, capacity);
+                walk(session, prefix, nullptr, context, block, adding ? nullptr : cancelled, io, capacity);
                 return false;
             }
             source = chosen_bank(banks);
+            if constexpr (Bulk) if (source < 0 && banks[0].state == Lookup::Missing &&
+                banks[1].state == Lookup::Missing) {
+                // A virtual empty generation feeds the same writer as updates.
+                source = 0;
+                banks[0].state = Lookup::Ready;
+                Digest empty;
+                if (!empty.finish(banks[0].digest)) return false;
+            }
             if (source < 0 || banks[0].foreign || banks[1].foreign ||
                 (banks[0].state == Lookup::Invalid && !banks[0].torn) ||
                 (banks[1].state == Lookup::Invalid && !banks[1].torn) ||
@@ -293,6 +331,13 @@ struct Rewrite : Walk<Traits> {
             phase = HashAdded; return false;
         }
         if (phase == HashAdded) {
+            if constexpr (Bulk) if (this->append && pending_input < this->append_count) {
+                if (!this->append(pending_input, io.row, context)) return false;
+                Traits::encode(io.row, block);
+                if (!rows.add(block, ROW_BYTES)) return false;
+                ++pending_input; ++count;
+                return false;
+            }
             if (added) {
                 Traits::encode(*added, block);
                 if (!rows.add(block, ROW_BYTES)) return false;
@@ -303,32 +348,41 @@ struct Rewrite : Walk<Traits> {
             if (!memcmp(hash, bank.digest, 32) && banks[source ^ 1].state == Lookup::Ready &&
                 !memcmp(hash, banks[source ^ 1].digest, 32)) { phase = Done; return true; }
             if (bank.generation == UINT32_MAX) return false;
-            memcpy(header, Traits::MAGIC, 8);
-            SdStorage::put_le16(header + 8, Traits::VERSION); SdStorage::put_le16(header + 10, ROW_BYTES);
-            SdStorage::put_le32(header + 12, bank.generation + 1); SdStorage::put_le32(header + 16, count);
-            SdStorage::put_le32(header + 20, Traits::identity(prefix)); memcpy(header + 24, hash, 32);
-            SdStorage::put_le32(header + 60, crc32_ieee(header, 60));
+            if (count > MAX_ROWS) return false;
+            encode_header(header, prefix, bank.generation + 1, count, hash);
             phase = Header; return false;
         }
         auto &path = io.path;
         if (!Traits::path(prefix, unsigned(source ^ 1), path)) return false;
         if (phase == Header) {
-            SdStorage::Writer writer;
-            if (!writer.open(session, path, 0, false, SdStorage::Writer::Mode::Sequential, cancelled, context) ||
+            typename Io::Writer writer;
+            if (!writer.open(session, path, 0, false, Io::Writer::Mode::Sequential, cancelled, context) ||
                 !writer.write(header, sizeof(header))) return false;
             writer.close(); whole.reset();
             if (!whole.add(header, sizeof(header))) return false;
-            offset = written = 0; phase = Copy; return false;
+            offset = written = pending_input = 0; phase = Copy; return false;
         }
         if (phase == Copy) {
             if (offset < bank.count) { chunk(session, prefix, keep, context, block, io, capacity, true, cancelled, added); return false; }
             phase = CopyAdded; return false;
         }
         if (phase == CopyAdded) {
-            if (added) {
-                Traits::encode(*added, block); SdStorage::Writer writer;
+            if constexpr (Bulk) if (this->append && pending_input < this->append_count) {
+                if (!this->append(pending_input, io.row, context)) return false;
+                Traits::encode(io.row, block);
+                typename Io::Writer writer;
                 const uint64_t bytes = HEADER_BYTES + uint64_t(written) * ROW_BYTES;
-                if (!writer.open(session, path, bytes, true, SdStorage::Writer::Mode::Sequential, cancelled, context) ||
+                if (!writer.open(session, path, bytes, true, Io::Writer::Mode::Sequential, cancelled, context) ||
+                    !writer.write(block, ROW_BYTES)) return false;
+                writer.close();
+                if (!whole.add(block, ROW_BYTES)) return false;
+                ++pending_input; ++written;
+                return false;
+            }
+            if (added) {
+                Traits::encode(*added, block); typename Io::Writer writer;
+                const uint64_t bytes = HEADER_BYTES + uint64_t(written) * ROW_BYTES;
+                if (!writer.open(session, path, bytes, true, Io::Writer::Mode::Sequential, cancelled, context) ||
                     !writer.write(block, ROW_BYTES)) return false;
                 writer.close();
                 if (!whole.add(block, ROW_BYTES)) return false;
@@ -340,9 +394,9 @@ struct Rewrite : Walk<Traits> {
         if (phase == Footer) {
             uint8_t hash[32];
             if (!whole.snapshot(hash)) return false;
-            SdStorage::Writer writer;
+            typename Io::Writer writer;
             const uint64_t bytes = HEADER_BYTES + uint64_t(written) * ROW_BYTES;
-            if (!writer.open(session, path, bytes, true, SdStorage::Writer::Mode::Sequential, cancelled, context) || !writer.write(hash, sizeof(hash)) ||
+            if (!writer.open(session, path, bytes, true, Io::Writer::Mode::Sequential, cancelled, context) || !writer.write(hash, sizeof(hash)) ||
                 !writer.finish(bytes + sizeof(hash))) return false;
             rows.reset(); whole.reset(); offset = 0; validated_header = false;
             walk_phase = unsigned(source ^ 1); banks[source ^ 1] = {};
@@ -351,13 +405,13 @@ struct Rewrite : Walk<Traits> {
         if (phase == Check) {
             const unsigned target = unsigned(source ^ 1);
             if (walk_phase == target) {
-                walk(session, prefix, nullptr, context, block, added ? nullptr : cancelled, io, capacity);
+                walk(session, prefix, nullptr, context, block, adding ? nullptr : cancelled, io, capacity);
                 return false;
             }
             const auto &checked = banks[target];
             if (checked.state != Lookup::Ready || checked.generation != bank.generation + 1 ||
                 memcmp(checked.digest, header + 24, 32)) return false;
-            if (added) { phase = Done; return true; }
+            if (adding) { phase = Done; return true; }
             // Restart from the committed snapshot to mirror its retained rows.
             reset(); return false;
         }

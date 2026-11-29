@@ -238,7 +238,10 @@ void run_upload() {
     input.close();
     output.close();
     if (private_created && !committed)
-        session.mutate(temporary, [&](fs::FS &fs) { return !fs.exists(temporary) || fs.remove(temporary); });
+        session.mutate(temporary, path, [&](fs::FS &) {
+            const char *peers[] = {path};
+            return SdStorage::remove_file(temporary, peers, 1);
+        });
     session.end();
 #endif
     xSemaphoreTake(mutex, portMAX_DELAY);

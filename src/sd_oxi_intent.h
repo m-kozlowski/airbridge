@@ -90,7 +90,10 @@ inline bool settle_marker(fs::FS &fs) {
     bool from, to = false;
     if (!path_present(fs,e.path,from) || (e.op == Op::Rename && !path_present(fs,e.destination,to))) return false;
     if (e.op == Op::Rename && from == to) return false;
-    if (!from && !(e.reserved[0] & ToBin)) return fs.remove(MarkerBackup);
+    if (!from && !(e.reserved[0] & ToBin)) {
+        const char *peers[] = {e.path, e.destination};
+        return remove_file(MarkerBackup, peers, e.destination[0] ? 2 : 1);
+    }
     const auto marker = std::string(from ? e.path : e.destination) + ".rev";
     return fs.rename(MarkerBackup, marker.c_str());
 }
@@ -126,7 +129,8 @@ inline bool append(fs::FS &fs, Op op, const char *path, const char *destination 
     if (pair & ToBin) {
         // StorageBrowser already proved the destination BIN absent.
         const auto target = std::string(destination) + ".rev";
-        if (!path_present(fs,target.c_str(),exists) || (exists && !fs.remove(target.c_str()))) return false;
+        const char *peers[] = {MarkerBackup, path};
+        if (!path_present(fs,target.c_str(),exists) || (exists && !remove_file(target.c_str(), peers, 2))) return false;
     }
     if (pair & FromBin) {
         const auto marker = std::string(path) + ".rev";
