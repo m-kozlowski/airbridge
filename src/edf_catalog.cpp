@@ -18,6 +18,7 @@
 #include "debug_log.h"
 #include "memory_manager.h"
 #include "sd_storage.h"
+#include "storage_month.h"
 
 namespace EdfCatalog {
 namespace Metadata {
@@ -180,12 +181,12 @@ static bool read_valid_header(fs::File &file, Header &header) {
 }
 
 // Called only under the catalog mutex and the caller's SD ownership.
-static bool load_catalog() {
+static bool load_legacy_catalog(const char *path) {
     const uint32_t revision = SdStorage::files_revision(SdStorage::FileScope::Catalog);
     if (status.ready && validated_files_revision == revision) return true;
     storage = SdStorage::filesystem();
     if (!storage) return false;
-    fs::File file = storage->open(CATALOG_PATH, FILE_READ);
+    fs::File file = storage->open(path, FILE_READ);
     Header header;
     if (!read_header(file, header)) {
         set_error("validation failed");
@@ -216,56 +217,151 @@ static bool load_catalog() {
     status.generation = header.generation;
     status.error[0] = 0;
     portEXIT_CRITICAL(&status_mux);
-    Metadata::catalog_reloaded(status.entries, status.generation, metadata_entry);
-    portENTER_CRITICAL(&status_mux);
-    status.ready = true;
-    __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
-    portEXIT_CRITICAL(&status_mux);
     return true;
 }
 
-static bool write_empty_catalog() {
-    Header header = {0, 1, crc32_ieee(nullptr, 0)};
-    uint8_t bytes[HEADER_SIZE];
-    encode_header(header, bytes);
-    fs::File file = storage->open(CATALOG_PATH, FILE_WRITE);
-    if (!file || !SdStorage::write_exact(file, bytes, sizeof(bytes))) {
-        if (file) file.close();
-        return false;
+using Months = StorageMonths::Table<ENTRY_SIZE + 8, 16>;
+constexpr const char *MONTHS_ROOT = "/airbridge/catalog";
+constexpr const char *IMPORT_PREFIX = "/airbridge/catalog/import";
+
+using MonthWork = StorageMonths::Owned<Months>;
+
+static bool import_catalog(Months::Work &work, uint32_t &import_generation, uint32_t &import_count) {
+    Months::Row marker;
+    const auto found = Months::get(*storage, IMPORT_PREFIX, "complete", work, marker);
+    if (found == StorageMonths::State::Ready) {
+        import_count = SdStorage::get_le32(marker.data);
+        import_generation = SdStorage::get_le32(marker.data + 4);
+        return marker.present && marker.size == 8 && import_generation &&
+            SdStorage::get_le32(marker.data) <= MAX_ENTRIES;
     }
-    file.flush();
-    file.close();
-    portENTER_CRITICAL(&status_mux);
-    status.entries = 0;
-    status.generation = header.generation;
-    portEXIT_CRITICAL(&status_mux);
-    return true;
+    if (found != StorageMonths::State::Missing) return false;
+    errno = 0;
+    const char *legacy = CATALOG_PATH;
+    bool exists = storage->exists(legacy);
+    if (!exists && (!errno || errno == ENOENT)) {
+        errno = 0; legacy = CATALOG_BACKUP; exists = storage->exists(legacy);
+    }
+    if (!exists && errno && errno != ENOENT) return false;
+    if (exists) {
+        if (!load_legacy_catalog(legacy)) return false;
+    } else {
+        if (initialized) return false;
+        status.entries = 0; status.generation = 1;
+    }
+    const uint32_t count = status.entries, generation = status.generation;
+    import_generation = generation; import_count = count;
+    struct MonthImport {
+        char date[7]{};
+        uint32_t generation, count = 0, seen = 0;
+    } month{{}, generation};
+    for (uint32_t i = 0; i < count; ++i) {
+        Entry entry;
+        if (!metadata_entry(i, entry)) return false;
+        bool earlier = false;
+        for (uint32_t j = 0; j < i; ++j)
+            if (!memcmp(entries + size_t(j) * entry_stride + 8, entry.file_prefix, 6)) { earlier = true; break; }
+        if (earlier) continue;
+        memcpy(month.date, entry.file_prefix, 6); month.count = month.seen = 0;
+        for (uint32_t j = i; j < count; ++j)
+            if (!memcmp(entries + size_t(j) * entry_stride + 8, month.date, 6)) ++month.count;
+        char prefix[160];
+        if (!Months::path(MONTHS_ROOT, month.date, prefix)) return false;
+        const auto verified = Months::scan(*storage, prefix, work, [](const Months::Row &row, void *context) {
+            auto &m = *static_cast<MonthImport *>(context);
+            if (!row.present || row.size != ENTRY_SIZE + 8 || memcmp(row.key, m.date, 6)) return false;
+            const uint32_t index = SdStorage::get_le32(row.data + ENTRY_SIZE);
+            Entry original;
+            if (!metadata_entry(index, original)) return false;
+            uint8_t expected[ENTRY_SIZE]; encode_entry(original, expected);
+            if (strcmp(row.key, original.file_prefix) || memcmp(row.data, expected, ENTRY_SIZE) ||
+                SdStorage::get_le32(row.data + ENTRY_SIZE + 4) != m.generation) return false;
+            ++m.seen; return true;
+        }, &month);
+        if (verified == StorageMonths::State::Failed || verified == StorageMonths::State::Invalid) return false;
+        if (verified == StorageMonths::State::Ready && month.seen == month.count) continue;
+        if (!Months::directory(*storage, prefix) || !Months::rewrite(*storage, prefix, work,
+            [](const Months::Row &, void *) { return false; }, &month, nullptr,
+            [](uint32_t ordinal, Months::Row &row, void *context) {
+                const auto &m = *static_cast<MonthImport *>(context);
+                for (uint32_t index = 0; index < status.entries; ++index) {
+                    if (memcmp(entries + size_t(index) * entry_stride + 8, m.date, 6)) continue;
+                    if (ordinal--) continue;
+                    Entry entry;
+                    if (!metadata_entry(index, entry)) return false;
+                    row = {}; strcpy(row.key, entry.file_prefix); row.present = true; row.size = ENTRY_SIZE + 8;
+                    encode_entry(entry, row.data);
+                    SdStorage::put_le32(row.data + ENTRY_SIZE, index);
+                    SdStorage::put_le32(row.data + ENTRY_SIZE + 4, m.generation);
+                    return true;
+                }
+                return false;
+            }, month.count)) return false;
+    }
+    uint8_t proof[8];
+    SdStorage::put_le32(proof, count); SdStorage::put_le32(proof + 4, generation);
+    return Months::put(*storage, IMPORT_PREFIX, "complete", proof, sizeof(proof), true, work);
 }
 
-static bool publish_catalog() {
-    if (storage->exists(CATALOG_BACKUP) &&
-        !storage->remove(CATALOG_BACKUP)) {
-        return false;
+static bool load_catalog() {
+    const uint32_t revision = SdStorage::files_revision(SdStorage::FileScope::Catalog);
+    if (status.ready && validated_files_revision == revision) return true;
+    storage = SdStorage::filesystem();
+    if (!storage) return false;
+    MonthWork owned;
+    if (!owned.value) { set_error("catalog allocation failed"); return false; }
+    auto &work = *owned.value;
+    uint32_t import_generation = 0, import_count = 0;
+    if (!import_catalog(work, import_generation, import_count)) { set_error("catalog import failed"); return false; }
+    struct Scan {
+        uint32_t count = 0, generation = 1, seen = 0;
+        uint8_t *bytes = nullptr;
+    } scan;
+    scan.generation = 1;
+    auto visit = [](const Months::Row &row, void *context) {
+        auto &s = *static_cast<Scan *>(context);
+        Entry entry;
+        if (!row.present || row.size != ENTRY_SIZE + 8 ||
+            !decode_entry(row.data, ENTRY_SIZE, entry) || strcmp(row.key, entry.file_prefix)) return false;
+        const uint32_t index = SdStorage::get_le32(row.data + ENTRY_SIZE);
+        const uint32_t generation = SdStorage::get_le32(row.data + ENTRY_SIZE + 4);
+        if (index >= MAX_ENTRIES || !generation) return false;
+        if (s.bytes) {
+            if (index >= s.count || s.bytes[size_t(index) * ENTRY_SIZE]) return false;
+            memcpy(s.bytes + size_t(index) * ENTRY_SIZE, row.data, ENTRY_SIZE);
+        } else s.count = std::max(s.count, index + 1);
+        s.generation = std::max(s.generation, generation);
+        ++s.seen;
+        return true;
+    };
+    if (!Months::each(*storage, MONTHS_ROOT, work, visit, &scan) || scan.seen != scan.count ||
+        scan.count < import_count || (scan.count && scan.generation < import_generation)) {
+        set_error("catalog validation failed"); return false;
     }
-    if (storage->exists(CATALOG_PATH) &&
-        !storage->rename(CATALOG_PATH, CATALOG_BACKUP)) {
-        return false;
-    }
-    if (!storage->rename(CATALOG_PART, CATALOG_PATH)) {
-        (void)storage->rename(CATALOG_BACKUP, CATALOG_PATH);
-        return false;
-    }
-    if (storage->exists(CATALOG_BACKUP)) storage->remove(CATALOG_BACKUP);
-    return true;
-}
-
-static void recover_catalog() {
-    if (!storage->exists(CATALOG_PATH) && storage->exists(CATALOG_BACKUP)) {
-        if (!storage->rename(CATALOG_BACKUP, CATALOG_PATH)) {
-            set_error("backup recovery failed");
-            return;
+    if (scan.count) {
+        scan.bytes = static_cast<uint8_t *>(aircannect::Memory::alloc_large(size_t(scan.count) * ENTRY_SIZE, scan.count <= 128));
+        if (!scan.bytes) { set_error("catalog allocation failed"); return false; }
+        memset(scan.bytes, 0, size_t(scan.count) * ENTRY_SIZE);
+        scan.seen = 0;
+        if (!Months::each(*storage, MONTHS_ROOT, work, visit, &scan) || scan.seen != scan.count ||
+            revision != SdStorage::files_revision(SdStorage::FileScope::Catalog)) {
+            aircannect::Memory::free(scan.bytes);
+            set_error("catalog validation failed"); return false;
         }
     }
+    if (!scan.count) scan.generation = import_generation;
+    aircannect::Memory::free(entries);
+    entries = scan.bytes; entry_stride = ENTRY_SIZE;
+    initialized = true; validated_files_revision = revision; change_count = 0;
+    portENTER_CRITICAL(&status_mux);
+    status.ready = false; status.entries = scan.count; status.generation = scan.generation;
+    status.error[0] = 0;
+    portEXIT_CRITICAL(&status_mux);
+    Metadata::catalog_reloaded(status.entries, status.generation, metadata_entry);
+    portENTER_CRITICAL(&status_mux);
+    status.ready = true; __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
+    portEXIT_CRITICAL(&status_mux);
+    return true;
 }
 
 }  // namespace
@@ -289,20 +385,10 @@ void init() {
         xSemaphoreGive(mutex);
         return;
     }
-    recover_catalog();
-    if (status.error[0]) { xSemaphoreGive(mutex); return; }
-    if (!initialized && !storage->exists(CATALOG_PATH) && !write_empty_catalog()) {
-        set_error("initialization failed");
-        xSemaphoreGive(mutex);
-        return;
-    }
     if (!load_catalog()) {
         xSemaphoreGive(mutex);
         return;
     }
-    // Only discard recovery copies after the published catalog is validated.
-    if (storage->exists(CATALOG_BACKUP)) storage->remove(CATALOG_BACKUP);
-    if (storage->exists(CATALOG_PART)) storage->remove(CATALOG_PART);
     xSemaphoreGive(mutex);
     Log::logf(CAT_EDF, LOG_INFO,
               "catalog ready entries=%u generation=%u\n",
@@ -322,59 +408,35 @@ bool commit(const Entry &entry) {
             break;
         }
     }
-    Header new_header = {
-        status.entries + (changed_index == status.entries ? 1u : 0u),
-        status.generation + 1,
-        0,
-    };
-    const size_t size = size_t(new_header.count) * ENTRY_SIZE;
-    auto *next = new_header.count <= MAX_ENTRIES ? static_cast<uint8_t *>(
-        aircannect::Memory::alloc_large(size, new_header.count <= 128)) : nullptr;
+    if (status.generation == UINT32_MAX || status.entries >= MAX_ENTRIES && changed_index == status.entries) {
+        xSemaphoreGive(mutex); return false;
+    }
+    const uint32_t count = status.entries + (changed_index == status.entries ? 1 : 0);
+    auto *next = static_cast<uint8_t *>(aircannect::Memory::realloc_large(entries,
+        size_t(count) * ENTRY_SIZE, count <= 128));
     if (!next) { xSemaphoreGive(mutex); return false; }
-    if (entry_stride == V1_ENTRY_SIZE) {
-        for (uint32_t i = 0; i < status.entries; ++i) {
-            memcpy(next + i * ENTRY_SIZE, entries + i * entry_stride, entry_stride);
-            memset(next + i * ENTRY_SIZE + entry_stride, 0, ENTRY_SIZE - entry_stride);
-        }
-    } else if (status.entries) memcpy(next, entries, size_t(status.entries) * ENTRY_SIZE);
-    encode_entry(entry, next + changed_index * ENTRY_SIZE);
-    new_header.entries_crc = crc32_ieee(next, size);
-    uint8_t header_bytes[HEADER_SIZE];
-    encode_header(new_header, header_bytes);
-
-    storage->remove(CATALOG_PART);
-    fs::File output = storage->open(CATALOG_PART, FILE_WRITE);
-    bool success = output && SdStorage::write_exact(output, header_bytes, sizeof(header_bytes));
-    for (size_t at = 0; success && at < size;) {
-        const size_t count = std::min(size - at, SdStorage::WRITE_CHUNK_BYTES);
-        success = SdStorage::write_exact(output, next + at, count);
-        at += count;
-    }
-    if (output) {
-        output.flush();
-        output.close();
+    entries = next;
+    MonthWork work;
+    char prefix[160];
+    uint8_t bytes[ENTRY_SIZE + 8];
+    encode_entry(entry, bytes);
+    SdStorage::put_le32(bytes + ENTRY_SIZE, changed_index);
+    SdStorage::put_le32(bytes + ENTRY_SIZE + 4, status.generation + 1);
+    bool success = work.value && Months::path(MONTHS_ROOT, entry.file_prefix, prefix) &&
+        Months::put(*storage, prefix, entry.file_prefix, bytes, sizeof(bytes), true, *work.value);
+    if (success) {
+        uint8_t proof[8];
+        SdStorage::put_le32(proof, count); SdStorage::put_le32(proof + 4, status.generation + 1);
+        success = Months::put(*storage, IMPORT_PREFIX, "complete", proof, sizeof(proof), true, *work.value);
+        // A committed month may be newer than its manifest after a cut. Reload
+        // that version before another commit, instead of reusing its generation.
+        if (!success) set_error("catalog manifest write failed");
     }
     if (success) {
-        fs::File check = storage->open(CATALOG_PART, FILE_READ);
-        Header verified;
-        success = read_valid_header(check, verified) &&
-            verified.count == new_header.count && verified.generation == new_header.generation &&
-            verified.entries_crc == new_header.entries_crc;
-    }
-    if (success && !publish_catalog()) {
-        success = false;
-        set_error("publication failed");
-    }
-    if (!success) storage->remove(CATALOG_PART);
-
-    if (success) {
-        aircannect::Memory::free(entries);
-        entries = next;
-        entry_stride = ENTRY_SIZE;
-        next = nullptr;
+        memcpy(entries + size_t(changed_index) * ENTRY_SIZE, bytes, ENTRY_SIZE);
         portENTER_CRITICAL(&status_mux);
-        status.entries = new_header.count;
-        status.generation = new_header.generation;
+        status.entries = count;
+        ++status.generation;
         changed_indexes[status.generation % 32] = changed_index;
         if (change_count < 32) ++change_count;
         __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
@@ -384,7 +446,6 @@ bool commit(const Entry &entry) {
                   "catalog commit %s entries=%u generation=%u\n",
                   entry.file_prefix, status.entries, status.generation);
     }
-    aircannect::Memory::free(next);
     xSemaphoreGive(mutex);
     return success;
 }

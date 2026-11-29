@@ -29,6 +29,7 @@
 #include "air10_str_timeline.h"
 #include "air10_clock.h"
 #include "edf_pending.h"
+#include "edf_pending_store.h"
 #include "crc.h"
 #include "debug_log.h"
 #include "edf_catalog.h"
@@ -493,11 +494,13 @@ static void pending_path(const char *prefix, char *path, size_t size) {
     snprintf(path, size, "/airbridge/pending/%s.str", prefix);
 }
 
-enum class PendingRead { Ready, Invalid, Unavailable };
+enum class PendingRead { Ready, Missing, Invalid, Unavailable };
 
-static PendingRead read_pending(const char *path, EdfPending::Record &record) {
+static PendingRead read_legacy_pending(const char *path, EdfPending::Record &record) {
+    errno = 0;
     fs::File file = storage->open(path, FILE_READ);
-    if (!file || file.isDirectory()) return PendingRead::Unavailable;
+    if (!file) return errno == ENOENT ? PendingRead::Missing : PendingRead::Unavailable;
+    if (file.isDirectory()) return PendingRead::Invalid;
     uint8_t bytes[EdfPending::WIRE_SIZE];
     const size_t size = file.size();
     if (size != EdfPending::V3_SIZE && size != sizeof(bytes)) return PendingRead::Invalid;
@@ -506,29 +509,34 @@ static PendingRead read_pending(const char *path, EdfPending::Record &record) {
         ? PendingRead::Ready : PendingRead::Invalid;
 }
 
+static PendingRead read_pending(const char *path, EdfPending::Record &record) {
+    const char *name = strrchr(path, '/');
+    char prefix[16];
+    if (!name || strlen(++name) < 15) return PendingRead::Invalid;
+    memcpy(prefix, name, 15); prefix[15] = 0;
+    const auto result = EdfPending::Store::read(*storage, prefix, record);
+    if (result == StorageMonths::State::Ready) return PendingRead::Ready;
+    if (result == StorageMonths::State::Invalid) return PendingRead::Invalid;
+    if (result == StorageMonths::State::Failed) return PendingRead::Unavailable;
+    StorageMonths::Owned<EdfPending::Store::Table> work;
+    if (!work.value) return PendingRead::Unavailable;
+    if (EdfPending::Store::imported(*storage, *work.value)) return PendingRead::Missing;
+    return read_legacy_pending(path, record);
+}
+
 static bool write_pending(const EdfPending::Record &record) {
-    if ((!storage->exists("/airbridge") && !storage->mkdir("/airbridge")) ||
-        (!storage->exists("/airbridge/pending") && !storage->mkdir("/airbridge/pending")))
-        return false;
-    char path[80], part[88], backup[88];
-    pending_path(record.prefix, path, sizeof(path));
-    snprintf(part, sizeof(part), "%s.part", path);
-    snprintf(backup, sizeof(backup), "%s.bak", path);
-    uint8_t bytes[EdfPending::WIRE_SIZE];
-    EdfPending::encode(record, bytes);
-    storage->remove(part);
-    fs::File file = storage->open(part, FILE_WRITE);
-    if (!file || !SdStorage::write_exact(file, bytes, sizeof(bytes))) return false;
-    file.flush(); file.close();
-    return publish_single_file(part, path, backup);
+    return EdfPending::Store::write(*storage, record);
 }
 
 static bool reject_pending(const char *path) {
-    String rejected(path);
-    rejected += ".rejected";
-    if (storage->exists(rejected) || !storage->rename(path, rejected)) return false;
-    Log::logf(CAT_EDF, LOG_WARN, "STR journal rejected: %s -> %s\n", path, rejected.c_str());
-    return true;
+    const char *name = strrchr(path, '/');
+    if (!name || strlen(name + 1) < 15 || !EdfPending::Store::import(*storage)) return false;
+    char prefix[16]; memcpy(prefix, name + 1, 15); prefix[15] = 0;
+    EdfPending::Record record;
+    const auto stored = EdfPending::Store::read(*storage, prefix, record);
+    if (stored == StorageMonths::State::Missing) return true; // Import quarantined it already.
+    if (stored == StorageMonths::State::Failed) return false;
+    return EdfPending::Store::reject(*storage, prefix);
 }
 
 static bool save_pending(const AirSenseState::Identity &identity,
@@ -551,54 +559,12 @@ static bool save_pending(const AirSenseState::Identity &identity,
 }
 
 static bool recover_pending() {
-    errno = 0;
-    fs::File dir = storage->open("/airbridge/pending");
-    if (!dir) return errno == ENOENT || (!errno && !storage->exists("/airbridge/pending"));
-    if (!dir.isDirectory()) {
-        dir.close();
-        return reject_pending("/airbridge/pending");
+    {
+        StorageMonths::Owned<EdfPending::Store::Table> work;
+        if (!work.value) return false;
+        if (EdfPending::Store::imported(*storage, *work.value)) return true;
     }
-    bool complete = true;
-    fs::File item;
-    while (true) {
-        errno = 0;
-        item = dir.openNextFile();
-        if (!item) return complete && errno == 0;
-        String path = item.path();
-        const bool directory = item.isDirectory();
-        item.close();
-        if (!path.endsWith(".part") && !path.endsWith(".bak")) continue;
-        if (directory) {
-            post_error("directory in STR journal backups");
-            continue;
-        }
-        String target = path.substring(0, path.lastIndexOf('.'));
-        EdfPending::Record record;
-        if (storage->exists(target)) {
-            const auto result = read_pending(target.c_str(), record);
-            if (result == PendingRead::Unavailable) {
-                complete = false;
-                continue;
-            }
-            if (result == PendingRead::Ready) {
-                if (!storage->remove(path)) complete = false;
-                continue;
-            }
-        }
-        const auto copy = read_pending(path.c_str(), record);
-        if (copy == PendingRead::Unavailable) {
-            complete = false;
-            continue;
-        }
-        if (copy == PendingRead::Invalid) {
-            post_error("invalid STR pending journal");
-            continue;
-        }
-        if ((storage->exists(target) && !storage->remove(target)) || !storage->rename(path, target)) {
-            post_error("STR journal recovery failed");
-            complete = false;
-        }
-    }
+    return EdfPending::Store::import(*storage);
 }
 
 static void recover_identification_files() {
@@ -649,9 +615,9 @@ static void recover_str_file() {
         else
             SdStorage::notify_str_changed();
     } else if (storage->exists(FINAL) && storage->exists(BACKUP)) {
-        storage->remove(BACKUP);
+        SdStorage::remove_file(BACKUP);
     }
-    if (storage->exists(PART)) storage->remove(PART);
+    if (storage->exists(PART)) SdStorage::remove_file(PART);
 
     uint32_t records = 0;
     fs::File file = storage->open(FINAL, FILE_READ);
@@ -1443,8 +1409,12 @@ static bool update_str_file(const uint8_t *incoming_record,
     char pending[80];
     if (latest.file_prefix[0]) {
         pending_path(latest.file_prefix, pending, sizeof(pending));
-        if (valid && !storage->exists(pending))
-            valid = save_pending(identity, latest.file_prefix, latest.therapy_day);
+        if (valid) {
+            EdfPending::Record saved;
+            const auto state = read_pending(pending, saved);
+            if (state == PendingRead::Missing) valid = save_pending(identity, latest.file_prefix, latest.therapy_day);
+            else valid = state == PendingRead::Ready;
+        }
     }
     if (!valid || !publish_single_file(PART, FINAL, BACKUP)) {
         storage->remove(PART);
@@ -1881,18 +1851,15 @@ static CatalogRecovery recover_catalog_entry(const char *day, const char *prefix
     strncpy(entry.file_prefix, prefix, sizeof(entry.file_prefix) - 1);
     entry.flags = EdfCatalog::ENTRY_LIVE_COMPLETE;
     if (status.identification_ready) entry.flags |= EdfCatalog::ENTRY_IDENTIFICATION_READY;
-    bool have_intent = false;
-    errno = 0;
-    if (storage->exists(path)) {
-        EdfPending::Record intent;
-        const auto read = read_pending(path, intent);
-        have_intent = read == PendingRead::Ready && !strcmp(intent.prefix, prefix) && !strcmp(intent.day, day);
-        if (!have_intent && (read == PendingRead::Unavailable || !reject_pending(path))) {
-            post_error("cannot recover session journal");
-            return CatalogRecovery::WaitForJournal;
-        }
-        if (have_intent) entry.esp_start = intent.esp_start;
-    } else if (errno && errno != ENOENT) return CatalogRecovery::WaitForJournal;
+    EdfPending::Record intent;
+    const auto pending = read_pending(path, intent);
+    const bool have_intent = pending == PendingRead::Ready && !strcmp(intent.prefix, prefix) && !strcmp(intent.day, day);
+    if (pending == PendingRead::Unavailable ||
+        (pending != PendingRead::Missing && !have_intent && !reject_pending(path))) {
+        post_error("cannot recover session journal");
+        return CatalogRecovery::WaitForJournal;
+    }
+    if (have_intent) entry.esp_start = intent.esp_start;
     if (retry_dir) {
         errno = 0;
         if (!session_files_complete_at(retry_dir, prefix))
@@ -3209,17 +3176,12 @@ static bool allocate_session_buffers(const Air10Edf::Schema &brp_schema,
 }
 
 static void discard_pending() {
-    char path[80], part[88], backup[88];
-    pending_path(status.file_prefix, path, sizeof(path));
-    snprintf(part, sizeof(part), "%s.part", path);
-    snprintf(backup, sizeof(backup), "%s.bak", path);
-    if (storage->remove(path)) {
+    bool removed = false;
+    if (EdfPending::Store::erase(*storage, status.file_prefix, removed) && removed) {
         portENTER_CRITICAL(&status_mux);
         if (status.pending_str) status.pending_str--;
         portEXIT_CRITICAL(&status_mux);
     }
-    storage->remove(part);
-    storage->remove(backup);
 }
 
 static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
@@ -3228,7 +3190,9 @@ static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
     pending_path(status.file_prefix, path, sizeof(path));
     snprintf(part, sizeof(part), "%s.part", path);
     snprintf(backup, sizeof(backup), "%s.bak", path);
-    if (storage->exists(path) || storage->exists(part) || storage->exists(backup))
+    if (storage->exists(path) || storage->exists(part) || storage->exists(backup)) return false;
+    EdfPending::Record previous;
+    if (EdfPending::Store::read(*storage, status.file_prefix, previous) != StorageMonths::State::Missing)
         return false;
     if (segment_state.prefix[0] ||
         EdfCatalog::lookup(status.file_prefix) != EdfCatalog::Lookup::Missing) return false;
@@ -3845,19 +3809,15 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         success = EdfCatalog::snapshot_day(day_text, entries, count);
         bool pending_resolved = false;
         for (uint32_t i = 0; success && summary_ready && i < count; i++) {
-            char path[80];
-            pending_path(entries[i].file_prefix, path, sizeof(path));
-            if (storage->exists(path)) {
-                success = storage->remove(path);
-                if (success) {
-                    pending_resolved = true;
-                    portENTER_CRITICAL(&status_mux);
-                    if (status.pending_str) status.pending_str--;
-                    portEXIT_CRITICAL(&status_mux);
-                } else {
-                    trace.result = "journal_failed";
-                }
-            }
+            bool removed = false;
+            success = EdfPending::Store::erase(*storage, entries[i].file_prefix, removed);
+            if (success && removed) {
+                pending_resolved = true;
+                portENTER_CRITICAL(&status_mux);
+                if (status.pending_str) status.pending_str--;
+                portEXIT_CRITICAL(&status_mux);
+            } else if (!success) trace.result = "journal_failed";
+
         }
         if (success && pending_resolved && count) {
             uint32_t latest = 0;
@@ -3893,45 +3853,8 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
 static bool scan_pending(EdfPending::Record *selected = nullptr) {
     if (selected) *selected = {};
     uint32_t count = 0;
-    const char *error = nullptr;
-    errno = 0;
-    fs::File dir = storage->open("/airbridge/pending");
-    bool complete = dir ? dir.isDirectory() : errno == ENOENT;
-    if (!complete) error = "STR pending directory unavailable";
-    if (dir && dir.isDirectory()) {
-        while (true) {
-            errno = 0;
-            fs::File item = dir.openNextFile();
-            if (!item) {
-                if (errno) {
-                    complete = false;
-                    error = "STR pending directory read failed";
-                }
-                break;
-            }
-            String path = item.path();
-            item.close();
-            if (!path.endsWith(".str")) continue;
-            EdfPending::Record candidate;
-            const PendingRead result = read_pending(path.c_str(), candidate);
-            if (result == PendingRead::Invalid) {
-                if (reject_pending(path.c_str())) continue;
-                count++;
-                error = "STR journal quarantine failed";
-                continue;
-            }
-            count++;
-            if (result == PendingRead::Unavailable) {
-                error = "STR pending journal read failed";
-                continue;
-            }
-            if (!selected) continue;
-            if (strcmp(candidate.prefix, pending_cursor) <= 0) continue;
-            if (!selected->prefix[0] || strcmp(candidate.prefix, selected->prefix) < 0)
-                *selected = candidate;
-        }
-    }
-    dir.close();
+    const bool complete = EdfPending::Store::inventory(*storage, pending_cursor, selected, count);
+    const char *error = complete ? nullptr : "STR pending journal read failed";
     portENTER_CRITICAL(&status_mux);
     if (complete) status.pending_str = count;
     pending_scanned = complete;
@@ -4146,6 +4069,30 @@ static void process_pending() {
     portEXIT_CRITICAL(&status_mux);
 }
 
+static void cleanup_pending_import() {
+    static EdfPending::Store::Cleanup *work = nullptr;
+    static uint32_t files = UINT32_MAX, mount = UINT32_MAX;
+    static bool finished = false;
+    const uint32_t current_files = SdStorage::files_revision();
+    const uint32_t current_mount = SdStorage::mount_revision();
+    if (files != current_files || mount != current_mount) {
+        if (work) { work->~Cleanup(); aircannect::Memory::free(work); work = nullptr; }
+        files = current_files; mount = current_mount; finished = false;
+    }
+    if (finished || journals_deferred || !audit_can_continue() || !SdStorage::try_acquire_idle()) return;
+    if (!work) {
+        void *memory = aircannect::Memory::alloc_large(sizeof(EdfPending::Store::Cleanup));
+        if (memory) work = new (memory) EdfPending::Store::Cleanup;
+    }
+    const auto result = work ? EdfPending::Store::cleanup(*storage, *work) : SdStorage::CleanupResult::Failed;
+    SdStorage::release();
+    if (result != SdStorage::CleanupResult::More) {
+        if (work) { work->~Cleanup(); aircannect::Memory::free(work); work = nullptr; }
+        finished = true;
+        if (result == SdStorage::CleanupResult::Failed) post_error("STR journal cleanup deferred");
+    }
+}
+
 static bool prepare_storage() {
     if (!SdStorage::local_access_allowed()) return false;
     if (!SdStorage::mounted() || segment_state.epoch != SdStorage::card_epoch())
@@ -4319,6 +4266,7 @@ static void recorder_task(void *) {
         } else if (have_storage) {
             reconcile_in_standby();
             process_pending();
+            cleanup_pending_import();
             if (AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
                 !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) &&
