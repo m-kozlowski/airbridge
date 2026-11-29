@@ -116,7 +116,8 @@ void init();
 bool commit(const Entry &entry);
 bool read(uint32_t index, Entry &entry);
 enum class Lookup { Found, Missing, Unavailable };
-Lookup lookup(const char *file_prefix, Entry *entry = nullptr);
+Lookup lookup(const char *file_prefix, Entry *entry = nullptr,
+              uint32_t *index = nullptr);
 bool find(const char *file_prefix, Entry &entry);
 // Caller releases the matching entries with Memory::free, including on errors.
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count);

@@ -91,6 +91,8 @@ uint32_t file_scope_mask(const char *path) {
         {"/airbridge/catalog.bin", catalog | sources},
         {"/airbridge/catalog.bin.part", catalog | sources},
         {"/airbridge/catalog.bin.bak", catalog | sources},
+        {"/airbridge/sources.bin", reports | sessions},
+        {"/airbridge/sources.part", reports | sessions},
         {"/airbridge/pending", recording},
         {"/airbridge/report", reports},
         {"/airbridge/resmed-firmware", firmware},

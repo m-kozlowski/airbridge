@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -31,6 +32,7 @@
 #include "crc.h"
 #include "debug_log.h"
 #include "edf_catalog.h"
+#include "edf_source_observations.h"
 #include "export_sync.h"
 #include "live_stream.h"
 #include "memory_manager.h"
@@ -1588,6 +1590,7 @@ static bool commit_session_catalog(bool identification_ready,
         entry.flags |= EdfCatalog::ENTRY_STR_READY;
     entry.finalized_epoch = static_cast<uint32_t>(time(nullptr));
     entry.esp_start = session_esp_start;
+    EdfCatalog::Sources::invalidate();
     if (!EdfCatalog::commit(entry)) {
         post_error("session catalog commit failed");
         return false;
@@ -1597,6 +1600,7 @@ static bool commit_session_catalog(bool identification_ready,
 
 struct LegacyCopy {
     uint32_t copied = 0, rest_crc = 0;
+    bool published = false;
 };
 
 static bool recover_partial_output(const char *partial_path, LegacyCopy &copy) {
@@ -1763,6 +1767,7 @@ static bool recover_partial_output(const char *partial_path, LegacyCopy &copy) {
         return false;
     }
 
+    copy.published = true;
     Log::logf(CAT_EDF, LOG_INFO,
               "recovered %s (%u records)\n", final_path, records);
     return true;
@@ -1867,11 +1872,16 @@ struct CatalogAudit {
     SdStorage::Session lease;
     SdStorage::Reader reader;
     LegacyCopy copy;
+    EdfCatalog::Sources::Observation *observations = nullptr;
+    EdfCatalog::Entry *source_entries = nullptr;
+    uint32_t source_count = 0, source_at = 0, observation_count = 0;
+    bool sources_started = false, sources_listed = false, sources_finished = false;
     AuditItem *days = nullptr, *partials = nullptr, *sessions = nullptr;
     char dir[40] = "/DATALOG";
     size_t index = 0, processed = 0;
     bool root_done = false, listed = false;
-    uint32_t retry_at = 0, revision = 0;
+    uint32_t retry_at = 0, revision = 0, mount = 0;
+    uint64_t epoch = 0;
 };
 static CatalogAudit audit;
 
@@ -1890,12 +1900,24 @@ static void pop_item(AuditItem *&head) {
 static void reset_audit() {
     end_audit_read();
     audit.copy = {};
+    EdfCatalog::Sources::reset();
+    while (audit.observations) {
+        auto *next = audit.observations->next;
+        aircannect::Memory::free(audit.observations);
+        audit.observations = next;
+    }
+    aircannect::Memory::free(audit.source_entries);
+    audit.source_entries = nullptr;
+    audit.source_count = audit.source_at = audit.observation_count = 0;
+    audit.sources_started = audit.sources_listed = audit.sources_finished = false;
     for (auto list : {&audit.days, &audit.partials, &audit.sessions})
         while (*list) pop_item(*list);
     strcpy(audit.dir, "/DATALOG");
     audit.root_done = audit.listed = false;
     audit.processed = audit.retry_at = 0;
     audit.revision = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
+    audit.mount = SdStorage::mount_revision();
+    audit.epoch = SdStorage::card_epoch();
 }
 
 static bool push_item(AuditItem *&list, const char *name, uint32_t modified) {
@@ -1930,6 +1952,36 @@ static bool audit_catalog_entry(const char *day, const char *directory,
     return true;
 }
 
+static bool observe_source(const SdStorage::Reader::Entry &entry) {
+    if (entry.directory || strlen(entry.name) != 23 || entry.name[15] != '_') return true;
+    const bool crc = !strcasecmp(entry.name + 19, ".crc");
+    if (!crc && strcasecmp(entry.name + 19, ".edf")) return true;
+    size_t file = 0;
+    for (; file < EdfCatalog::SESSION_FILE_COUNT; ++file)
+        if (!strncasecmp(entry.name + 16, EdfCatalog::SESSION_SUFFIXES[file], 3)) break;
+    if (file == EdfCatalog::SESSION_FILE_COUNT) return true;
+    char brp[24], prefix[16];
+    snprintf(brp, sizeof(brp), "%.15s_BRP.edf", entry.name);
+    if (!parse_brp_file_prefix(brp, prefix, sizeof(prefix)) || entry.size > UINT32_MAX) return false;
+    auto *item = audit.observations;
+    while (item && strcmp(item->prefix, prefix)) item = item->next;
+    if (!item) {
+        if (audit.observation_count == 4096) return false;
+        void *memory = aircannect::Memory::alloc_large(sizeof(*item), false);
+        if (!memory) return false;
+        item = new (memory) EdfCatalog::Sources::Observation;
+        strcpy(item->prefix, prefix);
+        item->next = audit.observations;
+        audit.observations = item;
+        ++audit.observation_count;
+    }
+    if (crc) file += EdfCatalog::SESSION_FILE_COUNT;
+    item->present |= 1u << file;
+    item->sizes[file] = entry.size;
+    item->modified[file] = uint32_t(entry.fdate) << 16 | entry.ftime;
+    return true;
+}
+
 static bool audit_item(const SdStorage::Reader::Entry &entry) {
     if (!audit.root_done) {
         uint16_t day;
@@ -1937,6 +1989,7 @@ static bool audit_item(const SdStorage::Reader::Entry &entry) {
             push_item(audit.days, entry.name, 0);
     }
     if (entry.directory) return true;
+    if (!observe_source(entry)) return false;
     char prefix[16];
     if (parse_brp_file_prefix(entry.name, prefix, sizeof(prefix)))
         return push_item(audit.sessions, prefix, entry.modified);
@@ -1957,6 +2010,14 @@ static bool audit_item(const SdStorage::Reader::Entry &entry) {
 }
 
 static bool audit_slice() {
+    if (!audit.sources_started) {
+        if (!audit.lease.valid() && !audit.lease.begin()) return true;
+        const auto step = EdfCatalog::Sources::begin(audit.lease);
+        end_audit_read();
+        if (step == EdfCatalog::Sources::Step::Error) return false;
+        audit.sources_started = step == EdfCatalog::Sources::Step::Ready;
+        return true;
+    }
     // Directory reads are separate executor requests. A recording revokes the
     // reader; a waiting background client gets the next turn after eight names.
     if (!audit.listed) {
@@ -1991,23 +2052,58 @@ static bool audit_slice() {
     }
     if (audit.root_done && (audit.partials || audit.sessions)) {
         if (!SdStorage::try_acquire_idle()) return true;
-        bool ok;
+        bool ok, recovered_partial = false;
         if (auto *p = audit.partials) {
             char path[96];
             snprintf(path, sizeof(path), "%s/%s", audit.dir, p->name);
             ok = recover_partial_output(path, audit.copy);
-            if (ok && !audit.copy.copied) pop_item(audit.partials);
+            if (ok && !audit.copy.copied) { pop_item(audit.partials); recovered_partial = audit.copy.published; }
         } else {
             const auto *entry = audit.sessions;
             ok = audit_catalog_entry(audit.days->name, audit.dir, entry->name, entry->modified);
             if (ok) pop_item(audit.sessions);
         }
         SdStorage::release();
+        if (recovered_partial) reset_audit(); // Finalized paths were not in this listing.
         return ok;
     }
-    if (audit.root_done && audit.days) pop_item(audit.days);
+    if (audit.root_done && audit.days) {
+        if (!audit.lease.valid() && !audit.lease.begin()) return true;
+        if (!audit.sources_listed) {
+            if (!audit.lease.run([&](fs::FS &) {
+                return EdfCatalog::snapshot_day(audit.days->name, audit.source_entries, audit.source_count);
+            })) return false;
+            audit.sources_listed = true;
+        }
+        if (audit.source_at < audit.source_count) {
+            const auto &entry = audit.source_entries[audit.source_at];
+            auto *observed = audit.observations;
+            while (observed && strcmp(observed->prefix, entry.file_prefix)) observed = observed->next;
+            if (!EdfCatalog::Sources::record(audit.lease, entry, observed)) return false;
+            ++audit.source_at;
+            end_audit_read();
+            return true;
+        }
+        aircannect::Memory::free(audit.source_entries);
+        audit.source_entries = nullptr;
+        audit.source_count = audit.source_at = audit.observation_count = 0;
+        audit.sources_listed = false;
+        while (audit.observations) {
+            auto *next = audit.observations->next;
+            aircannect::Memory::free(audit.observations);
+            audit.observations = next;
+        }
+        end_audit_read();
+        pop_item(audit.days);
+    }
     audit.root_done = true;
     if (!audit.days) {
+        if (!audit.sources_finished) {
+            if (!audit.lease.valid() && !audit.lease.begin()) return true;
+            audit.sources_finished = EdfCatalog::Sources::finish(audit.lease);
+            end_audit_read();
+            if (!audit.sources_finished) return false;
+        }
         if (!SdStorage::try_acquire_idle()) return true;
         bool ok = save_segment_state("", "", false);
         SdStorage::release();
@@ -2021,16 +2117,29 @@ static bool audit_slice() {
 }
 
 static void reconcile_in_standby() {
-    if (!segment_state.audit || segment_state.prefix[0]) return;
+    if (segment_state.prefix[0]) return;
+    if (!segment_state.audit && EdfCatalog::Sources::ready()) return;
+    if (!segment_state.audit) {
+        reset_audit();
+        segment_state.audit = true;
+    }
     if (!AirSenseState::local_background_allowed() || therapy_wanted || therapy_start_pending) {
         end_audit_read();
         return;
     }
     if (audit.retry_at && int32_t(millis() - audit.retry_at) < 0) return;
-    if (audit.revision != SdStorage::files_revision(SdStorage::FileScope::SessionFiles))
+    audit.retry_at = 0;
+    if (audit.revision != SdStorage::files_revision(SdStorage::FileScope::SessionFiles) ||
+        audit.mount != SdStorage::mount_revision() || audit.epoch != SdStorage::card_epoch() ||
+        EdfCatalog::Sources::stale())
         reset_audit();
     if (!audit_slice()) {
-        end_audit_read();
+        if (!AirSenseState::local_background_allowed() || !SdStorage::local_access_allowed()) {
+            end_audit_read();
+            return;
+        }
+        reset_audit();
+        EdfCatalog::Sources::fail();
         audit.retry_at = millis() + 5000;
         post_error("recorder card scan deferred");
     }
@@ -3908,6 +4017,7 @@ static bool prepare_storage() {
             }
             storage_ready = load_segment_state(SdStorage::card_epoch()) && recover_open_segment();
             if (storage_ready) {
+                segment_state.audit = true;
                 SdStorage::recorder_usb_ready(segment_state.epoch);
                 Log::logf(CAT_EDF, LOG_INFO, "SD prepared in %lu us; /DATALOG scan %s\n",
                           static_cast<unsigned long>(micros() - started_us),

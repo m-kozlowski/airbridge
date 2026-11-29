@@ -399,7 +399,7 @@ bool read(uint32_t index, Entry &entry) {
     return success;
 }
 
-Lookup lookup(const char *file_prefix, Entry *entry) {
+Lookup lookup(const char *file_prefix, Entry *entry, uint32_t *index) {
     if (!mutex || !file_prefix ||
         strlen(file_prefix) != 15 ||
         xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) {
@@ -412,6 +412,7 @@ Lookup lookup(const char *file_prefix, Entry *entry) {
         for (uint32_t i = 0; i < status.entries; i++) {
             const auto *bytes = entries + size_t(i) * entry_stride;
             if (!memcmp(bytes + 8, file_prefix, 15)) {
+                if (index) *index = i;
                 result = !entry || decode_entry(bytes, entry_stride, *entry)
                     ? Lookup::Found : Lookup::Unavailable;
                 break;
@@ -509,7 +510,7 @@ bool commit(const Entry &) { return false; }
 bool changes_since(uint32_t, Changes &out) { out = {}; return false; }
 bool read(uint32_t, Entry &) { return false; }
 bool find(const char *, Entry &) { return false; }
-Lookup lookup(const char *, Entry *) { return Lookup::Unavailable; }
+Lookup lookup(const char *, Entry *, uint32_t *) { return Lookup::Unavailable; }
 bool snapshot_day(const char *, Entry *&out, uint32_t &count) {
     out = nullptr;
     count = 0;

@@ -64,6 +64,7 @@ Result::Result(Result &&other) noexcept
 #include "air10_str_timeline.h"
 #include "airsense_state.h"
 #include "edf_catalog.h"
+#include "edf_source_observations.h"
 #include "debug_log.h"
 #include "memory_manager.h"
 #include "large_text_buffer.h"
@@ -135,19 +136,7 @@ constexpr ChannelSpec CHANNELS[] = {
 constexpr size_t CHANNEL_COUNT = sizeof(CHANNELS) / sizeof(CHANNELS[0]);
 
 // Sidecars are identity inputs, not recomputed source-data checksums.
-struct SourceKey {
-    uint64_t sizes[5] = {};
-    uint32_t modified[5] = {};  // Raw FAT fdate:ftime, never a TZ-derived epoch.
-    uint8_t sidecars[5][8] = {};
-    uint8_t present = 0, checksums = 0;
-
-    bool operator==(const SourceKey &other) const {
-        return present == other.present && checksums == other.checksums &&
-            !memcmp(sizes, other.sizes, sizeof(sizes)) &&
-            !memcmp(modified, other.modified, sizeof(modified)) &&
-            !memcmp(sidecars, other.sidecars, sizeof(sidecars));
-    }
-};
+using SourceKey = EdfCatalog::Sources::Key;
 struct IndexedSession {
     EdfCatalog::Entry entry = {};
     SourceKey key;
@@ -660,7 +649,7 @@ uint32_t background_retry = 0;
 bool backfill_enabled = true;
 IndexedSession *index = nullptr;
 size_t index_count = 0;
-uint32_t catalog_generation = 0, file_revision = 0;
+uint32_t catalog_generation = 0, file_revision = 0, source_revision = 0, scanning_sources = 0;
 uint32_t observed_files = 0;  // Protected by status_mux.
 uint32_t invalidation_generation = 0, indexed_invalidation = 0;
 bool index_ready = false;
@@ -943,31 +932,6 @@ bool catalog_day(const char *text, uint16_t &out) {
     return true;
 }
 
-bool fingerprint(const SdStorage::Session &session, IndexedSession &entry) {
-    entry.key = {};
-    for (uint8_t i = 0; i < 5; ++i) {
-        char path[96];
-        source_path(entry, i, "edf", path);
-        SdStorage::FileInfo info;
-        if (!session.run([&](fs::FS &) { return SdStorage::file_info(path, info); })) return false;
-        if (info.present && !info.directory) {
-            entry.key.sizes[i] = info.size;
-            entry.key.modified[i] = uint32_t(info.fdate) << 16 | info.ftime;
-            entry.key.present |= 1u << i;
-        }
-        source_path(entry, i, "crc", path);
-        SdStorage::Reader reader;
-        if (!reader.open(session, path)) {
-            if (!reader.missing()) return false;
-            continue;
-        }
-        if (reader.size() != 8) continue;
-        if (!reader.read_at(0, entry.key.sidecars[i], 8)) return false;
-        entry.key.checksums |= 1u << i;
-    }
-    return true;
-}
-
 bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) {
     index_failure = IndexFailure::Error;
     index_error = "catalog_status";
@@ -982,20 +946,29 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
         else if (!changes.catalog.ready) index_failure = IndexFailure::WaitingCatalog;
         return false;
     }
+    if (!EdfCatalog::Sources::ready()) {
+        index_failure = EdfCatalog::Sources::failed() ? IndexFailure::Error : IndexFailure::WaitingCatalog;
+        index_error = "source_observations";
+        return false;
+    }
+    const uint32_t sources = EdfCatalog::Sources::revision();
     const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Reports);
     const uint32_t invalidation = __atomic_load_n(&invalidation_generation, __ATOMIC_ACQUIRE);
     const bool invalidated = invalidation != indexed_invalidation;
-    if (index_ready && !invalidated && changes.catalog.generation == catalog_generation && files == file_revision)
+    const bool sources_changed = sources != source_revision;
+    if (index_ready && !invalidated && !sources_changed && changes.catalog.generation == catalog_generation && files == file_revision)
         return true;
-    const bool resume = index_scan.active && index_scan.catalog == changes.catalog.generation &&
+    const bool resume = index_scan.active && scanning_sources == sources && index_scan.catalog == changes.catalog.generation &&
         index_scan.files == files && index_scan.invalidation == invalidation &&
         changes.catalog.entries == index_count;
     if (!resume) {
         // A changed source invalidates the partially updated in-memory index.
         // Mere SD/therapy preemption retains both the cursor and change flags.
-        const bool full = index_scan.active || !index_ready || invalidated || !incremental ||
+        const bool full = index_scan.active || !index_ready || invalidated || (sources_changed && changes.catalog.generation == catalog_generation) || !incremental ||
             files != file_revision || changes.catalog.entries < index_count;
-        if (full) { invalidate_day(); invalidate_str(); dataset_id[0] = 0; }
+        if (full && (!index_ready || invalidated || files != file_revision || !incremental)) {
+            invalidate_day(); invalidate_str(); dataset_id[0] = 0;
+        }
         const auto old_generation = rebuild_generation;
         if (!dataset(session, job && job->request.action == Action::Reindex)) {
             index_error = "dataset_identity"; return false;
@@ -1020,6 +993,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
         }
         index_scan = {true, full, !index_ready || changes.catalog.entries < old_count, false,
                       changes.catalog.generation, files, invalidation, millis(), 0, 0};
+        scanning_sources = sources;
         index_scan.new_dataset = old_generation != rebuild_generation;
         index_ready = false;
     } else ++index_scan.resumes;
@@ -1046,7 +1020,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
             ((index[i].entry.flags ^ next.entry.flags) & EdfCatalog::ENTRY_LIVE_COMPLETE);
         if (index_scan.full || changed) {
             index_error = "source_fingerprint";
-            if (!fingerprint(session, next)) return false;
+            if (!EdfCatalog::Sources::read(session, i, next.entry, next.key)) return false;
             const bool key_changed = !(index[i].key == next.key);
             if (changed || key_changed) {
                 if (index[i].day) invalidate_day(index[i].day);
@@ -1097,6 +1071,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
     index_ready = true;
     if ((detail_changed || summary_changed) && !invalidated) __atomic_add_fetch(&data_revision, 1, __ATOMIC_RELEASE);
     portENTER_CRITICAL(&status_mux);
+    source_revision = sources;
     status.catalog_generation = catalog_generation;
     status.files_revision = file_revision;
     status.sessions = index_count;
@@ -4492,7 +4467,8 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
 bool dirty() {
     EdfCatalog::Status catalog;
     EdfCatalog::get_status(catalog);
-    return !index_ready || __atomic_load_n(&invalidation_generation, __ATOMIC_ACQUIRE) != indexed_invalidation ||
+    return !index_ready || !EdfCatalog::Sources::ready() || source_revision != EdfCatalog::Sources::revision() ||
+        __atomic_load_n(&invalidation_generation, __ATOMIC_ACQUIRE) != indexed_invalidation ||
         catalog.generation != catalog_generation ||
         SdStorage::files_revision(SdStorage::FileScope::Reports) != file_revision;
 }
@@ -4718,8 +4694,20 @@ bool work_once() {
         return false;
     }
     maintenance_wait("working");
-    if (job && job->request.action == Action::Reindex && !job->card_invalidated)
+    if (job && job->request.action == Action::Reindex && !job->card_invalidated) {
         job->card_invalidated = session.invalidate_card();
+        if (job->card_invalidated) EdfCatalog::Sources::force_recheck();
+    }
+    // Waiting for the shared recorder scan is not useful foreground work.
+    // In particular, REINDEX must not exhaust its turns before committing the
+    // new rebuild generation and let old-generation backfill run in between.
+    if (!EdfCatalog::Sources::ready() && !EdfCatalog::Sources::failed()) {
+        session.end();
+        maintenance_wait("catalog_not_ready");
+        defer_job(job, "catalog_not_ready");
+        publish(State::WaitingStorage, "catalog_not_ready");
+        return false;
+    }
     if (job) {
         if (!job->background && foreground_turns < FOREGROUND_BURST) ++foreground_turns;
         if (!job->background && job->request.action != Action::Days) days_turns = 0;
@@ -5089,7 +5077,7 @@ void init() {
 }
 
 void tick() {
-    static uint32_t observed_catalog = 0, checked_results = 0;
+    static uint32_t observed_catalog = 0, observed_sources = 0, checked_results = 0;
     static bool checked_access = false;
     static OximetryInputs checked_oxi_inputs{};
     const bool local = SdStorage::local_access_allowed();
@@ -5140,7 +5128,9 @@ void tick() {
     if (!local) publish(State::Blocked, "usb_storage");
     else if (!mounted) publish(State::Blocked, "no_sd");
     else if (!available && worker_task) publish(State::Blocked, "not_idle");
-    if (wake && (changed || observed_catalog != catalog)) {
+    const uint32_t sources = EdfCatalog::Sources::revision();
+    if (wake && (changed || observed_catalog != catalog || observed_sources != sources)) {
+        observed_sources = sources;
         observed_catalog = catalog;
         xSemaphoreGive(wake);
     }
