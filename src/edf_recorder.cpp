@@ -1868,14 +1868,19 @@ struct AuditItem {
     char name[32];
 };
 
+constexpr uint32_t AUDIT_SOURCE_BATCH = 8;
+static_assert(AUDIT_SOURCE_BATCH * sizeof(EdfCatalog::Sources::Observation) <= 1024,
+              "source observations must leave room for the verification bitmap");
+
 struct CatalogAudit {
     SdStorage::Session lease;
     SdStorage::Reader reader;
     LegacyCopy copy;
     EdfCatalog::Sources::Observation *observations = nullptr;
-    EdfCatalog::Entry *source_entries = nullptr;
-    uint32_t source_count = 0, source_at = 0, observation_count = 0;
-    bool sources_started = false, sources_listed = false, sources_finished = false;
+    uint32_t source_at = 0, observation_count = 0;
+    char source_after[16] = {};
+    bool sources_started = false, source_more = false, sources_finished = false;
+    uint32_t progress = 0;
     AuditItem *days = nullptr, *partials = nullptr, *sessions = nullptr;
     char dir[40] = "/DATALOG";
     size_t index = 0, processed = 0;
@@ -1886,6 +1891,7 @@ struct CatalogAudit {
 static CatalogAudit audit;
 
 static void end_audit_read() {
+    EdfCatalog::Sources::close_reader();
     audit.reader.close();
     audit.lease.end();
     audit.index = 0;
@@ -1901,15 +1907,11 @@ static void reset_audit() {
     end_audit_read();
     audit.copy = {};
     EdfCatalog::Sources::reset();
-    while (audit.observations) {
-        auto *next = audit.observations->next;
-        aircannect::Memory::free(audit.observations);
-        audit.observations = next;
-    }
-    aircannect::Memory::free(audit.source_entries);
-    audit.source_entries = nullptr;
-    audit.source_count = audit.source_at = audit.observation_count = 0;
-    audit.sources_started = audit.sources_listed = audit.sources_finished = false;
+    aircannect::Memory::free(audit.observations);
+    audit.observations = nullptr;
+    audit.source_at = audit.observation_count = 0;
+    audit.source_after[0] = 0;
+    audit.sources_started = audit.source_more = audit.sources_finished = false;
     for (auto list : {&audit.days, &audit.partials, &audit.sessions})
         while (*list) pop_item(*list);
     strcpy(audit.dir, "/DATALOG");
@@ -1963,18 +1965,29 @@ static bool observe_source(const SdStorage::Reader::Entry &entry) {
     char brp[24], prefix[16];
     snprintf(brp, sizeof(brp), "%.15s_BRP.edf", entry.name);
     if (!parse_brp_file_prefix(brp, prefix, sizeof(prefix)) || entry.size > UINT32_MAX) return false;
-    auto *item = audit.observations;
-    while (item && strcmp(item->prefix, prefix)) item = item->next;
-    if (!item) {
-        if (audit.observation_count == 4096) return false;
-        void *memory = aircannect::Memory::alloc_large(sizeof(*item), false);
-        if (!memory) return false;
-        item = new (memory) EdfCatalog::Sources::Observation;
-        strcpy(item->prefix, prefix);
-        item->next = audit.observations;
-        audit.observations = item;
-        ++audit.observation_count;
+    if (strcmp(prefix, audit.source_after) <= 0) return true;
+    if (!audit.observations) {
+        audit.observations = static_cast<EdfCatalog::Sources::Observation *>(
+            aircannect::Memory::alloc_large(sizeof(*audit.observations) * AUDIT_SOURCE_BATCH, true));
+        if (!audit.observations) return false;
     }
+    auto *item = audit.observations;
+    uint32_t slot = 0, greatest = 0;
+    for (; slot < audit.observation_count; ++slot) {
+        if (!strcmp(item[slot].prefix, prefix)) break;
+        if (strcmp(item[slot].prefix, item[greatest].prefix) > 0) greatest = slot;
+    }
+    if (slot == audit.observation_count) {
+        if (slot == AUDIT_SOURCE_BATCH) {
+            audit.source_more = true;
+            if (strcmp(prefix, item[greatest].prefix) >= 0) return true;
+            slot = greatest;
+        } else ++audit.observation_count;
+        item[slot] = {};
+        strcpy(item[slot].prefix, prefix);
+    }
+    item += slot;
+    if (!crc && file == 0) item->brp_modified = entry.modified;
     if (crc) file += EdfCatalog::SESSION_FILE_COUNT;
     item->present |= 1u << file;
     item->sizes[file] = entry.size;
@@ -1991,8 +2004,8 @@ static bool audit_item(const SdStorage::Reader::Entry &entry) {
     if (entry.directory) return true;
     if (!observe_source(entry)) return false;
     char prefix[16];
-    if (parse_brp_file_prefix(entry.name, prefix, sizeof(prefix)))
-        return push_item(audit.sessions, prefix, entry.modified);
+    if (parse_brp_file_prefix(entry.name, prefix, sizeof(prefix))) return true;
+    if (audit.source_after[0]) return true;
     if (!has_suffix(entry.name, ".edf.part") || strlen(entry.name) != 28) return true;
     if (entry.size < 256) {
         Log::logf(CAT_EDF, LOG_WARN, "keeping short legacy EDF header: %s/%s\n", audit.dir, entry.name);
@@ -2009,6 +2022,13 @@ static bool audit_item(const SdStorage::Reader::Entry &entry) {
     return true;
 }
 
+static bool audit_can_continue() {
+    return AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
+        !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
+        !uxQueueMessagesWaiting(raw_queue) && !uxQueueMessagesWaiting(control_queue);
+}
+
 static bool audit_slice() {
     if (!audit.sources_started) {
         if (!audit.lease.valid() && !audit.lease.begin()) return true;
@@ -2016,6 +2036,7 @@ static bool audit_slice() {
         end_audit_read();
         if (step == EdfCatalog::Sources::Step::Error) return false;
         audit.sources_started = step == EdfCatalog::Sources::Step::Ready;
+        ++audit.progress;
         return true;
     }
     // Directory reads are separate executor requests. A recording revokes the
@@ -2039,13 +2060,15 @@ static bool audit_slice() {
         // cooperative turn always advances; each next still checks the lease
         // and can be revoked immediately for therapy, USB or card loss.
         for (int i = 0; !audit.listed && i < 8;) {
+            if (!audit_can_continue()) { end_audit_read(); return true; }
             SdStorage::Reader::Entry entry{};
             bool end = false;
             if (!audit.reader.next(entry, end)) { end_audit_read(); return false; }
-            if (end) { end_audit_read(); audit.listed = true; break; }
+            if (end) { end_audit_read(); audit.listed = true; ++audit.progress; break; }
             if (++audit.index <= audit.processed) continue;
             if (!audit_item(entry)) return false;
             audit.processed = audit.index;
+            ++audit.progress;
             ++i;
         }
         return true;
@@ -2057,44 +2080,59 @@ static bool audit_slice() {
             char path[96];
             snprintf(path, sizeof(path), "%s/%s", audit.dir, p->name);
             ok = recover_partial_output(path, audit.copy);
-            if (ok && !audit.copy.copied) { pop_item(audit.partials); recovered_partial = audit.copy.published; }
+            if (ok && !audit.copy.copied) { pop_item(audit.partials); recovered_partial = audit.copy.published; ++audit.progress; }
         } else {
             const auto *entry = audit.sessions;
             ok = audit_catalog_entry(audit.days->name, audit.dir, entry->name, entry->modified);
-            if (ok) pop_item(audit.sessions);
+            if (ok) { pop_item(audit.sessions); ++audit.progress; }
         }
         SdStorage::release();
         if (recovered_partial) reset_audit(); // Finalized paths were not in this listing.
         return ok;
     }
     if (audit.root_done && audit.days) {
-        if (!audit.lease.valid() && !audit.lease.begin()) return true;
-        if (!audit.sources_listed) {
+        if (audit.source_at < audit.observation_count) {
+            const auto &observed = audit.observations[audit.source_at];
+            if (audit.lease.yield_requested()) { end_audit_read(); return true; }
+            if (!audit.lease.valid() && !audit.lease.begin()) return true;
+            EdfCatalog::Entry entry;
+            auto found = EdfCatalog::Lookup::Unavailable;
             if (!audit.lease.run([&](fs::FS &) {
-                return EdfCatalog::snapshot_day(audit.days->name, audit.source_entries, audit.source_count);
+                found = EdfCatalog::lookup(observed.prefix, &entry);
+                return found != EdfCatalog::Lookup::Unavailable;
             })) return false;
-            audit.sources_listed = true;
-        }
-        if (audit.source_at < audit.source_count) {
-            const auto &entry = audit.source_entries[audit.source_at];
-            auto *observed = audit.observations;
-            while (observed && strcmp(observed->prefix, entry.file_prefix)) observed = observed->next;
-            if (!EdfCatalog::Sources::record(audit.lease, entry, observed)) return false;
+            if (found == EdfCatalog::Lookup::Missing && (observed.present & 1)) {
+                end_audit_read();
+                if (!SdStorage::try_acquire_idle()) return true;
+                const bool ok = audit_catalog_entry(audit.days->name, audit.dir,
+                                                    observed.prefix, observed.brp_modified);
+                found = ok ? EdfCatalog::lookup(observed.prefix, &entry) : EdfCatalog::Lookup::Unavailable;
+                SdStorage::release();
+                if (found == EdfCatalog::Lookup::Unavailable) return false;
+                if (!audit.lease.begin()) return true;
+            }
+            if (found == EdfCatalog::Lookup::Found &&
+                !EdfCatalog::Sources::record(audit.lease, entry, &observed)) return false;
             ++audit.source_at;
-            end_audit_read();
+            ++audit.progress;
             return true;
         }
-        aircannect::Memory::free(audit.source_entries);
-        audit.source_entries = nullptr;
-        audit.source_count = audit.source_at = audit.observation_count = 0;
-        audit.sources_listed = false;
-        while (audit.observations) {
-            auto *next = audit.observations->next;
-            aircannect::Memory::free(audit.observations);
-            audit.observations = next;
+        if (audit.source_more) {
+            for (uint32_t i = 0; i < audit.observation_count; ++i)
+                if (strcmp(audit.observations[i].prefix, audit.source_after) > 0)
+                    strcpy(audit.source_after, audit.observations[i].prefix);
+            audit.source_at = audit.observation_count = 0;
+            audit.source_more = false;
+            audit.processed = 0;
+            audit.listed = false;
+            ++audit.progress;
+            return true;
         }
+        audit.source_at = audit.observation_count = 0;
+        audit.source_after[0] = 0;
         end_audit_read();
         pop_item(audit.days);
+        ++audit.progress;
     }
     audit.root_done = true;
     if (!audit.days) {
@@ -2107,12 +2145,18 @@ static bool audit_slice() {
         if (!SdStorage::try_acquire_idle()) return true;
         bool ok = save_segment_state("", "", false);
         SdStorage::release();
-        if (ok) Log::logf(CAT_EDF, LOG_INFO, "recorder card scan complete\n");
+        if (ok) {
+            aircannect::Memory::free(audit.observations);
+            audit.observations = nullptr;
+            ++audit.progress;
+            Log::logf(CAT_EDF, LOG_INFO, "recorder card scan complete\n");
+        }
         return ok;
     }
     snprintf(audit.dir, sizeof(audit.dir), "/DATALOG/%.8s", audit.days->name);
     audit.processed = 0;
     audit.listed = false;
+    ++audit.progress;
     return true;
 }
 
@@ -2123,7 +2167,7 @@ static void reconcile_in_standby() {
         reset_audit();
         segment_state.audit = true;
     }
-    if (!AirSenseState::local_background_allowed() || therapy_wanted || therapy_start_pending) {
+    if (!audit_can_continue()) {
         end_audit_read();
         return;
     }
@@ -2133,16 +2177,24 @@ static void reconcile_in_standby() {
         audit.mount != SdStorage::mount_revision() || audit.epoch != SdStorage::card_epoch() ||
         EdfCatalog::Sources::stale())
         reset_audit();
-    if (!audit_slice()) {
-        if (!AirSenseState::local_background_allowed() || !SdStorage::local_access_allowed()) {
-            end_audit_read();
-            return;
+    const uint32_t started = millis();
+    // Useful work gets one bounded turn, then STR and frame/control handling
+    // run in the existing recorder loop. Denial ends the turn immediately.
+    for (unsigned steps = 0; steps < 32 && uint32_t(millis() - started) < 100; ++steps) {
+        if (!audit_can_continue()) break;
+        const uint32_t before = audit.progress;
+        if (!audit_slice()) {
+            if (audit_can_continue()) {
+                EdfCatalog::Sources::fail();
+                audit.retry_at = millis() + 5000;
+                post_error("recorder card scan deferred");
+            }
+            break;
         }
-        reset_audit();
-        EdfCatalog::Sources::fail();
-        audit.retry_at = millis() + 5000;
-        post_error("recorder card scan deferred");
+        if (audit.progress == before || !segment_state.audit) break;
     }
+    end_audit_read();
+
 }
 
 static bool render_output_header(OutputFile &output, uint32_t records,

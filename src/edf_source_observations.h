@@ -15,15 +15,17 @@ struct Key {
 
 // One day's unfinished observations belong to the recorder's existing audit.
 struct Observation {
-    Observation *next = nullptr;
     char prefix[16] = {};
     uint32_t sizes[10] = {}, modified[10] = {};
     uint16_t present = 0;
+    uint32_t brp_modified = 0;
 };
 
-enum class Step : uint8_t { More, Ready, Error };
+enum class Step : uint8_t { Ready, Error };
 // All mutation APIs below run only on the recorder worker, with an SD session.
 void reset();
+void close_reader();
+size_t scratch_bytes();
 Step begin(const SdStorage::Session &session);
 bool record(const SdStorage::Session &session, const Entry &entry,
             const Observation *observed);
@@ -37,6 +39,6 @@ uint32_t revision();
 void force_recheck();
 void invalidate();
 bool read(const SdStorage::Session &session, uint32_t index,
-          const Entry &entry, Key &key);
+          const Entry &entry, Key &key, SdStorage::Reader *shared = nullptr);
 
 }  // namespace EdfCatalog::Sources

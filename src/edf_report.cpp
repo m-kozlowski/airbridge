@@ -933,6 +933,7 @@ bool catalog_day(const char *text, uint16_t &out) {
 }
 
 bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) {
+    SdStorage::Reader source_reader;
     index_failure = IndexFailure::Error;
     index_error = "catalog_status";
     index_error_entry = SIZE_MAX;
@@ -1020,7 +1021,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
             ((index[i].entry.flags ^ next.entry.flags) & EdfCatalog::ENTRY_LIVE_COMPLETE);
         if (index_scan.full || changed) {
             index_error = "source_fingerprint";
-            if (!EdfCatalog::Sources::read(session, i, next.entry, next.key)) return false;
+            if (!EdfCatalog::Sources::read(session, i, next.entry, next.key, &source_reader)) return false;
             const bool key_changed = !(index[i].key == next.key);
             if (changed || key_changed) {
                 if (index[i].day) invalidate_day(index[i].day);

@@ -17,20 +17,24 @@ bool Key::operator==(const Key &other) const {
 #include <Arduino.h>
 #include <algorithm>
 #include "crc.h"
+#include "memory_manager.h"
+#include "debug_log.h"
 
 namespace EdfCatalog::Sources {
 namespace {
 constexpr const char *PATH = "/airbridge/sources.bin";
-constexpr const char *PART = "/airbridge/sources.part";
 constexpr size_t HEADER = 64, ROW = 160;
 constexpr uint32_t LIMIT = 4096;
 struct Scan {
     uint64_t epoch = 0;
-    uint32_t mount = 0, files = 0, catalog_files = 0, force = 0, request = 0, initialized = 0, count = 0;
+    uint32_t mount = 0, files = 0, catalog_files = 0, force = 0, request = 0, count = 0;
+    uint32_t write_attempts = 0, written_bytes = 0;
     uint8_t cid[16] = {};
     bool active = false, old_valid = false;
 };
 Scan scan;
+SdStorage::Reader table_reader;
+uint8_t *seen = nullptr;
 uint32_t forced = 0, completed = 0, requested = 0;
 uint64_t verified_epoch = 0;
 uint32_t verified_mount = 0, verified_files = 0, verified_catalog_files = 0, verified_force = 0, verified_request = 0;
@@ -56,10 +60,9 @@ bool matches(const uint8_t *row, const Entry &entry) {
     return intact(row, ROW) && !memcmp(row, entry.therapy_day, 8) &&
         !memcmp(row + 8, entry.file_prefix, 15);
 }
-bool load(const SdStorage::Session &session, const char *path, uint64_t at,
-          uint8_t *bytes, size_t size, bool &missing) {
-    SdStorage::Reader reader;
-    if (!reader.open(session, path)) {
+bool load(const SdStorage::Session &session, uint64_t at,
+          uint8_t *bytes, size_t size, bool &missing, SdStorage::Reader &reader) {
+    if (!reader && !reader.open(session, PATH)) {
         missing = reader.missing();
         return missing;
     }
@@ -68,21 +71,31 @@ bool load(const SdStorage::Session &session, const char *path, uint64_t at,
 }
 bool store(const SdStorage::Session &session, uint64_t at,
            const uint8_t *bytes, size_t size, bool create = false) {
-    return session.mutate(PART, [&](fs::FS &fs) {
-        auto file = fs.open(PART, create ? "w+" : "r+");
+    table_reader.close();
+    ++scan.write_attempts;
+    const bool ok = session.mutate(PATH, [&](fs::FS &fs) {
+        auto file = fs.open(PATH, create ? "w+" : "r+");
         if (!file || !file.seek(at)) return false;
         const bool written = SdStorage::write_exact(file, bytes, size);
         file.flush();
         return written && !file.getWriteError();
     });
+    if (ok) scan.written_bytes += size;
+    return ok;
 }
 }
 
+void close_reader() { table_reader.close(); }
+size_t scratch_bytes() { return seen ? (LIMIT + 7) / 8 : 0; }
 void reset() {
+    close_reader();
     scan = {};
     portENTER_CRITICAL(&publication_mux);
     verified = false;
+    auto *previous = seen;
+    seen = nullptr;
     portEXIT_CRITICAL(&publication_mux);
+    aircannect::Memory::free(previous);
     __atomic_store_n(&scan_failed, false, __ATOMIC_RELEASE);
 }
 void invalidate() { __atomic_add_fetch(&requested, 1u, __ATOMIC_ACQ_REL); }
@@ -110,39 +123,40 @@ bool ready() {
 uint32_t revision() { return __atomic_load_n(&completed, __ATOMIC_ACQUIRE) + __atomic_load_n(&requested, __ATOMIC_ACQUIRE); }
 
 Step begin(const SdStorage::Session &session) {
-    if (!scan.active) {
-        reset();
-        Status catalog;
-        get_status(catalog);
-        if (!catalog.ready || catalog.entries > LIMIT) return Step::Error;
-        scan.epoch = SdStorage::card_epoch();
-        scan.mount = SdStorage::mount_revision();
-        scan.files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
-        scan.catalog_files = SdStorage::files_revision(SdStorage::FileScope::Catalog);
-        scan.force = __atomic_load_n(&forced, __ATOMIC_ACQUIRE);
-        scan.count = catalog.entries;
-        scan.request = __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
-        const bool cid = session.run([&](fs::FS &) { return SdStorage::card_identity(scan.cid); });
-        uint8_t header[HEADER] = {};
-        bool missing = false;
-        if (!load(session, PATH, 0, header, sizeof(header), missing)) return Step::Error;
-        scan.old_valid = cid && scan.force == verified_force && !missing && intact(header, HEADER) &&
-            !memcmp(header, "ABSO", 4) && SdStorage::get_le16(header + 4) == 1 &&
-            SdStorage::get_le16(header + 6) == ROW &&
-            !memcmp(header + 8, scan.cid, sizeof(scan.cid));
-        memset(header, 0, sizeof(header)); // Never a committed header until EOF.
-        if (!session.ensure_parent(PART, false) || !store(session, 0, header, sizeof(header), true)) return Step::Error;
-        scan.active = true;
+    if (scan.active) return current() ? Step::Ready : Step::Error;
+    reset();
+    Status catalog;
+    get_status(catalog);
+    if (!catalog.ready || catalog.entries > LIMIT) return Step::Error;
+    if (!seen) seen = static_cast<uint8_t *>(aircannect::Memory::alloc_large((LIMIT + 7) / 8, true));
+    if (!seen) return Step::Error;
+    memset(seen, 0, (LIMIT + 7) / 8);
+    scan.epoch = SdStorage::card_epoch();
+    scan.mount = SdStorage::mount_revision();
+    scan.files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
+    scan.catalog_files = SdStorage::files_revision(SdStorage::FileScope::Catalog);
+    scan.force = __atomic_load_n(&forced, __ATOMIC_ACQUIRE);
+    scan.count = catalog.entries;
+    scan.request = __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
+    const bool cid = session.run([&](fs::FS &) { return SdStorage::card_identity(scan.cid); });
+    uint8_t header[HEADER] = {};
+    bool missing = false;
+    if (!load(session, 0, header, sizeof(header), missing, table_reader)) return Step::Error;
+    const bool valid = cid && !missing && intact(header, HEADER) &&
+        !memcmp(header, "ABSO", 4) && SdStorage::get_le16(header + 4) == 2 &&
+        SdStorage::get_le16(header + 6) == ROW &&
+        !memcmp(header + 8, scan.cid, sizeof(scan.cid));
+    scan.old_valid = valid && scan.force == verified_force;
+    if (!valid) {
+        memset(header, 0, sizeof(header));
+        memcpy(header, "ABSO", 4);
+        SdStorage::put_le16(header + 4, 2);
+        SdStorage::put_le16(header + 6, ROW);
+        memcpy(header + 8, scan.cid, sizeof(scan.cid));
+        seal(header, HEADER);
+        if (!session.ensure_parent(PATH, false) || !store(session, 0, header, HEADER, true)) return Step::Error;
     }
-    if (!current()) return Step::Error;
-    if (scan.initialized < scan.count) {
-        uint8_t empty[ROW * 4] = {};
-        const uint32_t count = std::min<uint32_t>(4, scan.count - scan.initialized);
-        if (!store(session, HEADER + uint64_t(scan.initialized) * ROW, empty, count * ROW))
-            return Step::Error;
-        scan.initialized += count;
-        return Step::More;
-    }
+    scan.active = true;
     return Step::Ready;
 }
 
@@ -157,9 +171,9 @@ bool record(const SdStorage::Session &session, const Entry &entry,
     }) || index >= LIMIT) return false;
     uint8_t row[ROW] = {}, old[ROW] = {};
     bool missing = true;
-    if (scan.old_valid && !load(session, PATH, HEADER + uint64_t(index) * ROW,
-                               old, sizeof(old), missing)) return false;
-    const bool reuse = !missing && matches(old, entry);
+    if (!load(session, HEADER + uint64_t(index) * ROW,
+              old, sizeof(old), missing, table_reader)) return false;
+    const bool reuse = scan.old_valid && !missing && matches(old, entry);
     memcpy(row, entry.therapy_day, 8);
     memcpy(row + 8, entry.file_prefix, 15);
     const uint16_t present = observed ? observed->present : 0;
@@ -187,7 +201,9 @@ bool record(const SdStorage::Session &session, const Entry &entry,
         row[26] |= 1u << i;
     }
     seal(row, ROW);
-    if (!store(session, HEADER + uint64_t(index) * ROW, row, ROW)) return false;
+    if ((missing || memcmp(row, old, ROW)) &&
+        !store(session, HEADER + uint64_t(index) * ROW, row, ROW)) return false;
+    seen[index / 8] |= uint8_t(1u << (index % 8));
     scan.count = std::max(scan.count, index + 1);
     return current();
 }
@@ -196,22 +212,10 @@ bool finish(const SdStorage::Session &session) {
     if (!current()) return false;
     Status catalog;
     get_status(catalog);
-    if (!catalog.ready || catalog.entries != scan.count) return false;
-    uint8_t header[HEADER] = {};
-    memcpy(header, "ABSO", 4);
-    SdStorage::put_le16(header + 4, 1);
-    SdStorage::put_le16(header + 6, ROW);
-    memcpy(header + 8, scan.cid, sizeof(scan.cid));
-    SdStorage::put_le32(header + 24, scan.count);
-    seal(header, HEADER);
-    if (!store(session, 0, header, HEADER) || !current()) return false;
-    // FAT rename cannot replace an existing path. Only derived data is removed;
-    // a cut between remove/rename loses reuse, never strict verification.
-    if (!session.mutate(PART, PATH, [&](fs::FS &fs) {
-        if (fs.exists(PATH) && !fs.remove(PATH)) return false;
-        return fs.rename(PART, PATH);
-    }))
-        return false;
+    if (!catalog.ready || catalog.entries > LIMIT) return false;
+    close_reader();
+    // Rows are hints even after a successful write. Only this RAM bitmap and
+    // completed inventory authorize their use during the current mount.
     portENTER_CRITICAL(&publication_mux);
     verified_epoch = scan.epoch;
     verified_mount = scan.mount;
@@ -219,30 +223,37 @@ bool finish(const SdStorage::Session &session) {
     verified_catalog_files = scan.catalog_files;
     verified_force = scan.force;
     verified_request = scan.request;
-    verified_count = scan.count;
+    verified_count = catalog.entries;
     __atomic_add_fetch(&completed, 1u, __ATOMIC_ACQ_REL);
     verified = true;
     portEXIT_CRITICAL(&publication_mux);
     scan.active = false;
+    __atomic_store_n(&scan_failed, false, __ATOMIC_RELEASE);
+    Log::logf(CAT_EDF, LOG_DEBUG,
+        "Source observations verified sessions=%lu write_attempts=%lu completed_bytes=%lu\n",
+        (unsigned long)catalog.entries, (unsigned long)scan.write_attempts,
+        (unsigned long)scan.written_bytes);
     return true;
 }
 
 bool read(const SdStorage::Session &session, uint32_t index,
-          const Entry &entry, Key &key) {
+          const Entry &entry, Key &key, SdStorage::Reader *shared) {
     const uint32_t version = revision();
     if (!ready()) return false;
     portENTER_CRITICAL(&publication_mux);
-    const uint32_t count = verified_count;
+    const bool valid = verified && index < verified_count;
+    const bool observed = valid && (seen[index / 8] & (1u << (index % 8)));
     portEXIT_CRITICAL(&publication_mux);
-    if (index >= count) return false;
+    if (!valid) return false;
+    key = {};
+    if (!observed)
+        return ready() && version == revision();
+    SdStorage::Reader local;
+    auto &reader = shared ? *shared : local;
     uint8_t row[ROW] = {};
     bool missing = false;
-    if (!load(session, PATH, HEADER + uint64_t(index) * ROW, row, ROW, missing) || missing)
+    if (!load(session, HEADER + uint64_t(index) * ROW, row, ROW, missing, reader) || missing)
         return false;
-    key = {};
-    bool empty = true;
-    for (auto byte : row) empty &= byte == 0;
-    if (empty) return ready() && version == revision(); // Absent day after a completed root inventory.
     if (!matches(row, entry)) return false;
     key.present = SdStorage::get_le16(row + 24) & 31;
     key.checksums = row[26];
@@ -257,6 +268,8 @@ bool read(const SdStorage::Session &session, uint32_t index,
 #else
 namespace EdfCatalog::Sources {
 void reset() {}
+void close_reader() {}
+size_t scratch_bytes() { return 0; }
 Step begin(const SdStorage::Session &) { return Step::Error; }
 bool record(const SdStorage::Session &, const Entry &, const Observation *) { return false; }
 bool finish(const SdStorage::Session &) { return false; }
@@ -267,6 +280,6 @@ void fail() {}
 uint32_t revision() { return 0; }
 void force_recheck() {}
 void invalidate() {}
-bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &) { return false; }
+bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &, SdStorage::Reader *) { return false; }
 }
 #endif
