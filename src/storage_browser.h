@@ -5,6 +5,8 @@
 #include <functional>
 #include <memory>
 
+namespace SdStorage { class Session; }
+
 namespace StorageBrowser {
 
 constexpr uint32_t LIST_PAGE_SIZE = 32;
@@ -17,10 +19,9 @@ struct Request {
     char path[256];
     char selection[2048]; // Child names separated by newlines, or destination for Rename.
     uint32_t offset;
-    bool firmware_repository = false;
     struct Range { uint32_t first = 0, last = 0; } ranges[8];
     uint8_t range_count = 0;
-    bool head = false, unchanged = false;
+    bool firmware_repository = false, head = false, unchanged = false;
 };
 
 class Transfer {
@@ -36,6 +37,9 @@ public:
 using Ready = std::function<void(int code, const char *error,
     std::shared_ptr<Transfer> transfer, uint64_t size)>;
 using Released = void (*)();
+// Owner resolution runs in the admitted worker, before an immutable read.
+// The callback may replace path using its logical token in selection.
+using Resolve = bool (*)(const SdStorage::Session &, Request &);
 // Optional metadata consumer instead of a JSON transfer. A null path marks the
 // end of the page; more then indicates another page. Runs in the list worker.
 using ListSink = std::function<bool(const char *path, uint64_t size,
@@ -60,7 +64,7 @@ struct MutationStatus {
 // cancelled/failed before activation. It is not called unless start returns
 // Started. An active slot outlives the producer until its response is released.
 StartResult start(const Request &request, Ready ready, std::weak_ptr<Transfer> &active,
-                  Released released = nullptr, ListSink listing = {});
+                  Released released = nullptr, ListSink listing = {}, Resolve resolve = nullptr);
 void mutation_status(MutationStatus &out);
 
 }  // namespace StorageBrowser

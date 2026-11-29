@@ -348,8 +348,11 @@ public:
     // truncate_tail opts a caller-owned private scratch path into discarding an
     // uncommitted tail, even at zero. Missing/short files fail without extension.
     // append_at must fit UINT32_MAX, and off_t when a tail needs truncating.
+    // The optional guard runs on the SD executor immediately before mutation;
+    // it must only inspect owner state, without SD access or blocking work.
     bool open(const Session &session, const char *path, uint64_t append_at = 0,
-              bool truncate_tail = false, Mode mode = Mode::Sequential);
+              bool truncate_tail = false, Mode mode = Mode::Sequential,
+              bool (*cancelled)(void *) = nullptr, void *context = nullptr);
     bool write(const uint8_t *data, size_t length);
     // Readback mode only: one exact <=4 KiB read from the credited private
     // prefix, restoring the append position before returning. No durable sync.

@@ -2315,13 +2315,13 @@ void Reader::close() {
 }
 
 bool Writer::open(const Session &session, const char *path, uint64_t append_at,
-                  bool truncate_tail, Mode mode) {
+                  bool truncate_tail, Mode mode, bool (*cancelled)(void *), void *context) {
     close();
 #if AB_STORAGE_HAS_SDCARD
     if (!path || strlen(path) >= sizeof(writer_path) || append_at > UINT32_MAX ||
         (truncate_tail && path[0] != '/') ||
         !session.mutate(path, [&](fs::FS &fs) {
-        if (writer.id) return false;
+        if (writer.id || (cancelled && cancelled(context))) return false;
 
         if (truncate_tail) {
             fs::File prefix = fs.open(path, FILE_READ);

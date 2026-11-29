@@ -21,12 +21,65 @@ struct Selection {
 
 struct Publication {
     uint8_t digest[32] = {}, source[32] = {};
-    uint32_t bytes = 0;
+    uint32_t bytes = 0, alias = 0;
 };
 
 enum class Lookup : uint8_t { Missing, Ready, Invalid, Failed };
 
-// Prefix: an owner-generated /airbridge/report-v2/YYYY/MM/YYYYMMDD/session_KIND path.
+// Day metadata is streamed; no history-sized resident table is retained.
+// Retired rows keep immutable bodies addressable without selecting them as heads.
+struct DayRecord {
+    enum Kind : uint8_t { DocumentRow = 1, TileRow = 2 };
+    enum Tag : uint8_t { Generic = 0, Day, Period, Events, Histograms,
+        Brp, Pld, Sad, CheckpointBrp, CheckpointPld, CheckpointSad };
+    enum Flag : uint8_t { Refused = 1, Retired = 2 };
+    uint8_t kind = 0, tag = 0, flags = 0, reserved = 0;
+    uint32_t alias = 0, bytes = 0, generation = 0;
+    uint8_t key[32] = {}, digest[32] = {}, source[32] = {};
+    uint32_t date = 0, clock = 0, name_generation = 0;
+};
+static_assert(sizeof(DayRecord) == 124, "day record stays below one wire row");
+using DayVisitor = bool (*)(const DayRecord &, void *);
+class DayRead {
+public:
+    DayRead() = default;
+    ~DayRead();
+    DayRead(const DayRead &) = delete;
+    DayRead &operator=(const DayRead &) = delete;
+private:
+    friend Lookup day_records(const SdStorage::Session &, const char *, DayVisitor, void *,
+        bool (*)(void *), DayRead *);
+    struct Work;
+    Work *work = nullptr;
+};
+Lookup day_records(const SdStorage::Session &, const char *prefix, DayVisitor, void *,
+    bool (*cancelled)(void *) = nullptr, DayRead *resume = nullptr);
+class DayPrune {
+public:
+    DayPrune() = default;
+    ~DayPrune();
+    DayPrune(const DayPrune &) = delete;
+    DayPrune &operator=(const DayPrune &) = delete;
+private:
+    friend struct DayCommit;
+    friend bool day_prune(const SdStorage::Session &, const char *, DayVisitor, void *,
+        bool (*)(void *), DayPrune *);
+    struct Work;
+    Work *work = nullptr;
+};
+bool day_prune(const SdStorage::Session &, const char *prefix, DayVisitor keep, void *,
+    bool (*cancelled)(void *) = nullptr, DayPrune *resume = nullptr);
+bool day_record_prefix(const char *directory, const DayRecord &, char (&out)[96]);
+Lookup resolve_content(const SdStorage::Session &, const char *prefix,
+                       const uint8_t digest[32], bool document, char (&out)[192]);
+
+struct Document;
+// GC-only read of an unreferenced short-name body; computes its full identity.
+Lookup day_document_candidate(const SdStorage::Session &, const char *prefix,
+    uint32_t alias, uint32_t bytes, Document &, aircannect::LargeTextBuffer &,
+    bool (*cancelled)(void *) = nullptr, void *context = nullptr, bool resume = false);
+
+// Prefix: an owner-generated /airbridge/reports/YYYY/MM/YYYYMMDD/session_KIND path.
 // Fingerprint: cheap source size/sidecar identity, distinct from content SHA256.
 // Calls require an owner worker with a valid storage session, never HTTP/RX.
 Lookup lookup(const SdStorage::Session &session, const char *prefix,
@@ -40,7 +93,7 @@ bool fingerprint(const uint8_t *bytes, size_t length, uint8_t out[32]);
 
 struct Document {
     uint8_t digest[32] = {}, key[32] = {};
-    uint32_t bytes = 0, generation = 0;
+    uint32_t bytes = 0, generation = 0, alias = 0;
 };
 
 // Lookup reads only CRC-protected heads. Read verifies the selected body once

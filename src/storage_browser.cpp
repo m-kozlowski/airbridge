@@ -127,6 +127,7 @@ public:
     Ready ready;
     ListSink listing;
     Released released = nullptr;
+    Resolve resolve = nullptr;
     SdStorage::Session session;
     SdStorage::Reader input;
     uint8_t *ring = nullptr;
@@ -289,6 +290,11 @@ public:
         return true;
     }
 };
+
+#if CONFIG_IDF_TARGET_ESP32S3
+static_assert(sizeof(Request) <= 2380, "bounded storage browser request");
+static_assert(sizeof(Job) <= 2840, "bounded storage browser job");
+#endif
 
 bool list(Job &job, aircannect::LargeTextBuffer &json) {
     const bool repository = job.request.firmware_repository;
@@ -466,6 +472,16 @@ uint64_t zip_data_size(uint32_t size, size_t block_bytes) {
     return uint64_t(size) + 5 * (size ? (uint64_t(size) + block_bytes - 1) / block_bytes : 1);
 }
 
+bool allocate_copy(Job &job) {
+    job.copy_capacity = SdStorage::READ_CHUNK_BYTES;
+    job.copy_buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(job.copy_capacity, false));
+    if (!job.copy_buffer) {
+        job.copy_capacity = INTERNAL_COPY_BYTES;
+        job.copy_buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(job.copy_capacity));
+    }
+    return job.copy_buffer != nullptr;
+}
+
 bool copy_file(Job &job, uint32_t *checksum = nullptr,
                const char *path = nullptr, uint64_t limit = UINT64_MAX) {
     auto &file = job.input;
@@ -500,7 +516,7 @@ size_t range_header(const Job &job, unsigned index, char (&out)[160]) {
 
 bool immutable_file(const std::shared_ptr<Job> &transfer) {
     auto &job = *transfer;
-    if (!job.open_input(job.request.path)) {
+    if ((job.resolve && !job.resolve(job.session, job.request)) || !job.open_input(job.request.path)) {
         job.ready(404, "artifact_unavailable", nullptr, 0);
         return job.fail("file_open_failed");
     }
@@ -522,6 +538,11 @@ bool immutable_file(const std::shared_ptr<Job> &transfer) {
     if (job.request.unchanged || job.request.head) {
         job.ready(job.request.unchanged ? 304 : 200, nullptr, nullptr, file.size());
         return true;
+    }
+    // Resolution has released its table-reading workspace before this buffer.
+    if (!job.copy_buffer && !allocate_copy(job)) {
+        job.ready(503, "copy_no_memory", nullptr, 0);
+        return job.fail("copy_no_memory");
     }
     job.ready(job.request.range_count ? 206 : 200, nullptr, transfer, length);
     if (!job.request.range_count) return copy_file(job);
@@ -720,15 +741,9 @@ const char *launch(const std::shared_ptr<Job> &job) {
         }
         if (!job->ring) return "ring_no_memory";
     }
-    if (job->request.kind == Kind::File || job->request.kind == Kind::Archive || job->request.kind == Kind::Immutable) {
-        job->copy_capacity = SdStorage::READ_CHUNK_BYTES;
-        job->copy_buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(job->copy_capacity, false));
-        if (!job->copy_buffer) {
-            job->copy_capacity = INTERNAL_COPY_BYTES;
-            job->copy_buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(job->copy_capacity));
-        }
-        if (!job->copy_buffer) return "copy_no_memory";
-    }
+    if ((job->request.kind == Kind::File || job->request.kind == Kind::Archive ||
+         (job->request.kind == Kind::Immutable && !job->resolve)) && !allocate_copy(*job))
+        return "copy_no_memory";
     auto *context = new(std::nothrow) std::shared_ptr<Job>(job);
     if (!context) return "context_no_memory";
     BaseType_t created = pdFAIL;
@@ -820,8 +835,9 @@ void cancel_pending(Job *target) {
 }  // namespace
 
 StartResult start(const Request &request, Ready ready, std::weak_ptr<Transfer> &active,
-                  Released released, ListSink listing) {
-    if (!valid_request(request) || (listing && request.kind != Kind::List)) return StartResult::BadRequest;
+                  Released released, ListSink listing, Resolve resolve) {
+    if (!valid_request(request) || (listing && request.kind != Kind::List) ||
+        (resolve && request.kind != Kind::Immutable)) return StartResult::BadRequest;
     if (!SdStorage::local_access_allowed() || !SdStorage::mounted()) return StartResult::Unavailable;
     void *memory = aircannect::Memory::alloc_large(sizeof(Job));
     if (!memory) {
@@ -835,6 +851,7 @@ StartResult start(const Request &request, Ready ready, std::weak_ptr<Transfer> &
     job->request = request;
     job->ready = std::move(ready);
     job->listing = std::move(listing);
+    job->resolve = resolve;
     const bool exclusive = mutating(request.kind);
     bool accepted = false, queued = false;
     portENTER_CRITICAL(&admission_mux);
