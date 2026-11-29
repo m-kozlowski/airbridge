@@ -100,8 +100,8 @@ uint32_t file_scope_mask(const char *path) {
         {"/airbridge/resmed-firmware", firmware},
     };
     uint32_t mask = 1u << unsigned(FileScope::All);
-    // FAT may expose a long root (including /airbridge) under a short alias.
-    if (memchr(path + 1, '~', strcspn(path + 1, "/"))) return all;
+    // Any path component may be a short FAT alias; its owner is unknown.
+    if (strchr(path + 1, '~')) return all;
     for (const auto &root : roots)
         if (paths_overlap(path, root.path)) mask |= root.scopes;
     if (paths_overlap(path, "/airbridge/oximetry")) {
