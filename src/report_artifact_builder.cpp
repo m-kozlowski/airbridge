@@ -976,15 +976,19 @@ struct DayCommit : DayPrune::Work {
 
 };
 
-// Keep the synchronous cursor out of the earlier lookup call's stack frame.
-// The report worker reuses its reserved stack; no heap cursor is added.
-__attribute__((noinline)) static bool commit_document(const SdStorage::Session &session,
+static bool commit_document(const SdStorage::Session &session,
     const char *prefix, const DayRecord &row, const uint8_t *data, uint8_t *block, Document &out) {
-    DayCommit commit(DayCommit::DocumentCommit, row);
-    if (!commit.run(session, prefix, data, block, nullptr, nullptr)) return false;
-    out.alias = commit.row.alias;
-    out.generation = commit.row.generation;
-    return true;
+    void *memory = aircannect::Memory::alloc_large(sizeof(DayCommit));
+    if (!memory) return false;
+    auto *commit = new (memory) DayCommit(DayCommit::DocumentCommit, row);
+    const bool complete = commit->run(session, prefix, data, block, nullptr, nullptr);
+    if (complete) {
+        out.alias = commit->row.alias;
+        out.generation = commit->row.generation;
+    }
+    commit->~DayCommit();
+    aircannect::Memory::free(commit);
+    return complete;
 }
 
 static bool publish_document(const SdStorage::Session &session, const char *prefix,
