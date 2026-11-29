@@ -79,7 +79,7 @@ Lookup day_document_candidate(const SdStorage::Session &, const char *prefix,
     uint32_t alias, uint32_t bytes, Document &, aircannect::LargeTextBuffer &,
     bool (*cancelled)(void *) = nullptr, void *context = nullptr, bool resume = false);
 
-// Prefix: an owner-generated /airbridge/reports/YYYY/MM/YYYYMMDD/session_KIND path.
+// Prefix: an owner-generated /airbridge/report-v2/YYYY/MM/YYYYMMDD/session_KIND path.
 // Fingerprint: cheap source size/sidecar identity, distinct from content SHA256.
 // Calls require an owner worker with a valid storage session, never HTTP/RX.
 Lookup lookup(const SdStorage::Session &session, const char *prefix,

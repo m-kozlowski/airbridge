@@ -173,53 +173,116 @@ struct Bank {
     uint8_t digest[32] = {};
     bool foreign = false, torn = false;
 };
-// The footer commits the entire snapshot. Visitors must discard their partial
-// observations unless this function returns Ready.
-Lookup scan_bank(const SdStorage::Session &session, const char *prefix, unsigned bank,
-                 Bank &out, uint8_t *block, DayVisitor visitor = nullptr, void *context = nullptr) {
-    char path[PATH_BYTES];
-    SdStorage::Reader reader;
-    if (!bank_path(prefix, bank, path)) return out.state = Lookup::Failed;
-    if (!reader.open(session, path)) return out.state = reader.missing() ? Lookup::Missing : Lookup::Failed;
-    if (reader.size() < DAY_HEADER) {
-        out.torn = true;
-        const size_t bytes = std::min<size_t>(8, reader.size());
-        if (bytes && !reader.read_at(0, block, bytes)) return out.state = Lookup::Failed;
-        out.foreign = bytes && memcmp(block, "ABRDAY01", bytes);
-        return out.state = Lookup::Invalid;
-    }
-    if (!reader.read_at(0, block, DAY_HEADER)) return out.state = Lookup::Failed;
-    out.foreign = memcmp(block, "ABRDAY01", 8) || SdStorage::get_le16(block + 8) != 1 ||
-        SdStorage::get_le16(block + 10) != DAY_ROW || SdStorage::get_le32(block + 20) != table_day(prefix);
-    if (out.foreign ||
-        SdStorage::get_le32(block + 56) || crc32_ieee(block, 60) != SdStorage::get_le32(block + 60))
-        return out.state = Lookup::Invalid;
-    out.generation = SdStorage::get_le32(block + 12); out.count = SdStorage::get_le32(block + 16);
-    if (!out.generation || (out.generation & 1) != bank || out.count > DAY_MAX_ROWS) return out.state = Lookup::Invalid;
-    const uint64_t expected_bytes = DAY_HEADER + uint64_t(out.count) * DAY_ROW + DAY_FOOTER;
-    if (reader.size() != expected_bytes) {
-        out.torn = reader.size() < expected_bytes;
-        return out.state = Lookup::Invalid;
-    }
-    uint8_t expected[32]; memcpy(expected, block + 24, 32); memcpy(out.digest, expected, 32);
+struct BankWalk {
+    Bank banks[2];
     Digest rows, whole;
-    if (!whole.add(block, DAY_HEADER)) return out.state = Lookup::Failed;
-    for (uint32_t at = 0; at < out.count;) {
-        const size_t count = std::min<size_t>(SdStorage::READ_CHUNK_BYTES / DAY_ROW, out.count - at);
-        const size_t bytes = count * DAY_ROW;
-        if (reader.read(block, bytes) != bytes || !whole.add(block, bytes) || !rows.add(block, bytes)) return out.state = Lookup::Failed;
-        for (size_t i = 0; i < count; ++i) {
-            DayRecord row;
-            if (!decode_row(block + i * DAY_ROW, row)) return out.state = Lookup::Invalid;
-            if (visitor && !visitor(row, context)) return out.state = Lookup::Failed;
-        }
-        at += count;
+    uint32_t offset = 0;
+    unsigned walk_phase = 0; // validate 0/1, enumerate 0/1, complete
+    bool validated_header = false;
+    int newest = -1;
+    void reset_walk() {
+        banks[0] = {}; banks[1] = {}; rows.reset(); whole.reset();
+        offset = walk_phase = 0; validated_header = false; newest = -1;
     }
-    uint8_t hash[32];
-    if (!rows.finish(hash) || memcmp(hash, expected, 32) || reader.read(block, DAY_FOOTER) != DAY_FOOTER ||
-        !whole.finish(hash) || memcmp(hash, block, DAY_FOOTER)) return out.state = Lookup::Invalid;
-    return out.state = Lookup::Ready;
-}
+    bool bound(const uint8_t *bytes, const Bank &bank) const {
+        return SdStorage::get_le32(bytes + 12) == bank.generation &&
+            SdStorage::get_le32(bytes + 16) == bank.count && !memcmp(bytes + 24, bank.digest, 32) &&
+            crc32_ieee(bytes, 60) == SdStorage::get_le32(bytes + 60);
+    }
+    void next() { ++walk_phase; offset = 0; validated_header = false; rows.reset(); whole.reset(); }
+    Lookup step_walk(const SdStorage::Session &session, const char *prefix, DayVisitor visitor,
+                void *context, uint8_t *block, bool (*cancelled)(void *), SdStorage::Reader *retained = nullptr) {
+        if (walk_phase == 4) return Lookup::Ready;
+        if (cancelled && cancelled(context)) return Lookup::Failed;
+        const unsigned slot = walk_phase & 1;
+        auto &bank = banks[slot];
+        if (walk_phase >= 2 && bank.state != Lookup::Ready) { next(); return Lookup::Missing; }
+        char path[PATH_BYTES]; SdStorage::Reader temporary;
+        auto &reader = retained ? *retained : temporary;
+        if (!bank_path(prefix, slot, path)) return Lookup::Failed;
+        if (!reader && !reader.open(session, path)) {
+            if (walk_phase >= 2 || !reader.missing()) return Lookup::Failed;
+            bank.state = Lookup::Missing; next(); return Lookup::Missing;
+        }
+        if (cancelled && cancelled(context)) return Lookup::Failed;
+        if (reader.size() < DAY_HEADER) {
+            if (walk_phase >= 2) return Lookup::Failed;
+            const size_t bytes = std::min<size_t>(8, reader.size());
+            if (bytes && !reader.read_at(0, block, bytes)) return Lookup::Failed;
+            bank.torn = true; bank.foreign = bytes && memcmp(block, "ABRDAY01", bytes);
+            bank.state = Lookup::Invalid; next(); return Lookup::Missing;
+        }
+        if (!retained || !validated_header) {
+            if (reader.read_at(0, block, DAY_HEADER) != true) return Lookup::Failed;
+            if (validated_header || walk_phase >= 2) {
+                if (!bound(block, bank)) return Lookup::Invalid;
+            } else {
+                bank.foreign = memcmp(block, "ABRDAY01", 8) || SdStorage::get_le16(block + 8) != 1 ||
+                    SdStorage::get_le16(block + 10) != DAY_ROW || SdStorage::get_le32(block + 20) != table_day(prefix);
+                bank.state = Lookup::Invalid;
+                if (bank.foreign || SdStorage::get_le32(block + 56) ||
+                    crc32_ieee(block, 60) != SdStorage::get_le32(block + 60)) { next(); return Lookup::Missing; }
+                bank.generation = SdStorage::get_le32(block + 12); bank.count = SdStorage::get_le32(block + 16);
+                memcpy(bank.digest, block + 24, 32);
+                if (!bank.generation || (bank.generation & 1) != slot || bank.count > DAY_MAX_ROWS) { next(); return Lookup::Missing; }
+                const uint64_t expected = DAY_HEADER + uint64_t(bank.count) * DAY_ROW + DAY_FOOTER;
+                if (reader.size() != expected) { bank.torn = reader.size() < expected; next(); return Lookup::Missing; }
+                if (!whole.add(block, DAY_HEADER)) return Lookup::Failed;
+                validated_header = true;
+            }
+        }
+        if (cancelled && cancelled(context)) return Lookup::Failed;
+        if (!reader.seek(DAY_HEADER + uint64_t(offset) * DAY_ROW)) return Lookup::Failed;
+        if (offset < bank.count) {
+            const size_t count = std::min<size_t>(SdStorage::READ_CHUNK_BYTES / DAY_ROW, bank.count - offset);
+            const size_t bytes = count * DAY_ROW;
+            if (reader.read(block, bytes) != bytes) return Lookup::Failed;
+            for (size_t i = 0; i < count; ++i) {
+                DayRecord row;
+                if (!decode_row(block + i * DAY_ROW, row)) {
+                    if (walk_phase >= 2) return Lookup::Invalid;
+                    bank.state = Lookup::Invalid; next(); return Lookup::Missing;
+                }
+                // A validation visitor must stage observations until the
+                // footer passes. GC passes no visitor until enumeration.
+                if (visitor) {
+                    if (cancelled && cancelled(context)) return Lookup::Failed;
+                    if (walk_phase >= 2 && int(slot) != newest) row.flags |= DayRecord::Retired;
+                    if (!visitor(row, context)) return Lookup::Failed;
+                }
+                if (walk_phase >= 2) ++offset;
+            }
+            if (walk_phase < 2) {
+                if (!whole.add(block, bytes) || !rows.add(block, bytes)) return Lookup::Failed;
+                offset += count;
+            }
+            return Lookup::Missing;
+        }
+        if (walk_phase < 2) {
+            uint8_t hash[32];
+            if (reader.read(block, DAY_FOOTER) != DAY_FOOTER || !rows.snapshot(hash)) return Lookup::Failed;
+            bank.state = memcmp(hash, bank.digest, 32) ? Lookup::Invalid : Lookup::Ready;
+            if (!whole.snapshot(hash)) return Lookup::Failed;
+            if (memcmp(hash, block, DAY_FOOTER)) bank.state = Lookup::Invalid;
+        }
+        next();
+        return walk_phase == 4 ? Lookup::Ready : Lookup::Missing;
+    }
+    Lookup walk(const SdStorage::Session &session, const char *prefix, DayVisitor visitor,
+                void *context, uint8_t *block, bool (*cancelled)(void *), SdStorage::Reader *retained = nullptr) {
+        const unsigned slot = walk_phase & 1;
+        if (banks[slot].state == Lookup::Failed) return Lookup::Failed;
+        const auto phase = walk_phase;
+        const auto result = step_walk(session, prefix, visitor, context, block, cancelled, retained);
+        if (retained && (phase != walk_phase || result == Lookup::Failed || result == Lookup::Invalid))
+            retained->close();
+        if (result == Lookup::Failed && session.valid() && !session.yield_requested() &&
+            (!cancelled || !cancelled(context)))
+            banks[slot].state = Lookup::Failed;
+        return result;
+    }
+
+};
 int chosen_bank(const Bank (&banks)[2]) {
     if (banks[0].state != Lookup::Ready) return banks[1].state == Lookup::Ready ? 1 : -1;
     if (banks[1].state != Lookup::Ready) return 0;
@@ -233,16 +296,13 @@ Lookup bank_failure(const Bank (&banks)[2]) {
 struct DaySearch {
     const DayRecord *identity = nullptr;
     const uint8_t *key = nullptr, *digest = nullptr;
-    bool document = false, alias_reserved = false;
-    uint32_t alias_probe = 0;
+    bool document = false;
     DayRecord found[2];
     bool matched[2] = {};
 };
 bool search_row(const DayRecord &row, void *opaque) {
     auto &search = *static_cast<DaySearch *>(opaque);
     if (search.digest) {
-        if (row.alias == search.alias_probe && (row.kind == DayRecord::DocumentRow) == search.document &&
-            memcmp(row.digest, search.digest, 32)) search.alias_reserved = true;
         if ((row.kind == DayRecord::DocumentRow) != search.document || memcmp(row.digest, search.digest, 32)) return true;
     } else {
         if (!same_name(row, *search.identity) || (row.flags & DayRecord::Retired) ||
@@ -255,175 +315,26 @@ bool search_row(const DayRecord &row, void *opaque) {
     return true;
 }
 Lookup find_day(const SdStorage::Session &session, const char *prefix, DaySearch &search, uint8_t *block) {
-    Bank banks[2];
+    BankWalk walk;
+    SdStorage::Reader reader;
     uint32_t selected = 0;
-    bool reserved = false;
-    for (unsigned i = 0; i < 2; ++i) {
+    for (unsigned slot = 0; slot < 2; ++slot) {
         DaySearch candidate;
         candidate.identity = search.identity; candidate.key = search.key;
         candidate.digest = search.digest; candidate.document = search.document;
-        candidate.alias_probe = search.alias_probe;
-        if (scan_bank(session, prefix, i, banks[i], block, search_row, &candidate) != Lookup::Ready) continue;
-        reserved |= candidate.alias_reserved;
-        if (banks[i].generation > selected) {
-            search = candidate; selected = banks[i].generation;
+        do {
+            const auto state = walk.walk(session, prefix, search_row, &candidate, block, nullptr, &reader);
+            if (state == Lookup::Failed) return state;
+        } while (walk.walk_phase == slot);
+        const auto &bank = walk.banks[slot];
+        if (bank.state == Lookup::Ready && bank.generation > selected) {
+            search = candidate; selected = bank.generation;
         }
     }
-    search.alias_reserved = reserved;
-    if (chosen_bank(banks) < 0) return bank_failure(banks);
+    if (chosen_bank(walk.banks) < 0) return bank_failure(walk.banks);
     return search.matched[0] || search.matched[1] ? Lookup::Ready : Lookup::Missing;
 }
 
-struct RowStream {
-    uint8_t *block;
-    size_t used = 0;
-    uint32_t count = 0;
-    Digest hash;
-    SdStorage::Writer *writer = nullptr;
-    Digest *whole = nullptr;
-    bool (*cancelled)(void *) = nullptr;
-    void *context = nullptr;
-    bool flush() {
-        if (!used) return true;
-        if ((cancelled && cancelled(context)) || (writer && !writer->write(block, used)) ||
-            (whole && !whole->add(block, used))) return false;
-        used = 0; return true;
-    }
-    bool append(const DayRecord &row) {
-        if (count == DAY_MAX_ROWS) return false;
-        if (used + DAY_ROW > SdStorage::READ_CHUNK_BYTES && !flush()) return false;
-        encode_row(row, block + used);
-        if (!hash.add(block + used, DAY_ROW)) return false;
-        used += DAY_ROW; ++count;
-        return true;
-    }
-};
-
-// Reads one source row at a time through a separate bounded stack block. The
-// writer batches rows in its existing caller-owned 4 KiB scratch buffer.
-bool transform_rows(const SdStorage::Session &session, const char *prefix, int source,
-                    const Bank &bank, const DayRecord *added, DayVisitor keep, void *context,
-                    RowStream &output) {
-    if (source >= 0) {
-        char path[PATH_BYTES]; SdStorage::Reader reader;
-        if (!bank_path(prefix, unsigned(source), path) || !reader.open(session, path) || !reader.seek(DAY_HEADER)) return false;
-        for (uint32_t at = 0; at < bank.count;) {
-            const size_t count = std::min<size_t>(SdStorage::READ_CHUNK_BYTES / DAY_ROW, bank.count - at);
-            if (reader.read(output.block, count * DAY_ROW) != count * DAY_ROW) return false;
-            for (size_t i = 0; i < count; ++i) {
-                DayRecord row;
-                if (!decode_row(output.block + i * DAY_ROW, row)) return false;
-                if (keep && !keep(row, context)) continue;
-                if (added && same_name(row, *added) && row.kind == DayRecord::DocumentRow &&
-                    !(row.flags & DayRecord::Retired) && (row.generation & 1) == (added->generation & 1))
-                    row.flags |= DayRecord::Retired;
-                if (!output.append(row)) return false;
-            }
-            if (!output.flush()) return false;
-            at += count;
-        }
-    }
-    return !added || output.append(*added);
-}
-
-bool update_day(const SdStorage::Session &session, const char *prefix, const DayRecord *added,
-                DayVisitor keep, void *context, uint8_t *block, bool (*cancelled)(void *) = nullptr) {
-    Bank banks[2];
-    for (unsigned i = 0; i < 2; ++i) scan_bank(session, prefix, i, banks[i], block);
-    const int source = chosen_bank(banks);
-    if (source < 0 && bank_failure(banks) == Lookup::Failed) return false;
-    const Bank empty;
-    const auto &current = source < 0 ? empty : banks[source];
-    if (cancelled && cancelled(context)) return false;
-    const uint32_t generation = current.generation + 1;
-    uint8_t header[DAY_HEADER] = {}, hash[32];
-    {
-        RowStream stream{block};
-        if (!transform_rows(session, prefix, source, current, added, keep, context, stream) || !stream.hash.finish(hash)) return false;
-        memcpy(header, "ABRDAY01", 8); SdStorage::put_le16(header + 8, 1); SdStorage::put_le16(header + 10, DAY_ROW);
-        SdStorage::put_le32(header + 12, generation); SdStorage::put_le32(header + 16, stream.count);
-    }
-    if (!added && source >= 0 && !memcmp(current.digest, hash, 32) &&
-        banks[source ^ 1].state == Lookup::Ready && !memcmp(banks[source ^ 1].digest, hash, 32)) return true;
-    if (current.generation == UINT32_MAX || banks[generation & 1].foreign) return false;
-    SdStorage::put_le32(header + 20, table_day(prefix));
-    memcpy(header + 24, hash, 32); SdStorage::put_le32(header + 60, crc32_ieee(header, 60));
-    char path[PATH_BYTES]; SdStorage::Writer writer;
-    if (!bank_path(prefix, generation & 1, path) || (cancelled && cancelled(context)) ||
-        !writer.open(session, path) || !writer.write(header, sizeof(header))) return false;
-    Digest whole;
-    if (!whole.add(header, sizeof(header))) return false;
-    RowStream stream{block}; stream.writer = &writer; stream.whole = &whole;
-    stream.cancelled = cancelled; stream.context = context;
-    if (!transform_rows(session, prefix, source, current, added, keep, context, stream) || !stream.flush() ||
-        !stream.hash.finish(hash) || memcmp(hash, header + 24, 32) || !whole.finish(hash) ||
-        (cancelled && cancelled(context)) || !writer.write(hash, sizeof(hash)) ||
-        !writer.finish(DAY_HEADER + uint64_t(stream.count) * DAY_ROW + DAY_FOOTER)) return false;
-    Bank checked;
-    return scan_bank(session, prefix, generation & 1, checked, block) == Lookup::Ready && checked.generation == generation;
-}
-
-bool verify_body(const SdStorage::Session &session, const char *path, const uint8_t hash[32],
-                 uint32_t bytes, uint8_t *block) {
-    SdStorage::Reader reader;
-    if (!reader.open(session, path) || reader.size() != bytes) return false;
-    Digest digest;
-    for (uint32_t at = 0; at < bytes;) {
-        const size_t count = std::min<size_t>(SdStorage::READ_CHUNK_BYTES, bytes - at);
-        if (reader.read(block, count) != count || !digest.add(block, count)) return false;
-        at += count;
-    }
-    uint8_t actual[32]; return digest.finish(actual) && !memcmp(actual, hash, 32);
-}
-
-bool choose_alias(const SdStorage::Session &session, const char *prefix, DayRecord &row,
-                  uint8_t *block, bool &exists, bool incremental = false) {
-    Bank banks[2];
-    for (unsigned i = 0; i < 2; ++i) scan_bank(session, prefix, i, banks[i], block);
-    if (banks[0].foreign || banks[1].foreign || banks[0].state == Lookup::Failed || banks[1].state == Lookup::Failed) return false;
-    const int latest = chosen_bank(banks);
-    if (latest >= 0 && banks[latest].generation == UINT32_MAX) return false;
-    const uint32_t first = (uint32_t(row.digest[0]) << 24) | (uint32_t(row.digest[1]) << 16) |
-        (uint32_t(row.digest[2]) << 8) | row.digest[3];
-    DaySearch search; search.digest = row.digest; search.document = row.kind == DayRecord::DocumentRow;
-    search.alias_probe = first;
-    const auto found = find_day(session, prefix, search, block);
-    char path[PATH_BYTES];
-    uint32_t missing_alias = 0; bool missing_mapping = false;
-    if (found == Lookup::Failed) return false;
-    if (found == Lookup::Ready) {
-        row.alias = search.found[0].alias;
-        if (!alias_path(prefix, row.alias, search.document, path)) return false;
-        SdStorage::Reader reader;
-        if (!reader.open(session, path)) {
-            if (!reader.missing()) return false;
-            missing_mapping = true; missing_alias = row.alias;
-        } else {
-            exists = true;
-            const bool size = reader.size() == row.bytes; reader.close();
-            return size && (incremental || verify_body(session, path, row.digest, row.bytes, block));
-        }
-    }
-    for (uint32_t probe = 0; probe < 4096; ++probe) {
-        row.alias = first + probe;
-        if (missing_mapping && row.alias == missing_alias) continue;
-        if (probe) {
-            search = {}; search.digest = row.digest; search.document = row.kind == DayRecord::DocumentRow;
-            search.alias_probe = row.alias;
-            if (find_day(session, prefix, search, block) == Lookup::Failed) return false;
-        }
-        if (search.alias_reserved) continue;
-        if (!alias_path(prefix, row.alias, search.document, path)) return false;
-        SdStorage::Reader reader;
-        if (!reader.open(session, path)) {
-            if (!reader.missing()) return false;
-            exists = false; return true;
-        }
-        const bool size = reader.size() == row.bytes; reader.close();
-        if (size && verify_body(session, path, row.digest, row.bytes, block)) { exists = true; return true; }
-    }
-    return false;
-}
 } // namespace
 
 bool day_record_prefix(const char *directory, const DayRecord &row, char (&out)[96]) {
@@ -450,109 +361,6 @@ bool day_record_prefix(const char *directory, const DayRecord &row, char (&out)[
     return used < sizeof(out);
 }
 
-namespace {
-struct RecordVisitor { DayVisitor visitor; void *context; bool retired; };
-bool visit_record(const DayRecord &row, void *opaque) {
-    auto &visitor = *static_cast<RecordVisitor *>(opaque);
-    DayRecord effective = row;
-    if (visitor.retired) effective.flags |= DayRecord::Retired;
-    return visitor.visitor(effective, visitor.context);
-}
-}
-
-namespace {
-struct BankWalk {
-    Bank banks[2];
-    Digest rows, whole;
-    uint32_t offset = 0;
-    unsigned walk_phase = 0; // validate 0/1, enumerate 0/1, complete
-    bool validated_header = false;
-    int newest = -1;
-    void reset_walk() {
-        banks[0] = {}; banks[1] = {}; rows.reset(); whole.reset();
-        offset = walk_phase = 0; validated_header = false; newest = -1;
-    }
-    bool bound(const uint8_t *bytes, const Bank &bank) const {
-        return SdStorage::get_le32(bytes + 12) == bank.generation &&
-            SdStorage::get_le32(bytes + 16) == bank.count && !memcmp(bytes + 24, bank.digest, 32) &&
-            crc32_ieee(bytes, 60) == SdStorage::get_le32(bytes + 60);
-    }
-    void next() { ++walk_phase; offset = 0; validated_header = false; rows.reset(); whole.reset(); }
-    Lookup walk(const SdStorage::Session &session, const char *prefix, DayVisitor visitor,
-                void *context, uint8_t *block, bool (*cancelled)(void *)) {
-        if (walk_phase == 4) return Lookup::Ready;
-        if (cancelled && cancelled(context)) return Lookup::Failed;
-        const unsigned slot = walk_phase & 1;
-        auto &bank = banks[slot];
-        if (walk_phase >= 2 && bank.state != Lookup::Ready) { next(); return Lookup::Missing; }
-        char path[PATH_BYTES]; SdStorage::Reader reader;
-        if (!bank_path(prefix, slot, path)) return Lookup::Failed;
-        if (!reader.open(session, path)) {
-            if (walk_phase >= 2 || !reader.missing()) return Lookup::Failed;
-            bank.state = Lookup::Missing; next(); return Lookup::Missing;
-        }
-        if (cancelled && cancelled(context)) return Lookup::Failed;
-        if (reader.size() < DAY_HEADER) {
-            if (walk_phase >= 2) return Lookup::Failed;
-            const size_t bytes = std::min<size_t>(8, reader.size());
-            if (bytes && !reader.read_at(0, block, bytes)) return Lookup::Failed;
-            bank.torn = true; bank.foreign = bytes && memcmp(block, "ABRDAY01", bytes);
-            bank.state = Lookup::Invalid; next(); return Lookup::Missing;
-        }
-        if (reader.read_at(0, block, DAY_HEADER) != true) return Lookup::Failed;
-        if (validated_header || walk_phase >= 2) {
-            if (!bound(block, bank)) return Lookup::Invalid;
-        } else {
-            bank.foreign = memcmp(block, "ABRDAY01", 8) || SdStorage::get_le16(block + 8) != 1 ||
-                SdStorage::get_le16(block + 10) != DAY_ROW || SdStorage::get_le32(block + 20) != table_day(prefix);
-            bank.state = Lookup::Invalid;
-            if (bank.foreign || SdStorage::get_le32(block + 56) ||
-                crc32_ieee(block, 60) != SdStorage::get_le32(block + 60)) { next(); return Lookup::Missing; }
-            bank.generation = SdStorage::get_le32(block + 12); bank.count = SdStorage::get_le32(block + 16);
-            memcpy(bank.digest, block + 24, 32);
-            if (!bank.generation || (bank.generation & 1) != slot || bank.count > DAY_MAX_ROWS) { next(); return Lookup::Missing; }
-            const uint64_t expected = DAY_HEADER + uint64_t(bank.count) * DAY_ROW + DAY_FOOTER;
-            if (reader.size() != expected) { bank.torn = reader.size() < expected; next(); return Lookup::Missing; }
-            if (!whole.add(block, DAY_HEADER)) return Lookup::Failed;
-            validated_header = true;
-        }
-        if (cancelled && cancelled(context)) return Lookup::Failed;
-        if (!reader.seek(DAY_HEADER + uint64_t(offset) * DAY_ROW)) return Lookup::Failed;
-        if (offset < bank.count) {
-            const size_t count = std::min<size_t>(SdStorage::READ_CHUNK_BYTES / DAY_ROW, bank.count - offset);
-            const size_t bytes = count * DAY_ROW;
-            if (reader.read(block, bytes) != bytes) return Lookup::Failed;
-            for (size_t i = 0; i < count; ++i) {
-                DayRecord row;
-                if (!decode_row(block + i * DAY_ROW, row)) {
-                    if (walk_phase >= 2) return Lookup::Invalid;
-                    bank.state = Lookup::Invalid; next(); return Lookup::Missing;
-                }
-                if (walk_phase >= 2) {
-                    if (cancelled && cancelled(context)) return Lookup::Failed;
-                    if (int(slot) != newest) row.flags |= DayRecord::Retired;
-                    if (!visitor(row, context)) return Lookup::Failed;
-                    ++offset;
-                }
-            }
-            if (walk_phase < 2) {
-                if (!whole.add(block, bytes) || !rows.add(block, bytes)) return Lookup::Failed;
-                offset += count;
-            }
-            return Lookup::Missing;
-        }
-        if (walk_phase < 2) {
-            uint8_t hash[32];
-            if (reader.read(block, DAY_FOOTER) != DAY_FOOTER || !rows.snapshot(hash)) return Lookup::Failed;
-            bank.state = memcmp(hash, bank.digest, 32) ? Lookup::Invalid : Lookup::Ready;
-            if (!whole.snapshot(hash)) return Lookup::Failed;
-            if (memcmp(hash, block, DAY_FOOTER)) bank.state = Lookup::Invalid;
-        }
-        next();
-        return walk_phase == 4 ? Lookup::Ready : Lookup::Missing;
-    }
-};
-} // namespace
 struct DayRead::Work : BankWalk {};
 DayRead::~DayRead() {
     if (work) { work->~Work(); aircannect::Memory::free(work); }
@@ -563,37 +371,25 @@ Lookup day_records(const SdStorage::Session &session, const char *prefix, DayVis
     auto *block = static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
     if (!block) return Lookup::Failed;
     std::unique_ptr<uint8_t, decltype(&aircannect::Memory::free)> buffer(block, aircannect::Memory::free);
-    if (resume) {
-        if (!resume->work) {
-            void *memory = aircannect::Memory::alloc_large(sizeof(DayRead::Work));
-            if (!memory) return Lookup::Failed;
-            resume->work = new (memory) DayRead::Work;
-        }
-        auto &work = *resume->work;
-        for (;;) {
-            if (work.walk_phase == 2 && work.newest < 0) {
-                work.newest = chosen_bank(work.banks);
-                if (work.newest < 0 || work.banks[0].foreign || work.banks[1].foreign ||
-                    (work.banks[0].state == Lookup::Invalid && !work.banks[0].torn) ||
-                    (work.banks[1].state == Lookup::Invalid && !work.banks[1].torn)) return Lookup::Invalid;
-            }
-            const auto state = work.walk(session, prefix, visitor, context, block, cancelled);
-            if (state != Lookup::Missing) return state;
-        }
+    DayRead::Work local;
+    if (resume && !resume->work) {
+        void *memory = aircannect::Memory::alloc_large(sizeof(DayRead::Work));
+        if (!memory) return Lookup::Failed;
+        resume->work = new (memory) DayRead::Work;
     }
-    Bank banks[2];
-    for (unsigned i = 0; i < 2; ++i) scan_bank(session, prefix, i, banks[i], block);
-    if (chosen_bank(banks) < 0 || banks[0].foreign || banks[1].foreign ||
-        (banks[0].state == Lookup::Invalid && !banks[0].torn) ||
-        (banks[1].state == Lookup::Invalid && !banks[1].torn) ||
-        banks[0].state == Lookup::Failed || banks[1].state == Lookup::Failed) return bank_failure(banks);
-    const int newest = chosen_bank(banks);
-    for (unsigned i = 0; i < 2; ++i) {
-        RecordVisitor effective{visitor, context, int(i) != newest};
-        if (banks[i].state == Lookup::Ready && scan_bank(session, prefix, i, banks[i], block, visit_record, &effective) != Lookup::Ready) return Lookup::Failed;
+    auto &work = resume ? *resume->work : local;
+    for (;;) {
+        if (work.walk_phase == 2 && work.newest < 0) {
+            work.newest = chosen_bank(work.banks);
+            if (work.newest < 0 || work.banks[0].foreign || work.banks[1].foreign ||
+                (work.banks[0].state == Lookup::Invalid && !work.banks[0].torn) ||
+                (work.banks[1].state == Lookup::Invalid && !work.banks[1].torn)) return Lookup::Invalid;
+        }
+        const auto state = work.walk(session, prefix, work.walk_phase < 2 ? nullptr : visitor, context, block, cancelled);
+        if (state != Lookup::Missing) return state;
     }
-    return Lookup::Ready;
 }
+
 struct DayPrune::Work : BankWalk {
     uint8_t header[DAY_HEADER] = {};
     uint32_t count = 0, written = 0;
@@ -764,35 +560,25 @@ bool day_prune(const SdStorage::Session &session, const char *prefix, DayVisitor
     auto *block = static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
     if (!block) return false;
     std::unique_ptr<uint8_t, decltype(&aircannect::Memory::free)> buffer(block, aircannect::Memory::free);
-    if (resume) {
-        if (!resume->work) {
-            void *memory = aircannect::Memory::alloc_large(sizeof(DayPrune::Work));
-            if (!memory) return false;
-            resume->work = new (memory) DayPrune::Work;
-        }
-        for (;;) {
-            auto &work = *resume->work;
-            const auto phase = work.phase;
-            const auto walk_phase = work.walk_phase;
-            const bool validated_header = work.validated_header;
-            const uint32_t offset = work.offset, written = work.written, count = work.count;
-            const int source = work.source;
-            if (work.step(session, prefix, keep, context, block, cancelled)) return true;
-            if ((cancelled && cancelled(context)) ||
-                (phase == work.phase && walk_phase == work.walk_phase && validated_header == work.validated_header &&
-                 offset == work.offset && written == work.written &&
-                 count == work.count && source == work.source)) return false;
-        }
+    DayPrune::Work local;
+    if (resume && !resume->work) {
+        void *memory = aircannect::Memory::alloc_large(sizeof(DayPrune::Work));
+        if (!memory) return false;
+        resume->work = new (memory) DayPrune::Work;
     }
-    Bank banks[2];
-    for (unsigned i = 0; i < 2; ++i) {
-        scan_bank(session, prefix, i, banks[i], block);
-        if (banks[i].foreign || banks[i].state == Lookup::Failed ||
-            (banks[i].state == Lookup::Invalid && !banks[i].torn)) return false;
+    for (;;) {
+        auto &work = resume ? *resume->work : local;
+        const auto phase = work.phase;
+        const auto walk_phase = work.walk_phase;
+        const bool validated_header = work.validated_header;
+        const uint32_t offset = work.offset, written = work.written, count = work.count;
+        const int source = work.source;
+        if (work.step(session, prefix, keep, context, block, cancelled)) return true;
+        if ((cancelled && cancelled(context)) ||
+            (phase == work.phase && walk_phase == work.walk_phase && validated_header == work.validated_header &&
+             offset == work.offset && written == work.written &&
+             count == work.count && source == work.source)) return false;
     }
-    if (chosen_bank(banks) < 0) return false;
-    return update_day(session, prefix, nullptr, keep, context, block, cancelled) &&
-        update_day(session, prefix, nullptr, keep, context, block, cancelled);
 }
 
 Lookup resolve_content(const SdStorage::Session &session, const char *prefix,
@@ -1038,6 +824,169 @@ Lookup day_document_candidate(const SdStorage::Session &session, const char *pre
     return fingerprint(reinterpret_cast<const uint8_t *>(out.c_str()), out.length(), document.digest) ? Lookup::Ready : Lookup::Failed;
 }
 
+// Lives in the producer's inactive tile-output workspace during a checkpoint
+// or final publication. It retains progress, never another history-sized table.
+struct DayCommit : DayPrune::Work {
+    enum Mode { Checkpoint, DocumentCommit, Alias, Reference } mode;
+    enum Stage { Validate, Select, Candidate, Verify, Body, Table, Complete } stage = Validate;
+    DayRecord row;
+    uint32_t previous = 0, probe = 0, body_offset = 0;
+    bool reserved = false, mapped = false, exists = false, selected = false;
+    uint32_t missing_alias = 0;
+    bool missing_mapping = false;
+    bool (*cancel_callback)(void *) = nullptr;
+    void *cancel_context = nullptr;
+    static bool cancelled_walk(void *context) {
+        auto &self = *static_cast<DayCommit *>(context);
+        return self.cancel_callback && self.cancel_callback(self.cancel_context);
+    }
+    explicit DayCommit(Mode mode, const DayRecord &record) : mode(mode), row(record) {}
+    static bool observe(const DayRecord &record, void *context) {
+        auto &self = *static_cast<DayCommit *>(context);
+        const bool authoritative = int(self.walk_phase & 1) == self.newest;
+        if (self.mode == Reference) {
+            if (authoritative && same_name(record, self.row) && record.alias == self.row.alias &&
+                record.bytes == self.row.bytes && !memcmp(record.source, self.row.source, 32) &&
+                !memcmp(record.key, self.row.key, 32) && !memcmp(record.digest, self.row.digest, 32)) self.selected = true;
+            return true;
+        }
+        if (authoritative && record.kind == DayRecord::DocumentRow && same_name(record, self.row)) {
+            if (record.generation >= self.previous) {
+                self.previous = record.generation;
+                if (self.mode == DocumentCommit)
+                    self.selected = !memcmp(record.key, self.row.key, 32) &&
+                        !memcmp(record.digest, self.row.digest, 32);
+            }
+        }
+        if (record.kind == self.row.kind && record.alias == self.row.alias &&
+            memcmp(record.digest, self.row.digest, 32)) self.reserved = true;
+        if (authoritative && record.kind == self.row.kind && !memcmp(record.digest, self.row.digest, 32) &&
+            !(self.missing_mapping && record.alias == self.missing_alias)) {
+            self.row.alias = record.alias; self.mapped = true;
+        }
+        return true;
+    }
+    void select() {
+        walk_phase = 2; offset = 0; validated_header = false;
+        reserved = mapped = false; stage = Select;
+    }
+    bool step_commit(const SdStorage::Session &session, const char *prefix, const uint8_t *body,
+                     uint8_t *block, bool (*cancelled)(void *), void *context) {
+        cancel_callback = cancelled; cancel_context = context;
+        if (stage == Complete) return true;
+        if (probe >= 4096) return false;
+        if (stage == Validate) {
+            if (walk_phase < 2) { walk(session, prefix, nullptr, context, block, nullptr); return false; }
+            newest = chosen_bank(banks);
+            if (banks[0].foreign || banks[1].foreign || banks[0].state == Lookup::Failed || banks[1].state == Lookup::Failed) return false;
+            source = newest < 0 ? 0 : newest;
+            if (banks[source].generation == UINT32_MAX) return false;
+            if (mode == Reference) { select(); return false; }
+            row.alias = (uint32_t(row.digest[0]) << 24) | (uint32_t(row.digest[1]) << 16) |
+                (uint32_t(row.digest[2]) << 8) | row.digest[3];
+            select(); return false;
+        }
+        if (stage == Select) {
+            if (walk_phase < 4) { walk(session, prefix, observe, this, block, nullptr); return false; }
+            if (mode == Reference) {
+                if (selected) { stage = Complete; return true; }
+                offset = count = written = 0; rows.reset(); whole.reset(); phase = Hash; stage = Table;
+                return false;
+            }
+            if (previous == UINT32_MAX) return false;
+            row.generation = mode == Checkpoint || mode == DocumentCommit ? previous + 1 : 1;
+            stage = Candidate; return false;
+        }
+        char path[PATH_BYTES];
+        if (!alias_path(prefix, row.alias, row.kind == DayRecord::DocumentRow, path)) return false;
+        if (stage == Candidate) {
+            if ((reserved && !mapped) || (missing_mapping && row.alias == missing_alias)) {
+                if (++probe >= 4096) return false;
+                ++row.alias; select(); return false;
+            }
+            SdStorage::Reader reader;
+            if (!reader.open(session, path)) {
+                if (!reader.missing()) return false;
+                if (mapped) {
+                    missing_mapping = true; missing_alias = row.alias; selected = false;
+                    ++row.alias; ++probe; select(); return false;
+                }
+                exists = false;
+                if (mode == Alias) { stage = Complete; return true; }
+                stage = Body; return false;
+            }
+            if (reader.size() != row.bytes) {
+                if (mapped) return false;
+                ++row.alias; if (++probe >= 4096) return false; select(); return false;
+            }
+            exists = true;
+            if (mode == Alias && mapped) { stage = Complete; return true; }
+            body_offset = 0; whole.reset(); stage = Verify; return false;
+        }
+        if (stage == Verify) {
+            if (body_offset < row.bytes) {
+                SdStorage::Reader reader;
+                if (!reader.open(session, path) || !reader.seek(body_offset)) return false;
+                const size_t bytes = std::min<size_t>(SdStorage::READ_CHUNK_BYTES, row.bytes - body_offset);
+                if (reader.read(block, bytes) != bytes || !whole.add(block, bytes)) return false;
+                body_offset += bytes; return false;
+            }
+            uint8_t hash[32]; if (!whole.snapshot(hash)) return false;
+            if (memcmp(hash, row.digest, 32)) {
+                if (mapped) return false;
+                ++row.alias; if (++probe >= 4096) return false; select(); return false;
+            }
+            if (mode == Alias) { stage = Complete; return true; }
+            if (mode == DocumentCommit && selected && !missing_mapping) {
+                row.generation = previous; stage = Complete; return true;
+            }
+            offset = count = written = 0; rows.reset(); whole.reset(); phase = Hash; stage = Table; return false;
+        }
+        if (stage == Body) {
+            SdStorage::Writer writer;
+            if (!session.ensure_parent(path, false) || !writer.open(session, path) ||
+                !writer.write(body, row.bytes) || !writer.finish(row.bytes)) return false;
+            body_offset = 0; whole.reset(); stage = Verify; return false;
+        }
+        if (stage == Table) {
+            if (DayPrune::Work::step(session, prefix, nullptr, context, block, cancelled, &row)) {
+                stage = Complete; return true;
+            }
+        }
+        return false;
+    }
+    bool run(const SdStorage::Session &session, const char *prefix, const uint8_t *body,
+             uint8_t *block, bool (*cancelled)(void *), void *context) {
+        while (!cancelled || !cancelled(context)) {
+            const auto old_stage = stage;
+            const auto old_phase = phase;
+            const auto old_walk = walk_phase;
+            const uint32_t old_offset = offset, old_written = written, old_count = count;
+            const uint32_t old_body = body_offset, old_probe = probe;
+            const auto old_pending = pending_input;
+            const bool old_header = validated_header;
+            if (step_commit(session, prefix, body, block, cancelled, context)) return true;
+            if (stage == old_stage && phase == old_phase && walk_phase == old_walk &&
+                offset == old_offset && written == old_written && count == old_count &&
+                body_offset == old_body && probe == old_probe && validated_header == old_header &&
+                pending_input == old_pending) return false;
+        }
+        return false;
+    }
+
+};
+
+// Keep the synchronous cursor out of the earlier lookup call's stack frame.
+// The report worker reuses its reserved stack; no heap cursor is added.
+__attribute__((noinline)) static bool commit_document(const SdStorage::Session &session,
+    const char *prefix, const DayRecord &row, const uint8_t *data, uint8_t *block, Document &out) {
+    DayCommit commit(DayCommit::DocumentCommit, row);
+    if (!commit.run(session, prefix, data, block, nullptr, nullptr)) return false;
+    out.alias = commit.row.alias;
+    out.generation = commit.row.generation;
+    return true;
+}
+
 static bool publish_document(const SdStorage::Session &session, const char *prefix,
     const uint8_t key[32], const uint8_t *data, size_t length, Document &out, Document *retired) {
     if (retired) *retired = {};
@@ -1061,19 +1010,7 @@ static bool publish_document(const SdStorage::Session &session, const char *pref
         if (!row_identity(prefix, true, row)) return false;
         row.bytes = out.bytes; row.generation = out.generation;
         memcpy(row.key, key, 32); memcpy(row.digest, out.digest, 32);
-        bool exists = false;
-        if (!choose_alias(session, prefix, row, scratch->block, exists) ||
-            !alias_path(prefix, row.alias, true, scratch->path) || !session.ensure_parent(scratch->path, false)) return false;
-        out.alias = row.alias;
-        if (!exists) {
-            SdStorage::Writer writer;
-            if (!writer.open(session, scratch->path) || !writer.write(data, length) || !writer.finish(length) ||
-                !verify_body(session, scratch->path, out.digest, out.bytes, scratch->block)) return false;
-        }
-        if (old == Lookup::Ready && previous.alias == out.alias && !memcmp(previous.digest, out.digest, 32) && !memcmp(previous.key, key, 32)) {
-            out = previous; return true;
-        }
-        if (!update_day(session, prefix, &row, nullptr, nullptr, scratch->block)) return false;
+        if (!commit_document(session, prefix, row, data, scratch->block, out)) return false;
         if (retired) *retired = replaced;
         return true;
     }
@@ -1175,130 +1112,6 @@ Lookup index_candidate(const SdStorage::Session &session, const uint8_t digest[3
     if (document_content(session, Paths::index, candidate, out, *scratch, cancelled, context, resume)) return Lookup::Ready;
     return !session.valid() || out.overflowed() || (cancelled && cancelled(context)) ? Lookup::Failed : Lookup::Invalid;
 }
-
-// Lives in the producer's inactive tile-output workspace during a checkpoint
-// or final publication. It retains progress, never another history-sized table.
-struct DayCommit : DayPrune::Work {
-    enum Mode { Checkpoint, Alias, Reference } mode;
-    enum Stage { Validate, Select, Candidate, Verify, Body, Table, Complete } stage = Validate;
-    DayRecord row;
-    uint32_t previous = 0, probe = 0, body_offset = 0;
-    bool reserved = false, mapped = false, exists = false, selected = false;
-    uint32_t missing_alias = 0;
-    bool missing_mapping = false;
-    bool (*cancel_callback)(void *) = nullptr;
-    void *cancel_context = nullptr;
-    static bool cancelled_walk(void *context) {
-        auto &self = *static_cast<DayCommit *>(context);
-        return self.cancel_callback && self.cancel_callback(self.cancel_context);
-    }
-    explicit DayCommit(Mode mode, const DayRecord &record) : mode(mode), row(record) {}
-    static bool observe(const DayRecord &record, void *context) {
-        auto &self = *static_cast<DayCommit *>(context);
-        const bool authoritative = int(self.walk_phase & 1) == self.newest;
-        if (self.mode == Reference) {
-            if (authoritative && same_name(record, self.row) && record.alias == self.row.alias &&
-                record.bytes == self.row.bytes && !memcmp(record.source, self.row.source, 32) &&
-                !memcmp(record.key, self.row.key, 32) && !memcmp(record.digest, self.row.digest, 32)) self.selected = true;
-            return true;
-        }
-        if (authoritative && record.kind == DayRecord::DocumentRow && same_name(record, self.row))
-            self.previous = std::max(self.previous, record.generation);
-        if (record.kind == self.row.kind && record.alias == self.row.alias &&
-            memcmp(record.digest, self.row.digest, 32)) self.reserved = true;
-        if (authoritative && record.kind == self.row.kind && !memcmp(record.digest, self.row.digest, 32) &&
-            !(self.missing_mapping && record.alias == self.missing_alias)) {
-            self.row.alias = record.alias; self.mapped = true;
-        }
-        return true;
-    }
-    void select() {
-        walk_phase = 2; offset = 0; validated_header = false;
-        reserved = mapped = false; stage = Select;
-    }
-    bool step_commit(const SdStorage::Session &session, const char *prefix, const uint8_t *body,
-                     uint8_t *block, bool (*cancelled)(void *), void *context) {
-        cancel_callback = cancelled; cancel_context = context;
-        if (stage == Complete) return true;
-        if (probe >= 4096) return false;
-        if (stage == Validate) {
-            if (walk_phase < 2) { walk(session, prefix, nullptr, context, block, nullptr); return false; }
-            newest = chosen_bank(banks);
-            if (banks[0].foreign || banks[1].foreign || banks[0].state == Lookup::Failed || banks[1].state == Lookup::Failed) return false;
-            source = newest < 0 ? 0 : newest;
-            if (banks[source].generation == UINT32_MAX) return false;
-            if (mode == Reference) { select(); return false; }
-            row.alias = (uint32_t(row.digest[0]) << 24) | (uint32_t(row.digest[1]) << 16) |
-                (uint32_t(row.digest[2]) << 8) | row.digest[3];
-            select(); return false;
-        }
-        if (stage == Select) {
-            if (walk_phase < 4) { walk(session, prefix, observe, this, block, nullptr); return false; }
-            if (mode == Reference) {
-                if (selected) { stage = Complete; return true; }
-                offset = count = written = 0; rows.reset(); whole.reset(); phase = Hash; stage = Table;
-                return false;
-            }
-            if (previous == UINT32_MAX) return false;
-            row.generation = mode == Checkpoint ? previous + 1 : 1;
-            stage = Candidate; return false;
-        }
-        char path[PATH_BYTES];
-        if (!alias_path(prefix, row.alias, row.kind == DayRecord::DocumentRow, path)) return false;
-        if (stage == Candidate) {
-            if ((reserved && !mapped) || (missing_mapping && row.alias == missing_alias)) {
-                if (++probe >= 4096) return false;
-                ++row.alias; select(); return false;
-            }
-            SdStorage::Reader reader;
-            if (!reader.open(session, path)) {
-                if (!reader.missing()) return false;
-                if (mapped) {
-                    missing_mapping = true; missing_alias = row.alias;
-                    ++row.alias; ++probe; select(); return false;
-                }
-                exists = false;
-                if (mode == Alias) { stage = Complete; return true; }
-                stage = Body; return false;
-            }
-            if (reader.size() != row.bytes) {
-                if (mapped) return false;
-                ++row.alias; if (++probe >= 4096) return false; select(); return false;
-            }
-            exists = true;
-            if (mode == Alias && mapped) { stage = Complete; return true; }
-            body_offset = 0; whole.reset(); stage = Verify; return false;
-        }
-        if (stage == Verify) {
-            if (body_offset < row.bytes) {
-                SdStorage::Reader reader;
-                if (!reader.open(session, path) || !reader.seek(body_offset)) return false;
-                const size_t bytes = std::min<size_t>(SdStorage::READ_CHUNK_BYTES, row.bytes - body_offset);
-                if (reader.read(block, bytes) != bytes || !whole.add(block, bytes)) return false;
-                body_offset += bytes; return false;
-            }
-            uint8_t hash[32]; if (!whole.snapshot(hash)) return false;
-            if (memcmp(hash, row.digest, 32)) {
-                if (mapped) return false;
-                ++row.alias; if (++probe >= 4096) return false; select(); return false;
-            }
-            if (mode == Alias) { stage = Complete; return true; }
-            offset = count = written = 0; rows.reset(); whole.reset(); phase = Hash; stage = Table; return false;
-        }
-        if (stage == Body) {
-            SdStorage::Writer writer;
-            if (!session.ensure_parent(path, false) || !writer.open(session, path) ||
-                !writer.write(body, row.bytes) || !writer.finish(row.bytes)) return false;
-            body_offset = 0; whole.reset(); stage = Verify; return false;
-        }
-        if (stage == Table) {
-            if (DayPrune::Work::step(session, prefix, nullptr, context, block, cancelled, &row)) {
-                stage = Complete; return true;
-            }
-        }
-        return false;
-    }
-};
 
 struct Producer::Work {
     struct Timings {
@@ -1431,26 +1244,11 @@ struct Producer::Work {
         commit_active = false;
     }
     bool commit_step(const char *path, const uint8_t *bytes, const char *error) {
-        while (active()) {
-            auto &work = day_commit;
-            const auto stage = work.stage;
-            const auto phase = work.phase;
-            const auto walk_phase = work.walk_phase;
-            const uint32_t offset = work.offset, written = work.written, count = work.count;
-            const uint32_t body_offset = work.body_offset, probe = work.probe;
-            const auto pending_input = work.pending_input;
-            const bool header = work.validated_header;
-            if (work.step_commit(session, path, bytes, input,
-                [](void *context) { return !static_cast<Work *>(context)->active(); }, this)) return true;
-            if (!active()) return false;
-            if (stage == work.stage && phase == work.phase && walk_phase == work.walk_phase &&
-                offset == work.offset && written == work.written && count == work.count &&
-                body_offset == work.body_offset && probe == work.probe && header == work.validated_header &&
-                pending_input == work.pending_input)
-                return fail(error);
-        }
-        return false;
+        if (day_commit.run(session, path, bytes, input,
+            [](void *context) { return !static_cast<Work *>(context)->active(); }, this)) return true;
+        return active() ? fail(error) : false;
     }
+
     bool checkpoint() {
         // A live pause retains RAM cursors. Durable recovery can replay at
         // most this byte budget plus the next complete level after a reboot.
