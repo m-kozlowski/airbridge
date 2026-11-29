@@ -471,7 +471,7 @@ static void epoch_day_to_civil(uint16_t epoch_day, int &year,
 static bool publish_single_file(const char *partial_path,
                                 const char *final_path,
                                 const char *backup_path) {
-    if (storage->exists(backup_path) && !storage->remove(backup_path))
+    if (storage->exists(backup_path) && !SdStorage::remove_file(backup_path))
         return false;
 
     const bool had_final = storage->exists(final_path);
@@ -483,7 +483,7 @@ static bool publish_single_file(const char *partial_path,
     if ((published || had_final) && !strcmp(final_path, "/STR.edf"))
         SdStorage::notify_str_changed();
     if (!published) return false;
-    if (had_final && !storage->remove(backup_path)) {
+    if (had_final && !SdStorage::remove_file(backup_path)) {
         Log::logf(CAT_EDF, LOG_WARN,
                   "could not remove metadata backup %s\n", backup_path);
     }
@@ -579,23 +579,23 @@ static void recover_identification_files() {
     const bool backup_complete = storage->exists(TARGET_BAK) &&
                                  storage->exists(CRC_BAK);
     if (!complete && backup_complete) {
-        if (storage->exists(TARGET)) storage->remove(TARGET);
-        if (storage->exists(CRC)) storage->remove(CRC);
+        if (storage->exists(TARGET)) SdStorage::remove_file(TARGET);
+        if (storage->exists(CRC)) SdStorage::remove_file(CRC);
         if (!storage->rename(TARGET_BAK, TARGET) ||
             !storage->rename(CRC_BAK, CRC)) {
             status_error("Identification recovery failed");
         }
     } else if (complete) {
-        if (storage->exists(TARGET_BAK)) storage->remove(TARGET_BAK);
-        if (storage->exists(CRC_BAK)) storage->remove(CRC_BAK);
+        if (storage->exists(TARGET_BAK)) SdStorage::remove_file(TARGET_BAK);
+        if (storage->exists(CRC_BAK)) SdStorage::remove_file(CRC_BAK);
     } else {
-        if (storage->exists(TARGET)) storage->remove(TARGET);
-        if (storage->exists(CRC)) storage->remove(CRC);
-        if (storage->exists(TARGET_BAK)) storage->remove(TARGET_BAK);
-        if (storage->exists(CRC_BAK)) storage->remove(CRC_BAK);
+        if (storage->exists(TARGET)) SdStorage::remove_file(TARGET);
+        if (storage->exists(CRC)) SdStorage::remove_file(CRC);
+        if (storage->exists(TARGET_BAK)) SdStorage::remove_file(TARGET_BAK);
+        if (storage->exists(CRC_BAK)) SdStorage::remove_file(CRC_BAK);
     }
-    if (storage->exists(TARGET_PART)) storage->remove(TARGET_PART);
-    if (storage->exists(CRC_PART)) storage->remove(CRC_PART);
+    if (storage->exists(TARGET_PART)) SdStorage::remove_file(TARGET_PART);
+    if (storage->exists(CRC_PART)) SdStorage::remove_file(CRC_PART);
 
     // SD lookups may wait for an interrupt; publish only the result under lock.
     const bool identification_ready = storage->exists(TARGET) && storage->exists(CRC);
@@ -640,8 +640,7 @@ static bool publish_identification_pair() {
     constexpr const char *CRC_BAK = "/Identification.crc.bak";
 
     const bool had_pair = storage->exists(TARGET) && storage->exists(CRC);
-    if (storage->exists(TARGET_BAK)) storage->remove(TARGET_BAK);
-    if (storage->exists(CRC_BAK)) storage->remove(CRC_BAK);
+    if (!SdStorage::remove_file(TARGET_BAK) || !SdStorage::remove_file(CRC_BAK)) return false;
     if (had_pair) {
         if (!storage->rename(TARGET, TARGET_BAK)) return false;
         if (!storage->rename(CRC, CRC_BAK)) {
@@ -658,7 +657,7 @@ static bool publish_identification_pair() {
         return false;
     }
     if (!storage->rename(CRC_PART, CRC)) {
-        storage->remove(TARGET);
+        SdStorage::remove_file(TARGET);
         if (had_pair) {
             (void)storage->rename(TARGET_BAK, TARGET);
             (void)storage->rename(CRC_BAK, CRC);
@@ -667,8 +666,8 @@ static bool publish_identification_pair() {
     }
 
     if (had_pair) {
-        storage->remove(TARGET_BAK);
-        storage->remove(CRC_BAK);
+        SdStorage::remove_file(TARGET_BAK);
+        SdStorage::remove_file(CRC_BAK);
     }
     return true;
 }
@@ -767,8 +766,8 @@ static bool write_identification(const uint8_t *content, size_t content_len) {
         return true;
     }
 
-    storage->remove("/Identification.tgt.part");
-    storage->remove("/Identification.crc.part");
+    if (!SdStorage::remove_file("/Identification.tgt.part") ||
+        !SdStorage::remove_file("/Identification.crc.part")) return false;
     fs::File target = storage->open("/Identification.tgt.part", FILE_WRITE);
     fs::File crc_file = storage->open("/Identification.crc.part", FILE_WRITE);
     uint8_t crc_bytes[4];
@@ -785,8 +784,8 @@ static bool write_identification(const uint8_t *content, size_t content_len) {
         crc_file.close();
     }
     if (!written || !publish_identification_pair()) {
-        storage->remove("/Identification.tgt.part");
-        storage->remove("/Identification.crc.part");
+        SdStorage::remove_file("/Identification.tgt.part");
+        SdStorage::remove_file("/Identification.crc.part");
         post_error("Identification publish failed");
         return false;
     }
@@ -1359,8 +1358,8 @@ static bool update_str_file(const uint8_t *incoming_record,
         aircannect::Memory::free(work);
         return false;
     }
-    storage->remove(PART);
-    output = storage->open(PART, FILE_WRITE);
+    if (!SdStorage::remove_file(PART)) valid = false;
+    if (valid) output = storage->open(PART, FILE_WRITE);
     if (!valid || !output || !SdStorage::write_exact(output, header, header_size))
         valid = false;
 
@@ -1397,7 +1396,7 @@ static bool update_str_file(const uint8_t *incoming_record,
     if (input) input.close();
 
     if (cancelled) {
-        storage->remove(PART);
+        SdStorage::remove_file(PART);
         aircannect::Memory::free(timeline);
         aircannect::Memory::free(present);
         aircannect::Memory::free(header);
@@ -1417,7 +1416,7 @@ static bool update_str_file(const uint8_t *incoming_record,
         }
     }
     if (!valid || !publish_single_file(PART, FINAL, BACKUP)) {
-        storage->remove(PART);
+        SdStorage::remove_file(PART);
         aircannect::Memory::free(timeline);
         aircannect::Memory::free(present);
         aircannect::Memory::free(header);
@@ -1670,10 +1669,8 @@ static bool recover_partial_output(const char *partial_path, LegacyCopy &copy) {
     }
     // A sidecar without its EDF is an interrupted final rename from this
     // recorder. Recovery recalculates it from the complete records.
-    if (storage->exists(crc_path)) storage->remove(crc_path);
-    if (storage->exists(crc_partial_path)) storage->remove(crc_partial_path);
-    if (storage->exists(crc_recovery_path))
-        storage->remove(crc_recovery_path);
+    if (!SdStorage::remove_file(crc_path) || !SdStorage::remove_file(crc_partial_path) ||
+        !SdStorage::remove_file(crc_recovery_path)) return false;
 
     fs::File input = storage->open(partial_path, FILE_READ);
     int output = -1;
@@ -1776,10 +1773,10 @@ static bool recover_partial_output(const char *partial_path, LegacyCopy &copy) {
 
         if (!storage->rename(crc_recovery_path, crc_path)) break;
         if (!storage->rename(edf_recovery_path, final_path)) {
-            storage->remove(crc_path);
+            SdStorage::remove_file(crc_path);
             break;
         }
-        if (!storage->remove(partial_path)) {
+        if (!SdStorage::remove_file(partial_path)) {
             Log::logf(CAT_EDF, LOG_WARN,
                       "recovered but could not remove %s\n", partial_path);
         }
@@ -1792,8 +1789,8 @@ static bool recover_partial_output(const char *partial_path, LegacyCopy &copy) {
     aircannect::Memory::free(header);
     aircannect::Memory::free(buffer);
     if (!recovered) {
-        storage->remove(edf_recovery_path);
-        storage->remove(crc_recovery_path);
+        SdStorage::remove_file(edf_recovery_path);
+        SdStorage::remove_file(crc_recovery_path);
         status_error("partial EDF recovery failed");
         return false;
     }
@@ -2362,7 +2359,7 @@ static bool repair_segment_file(const char *path, const char *crc_path, size_t i
         if (ok) {
             char partial[128];
             snprintf(partial, sizeof(partial), "%s.part", crc_path);
-            if (storage->exists(partial)) ok = storage->remove(partial);
+            if (storage->exists(partial)) ok = SdStorage::remove_file(partial);
         }
         if (ok) Log::logf(CAT_EDF, LOG_INFO, "%s: recovered %u records (header: %.8s)\n",
                           path, unsigned(records), old_count);
@@ -2491,7 +2488,7 @@ static void close_output(OutputFile &output, bool remove_partial) {
     if (remove_partial && output.created && storage) {
         char path[128];
         output_path(output, "edf", path);
-        storage->remove(path);
+        SdStorage::remove_file(path);
     }
     output = {};
 }
