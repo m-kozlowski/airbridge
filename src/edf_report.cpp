@@ -1557,7 +1557,7 @@ struct PartGuard {
         writer.close();
         if (complete) return;
         cache_usage_known = false;
-        (void)session.mutate(path, [&](fs::FS &fs) { return !fs.exists(path) || fs.remove(path); });
+        (void)session.mutate(path, [&](fs::FS &fs) { return !fs.exists(path) || SdStorage::remove_file(path); });
     }
 };
 
@@ -2318,7 +2318,7 @@ bool save_cleanup_snapshot(const SdStorage::Session &session) {
         return true;
     }
     session.mutate(CLEANUP_PART, CLEANUP_SNAPSHOT, [&](fs::FS &fs) {
-        return (!fs.exists(CLEANUP_SNAPSHOT) || fs.remove(CLEANUP_SNAPSHOT)) && fs.rename(CLEANUP_PART, CLEANUP_SNAPSHOT);
+        return (!fs.exists(CLEANUP_SNAPSHOT) || SdStorage::remove_file(CLEANUP_SNAPSHOT)) && fs.rename(CLEANUP_PART, CLEANUP_SNAPSHOT);
     });
     // An interrupted replacement may lose this optional file; startup falls
     // back to collection. It never rolls back report heads or source data.
@@ -3303,7 +3303,7 @@ double chart_scale(size_t c, const ReportEdf::Signal &signal) {
 bool start_part(PartGuard &part, const uint8_t *header, size_t bytes) {
     if (!part.session.ensure_parent(part.path, false) ||
         !part.session.mutate(part.path, [&](fs::FS &fs) {
-            return !fs.exists(part.path) || fs.remove(part.path);
+            return !fs.exists(part.path) || SdStorage::remove_file(part.path);
         })) return false;
     return part.writer.open(part.session, part.path) && part.writer.write(header, bytes);
 }
@@ -3315,7 +3315,7 @@ bool finish_part(PartGuard &part, const char *path, uint64_t bytes) {
         fs::File old = fs.open(path, FILE_READ);
         if (old) old_bytes = old.size();
         old.close();
-        return (!fs.exists(path) || fs.remove(path)) && fs.rename(part.path, path);
+        return (!fs.exists(path) || SdStorage::remove_file(path)) && fs.rename(part.path, path);
     });
     if (success && cache_usage_known) cache_bytes = cache_bytes - std::min(cache_bytes, old_bytes) + bytes;
     else cache_usage_known = false;
@@ -4243,7 +4243,7 @@ struct DayCleanup {
                 const bool ok = session.mutate(CACHE_DIR, [&](fs::FS &fs) {
                     reader = __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) != 0;
                     if (reader || artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports)) return false;
-                    return !fs.exists(path) || fs.remove(path);
+                    return !fs.exists(path) || SdStorage::remove_file(path);
                 });
                 if (!ok) {
                     if (reader) CleanupTrace::stopped("artifact_reader");

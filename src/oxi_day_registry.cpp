@@ -94,8 +94,7 @@ bool scratch_io(const Session &sd, Scratch table, bool write, uint64_t offset, v
 static bool remove_scratch(const Session &sd, unsigned first, unsigned last) {
     return sd.mutate(ScratchFiles[first], [&](fs::FS &fs) {
         for (unsigned i = first; i <= last; ++i) {
-            NativePath full;
-            if (!native(fs, ScratchFiles[i], full) || (::unlink(full) && errno != ENOENT)) return false;
+            if (!SdStorage::remove_file(ScratchFiles[i])) return false;
         }
         return true;
     });

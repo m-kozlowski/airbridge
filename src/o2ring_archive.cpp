@@ -334,7 +334,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
         bool exists = false;
         if (!sd.run([&](fs::FS &fs) { exists = fs.exists(csv.c_str()); return true; })) return false;
         if (exists) {
-            if (!sd.mutate(backup.c_str(), [&](fs::FS &fs) { return fs.remove(backup.c_str()); })) {
+            if (!sd.mutate(backup.c_str(), [&](fs::FS &fs) { return SdStorage::remove_file(backup.c_str()); })) {
                 if (!set_aside(sd, backup)) return false;
                 have_asides = true;
             }
@@ -362,7 +362,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
                 const auto match = inspect();
                 old.close();
                 if (match == CsvMatch::Current || match == CsvMatch::Stale)
-                    sd.mutate(path.c_str(), [&](fs::FS &fs) { return fs.remove(path.c_str()); });
+                    sd.mutate(path.c_str(), [&](fs::FS &fs) { return SdStorage::remove_file(path.c_str()); });
             }
             return true;
         });
@@ -650,7 +650,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
                 if (!sd.acquire() || !sd.mutate(original.c_str(), [&](fs::FS &fs) {
                     bool present;
                     return recover_upload(fs, original.c_str()) && path_present(fs, original.c_str(), present) &&
-                           (present || (path_present(fs, marker.c_str(), present) && (!present || fs.remove(marker.c_str()))));
+                           (present || (path_present(fs, marker.c_str(), present) && (!present || SdStorage::remove_file(marker.c_str()))));
                 })) return false;
             }
             if (name[18] || !b.identify({name, 14})) continue;

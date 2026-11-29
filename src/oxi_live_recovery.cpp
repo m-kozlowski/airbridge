@@ -56,7 +56,7 @@ bool publish_partial(Session &sd, const std::string &part, const std::string &so
         return false;
     if (conflict || !end || length < header) return true;
     if (length == header) {
-        return sd.mutate(part.c_str(), [&](fs::FS &fs) { return fs.remove(part.c_str()); });
+        return sd.mutate(part.c_str(), [&](fs::FS &fs) { return SdStorage::remove_file(part.c_str()); });
     }
     if (length != size) {
         Writer trim;

@@ -737,6 +737,29 @@ static bool commit_document(const SdStorage::Session &session,
     return complete;
 }
 
+// An interrupted root-document rename can leave its content-addressed alias
+// in a shard. Recover that one peer from the temporary's actual bytes before
+// reusing its name; inspecting the root directory alone cannot find it.
+static bool clear_document_part(const SdStorage::Session &session, const char *prefix,
+                                DocumentScratch &scratch) {
+    if (!named_path(prefix, "document.part", scratch.part)) return false;
+    SdStorage::Reader reader;
+    if (!reader.open(session, scratch.part)) return reader.missing();
+    Digest content;
+    for (uint64_t left = reader.size(); left;) {
+        const size_t bytes = std::min<uint64_t>(left, sizeof(scratch.block));
+        if (reader.read(scratch.block, bytes) != bytes || !content.add(scratch.block, bytes)) return false;
+        left -= bytes;
+    }
+    uint8_t hash[32];
+    reader.close();
+    if (!content.finish(hash) || !document_path(prefix, hash, scratch.path)) return false;
+    const char *peers[] = {scratch.path};
+    return session.mutate(scratch.part, scratch.path, [&](fs::FS &) {
+        return SdStorage::remove_file(scratch.part, peers, 1);
+    });
+}
+
 static bool publish_document(const SdStorage::Session &session, const char *prefix,
     const uint8_t key[32], const uint8_t *data, size_t length, Document &out, Document *retired) {
     if (retired) *retired = {};
@@ -764,6 +787,7 @@ static bool publish_document(const SdStorage::Session &session, const char *pref
         if (retired) *retired = replaced;
         return true;
     }
+    if (!clear_document_part(session, prefix, *scratch)) return false;
     auto &path = scratch->path;
     auto &part = scratch->part;
     if (!document_path(prefix, out.digest, path) || !named_path(prefix, "document.part", part)) return false;
@@ -804,7 +828,7 @@ static bool publish_document(const SdStorage::Session &session, const char *pref
     snprintf(path, sizeof(path), "%s.head%u", prefix, unsigned(out.generation & 1));
     const bool committed = session.mutate(part, path, [&](fs::FS &fs) {
         // Only the inactive head is replaced. The previous content/head survive.
-        return (!fs.exists(path) || fs.remove(path)) && fs.rename(part, path);
+        return (!fs.exists(path) || SdStorage::remove_file(path)) && fs.rename(part, path);
     });
     if (committed && retired) *retired = replaced;
     return committed;
@@ -843,7 +867,8 @@ bool index_discard(const SdStorage::Session &session, const uint8_t digest[32],
     // Root documents can retain dependencies outside the document's own path.
     return session.mutate(Paths::root, [&](fs::FS &fs) {
         if (cancelled && cancelled(context)) return false;
-        return !fs.exists(path) || fs.remove(path);
+        const char *peers[] = {Paths::index};
+        return !fs.exists(path) || SdStorage::remove_file(path, peers, 1);
     });
 }
 
@@ -935,10 +960,10 @@ struct Producer::Work {
         // them for the next explicit attempt, never for a filesystem callback.
         if (!published) return;
         for (const char *path : {spool_path, part_path}) if (*path)
-            session.mutate(path, [&](fs::FS &fs) { return !fs.exists(path) || fs.remove(path); });
+            session.mutate(path, [&](fs::FS &fs) { return !fs.exists(path) || SdStorage::remove_file(path); });
         char scratch[PATH_BYTES];
         if (*prefix && named_path(prefix, "resume.part", scratch))
-            session.mutate(scratch, [&](fs::FS &fs) { return !fs.exists(scratch) || fs.remove(scratch); });
+            session.mutate(scratch, [&](fs::FS &fs) { return !fs.exists(scratch) || SdStorage::remove_file(scratch); });
     }
     bool fail(const char *reason) {
         if (!session.valid()) interrupted = true;
@@ -1113,7 +1138,7 @@ struct Producer::Work {
             if (!flushed) return fail("checkpoint_flush");
             bool moved = false;
             session.mutate(scratch, part_path, [&](fs::FS &fs) {
-                moved = (!fs.exists(part_path) || fs.remove(part_path)) && fs.rename(scratch, part_path);
+                moved = (!fs.exists(part_path) || SdStorage::remove_file(part_path)) && fs.rename(scratch, part_path);
                 return moved;
             });
             if (!moved) return fail("checkpoint_restore");
@@ -1348,7 +1373,7 @@ struct Producer::Work {
                 phase = Phase::RemovePart; return true;
             }
             if (phase == Phase::RemovePart) {
-                if (!session.mutate(part_path, [&](fs::FS &fs) { return !fs.exists(part_path) || fs.remove(part_path); })) return fail("artifact_remove_part");
+                if (!session.mutate(part_path, [&](fs::FS &fs) { return !fs.exists(part_path) || SdStorage::remove_file(part_path); })) return fail("artifact_remove_part");
                 phase = Phase::Reference; return true;
             }
             row.alias = publication.alias;
@@ -1378,7 +1403,7 @@ struct Producer::Work {
             return true;
         }
         if (phase == Phase::RemovePart) {
-            if (!session.mutate(part_path, [&](fs::FS &fs) { return !fs.exists(part_path) || fs.remove(part_path); })) return fail("artifact_remove_part");
+            if (!session.mutate(part_path, [&](fs::FS &fs) { return !fs.exists(part_path) || SdStorage::remove_file(part_path); })) return fail("artifact_remove_part");
             phase = Phase::Reference;
             return true;
         }
