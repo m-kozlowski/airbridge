@@ -1472,6 +1472,67 @@ static bool update_str_file(const uint8_t *incoming_record,
     return true;
 }
 
+// A successful UART observation is reusable only within the same device history.
+// Mount/file revisions deliberately do not bind this cache: accepted local bytes
+// are checked again after USB. The separate StrValidation still validates the file.
+struct StrResultCache {
+    static constexpr unsigned DAYS = 365, MAP_BYTES = (DAYS + 7) / 8;
+    struct Records {
+        uint32_t digest[DAYS];
+        uint8_t known[MAP_BYTES], present[MAP_BYTES];
+    };
+    enum class State : uint8_t { Unknown, Absent, Accepted };
+    Records *records = nullptr;
+    uint32_t device = 0, generation = 0;
+    uint16_t saved_day = 0;
+
+    void clear() {
+        aircannect::Memory::free(records);
+        records = nullptr;
+        device = generation = saved_day = 0;
+    }
+    bool current(uint32_t identity, uint32_t zen) const {
+        return records && device == identity && generation == zen;
+    }
+    void bind(uint32_t identity, uint32_t zen, uint16_t ssd) {
+        if (current(identity, zen) && saved_day == ssd) return;
+        clear();
+        if (ssd < 0x1000 || ssd == UINT16_MAX) return;
+        records = static_cast<Records *>(aircannect::Memory::alloc_large(sizeof(Records), false));
+        if (!records) return; // Optional acceleration; the original path remains usable.
+        memset(records, 0, sizeof(Records));
+        device = identity;
+        generation = zen;
+        saved_day = ssd;
+    }
+    unsigned slot(uint16_t day) const { return unsigned(saved_day) - day; }
+    State state(uint16_t day) const {
+        const unsigned i = slot(day);
+        if (!records || i >= DAYS || !(records->known[i / 8] & (1u << (i % 8))))
+            return State::Unknown;
+        return records->present[i / 8] & (1u << (i % 8)) ? State::Accepted : State::Absent;
+    }
+    void forget(uint16_t day) {
+        const unsigned i = slot(day);
+        if (records && i < DAYS) records->known[i / 8] &= uint8_t(~(1u << (i % 8)));
+    }
+    void remember(uint16_t day, const uint8_t *record, size_t size) {
+        const unsigned i = slot(day);
+        if (!records || i >= DAYS) return;
+        const uint8_t bit = uint8_t(1u << (i % 8));
+        records->known[i / 8] |= bit;
+        if (record) {
+            records->present[i / 8] |= bit;
+            records->digest[i] = crc32_ieee(record, size);
+        } else records->present[i / 8] &= uint8_t(~bit);
+    }
+    bool matches(uint16_t day, const uint8_t *record, size_t size) const {
+        return state(day) == State::Accepted && records->digest[slot(day)] == crc32_ieee(record, size);
+    }
+};
+static_assert(sizeof(StrResultCache::Records) == 1552, "bounded STR result cache");
+static StrResultCache str_results;
+
 struct StrReadTrace {
     const char *result = "identity_failed";
     uint32_t generation = 0;
@@ -3464,6 +3525,7 @@ struct StrCollected {
     StrReadTrace trace;
     StrReadCursor cursor;
     bool ready = false, identification_checked = false, identification_ready = false;
+    bool cache_checked = false, cache_hit = false, force_full_read = false;
     bool published = false, generation_checked = false, metadata_pending = false;
     uint64_t epoch = 0;
     uint32_t mount = 0, str_revision = 0, catalog_generation = 0;
@@ -3575,10 +3637,51 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
     auto &trace = str_collected.trace;
     auto &record = str_collected.record;
     const uint32_t read_started = millis();
-    if (!ensure_identification(identity)) return false;
-    if (!str_collected.ready && !str_collected.metadata_pending)
+    if (!ensure_identification(identity)) {
+        if (!post_processing_yielded) str_results.clear();
+        return false;
+    }
+    if (!str_results.current(identity.generation, generation)) str_results.clear();
+    if (!str_collected.cache_checked) {
+        const auto cached = str_results.state(day);
+        if (cached == StrResultCache::State::Accepted) {
+            const size_t size = Air10Edf::record_size(Air10Edf::str_schema());
+            if (!record) record = static_cast<uint8_t *>(aircannect::Memory::alloc_large(size));
+            if (!record) { str_results.clear(); return false; }
+            if (!SdStorage::try_acquire(true)) { post_processing_yielded = true; return false; }
+            uint16_t last = 0, gap = UINT16_MAX;
+            const auto local = read_local_str(day, record, last, gap);
+            SdStorage::release();
+            SdStorage::finish_maintenance();
+            if (local == LocalStrRead::Cancelled) {
+                if (!AirSenseState::device_standby()) str_results.clear();
+                return false;
+            }
+            str_collected.cache_hit = local == LocalStrRead::Ready && str_results.matches(day, record, size);
+            if (!str_collected.cache_hit) {
+                str_collected.force_full_read = true;
+                if (local == LocalStrRead::Failed) str_results.clear();
+                else str_results.forget(day);
+                aircannect::Memory::free(record);
+                record = nullptr;
+            }
+        } else str_collected.cache_hit = cached == StrResultCache::State::Absent;
+        str_collected.cache_checked = true;
+        if (str_collected.cache_hit) {
+            str_collected.ready = true;
+            str_collected.cursor.unchanged = record != nullptr;
+            trace.result = record ? "cached" : "cached_absent";
+            trace.generation = generation;
+            // Routine cache hits are bracketed by the pass's ZEN reads. Pending
+            // journals still require their existing post-publication check.
+            str_collected.generation_checked = !required && !status.pending_str;
+        }
+    }
+    if (!str_collected.ready && !str_collected.metadata_pending) {
         str_collected.ready = collect_str_summary(record, generation, trace,
-            str_collected.cursor, compare_saved && !required);
+            str_collected.cursor, compare_saved && !required && !str_collected.force_full_read);
+        if (!str_collected.ready && !post_processing_yielded) str_results.clear();
+    }
     if (!str_collected.ready) {
         if (trace.generation_read && trace.generation != generation) {
             clear_str_collection();
@@ -3637,8 +3740,12 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
                 summary_ready = local == LocalStrRead::Ready || local == LocalStrRead::Missing;
                 aircannect::Memory::free(saved);
             }
-            if (summary_ready && !unchanged)
+            if (summary_ready && !unchanged) {
+                str_results.forget(day);
                 summary_ready = update_str_file(record, latest, identity, &file_changed);
+                if (summary_ready) str_results.remember(day, record,
+                    Air10Edf::record_size(Air10Edf::str_schema()));
+            }
             if (!summary_ready) trace.result = "publish_failed";
             // A content token survives retries after STR was published but the
             // catalog was not. Consumers compare digests, never order them.
@@ -3702,8 +3809,9 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
     }
     if (!str_collected.generation_checked) {
         trace.generation_read = read_u32_variable("ZEN", trace.generation);
-        if (!trace.generation_read) return false;
+        if (!trace.generation_read) { str_results.clear(); return false; }
         if (trace.generation != generation || !str_collected.current(identity)) {
+            str_results.clear();
             clear_str_collection();
             post_processing_yielded = true;
             return false;
@@ -3772,6 +3880,8 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         day_text, day_text + 4, day_text + 6, (unsigned long)generation,
         (unsigned long)trace.generation, unsigned(identification_changed),
         unsigned(ready_changed), unsigned(content_changed), unsigned(file_changed));
+    if (success && summary_ready && str_results.current(identity.generation, generation))
+        str_results.remember(day, record, Air10Edf::record_size(Air10Edf::str_schema()));
     if (success && post_error_active) {
         post_error_active = false;
         Log::logf(CAT_EDF, LOG_INFO, "STR processing recovered for %s\n", day_text);
@@ -3852,7 +3962,8 @@ enum class PendingResult : uint8_t { Idle, More, Deferred, Failed };
 
 static PendingResult sync_pending() {
     AirSenseState::Identity identity;
-    if (!AirSenseState::identity(identity)) return PendingResult::Deferred;
+    if (!AirSenseState::identity(identity)) { str_results.clear(); return PendingResult::Deferred; }
+    if (str_results.records && str_results.device != identity.generation) str_results.clear();
     if (str_collected.day && (!str_collected.current(identity) ||
         (status.pending_str && !str_collected.pending_prefix[0]))) {
         clear_str_collection();
@@ -3882,7 +3993,7 @@ static PendingResult sync_pending() {
             }
             if (str_collected.day)
                 memcpy(str_collected.pending_prefix, selected.prefix, sizeof(selected.prefix));
-        }
+        } else str_results.clear();
         return PendingResult::Failed;
     } else if (status.pending_str) {
         const bool had_cursor = pending_cursor[0];
@@ -3890,14 +4001,19 @@ static PendingResult sync_pending() {
         return had_cursor || !pending_scan_error ? PendingResult::More : PendingResult::Failed;
     }
     routine_processing = true;
-    if (post_processing_cancelled()) return PendingResult::Deferred;
+    if (post_processing_cancelled()) {
+        if (!AirSenseState::device_standby()) str_results.clear();
+        return PendingResult::Deferred;
+    }
 
     const uint32_t device = identity.generation;
     uint32_t generation = 0, saved_day = 0, after = 0;
     if (str_collected.day) generation = str_collected.generation;
-    else if (routine_str.selected && SdStorage::maintenance_pending()) generation = routine_str.generation;
-    else if (!read_u32_variable("ZEN", generation)) return PendingResult::Failed;
-    if (device != AirSenseState::identity_generation()) return PendingResult::Deferred;
+    else if ((routine_str.active || routine_str.selected) &&
+             str_results.current(device, routine_str.generation)) generation = routine_str.generation;
+    else if (!read_u32_variable("ZEN", generation)) { str_results.clear(); return PendingResult::Failed; }
+    if (!str_results.current(device, generation)) str_results.clear();
+    if (device != AirSenseState::identity_generation()) { str_results.clear(); return PendingResult::Deferred; }
     if ((routine_str.active || routine_str.selected) && (routine_str.device != device ||
         routine_str.generation != generation || routine_str.files != SdStorage::files_revision(SdStorage::FileScope::Recording))) {
         const uint16_t retry = routine_str.active ? routine_str.next_day : routine_str.retry_day;
@@ -3915,8 +4031,9 @@ static PendingResult sync_pending() {
     if (!routine_str.active) {
         if (!routine_str.selected) {
             if (!read_u32_variable("SSD", saved_day) ||
-                !read_u32_variable("ZEN", after)) return PendingResult::Failed;
-            if (after != generation) return PendingResult::Deferred;
+                !read_u32_variable("ZEN", after)) { str_results.clear(); return PendingResult::Failed; }
+            if (after != generation) { str_results.clear(); return PendingResult::Deferred; }
+            str_results.bind(device, generation, saved_day < UINT16_MAX ? saved_day : UINT16_MAX);
             routine_str.device = device;
             routine_str.generation = generation;
             routine_str.files = SdStorage::files_revision(SdStorage::FileScope::Recording);
@@ -3933,8 +4050,17 @@ static PendingResult sync_pending() {
             SdStorage::finish_maintenance();
             if (local == LocalStrRead::Cancelled) return PendingResult::Deferred;
             if (local == LocalStrRead::Failed) {
-                if (!post_processing_cancelled()) post_error("existing STR validation failed");
-                return PendingResult::Failed;
+                // A truncated accepted tail must not fall back to MSE. Fetch
+                // that record in full, but let update_str_file preserve a
+                // damaged historical file it cannot safely reconstruct.
+                const bool accepted_tail = str_results.state(saved_day) == StrResultCache::State::Accepted;
+                str_results.clear();
+                if (!accepted_tail) {
+                    if (!post_processing_cancelled()) post_error("existing STR validation failed");
+                    return PendingResult::Failed;
+                }
+                last = saved_day;
+                gap = UINT16_MAX;
             }
             const uint16_t oldest = max(uint32_t(0x1000), saved_day - min(saved_day, uint32_t(364)));
             uint16_t first = same_device ? min(uint32_t(synced_saved_day), saved_day)
@@ -3943,7 +4069,7 @@ static PendingResult sync_pending() {
             if (same_device && (saved_day != synced_saved_day ||
                 uint32_t(generation - synced_str_generation) != 1)) first = min(first, uint16_t(saved_day - 1));
             first = max(min(first, routine_str.retry_day), oldest);
-            routine_str = {true, !same_device, device, generation,
+            routine_str = {true, local != LocalStrRead::Failed && !same_device, device, generation,
                            SdStorage::files_revision(SdStorage::FileScope::Recording), first, uint16_t(saved_day)};
         }
     }
@@ -3957,8 +4083,12 @@ static PendingResult sync_pending() {
         saved_day = routine_str.saved_day;
         routine_str.active = false;
     }
-    if (!read_u32_variable("ZEN", after)) return PendingResult::Failed;
-    if (after == generation && device == AirSenseState::identity_generation() &&
+    uint32_t final_day = 0;
+    if (!read_u32_variable("SSD", final_day) || !read_u32_variable("ZEN", after)) {
+        str_results.clear();
+        return PendingResult::Failed;
+    }
+    if (min(final_day, uint32_t(UINT16_MAX)) == saved_day && after == generation && device == AirSenseState::identity_generation() &&
         routine_str.files == SdStorage::files_revision(SdStorage::FileScope::Recording) &&
         !post_processing_cancelled()) {
         synced_str_generation = generation;
@@ -3971,6 +4101,7 @@ static PendingResult sync_pending() {
         request_summary_export();
         return PendingResult::Idle;
     }
+    str_results.clear();
     return PendingResult::Deferred;
 }
 
@@ -4133,7 +4264,10 @@ static void recorder_task(void *) {
         if (post_processing_cancelled() || (!status.pending_str &&
             (Air10Clock::background_work_pending() || Air10Stream::requested_pending())))
             SdStorage::cancel_acquire();
-        if (str_collected.day && !AirSenseState::device_standby()) clear_str_collection();
+        if (!AirSenseState::device_standby()) {
+            clear_str_collection();
+            str_results.clear();
+        }
         if (!SdStorage::local_access_allowed()) {
             clear_str_collection();
             routine_str = {};
