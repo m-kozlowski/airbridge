@@ -1856,6 +1856,7 @@ static bool retry_catalog_entries(bool journals_recovered) {
             link = &s->next;
             continue;
         }
+        if (known == EdfCatalog::Lookup::Missing) EdfCatalog::Sources::invalidate();
         *link = s->next;
         aircannect::Memory::free(s);
     }
@@ -1964,7 +1965,8 @@ static bool observe_source(const SdStorage::Reader::Entry &entry) {
     if (file == EdfCatalog::SESSION_FILE_COUNT) return true;
     char brp[24], prefix[16];
     snprintf(brp, sizeof(brp), "%.15s_BRP.edf", entry.name);
-    if (!parse_brp_file_prefix(brp, prefix, sizeof(prefix)) || entry.size > UINT32_MAX) return false;
+    if (!parse_brp_file_prefix(brp, prefix, sizeof(prefix))) return true;
+    if (entry.size > UINT32_MAX) return false;
     if (strcmp(prefix, audit.source_after) <= 0) return true;
     if (!audit.observations) {
         audit.observations = static_cast<EdfCatalog::Sources::Observation *>(
@@ -2111,7 +2113,9 @@ static bool audit_slice() {
                 if (found == EdfCatalog::Lookup::Unavailable) return false;
                 if (!audit.lease.begin()) return true;
             }
+            // Copies in another day cannot describe the catalogued sources.
             if (found == EdfCatalog::Lookup::Found &&
+                !strcmp(entry.therapy_day, audit.days->name) &&
                 !EdfCatalog::Sources::record(audit.lease, entry, &observed)) return false;
             ++audit.source_at;
             ++audit.progress;

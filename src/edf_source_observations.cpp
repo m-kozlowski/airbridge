@@ -15,7 +15,6 @@ bool Key::operator==(const Key &other) const {
 #if AB_STORAGE_HAS_SDCARD
 #include <FS.h>
 #include <Arduino.h>
-#include <algorithm>
 #include "crc.h"
 #include "memory_manager.h"
 #include "debug_log.h"
@@ -109,12 +108,15 @@ void fail() {
     __atomic_add_fetch(&completed, 1u, __ATOMIC_ACQ_REL);
 }
 bool ready() {
+    Status catalog;
+    get_status(catalog);
     const uint64_t epoch = SdStorage::card_epoch();
     const uint32_t mount = SdStorage::mount_revision();
     const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
     const uint32_t catalog_files = SdStorage::files_revision(SdStorage::FileScope::Catalog);
     portENTER_CRITICAL(&publication_mux);
-    const bool result = verified && verified_epoch == epoch && verified_mount == mount &&
+    const bool result = verified && catalog.entries == verified_count &&
+        verified_epoch == epoch && verified_mount == mount &&
         verified_files == files && verified_catalog_files == catalog_files && verified_force == __atomic_load_n(&forced, __ATOMIC_ACQUIRE) &&
         verified_request == __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
     portEXIT_CRITICAL(&publication_mux);
@@ -169,6 +171,8 @@ bool record(const SdStorage::Session &session, const Entry &entry,
         return EdfCatalog::lookup(entry.file_prefix, &candidate, &index) == Lookup::Found &&
             !strcmp(candidate.therapy_day, entry.therapy_day);
     }) || index >= LIMIT) return false;
+    // A later audit import must not hide a row appended outside this scan.
+    if (index > scan.count) { invalidate(); return false; }
     uint8_t row[ROW] = {}, old[ROW] = {};
     bool missing = true;
     if (!load(session, HEADER + uint64_t(index) * ROW,
@@ -204,7 +208,7 @@ bool record(const SdStorage::Session &session, const Entry &entry,
     if ((missing || memcmp(row, old, ROW)) &&
         !store(session, HEADER + uint64_t(index) * ROW, row, ROW)) return false;
     seen[index / 8] |= uint8_t(1u << (index % 8));
-    scan.count = std::max(scan.count, index + 1);
+    if (index == scan.count) ++scan.count;
     return current();
 }
 
@@ -213,6 +217,7 @@ bool finish(const SdStorage::Session &session) {
     Status catalog;
     get_status(catalog);
     if (!catalog.ready || catalog.entries > LIMIT) return false;
+    if (catalog.entries != scan.count) { invalidate(); return false; }
     close_reader();
     // Rows are hints even after a successful write. Only this RAM bitmap and
     // completed inventory authorize their use during the current mount.
