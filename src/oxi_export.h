@@ -4,6 +4,7 @@
 #include "oxi_export_path.h"
 #include "crc.h"
 #include "oxi_export_changes.h"
+#include "export_records.h"
 
 namespace OxiExport {
 using SdStorage::Session;
@@ -16,21 +17,33 @@ inline Read open(const Session &sd, const std::string &path, Reader &file) {
 }
 
 template<class T> Read read(const Session &sd, const std::string &path, T &value) {
+    if constexpr (sizeof(T) <= 80) {
+        size_t bytes = 0;
+        const auto state = ExportRecords::read(sd, path.c_str(), reinterpret_cast<uint8_t *>(&value), sizeof(value), bytes);
+        return state == ExportRecords::State::Missing ? Read::Missing :
+            state == ExportRecords::State::Ready && bytes == sizeof(value) ? Read::Ok : Read::Error;
+    }
+    char checkpoint[160];
+    if (!ExportRecords::checkpoint_path(path.c_str(), checkpoint)) return Read::Error;
     Reader r;
-    auto state = open(sd, path, r);
+    auto state = open(sd, checkpoint, r);
     if (state != Read::Ok) return state;
     return r.size() == sizeof(value) && r.read_at(0, reinterpret_cast<uint8_t *>(&value), sizeof(value))
         ? Read::Ok : Read::Error;
 }
 
 template<class T> bool save(const Session &sd, const std::string &path, const T &value) {
-    const auto part = path + ".part";
+    if constexpr (sizeof(T) <= 80)
+        return ExportRecords::write(sd, path.c_str(), reinterpret_cast<const uint8_t *>(&value), sizeof(value));
+    char checkpoint[160];
+    if (!ExportRecords::checkpoint_path(path.c_str(), checkpoint)) return false;
+    const std::string target = checkpoint, part = target + ".part";
     SdStorage::Writer w;
-    if (!sd.ensure_parent(path.c_str(), false) || !w.open(sd, part.c_str()) ||
+    if (!sd.ensure_parent(target.c_str(), false) || !w.open(sd, part.c_str()) ||
         !w.write(reinterpret_cast<const uint8_t *>(&value), sizeof(value)) || !w.finish(sizeof(value)))
         return false;
-    return sd.mutate(path.c_str(), [&](fs::FS &fs) {
-        return (!fs.exists(path.c_str()) || fs.remove(path.c_str())) && fs.rename(part.c_str(), path.c_str());
+    return sd.mutate(target.c_str(), [&](fs::FS &fs) {
+        return SdStorage::remove_file(target.c_str()) && fs.rename(part.c_str(), target.c_str());
     });
 }
 

@@ -154,9 +154,7 @@ struct Receipts {
     bool acknowledge(const File &f) const {
         if (!OxiExport::save(sd, f.receipt + ".done", f.stamp)) return false;
         const auto journal = f.receipt + ".import";
-        return sd.mutate(journal.c_str(), [&](fs::FS &fs) {
-            return !fs.exists(journal.c_str()) || fs.remove(journal.c_str());
-        });
+        return ExportRecords::erase(sd, journal.c_str());
     }
 };
 

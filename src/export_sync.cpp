@@ -21,6 +21,7 @@
 #include "app_config.h"
 #include "background_operation_control.h"
 #include "crc.h"
+#include "export_records.h"
 #include "debug_log.h"
 #include "job_progress_watch.h"
 #include "memory_manager.h"
@@ -715,31 +716,9 @@ static bool state_marker_path(const SmbConfig &config,
            path_len > 0 && static_cast<size_t>(path_len) < path_size;
 }
 
-static bool write_smb_marker(const char *directory, const char *path,
-                              const uint8_t *marker, size_t marker_size) {
-    char partial[88];
-    if (snprintf(partial, sizeof(partial), "%s.part", path) >=
-        static_cast<int>(sizeof(partial))) return false;
-    return storage.mutate(directory, [&](fs::FS &fs) {
-        if (!fs.exists(directory) && !fs.mkdir(directory)) return false;
-        fs.remove(partial);
-        fs::File file = fs.open(partial, FILE_WRITE);
-        const bool written = file && file.write(marker, marker_size) == marker_size;
-        if (file) {
-            file.flush();
-            file.close();
-        }
-        if (!written) {
-            fs.remove(partial);
-            return false;
-        }
-        if (fs.exists(path)) fs.remove(path);
-        if (!fs.rename(partial, path)) {
-            fs.remove(partial);
-            return false;
-        }
-        return true;
-    });
+static bool write_smb_marker(const char *, const char *path,
+                             const uint8_t *marker, size_t marker_size) {
+    return ExportRecords::write(storage, path, marker, marker_size);
 }
 
 static bool write_state_marker(const SmbConfig &config,
@@ -759,18 +738,15 @@ static bool state_marker_exists(const SmbConfig &config,
     char path[80];
     if (!state_marker_path(config, entry.file_prefix, directory, sizeof(directory),
                            path, sizeof(path))) return false;
-    SdStorage::Reader file;
-    if (!file.open(storage, path)) return false;
-    uint8_t marker[12];
-    const bool valid = file && file.size() == sizeof(marker) &&
-        file.read(marker, sizeof(marker)) == sizeof(marker) &&
+    uint8_t marker[12]; size_t size = 0;
+    const bool valid = ExportRecords::read(storage, path, marker, sizeof(marker), size) == ExportRecords::State::Ready &&
+        size == sizeof(marker) &&
         memcmp(marker, "ABSM", 4) == 0 && marker[4] == 1 &&
         marker[5] == entry.flags &&
         (static_cast<uint32_t>(marker[8]) |
          static_cast<uint32_t>(marker[9]) << 8 |
          static_cast<uint32_t>(marker[10]) << 16 |
          static_cast<uint32_t>(marker[11]) << 24) == entry.finalized_epoch;
-    if (file) file.close();
     return valid;
 }
 
@@ -828,13 +804,9 @@ static bool read_root_state(const SmbConfig &config, const char *path,
         SdStorage::put_le32(out.marker + 12, static_cast<uint32_t>(size >> 32));
         SdStorage::put_le32(out.marker + 16, crc32_ieee_finish(crc));
 
-        SdStorage::Reader marker;
-        if (marker.open(storage, out.path)) {
-            uint8_t saved[sizeof(out.marker)];
-            out.confirmed = marker.size() == sizeof(saved) &&
-                marker.read(saved, sizeof(saved)) == sizeof(saved) &&
-                memcmp(saved, out.marker, sizeof(saved)) == 0;
-        }
+        uint8_t saved[sizeof(out.marker)]; size_t saved_size = 0;
+        out.confirmed = ExportRecords::read(storage, out.path, saved, sizeof(saved), saved_size) == ExportRecords::State::Ready &&
+            saved_size == sizeof(saved) && !memcmp(saved, out.marker, sizeof(saved));
         out.files_revision = source.files;
         out.catalog_revision = source.catalog;
         out.source = source.token;
@@ -909,9 +881,7 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
         }
         // A failed overwrite must not leave confirmation of the previous contents.
         if (root) roots_cached = false;
-        if (root && !storage.mutate(root->path, [&](fs::FS &fs) {
-            return !fs.exists(root->path) || fs.remove(root->path);
-        })) {
+        if (root && !ExportRecords::erase(storage, root->path)) {
             copy_text(error, error_size, "state_marker_remove");
             return false;
         }
@@ -2050,6 +2020,57 @@ static bool take_sleephq_retry(Request &request) {
     return true;
 }
 
+static void retire_legacy_receipts() {
+    static char account[48]{};
+    static SdStorage::CleanupBatch *cleanup = nullptr;
+    static uint32_t revision = UINT32_MAX, mount = UINT32_MAX;
+    static bool done = false;
+    const auto current = SdStorage::files_revision();
+    const auto current_mount = SdStorage::mount_revision();
+    if (revision != current || mount != current_mount) {
+        account[0] = 0; done = false; revision = current; mount = current_mount;
+        if (cleanup) *cleanup = {};
+    }
+    if (done || !SdStorage::local_access_allowed() || !AirSenseState::device_standby()) return;
+    SdStorage::Session access;
+    if (!access.begin()) { access.end(); return; }
+    if (!account[0]) {
+        SdStorage::Reader root;
+        if (root.open(access, "/airbridge", true)) {
+            for (;;) {
+                SdStorage::Reader::Entry entry; bool end;
+                if (!root.next(entry, end)) break;
+                if (end) { done = true; break; }
+                if (!entry.directory || strlen(entry.name) != 12 ||
+                    (strncmp(entry.name, "smb_", 4) && strncmp(entry.name, "shq_", 4)) ||
+                    strspn(entry.name + 4, "0123456789abcdefABCDEF") != 8) continue;
+                snprintf(account, sizeof(account), "/airbridge/%s/__import", entry.name);
+                break;
+            }
+            root.close();
+        } else if (root.directory_missing()) done = true;
+    }
+    if (account[0]) {
+        if (!cleanup) {
+            void *memory = aircannect::Memory::alloc_large(sizeof(SdStorage::CleanupBatch));
+            if (memory) cleanup = new (memory) SdStorage::CleanupBatch;
+        }
+        const auto result = cleanup ? ExportRecords::retire(access, account, *cleanup)
+                                    : SdStorage::CleanupResult::Failed;
+        if (result == SdStorage::CleanupResult::Done) account[0] = 0;
+        if (result == SdStorage::CleanupResult::Failed && access.valid() && !access.yield_requested()) {
+            // External edits or damaged metadata need another owner revision,
+            // not a repeated import/deletion loop on every idle task iteration.
+            done = true;
+            Log::logf(CAT_EXPORT, LOG_WARN, "Receipt cleanup deferred: %s\n", account);
+        }
+    }
+    access.end();
+    if ((done || !account[0]) && cleanup) {
+        aircannect::Memory::free(cleanup); cleanup = nullptr;
+    }
+}
+
 static void export_task(void *) {
     while (true) {
         const uint32_t shq_revision = Config::revision(Config::Section::SleepHq);
@@ -2072,6 +2093,7 @@ static void export_task(void *) {
                 backoff ? "retry_backoff" : readers ? "sd_reader_wait" : "queued",
                 !standby || !local || !network || backoff || readers);
         }
+        retire_legacy_receipts();
         refresh_backlog();
         Request request;
         if (xQueueReceive(request_queue, &request, pdMS_TO_TICKS(1000)) != pdTRUE &&

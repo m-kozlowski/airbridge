@@ -12,6 +12,7 @@
 #include <memory>
 
 #include "crc.h"
+#include "export_records.h"
 #include "hex_util.h"
 #include "debug_log.h"
 #include "sleephq_client.h"
@@ -217,47 +218,6 @@ static bool build_state_paths(const Config &config, StatePaths &paths) {
            static_cast<size_t>(backup_length) < sizeof(paths.journal_backup);
 }
 
-static bool ensure_state_directory(fs::FS &storage,
-                                   const StatePaths &paths) {
-    return storage.exists(paths.directory) || storage.mkdir(paths.directory);
-}
-
-static void recover_journal(fs::FS &storage, const StatePaths &paths) {
-    if (!storage.exists(paths.journal) &&
-        storage.exists(paths.journal_backup)) {
-        (void)storage.rename(paths.journal_backup, paths.journal);
-    }
-}
-
-static bool replace_file(fs::FS &storage, const char *path,
-                         const char *part, const char *backup,
-                         const uint8_t *data, size_t size) {
-    storage.remove(part);
-    fs::File file = storage.open(part, FILE_WRITE);
-    const bool written = file && file.write(data, size) == size;
-    if (file) {
-        file.flush();
-        file.close();
-    }
-    if (!written) {
-        storage.remove(part);
-        return false;
-    }
-
-    storage.remove(backup);
-    if (storage.exists(path) && !storage.rename(path, backup)) {
-        storage.remove(part);
-        return false;
-    }
-    if (!storage.rename(part, path)) {
-        (void)storage.rename(backup, path);
-        storage.remove(part);
-        return false;
-    }
-    storage.remove(backup);
-    return true;
-}
-
 static bool valid_digits(const char *text, size_t length) {
     for (size_t i = 0; i < length; i++)
         if (text[i] < '0' || text[i] > '9') return false;
@@ -292,37 +252,17 @@ static bool decode_journal(const uint8_t *data, Journal &journal) {
 }
 
 static JournalLoad load_journal(SdStorage::Session &access, const StatePaths &paths,
-                                Journal &journal, bool recover = true) {
-    JournalLoad result = JournalLoad::Missing;
-    auto read = [&](fs::FS &storage) {
-        if (recover) recover_journal(storage, paths);
-        const char *path = !recover && !storage.exists(paths.journal)
-            ? paths.journal_backup : paths.journal;
-        if (!storage.exists(path)) return true;
-        uint8_t data[JOURNAL_SIZE];
-        fs::File file = storage.open(path, FILE_READ);
-        if (!file) return false;
-        bool valid = false;
-        if (file.size() == sizeof(data)) {
-            if (file.read(data, sizeof(data)) != sizeof(data)) return false;
-            valid = decode_journal(data, journal);
-        }
-        result = valid ? JournalLoad::Valid : JournalLoad::Invalid;
-        return true;
-    };
-    const bool loaded = recover
-        ? access.mutate(paths.journal_backup, paths.journal, read)
-        : access.run(read);
-    return loaded ? result : JournalLoad::Unavailable;
+                                Journal &journal, bool = true) {
+    uint8_t data[JOURNAL_SIZE]; size_t size = 0;
+    const auto result = ExportRecords::read(access, paths.journal, data, sizeof(data), size);
+    if (result == ExportRecords::State::Failed) return JournalLoad::Unavailable;
+    if (result == ExportRecords::State::Missing) return JournalLoad::Missing;
+    return result == ExportRecords::State::Ready && size == sizeof(data) && decode_journal(data, journal)
+        ? JournalLoad::Valid : JournalLoad::Invalid;
 }
 
 static bool remove_journal(SdStorage::Session &access, const StatePaths &paths) {
-    return access.mutate(paths.directory, [&](fs::FS &storage) {
-        // Remove recovery copies first so a failed cleanup cannot resurrect one.
-        for (const char *path : {paths.journal_backup, paths.journal_part, paths.journal})
-            if (storage.exists(path) && !storage.remove(path)) return false;
-        return true;
-    });
+    return ExportRecords::erase(access, paths.journal);
 }
 
 static bool marker_path(const StatePaths &paths,
@@ -363,17 +303,14 @@ static bool marker_valid(SdStorage::Session &storage, const StatePaths &paths,
     char path[80];
     if (!marker_path(paths, entry, path, sizeof(path))) return false;
     uint8_t data[MARKER_SIZE];
-    SdStorage::Reader file;
-    if (!file.open(storage, path)) return false;
-    const size_t size = file.size();
-    const bool valid = (size == sizeof(data) || size == 16) &&
-        file.read(data, size) == size &&
+    size_t size = 0;
+    const bool valid = ExportRecords::read(storage, path, data, sizeof(data), size) == ExportRecords::State::Ready &&
+        (size == sizeof(data) || size == 16) &&
         memcmp(data, "ABSD", 4) == 0 && data[4] == JOURNAL_VERSION &&
         data[5] == entry.flags && SdStorage::get_le32(data + 8) == entry.finalized_epoch &&
         SdStorage::get_le32(data + size - 4) == crc32_ieee(data, size - 4) &&
         (!include_str || (size == 16 ? 0 : SdStorage::get_le32(data + 12)) ==
                          entry.str_digest);
-    if (file) file.close();
     return valid;
 }
 
@@ -386,10 +323,7 @@ static bool write_marker(SdStorage::Session &access, const StatePaths &paths,
                      backup, sizeof(backup))) return false;
     uint8_t data[MARKER_SIZE];
     encode_marker(entry, data);
-    return access.mutate(paths.directory, [&](fs::FS &storage) {
-        return ensure_state_directory(storage, paths) &&
-               replace_file(storage, path, part, backup, data, sizeof(data));
-    });
+    return ExportRecords::write(access, path, data, sizeof(data));
 }
 
 static bool build_file_spec(size_t index, const Journal &journal,
@@ -639,34 +573,23 @@ static bool day_paths(const Config &config, const char *day, StatePaths &paths) 
 }
 
 static JournalLoad load_day(SdStorage::Session &storage, const StatePaths &paths,
-                            const char *day, DayState &state, bool recover = true) {
-    JournalLoad result = JournalLoad::Missing;
-    auto read = [&](fs::FS &fs) {
-        if (recover) recover_journal(fs, paths);
-        const char *path = !recover && !fs.exists(paths.journal)
-            ? paths.journal_backup : paths.journal;
-        if (!fs.exists(path)) return true;
-        fs::File f = fs.open(path, FILE_READ);
-        uint8_t b[64];
-        const bool valid = f && f.size() == sizeof(b) &&
-            f.read(b, sizeof(b)) == sizeof(b) &&
-            !memcmp(b, "ABHD", 4) && b[4] == 1 && b[5] <= 2 &&
-            !memcmp(b + 52, day, 8) && b[51] == 0 &&
-            SdStorage::get_le32(b + 60) == crc32_ieee(b, 60);
-        result = valid ? JournalLoad::Valid : JournalLoad::Invalid;
-        if (valid) {
-            state.phase = b[5];
-            state.import_id = SdStorage::get_le32(b + 8);
-            state.team_id = SdStorage::get_le32(b + 12);
-            state.fingerprint = SdStorage::get_le32(b + 16);
-            memcpy(state.processed_at, b + 20, sizeof(state.processed_at));
-        }
-        return true;
-    };
-    const bool ok = recover
-        ? storage.mutate(paths.journal_backup, paths.journal, read)
-        : storage.run(read);
-    return ok ? result : JournalLoad::Unavailable;
+                            const char *day, DayState &state, bool = true) {
+    uint8_t b[64]; size_t size = 0;
+    const auto loaded = ExportRecords::read(storage, paths.journal, b, sizeof(b), size);
+    if (loaded == ExportRecords::State::Failed) return JournalLoad::Unavailable;
+    if (loaded == ExportRecords::State::Missing) return JournalLoad::Missing;
+    const bool valid = loaded == ExportRecords::State::Ready && size == sizeof(b) &&
+        !memcmp(b, "ABHD", 4) && b[4] == 1 && b[5] <= 2 &&
+        !memcmp(b + 52, day, 8) && b[51] == 0 &&
+        SdStorage::get_le32(b + 60) == crc32_ieee(b, 60);
+    if (valid) {
+        state.phase = b[5];
+        state.import_id = SdStorage::get_le32(b + 8);
+        state.team_id = SdStorage::get_le32(b + 12);
+        state.fingerprint = SdStorage::get_le32(b + 16);
+        memcpy(state.processed_at, b + 20, sizeof(state.processed_at));
+    }
+    return valid ? JournalLoad::Valid : JournalLoad::Invalid;
 }
 
 static bool day_confirmed(SdStorage::Session &storage, const Config &config,
@@ -690,11 +613,7 @@ static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
     memcpy(b + 20, state.processed_at, sizeof(state.processed_at));
     memcpy(b + 52, day, 8);
     SdStorage::put_le32(b + 60, crc32_ieee(b, 60));
-    return storage.mutate(paths.directory, [&](fs::FS &fs) {
-        return ensure_state_directory(fs, paths) &&
-            replace_file(fs, paths.journal, paths.journal_part,
-                         paths.journal_backup, b, sizeof(b));
-    });
+    return ExportRecords::write(storage, paths.journal, b, sizeof(b));
 }
 
 static void file_path(const char *day, const DayFile &file, char *out, size_t size) {
@@ -1255,25 +1174,21 @@ bool Run::sync_csv(SdStorage::Session &storage, const char *path, uint64_t size,
 
     struct Saved { uint64_t bytes; int64_t modified; uint32_t prefix, team, id, reserved; };
     Saved previous{};
-    if (!storage.run([&](fs::FS &fs) {
-        const auto backup = std::string(journal) + ".bak";
-        const char *saved = fs.exists(journal) ? journal : backup.c_str();
-        if (!fs.exists(saved)) return true;
-        auto f = fs.open(saved);
-        return f && f.size() == sizeof(previous) &&
-               f.read(reinterpret_cast<uint8_t *>(&previous), sizeof(previous)) == sizeof(previous);
-    })) { set_error(error, error_size, "oximetry_journal_read"); return false; }
+    size_t saved_size = 0;
+    const auto saved = ExportRecords::read(storage, journal, reinterpret_cast<uint8_t *>(&previous), sizeof(previous), saved_size);
+    if (saved != ExportRecords::State::Missing &&
+        (saved != ExportRecords::State::Ready || saved_size != sizeof(previous))) {
+        set_error(error, error_size, "oximetry_journal_read"); return false;
+    }
     const bool resume = previous.id && previous.team == team_id_ && previous.bytes == size &&
                         previous.modified == modified && previous.prefix == prefix;
     aircannect::SleepHqImportInfo info{};
     if (!resume) {
         if (!request([&] { return client_.create_import(team_id_, info, &operation, true); })) return false;
         previous = {size, modified, prefix, team_id_, info.id, 0};
-        std::string part = std::string(journal) + ".part", backup = std::string(journal) + ".bak";
-        if (!storage.mutate(journal, [&](fs::FS &fs) {
-            return replace_file(fs, journal, part.c_str(), backup.c_str(),
-                                reinterpret_cast<const uint8_t *>(&previous), sizeof(previous));
-        })) { set_error(error, error_size, "oximetry_journal_write"); return false; }
+        if (!ExportRecords::write(storage, journal, reinterpret_cast<const uint8_t *>(&previous), sizeof(previous))) {
+            set_error(error, error_size, "oximetry_journal_write"); return false;
+        }
     }
     progress.import_id = previous.id;
     struct Match { const char *name, *path; uint64_t size; bool found; };
