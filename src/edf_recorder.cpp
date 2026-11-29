@@ -4050,17 +4050,9 @@ static PendingResult sync_pending() {
             SdStorage::finish_maintenance();
             if (local == LocalStrRead::Cancelled) return PendingResult::Deferred;
             if (local == LocalStrRead::Failed) {
-                // A truncated accepted tail must not fall back to MSE. Fetch
-                // that record in full, but let update_str_file preserve a
-                // damaged historical file it cannot safely reconstruct.
-                const bool accepted_tail = str_results.state(saved_day) == StrResultCache::State::Accepted;
                 str_results.clear();
-                if (!accepted_tail) {
-                    if (!post_processing_cancelled()) post_error("existing STR validation failed");
-                    return PendingResult::Failed;
-                }
-                last = saved_day;
-                gap = UINT16_MAX;
+                if (!post_processing_cancelled()) post_error("existing STR validation failed");
+                return PendingResult::Failed;
             }
             const uint16_t oldest = max(uint32_t(0x1000), saved_day - min(saved_day, uint32_t(364)));
             uint16_t first = same_device ? min(uint32_t(synced_saved_day), saved_day)
@@ -4069,7 +4061,7 @@ static PendingResult sync_pending() {
             if (same_device && (saved_day != synced_saved_day ||
                 uint32_t(generation - synced_str_generation) != 1)) first = min(first, uint16_t(saved_day - 1));
             first = max(min(first, routine_str.retry_day), oldest);
-            routine_str = {true, local != LocalStrRead::Failed && !same_device, device, generation,
+            routine_str = {true, !same_device, device, generation,
                            SdStorage::files_revision(SdStorage::FileScope::Recording), first, uint16_t(saved_day)};
         }
     }
