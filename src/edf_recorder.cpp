@@ -1899,12 +1899,15 @@ static_assert(AUDIT_SOURCE_BATCH * sizeof(EdfCatalog::Sources::Observation) <= 1
               "source observations must leave room for the verification bitmap");
 
 struct CatalogAudit {
+    enum IdleSite { NotIdle, MissingDirectory, RecoveryFiles, MissingSession, FinishScan };
     enum Phase { Directory, Lookup, Record, Recovery, Admission, Setup, Phases };
     struct Timing {
         uint64_t us[Phases] = {}, turn_us = 0, denied_gap_us = 0, lookup_cpu_us = 0;
         EdfCatalog::Sources::RecordTiming record;
         uint32_t started_ms = 0, ended_us = 0, turns = 0, opens = 0, reopens = 0;
         uint32_t days = 0, sessions = 0, names = 0, replay = 0, denied = 0, lookups = 0;
+        uint32_t begin_denied = 0, idle_denied[4] = {};
+        char idle_client[4][16] = {};
         bool waiting = false, started = false;
     } timing;
     template <typename F> auto measure(Phase phase, F operation) -> decltype(operation()) {
@@ -1913,9 +1916,22 @@ struct CatalogAudit {
         timing.us[phase] += uint32_t(micros() - started);
         return result;
     }
-    bool acquire(bool idle = false) {
-        const bool ok = measure(Admission, [&] { return idle ? SdStorage::try_acquire_idle() : lease.begin(); });
-        if (!ok) { ++timing.denied; timing.waiting = true; }
+    bool acquire(IdleSite site = NotIdle) {
+        char client[16] = {};
+        const bool ok = measure(Admission, [&] { return site != NotIdle ? SdStorage::try_acquire_idle(client) : lease.begin(); });
+        if (!ok) {
+            ++timing.denied; timing.waiting = true;
+            if (site == NotIdle) ++timing.begin_denied;
+            else {
+                const unsigned at = unsigned(site) - 1;
+                ++timing.idle_denied[at];
+                if (timing.idle_denied[at] == 1 || strcmp(client, timing.idle_client[at])) {
+                    memcpy(timing.idle_client[at], client, sizeof(client));
+                    Log::logf(CAT_EDF, LOG_INFO, "SCAN idle_denied site=%u count=%u first=%s\n",
+                              unsigned(site), timing.idle_denied[at], client[0] ? client : "-");
+                }
+            }
+        }
         return ok;
     }
 
@@ -2101,7 +2117,7 @@ static bool audit_slice() {
             return audit.reader.open(audit.lease, audit.dir, true);
         })) {
             end_audit_read();
-            if (!audit.acquire(true)) return true;
+            if (!audit.acquire(CatalogAudit::MissingDirectory)) return true;
             errno = 0;
             bool absent = !storage->exists(audit.dir) && errno == ENOENT;
             SdStorage::release();
@@ -2127,7 +2143,7 @@ static bool audit_slice() {
         return true;
     }
     if (audit.root_done && (audit.partials || audit.sessions)) {
-        if (!audit.acquire(true)) return true;
+        if (!audit.acquire(CatalogAudit::RecoveryFiles)) return true;
         bool ok, recovered_partial = false;
         if (auto *p = audit.partials) {
             char path[96];
@@ -2159,7 +2175,7 @@ static bool audit_slice() {
             }); })) return false;
             if (found == EdfCatalog::Lookup::Missing && (observed.present & 1)) {
                 end_audit_read();
-                if (!audit.acquire(true)) return true;
+                if (!audit.acquire(CatalogAudit::MissingSession)) return true;
                 const bool ok = audit_catalog_entry(audit.days->name, audit.dir,
                                                     observed.prefix, observed.brp_modified);
                 found = ok ? EdfCatalog::lookup(observed.prefix, &entry) : EdfCatalog::Lookup::Unavailable;
@@ -2202,7 +2218,7 @@ static bool audit_slice() {
             end_audit_read();
             if (!audit.sources_finished) return false;
         }
-        if (!audit.acquire(true)) return true;
+        if (!audit.acquire(CatalogAudit::FinishScan)) return true;
         bool ok = save_segment_state("", "", false);
         SdStorage::release();
         if (ok) {
@@ -2270,6 +2286,9 @@ static void reconcile_in_standby() {
     if (!segment_state.audit) {
         const uint64_t elapsed = uint64_t(uint32_t(millis() - timing.started_ms)) * 1000;
         const uint64_t outside = elapsed > timing.turn_us ? elapsed - timing.turn_us : 0;
+        Log::logf(CAT_EDF, LOG_INFO, "SCAN denied begin=%u idle_missing_dir=%u recovery=%u missing_session=%u finish=%u\n",
+                  timing.begin_denied, timing.idle_denied[0], timing.idle_denied[1],
+                  timing.idle_denied[2], timing.idle_denied[3]);
         Log::logf(CAT_EDF, LOG_INFO, "recorder card scan complete days=%u sessions=%u turns=%u elapsed_ms=%llu\n",
                   timing.days, timing.sessions, timing.turns, elapsed / 1000);
         Log::logf(CAT_EDF, LOG_INFO, "SCAN us turn=%llu outside=%llu denied_gap=%llu denied=%u\n",

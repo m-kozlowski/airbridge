@@ -200,6 +200,7 @@ void set_bus_status(const sdmmc_card_t *card) {
 struct Request {
     enum Kind { Run, Acquire, TryAcquire, Release, Close, Begin, End, Mount, UsbIo } kind;
     bool idle_only;
+    char *idle_client;
     bool (*operation)(fs::FS &, void *);
     void *context;
     uint32_t generation;
@@ -643,6 +644,10 @@ void process_request(Request &value) {
         request->success = true;
     } else if (request->kind == Request::Acquire || request->kind == Request::TryAcquire) {
         const bool idle = request->kind == Request::TryAcquire && request->idle_only;
+        if (request->idle_client) {
+            refresh_background_waiters();
+            memcpy(request->idle_client, first_background_client, 16);
+        }
         if (local_access_allowed() && mounted() && !direct_owner &&
             (request->kind == Request::Acquire || !active_sessions) &&
             (!idle || idle_acquire_allowed())) {
@@ -1698,8 +1703,9 @@ bool acquire() {
 #endif
 }
 
-static bool try_acquire_impl(bool reserve_next, bool idle_only) {
+static bool try_acquire_impl(bool reserve_next, bool idle_only, char *client = nullptr) {
 #if AB_STORAGE_HAS_SDCARD
+    if (client) client[0] = 0;
     const TaskHandle_t caller = xTaskGetCurrentTaskHandle();
     const TaskHandle_t waiting = __atomic_load_n(&maintenance_waiter, __ATOMIC_ACQUIRE);
     if (waiting && waiting != caller) return false;
@@ -1711,6 +1717,7 @@ static bool try_acquire_impl(bool reserve_next, bool idle_only) {
     Request request = {};
     request.kind = Request::TryAcquire;
     request.idle_only = idle_only;
+    request.idle_client = client;
     // An idle admission probe must not sit behind a reader-blocked mutation.
     if (idle_only) request.access = Access::ReadOnly;
     const bool taken = dispatch(request, false);
@@ -1721,12 +1728,13 @@ static bool try_acquire_impl(bool reserve_next, bool idle_only) {
 #else
     (void)reserve_next;
     (void)idle_only;
+    if (client) client[0] = 0;
     return false;
 #endif
 }
 
 bool try_acquire(bool reserve_next) { return try_acquire_impl(reserve_next, false); }
-bool try_acquire_idle() { return try_acquire_impl(false, true); }
+bool try_acquire_idle(char *client) { return try_acquire_impl(false, true, client); }
 
 void finish_maintenance() {
 #if AB_STORAGE_HAS_SDCARD
