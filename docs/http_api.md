@@ -522,14 +522,16 @@ curl --anyauth -u "$AUTH" -H 'Content-Type: application/octet-stream' --data-bin
 | `POST /api/ota/check` | No body | `202` with OTA status |
 | `POST /api/ota/install` | Optional `url` | `202` with OTA status |
 | `GET /api/ota/release-notes` | `id` from `release_notes_id` | Markdown text; `404` if unavailable |
-| `POST /api/esp32/upload` | **multipart**: one firmware file | `200`; inspect string-valued `ok` |
+| `POST /api/esp32/prepare` | JSON: required `wire_size` (positive bytes), optional `image_size` (uncompressed bytes; 0/omitted means unknown), `encoding` (`auto`, `plain`, `zlib`; default `auto`) | `202` with OTA status; `400` invalid parameters, `409` when blocked |
+| `POST /api/esp32/upload` | **multipart**: one firmware file matching the preparation | `200`; inspect string-valued `ok`; `409 prepare_required` without an unexpired preparation |
 
 `/api/ota/install` installs the checked release, or a direct HTTP(S) image
 URL supplied in `url`. Check/install requests return `409` when blocked.
 
 OTA status includes `state`, `version`, `update_version` (when known),
 `release_target`, `version_comparable`, `release_installable`,
-`release_notes_id`, `bytes`, `total_size`, and optional `progress`,
+`release_notes_id`, `bytes`, `total_size`, `upload_preparing`,
+`upload_prepared`, and optional `progress`,
 `blocked`, `error`. `upload_blocked` is the reason a local image upload
 cannot start, or an empty string. Follow the `ota` SSE event.
 
@@ -550,6 +552,13 @@ the current reason installation cannot start, even when that flag is true.
 the release version. Missing, invalid or oversized release images cannot
 be installed.
 
+Before sending a local image, call `/api/esp32/prepare` and wait for
+`upload_prepared: true` in the `ota` SSE event or `GET /api/ota` response.
+Preparation expires after 60 seconds without starting the upload
+(`prepare_expired`). An upload idle for 60 seconds is aborted
+(`upload_timeout`). An expired transfer cannot be resumed: prepare again.
+There is no unprepared-upload compatibility path.
+
 Manual `/api/esp32/upload` accepts `.bin` or zlib-compressed firmware. Its
 response contains `ok: "true"`, `size`, `wire_size`, `encoding`,
 `partition`, or `ok: "false"` with `error`. After success, call
@@ -559,6 +568,11 @@ response contains `ok: "true"`, `size`, `wire_size`, `encoding`,
 curl --anyauth -u "$AUTH" -X POST "$BASE/api/ota/check"
 # NOTES_ID is release_notes_id from OTA status.
 curl --anyauth -u "$AUTH" "$BASE/api/ota/release-notes?id=$NOTES_ID"
+# WIRE_SIZE is the exact file size; for plain .bin it is also IMAGE_SIZE.
+curl --anyauth -u "$AUTH" -H 'Content-Type: application/json' \
+  -d "{\"wire_size\":$WIRE_SIZE,\"image_size\":$IMAGE_SIZE,\"encoding\":\"plain\"}" \
+  "$BASE/api/esp32/prepare"
+# Wait for upload_prepared=true through SSE or GET /api/ota before this POST.
 curl --anyauth -u "$AUTH" -F firmware=@firmware.bin "$BASE/api/esp32/upload"
 ```
 

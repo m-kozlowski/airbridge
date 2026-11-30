@@ -4,6 +4,7 @@
 #include "ota_image_writer.h"
 
 namespace OtaManager {
+    constexpr uint32_t UploadIdleSeconds = 60;
     enum class State : uint8_t {
         Disabled, Idle, Checking, Current, Available, Installing, Rebooting,
         Busy, Error,
@@ -11,6 +12,8 @@ namespace OtaManager {
 
     struct Status {
         uint32_t revision;
+        bool upload_preparing;
+        bool upload_prepared;
         State state;
         const char *blocked;
         const char *upload_blocked;
@@ -52,10 +55,14 @@ namespace OtaManager {
     // Pins the exact published description; never fetches or reads storage.
     std::shared_ptr<const ReleaseNotes> release_notes(uint32_t id);
 
+    bool request_upload_prepare(size_t wire_size, size_t image_size,
+                                OtaImage::Encoding encoding, const char **error = nullptr);
+    bool claim_prepared_upload(uint32_t &lease, const char **error = nullptr);
+    bool owns_upload(uint32_t lease);
     bool begin_manual_upload(const char **error = nullptr, bool resmed_staging = false);
     void end_manual_upload(bool success, const char *error = nullptr);
 
-    // Image I/O requires the existing manual-upload or release-install lease.
+    // URL installs begin after worker preparation; HTTP uses claim_prepared_upload.
     bool begin_image(size_t wire_size = 0, size_t image_size = 0,
                      OtaImage::Encoding encoding = OtaImage::Encoding::Auto);
     bool write_image(size_t index, const uint8_t *data, size_t len);

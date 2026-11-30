@@ -203,13 +203,16 @@ def decode_response(response):
     return body
 
 
-def request_json(target, method, path, auth, timeout, *, allow_missing=False):
+def request_json(target, method, path, auth, timeout, *, allow_missing=False, payload=None):
     conn = connection(target, timeout)
     try:
         headers = {'Accept': 'application/json'}
         if auth:
             headers['Authorization'] = auth
-        conn.request(method, target.base_path + path, headers=headers)
+        body = json.dumps(payload).encode() if payload is not None else None
+        if body is not None:
+            headers['Content-Type'] = 'application/json'
+        conn.request(method, target.base_path + path, body=body, headers=headers)
         response = conn.getresponse()
         if allow_missing and response.status == 404:
             response.read()
@@ -323,6 +326,18 @@ def flash_target(target, data, args, auth, encoding='plain'):
         emit(target, f'target: {target.label}')
     try:
         wire_data = zlib.compress(data, level=6) if encoding == 'zlib' else data
+        emit(target, 'preparing OTA partition...')
+        prepared = request_json(target, 'POST', '/api/esp32/prepare', auth, args.timeout,
+                                payload={'wire_size': len(wire_data), 'image_size': len(data),
+                                         'encoding': encoding})
+        deadline = time.monotonic() + 65
+        while not prepared.get('upload_prepared'):
+            if prepared.get('error') or not prepared.get('upload_preparing'):
+                raise FlashError('prepare failed: ' + str(prepared.get('error') or prepared))
+            if time.monotonic() >= deadline:
+                raise FlashError('prepare timed out; no image sent')
+            time.sleep(0.25)
+            prepared = request_json(target, 'GET', '/api/ota', auth, args.timeout)
         upload(target, wire_data, auth, args.timeout, args.chunk_size,
                image_size=len(data), encoding=encoding)
         if args.no_reboot:

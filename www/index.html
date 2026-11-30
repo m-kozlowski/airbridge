@@ -1393,6 +1393,7 @@ function initSSE() {
     if (themeTarget === null) applyUiTheme('auto');
     exportsFresh = false;
     renderExports();
+    if (otaPrepareWait) { const wait = otaPrepareWait; otaPrepareWait = null; wait.reject(uiFailure('ota.connectionLost')); }
     if (otaWatch) showMsg(document.getElementById('otaReleaseMsg'), uiMessage('ota.connectionLost'), 'err', 0);
     if (otaNotes) closeOtaNotes();
     var li = document.getElementById('liveIndicator');
@@ -6350,6 +6351,7 @@ document.getElementById('cmdInput').addEventListener('keydown', e => {
 
 let otaStatusTimer = null;
 let otaStatus = null, otaWatch = null, otaSerial = 0;
+let otaPrepareWait = null;
 let otaNotes = null;
 let espSubmitting = false, espReady = false;
 
@@ -6566,6 +6568,10 @@ function renderOtaStatus(d, keepMessage = false) {
 }
 
 function applyOtaStatus(d) {
+  if (otaPrepareWait) {
+    if (d.upload_prepared) { const wait = otaPrepareWait; otaPrepareWait = null; wait.resolve(); }
+    else if (d.state === 'error') { const wait = otaPrepareWait; otaPrepareWait = null; wait.reject(new Error(d.error)); }
+  }
   if (otaStatus && d.revision <= otaStatus.revision) { finishOtaObservation(); return; }
   otaStatus = d;
   renderOtaNotice(d);
@@ -6704,6 +6710,18 @@ async function espUploadFile(file) {
   prog.style.display = 'block'; bar.style.width = '0%';
   uiText(document.getElementById('espProgressText'), '0%');
   try {
+    const prepared = new Promise((resolve, reject) => { otaPrepareWait = {resolve, reject}; });
+    // Attach rejection handling before the POST so an early SSE error is handled.
+    prepared.catch(() => {});
+    const response = await api('/api/esp32/prepare', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({wire_size:file.size, encoding:'auto'})
+    });
+    const preparation = await response.json();
+    if (!response.ok) throw new Error(preparation.error || 'prepare_failed');
+    applyOtaStatus(preparation);
+    await prepared;
+
     await new Promise((resolve, reject) => {
       var xhr = new XMLHttpRequest();
       xhr.upload.onprogress = function(e) {
@@ -6724,7 +6742,7 @@ async function espUploadFile(file) {
     uiText(document.getElementById('espProgressText'), '100%');
     await espReboot();
   } catch(e) { showMsg(msgEl, uiMessage('ota.uploadFailed', {error:uiError(e)}), 'err', 0); }
-  finally { espSubmitting = false; if (otaStatus) renderOtaStatus(otaStatus, true); }
+  finally { otaPrepareWait = null; espSubmitting = false; if (otaStatus) renderOtaStatus(otaStatus, true); }
 }
 
 async function espReboot() {

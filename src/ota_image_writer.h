@@ -21,6 +21,8 @@ struct Status {
 // Single writer owned by OtaManager's existing exclusive operation lease.
 class Writer {
 public:
+    bool prepare(size_t wire_size, size_t image_size, Encoding encoding);
+    bool prepare_step(bool &done);
     bool begin(size_t wire_size = 0, size_t image_size = 0,
                Encoding encoding = Encoding::Auto);
     bool write(size_t index, const uint8_t *data, size_t len);
@@ -41,6 +43,8 @@ private:
     const esp_partition_t *partition_ = nullptr;
     esp_ota_handle_t handle_ = 0;
     size_t erased_ = 0;
+    size_t erase_size_ = 0;
+    bool prepared_ = false;
     uint8_t probe_[2] = {};
     size_t probe_size_ = 0;
     void *decoder_ = nullptr;

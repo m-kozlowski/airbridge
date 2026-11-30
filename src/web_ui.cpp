@@ -1620,21 +1620,23 @@ static AsyncWebServerRequest *uploadOwner = nullptr;
 static size_t uploadNextIndex = 0;
 static bool uploadComplete = false;
 static bool uploadOwnsUart = false;
+static uint32_t uploadLongestUs = 0, uploadLastDataMs = 0, uploadLease = 0;
 
 static void finishUpload(AsyncWebServerRequest *request, bool success,
                          const char *error) {
     if (uploadOwner != request) return;
-    if (uploadKind == UPLOAD_ESP) OtaManager::abort_image();
+    const bool owned = OtaManager::owns_upload(uploadLease);
+    if (owned && uploadKind == UPLOAD_ESP) OtaManager::abort_image();
     if (!success) {
         uploadOk = false;
         uploadComplete = false;
         uploadKind = UPLOAD_NONE;
     }
-    if (uploadOwnsUart && Arbiter::get_state() == SYS_OTA_ESP)
+    if (owned && uploadOwnsUart && Arbiter::get_state() == SYS_OTA_ESP)
         Arbiter::set_state(SYS_IDLE);
     uploadOwnsUart = false;
     uploadOwner = nullptr;
-    OtaManager::end_manual_upload(success, error);
+    if (owned) OtaManager::end_manual_upload(success, error);
 }
 
 static bool claimUpload(AsyncWebServerRequest *request) {
@@ -1645,7 +1647,7 @@ static bool claimUpload(AsyncWebServerRequest *request) {
         return false;
     }
     const char *error = nullptr;
-    if (!OtaManager::begin_manual_upload(&error)) {
+    if (!OtaManager::claim_prepared_upload(uploadLease, &error)) {
         String json = "{\"ok\":false";
         jsonAddString(json, "error", error);
         json += '}';
@@ -1655,10 +1657,18 @@ static bool claimUpload(AsyncWebServerRequest *request) {
     }
     uploadOwner = request;
     uploadNextIndex = 0;
+    uploadLongestUs = 0;
+    uploadLastDataMs = millis();
     uploadComplete = false;
     uploadOwnsUart = false;
     request->onDisconnect([request]() {
-        finishUpload(request, false, "upload_disconnected");
+        if (uploadOwner == request) {
+            Log::logf(CAT_OTA, LOG_WARN,
+                "HTTP upload disconnected wire=%u callback_max_us=%u idle_ms=%u\n",
+                unsigned(uploadNextIndex), unsigned(uploadLongestUs),
+                unsigned(millis() - uploadLastDataMs));
+            finishUpload(request, false, "upload_disconnected");
+        }
     });
     return true;
 }
@@ -1676,11 +1686,14 @@ static bool acceptUploadChunk(AsyncWebServerRequest *request, size_t index,
 }
 
 static bool ownsUpload(AsyncWebServerRequest *request) {
-    if (uploadOwner == request) return true;
-    request->send(409, "application/json",
-                  "{\"ok\":false,\"error\":\"upload_not_owned\"}");
+    if (uploadOwner == request && OtaManager::owns_upload(uploadLease)) return true;
+    const bool expired = uploadOwner == request;
+    finishUpload(request, false, "upload_expired");
+    request->send(409, "application/json", expired
+        ? "{\"error\":\"upload_expired\"}" : "{\"error\":\"prepare_required\"}");
     return false;
 }
+
 
 struct FirmwareUploadRequest {
     uint32_t id;
@@ -2281,15 +2294,18 @@ static void handleFlashCancel(AsyncWebServerRequest *request) {
 // ESP32 OTA
 static void abortEspOtaUpload(AsyncWebServerRequest *request) {
     if (uploadOwner != request) return;
-    OtaManager::abort_image();
+    if (OtaManager::owns_upload(uploadLease)) OtaManager::abort_image();
     uploadOk = false;
     // Keep the request reservation until completion or disconnect.
 }
 
 static void handleEspOtaChunk(AsyncWebServerRequest *request, const String& filename,
                                size_t index, uint8_t *data, size_t len, bool final) {
+    if (request->isSent()) return;
+    const uint32_t started = micros();
     if (index == 0) {
         if (!claimUpload(request)) return;
+        request->client()->setRxTimeout(OtaManager::UploadIdleSeconds);
         Log::logf(CAT_OTA, LOG_DEBUG, "ESP OTA start: %s\n", filename.c_str());
         uploadKind = UPLOAD_ESP;
         uploadSize = 0;
@@ -2297,32 +2313,39 @@ static void handleEspOtaChunk(AsyncWebServerRequest *request, const String& file
 
         uploadOwnsUart = true;
         Arbiter::set_state(SYS_OTA_ESP);
-        uploadOk = OtaManager::begin_image();
+        uploadOk = true;
     }
 
+    if (!ownsUpload(request)) return;
     if (!acceptUploadChunk(request, index, len, final)) return;
+    uploadLastDataMs = millis();
     if (uploadKind == UPLOAD_ESP && uploadOk && len > 0) {
         if (!OtaManager::write_image(index, data, len)) {
+            uploadLongestUs = std::max(uploadLongestUs, uint32_t(micros() - started));
             abortEspOtaUpload(request);
             return;
         }
         uploadSize = OtaManager::image_status().bytes;
     }
 
+    uploadLongestUs = std::max(uploadLongestUs, uint32_t(micros() - started));
     if (final && uploadOk) {
-        Log::logf(CAT_OTA, LOG_DEBUG, "ESP OTA upload complete: %u bytes\n", uploadSize);
+        Log::logf(CAT_OTA, LOG_DEBUG, "ESP OTA upload complete: %u bytes callback_max_us=%u\n",
+                  uploadSize, unsigned(uploadLongestUs));
     }
 }
 
 static void handleEspOtaDone(AsyncWebServerRequest *request) {
+    if (request->isSent()) return;
     if (!checkAuth(request)) {
         finishUpload(request, false, "upload_unauthorized");
         return;
     }
     if (!ownsUpload(request)) return;
+    const uint32_t started = micros();
 
     bool ok = false;
-    if (uploadComplete && uploadKind == UPLOAD_ESP && uploadOk)
+    if (OtaManager::owns_upload(uploadLease) && uploadComplete && uploadKind == UPLOAD_ESP && uploadOk)
         ok = OtaManager::finish_image();
     const auto &image = OtaManager::image_status();
     const char *error = image.error ? image.error : "invalid firmware image";
@@ -2337,6 +2360,11 @@ static void handleEspOtaDone(AsyncWebServerRequest *request) {
     jsonAddString(json, "encoding", OtaImage::encoding_name(image.encoding));
     if (image.partition[0]) jsonAddString(json, "partition", image.partition);
 
+    uploadLongestUs = std::max(uploadLongestUs, uint32_t(micros() - started));
+    Log::logf(CAT_OTA, LOG_INFO,
+        "HTTP upload finished ok=%u wire=%u callback_max_us=%u idle_ms=%u\n",
+        unsigned(ok), unsigned(uploadNextIndex), unsigned(uploadLongestUs),
+        unsigned(millis() - uploadLastDataMs));
     finishUpload(request, ok, ok ? nullptr : error);
     uploadKind = UPLOAD_NONE;
 
@@ -2352,6 +2380,8 @@ static String buildOtaStatus(const OtaManager::Status &status, bool full) {
     jsonAddUInt32(json, "release_notes_id", status.release_notes_id);
     jsonAddBool(json, "version_comparable", status.version_comparable);
     jsonAddBool(json, "release_installable", status.release_installable);
+    jsonAddBool(json, "upload_preparing", status.upload_preparing);
+    jsonAddBool(json, "upload_prepared", status.upload_prepared);
     jsonAddString(json, "upload_blocked", status.upload_blocked ? status.upload_blocked : "");
     if (status.state == OtaManager::State::Installing ||
         status.state == OtaManager::State::Rebooting) {
@@ -3077,6 +3107,34 @@ void WebUI::init(uint16_t port) {
     http->on(AsyncURIMatcher::exact("/api/report"), HTTP_DELETE, handleReport);
     http->on("/api/wifi", HTTP_GET, handleWifiGet);
     http->on("/api/wifi", HTTP_POST, handleWifiPost, NULL, handleJsonBody);
+    http->on("/api/esp32/prepare", HTTP_POST, [](AsyncWebServerRequest *request) {
+        if (!checkAuth(request)) return;
+        String body;
+        if (!getBody(request, body)) return;
+        aircannect::JsonAllocator allocator;
+        JsonDocument doc(&allocator);
+        if (!parseJsonObject(body, doc) || !doc["wire_size"].is<size_t>() ||
+            (doc["image_size"].isNull() ? false : !doc["image_size"].is<size_t>())) {
+            request->send(400, "application/json", "{\"error\":\"invalid_upload_size\"}");
+            return;
+        }
+        const char *name = doc["encoding"] | "auto";
+        OtaImage::Encoding encoding = !strcmp(name, "auto") ? OtaImage::Encoding::Auto :
+            !strcmp(name, "plain") ? OtaImage::Encoding::Plain : OtaImage::Encoding::Zlib;
+        if (strcmp(name, "auto") && strcmp(name, "plain") && strcmp(name, "zlib")) {
+            request->send(400, "application/json", "{\"error\":\"invalid_encoding\"}");
+            return;
+        }
+        const char *error = nullptr;
+        if (!OtaManager::request_upload_prepare(doc["wire_size"], doc["image_size"] | size_t(0), encoding, &error)) {
+            String response = "{";
+            jsonAddString(response, "error", error ? error : "prepare_failed");
+            response += '}';
+            request->send(409, "application/json", response);
+            return;
+        }
+        sendOtaStatus(request, 202);
+    }, NULL, handleJsonBody);
     http->on("/api/esp32/upload", HTTP_POST, handleEspOtaDone, handleEspOtaChunk);
     http->on(AsyncURIMatcher::exact("/api/ota"), HTTP_GET, handleOtaStatus);
     http->on(AsyncURIMatcher::exact("/api/ota/release-notes"), HTTP_GET, handleOtaReleaseNotes);

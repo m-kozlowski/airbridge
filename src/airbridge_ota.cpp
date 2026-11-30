@@ -13,6 +13,7 @@
 #include "uart_arbiter.h"
 #include "airsense_state.h"
 #include "wifi_setup.h"
+#include "live_stream.h"
 
 #include <atomic>
 #include <WiFi.h>
@@ -55,6 +56,11 @@ struct RuntimeStatus {
     uint32_t next_check_ms = 0;
     uint32_t reboot_at_ms = 0;
     bool manual_image_started = false;
+    bool upload_preparing = false, upload_prepared = false;
+    uint32_t upload_activity_ms = 0;
+    uint32_t upload_lease = 0;
+    size_t upload_wire_size = 0, upload_image_size = 0;
+    OtaImage::Encoding upload_encoding = OtaImage::Encoding::Auto;
     bool resmed_staging = false;
     Operation operation = OP_NONE;
     char update_version[OtaRelease::VERSION_MAX] = {};
@@ -309,6 +315,51 @@ bool install_write(void *context, size_t offset, const uint8_t *data, size_t len
     return true;
 }
 
+bool prepare_image(size_t wire_size, size_t image_size, OtaImage::Encoding encoding,
+                   const char *&error) {
+    const uint32_t started = millis();
+    error = "stream_suspend_failed";
+    if (!LiveStream::suspend_for_ota()) return false;
+    error = "prepare_timeout";
+    if (millis() - started >= UploadIdleSeconds * 1000) return false;
+    if (!image_writer.prepare(wire_size, image_size, encoding)) {
+        error = image_writer.status().error;
+        return false;
+    }
+    bool done = false;
+    while (!done) {
+        if (millis() - started >= UploadIdleSeconds * 1000) return false;
+        if (!image_writer.prepare_step(done)) {
+            error = image_writer.status().error;
+            return false;
+        }
+        // A blocking tick gives idle/WDT and the main-loop suspension work time.
+        vTaskDelay(pdMS_TO_TICKS(1));
+    }
+    error = nullptr;
+    return true;
+}
+
+void prepare_upload_task(void *) {
+    vTaskDelay(pdMS_TO_TICKS(100));
+    const char *error = nullptr;
+    const bool ok = prepare_image(runtime.upload_wire_size, runtime.upload_image_size,
+                                  runtime.upload_encoding, error);
+    if (lock()) {
+        runtime.upload_preparing = false;
+        runtime.upload_prepared = ok;
+        runtime.upload_activity_ms = millis();
+        if (!ok) {
+            image_writer.abort();
+            runtime.operation = OP_NONE;
+            set_error_locked(error ? error : "prepare_timeout");
+            Arbiter::set_state(SYS_IDLE);
+        }
+        unlock(true);
+    }
+    vTaskDelete(nullptr);
+}
+
 void install_task(void *) {
     OtaRelease::Artifact artifact;
     bool direct_url = false;
@@ -329,6 +380,15 @@ void install_task(void *) {
         return;
     }
 
+    const char *prepare_error = nullptr;
+    if (!prepare_image(artifact.size, artifact.image_size,
+                       direct_url ? OtaImage::Encoding::Auto :
+                       artifact.zlib ? OtaImage::Encoding::Zlib : OtaImage::Encoding::Plain,
+                       prepare_error)) {
+        abort_install(prepare_error);
+        vTaskDelete(nullptr);
+        return;
+    }
     if (!begin_image(artifact.size, artifact.image_size,
                      direct_url ? OtaImage::Encoding::Auto :
                      artifact.zlib ? OtaImage::Encoding::Zlib : OtaImage::Encoding::Plain)) {
@@ -482,6 +542,23 @@ bool request_reboot(bool (*prepare)()) {
     return true;
 }
 
+void expire_upload_locked() {
+    if (runtime.operation == OP_MANUAL && !runtime.resmed_staging &&
+        !runtime.upload_preparing &&
+        (runtime.upload_prepared || runtime.manual_image_started) &&
+        millis() - runtime.upload_activity_ms >= UploadIdleSeconds * 1000) {
+        const char *error = runtime.upload_prepared ? "prepare_expired" : "upload_timeout";
+        image_writer.abort();
+        runtime.upload_prepared = false;
+        runtime.manual_image_started = false;
+        runtime.operation = OP_NONE;
+        set_error_locked(error);
+        status_revision.fetch_add(1);
+        Arbiter::set_state(SYS_IDLE);
+        Log::logf(CAT_OTA, LOG_ERROR, "%s\n", error);
+    }
+}
+
 void handle() {
     bool initialized = false;
     bool reboot = false;
@@ -489,6 +566,7 @@ void handle() {
     bool auto_check = false;
     const char *blocked = "ota_unavailable";
     if (lock(pdMS_TO_TICKS(10))) {
+        expire_upload_locked();
         initialized = runtime.initialized;
         reboot = runtime.operation == OP_NONE && runtime.reboot_pending &&
                  deadline_due(millis(), runtime.reboot_at_ms);
@@ -635,10 +713,13 @@ bool get_status(Status &status) {
     status.blocked = cached_start_blocked();
     status.upload_blocked = last_upload_blocked;
     status.revision = status_revision.load();
+    status.upload_preparing = runtime.upload_preparing;
+    status.upload_prepared = runtime.upload_prepared;
     status.state = runtime.reboot_pending ? State::Rebooting :
         runtime.operation == OP_CHECK ? State::Checking :
         runtime.operation == OP_INSTALL ? State::Installing :
         runtime.operation != OP_NONE ? State::Busy :
+        runtime.result == State::Error ? State::Error :
         !runtime.enabled ? State::Disabled : runtime.result;
     status.bytes = runtime.bytes;
     status.total_size = runtime.total_size;
@@ -655,6 +736,64 @@ bool get_status(Status &status) {
         snprintf(status.error, sizeof(status.error), "%s", runtime.error);
     unlock();
     return true;
+}
+
+bool request_upload_prepare(size_t wire_size, size_t image_size,
+                            OtaImage::Encoding encoding, const char **error) {
+    if (!wire_size) { if (error) *error = "invalid_upload_size"; return false; }
+    if (!lock()) return false;
+    if (!begin_manual_upload(error)) { unlock(); return false; }
+    ++runtime.upload_lease;
+    runtime.upload_wire_size = wire_size;
+    runtime.upload_image_size = image_size;
+    runtime.upload_encoding = encoding;
+    runtime.upload_preparing = true;
+    runtime.upload_prepared = false;
+    runtime.error[0] = 0;
+    runtime.result = State::Idle;
+    Arbiter::set_state(SYS_OTA_ESP);
+    if (!start_worker(prepare_upload_task, "ota_prepare")) {
+        runtime.upload_preparing = false;
+        runtime.operation = OP_NONE;
+        Arbiter::set_state(SYS_IDLE);
+        set_error_locked("prepare_task_alloc_failed");
+        if (error) *error = "prepare_task_alloc_failed";
+        unlock(true);
+        return false;
+    }
+    unlock(true);
+    return true;
+}
+
+bool owns_upload(uint32_t lease) {
+    if (!lock()) return false;
+    const bool owned = runtime.operation == OP_MANUAL && runtime.manual_image_started &&
+        runtime.upload_lease == lease;
+    unlock();
+    return owned;
+}
+
+bool claim_prepared_upload(uint32_t &lease, const char **error) {
+    if (!lock()) return false;
+    const bool ready = runtime.operation == OP_MANUAL && runtime.upload_prepared &&
+        millis() - runtime.upload_activity_ms < UploadIdleSeconds * 1000;
+    if (!ready) { if (error) *error = "prepare_required"; unlock(); return false; }
+    runtime.upload_prepared = false;
+    runtime.manual_image_started = true;
+    lease = runtime.upload_lease;
+    runtime.upload_activity_ms = millis();
+    const bool ok = image_writer.begin(runtime.upload_wire_size, runtime.upload_image_size,
+                                      runtime.upload_encoding);
+    if (!ok) {
+        const char *reason = image_writer.status().error;
+        if (error) *error = reason;
+        runtime.manual_image_started = false;
+        runtime.operation = OP_NONE;
+        set_error_locked(reason);
+        Arbiter::set_state(SYS_IDLE);
+    }
+    unlock(true);
+    return ok;
 }
 
 bool begin_manual_upload(const char **error, bool resmed_staging) {
@@ -680,7 +819,13 @@ void end_manual_upload(bool success, const char *error) {
     bool ended = runtime.operation == OP_MANUAL;
     const bool image_started = ended && runtime.manual_image_started;
     const OtaImage::Status image = image_started ? image_writer.status() : OtaImage::Status{};
-    if (ended) runtime.operation = OP_NONE;
+    if (ended && !success) set_error_locked(image.error ? image.error : error);
+    if (ended) {
+        image_writer.abort();
+        runtime.upload_prepared = runtime.upload_preparing = false;
+        runtime.manual_image_started = false;
+        runtime.operation = OP_NONE;
+    }
     unlock(ended);
     if (ended && !success) {
         if (image_started)
@@ -696,18 +841,30 @@ void end_manual_upload(bool success, const char *error) {
 
 bool begin_image(size_t wire_size, size_t image_size, OtaImage::Encoding encoding) {
     if (!lock()) return false;
-    const bool owned = runtime.operation == OP_MANUAL || runtime.operation == OP_INSTALL;
-    if (runtime.operation == OP_MANUAL) runtime.manual_image_started = true;
+    const bool owned = runtime.operation == OP_INSTALL;
     unlock();
     return owned && image_writer.begin(wire_size, image_size, encoding);
 }
 
 bool write_image(size_t index, const uint8_t *data, size_t len) {
-    return image_writer.write(index, data, len);
+    if (!lock()) return false;
+    const bool owned = runtime.operation == OP_INSTALL ||
+        (runtime.operation == OP_MANUAL && runtime.manual_image_started);
+    const bool ok = owned && image_writer.write(index, data, len);
+    if (ok && runtime.operation == OP_MANUAL) runtime.upload_activity_ms = millis();
+    unlock();
+    return ok;
 }
 
-bool finish_image() { return image_writer.finish(); }
-void abort_image() { image_writer.abort(); }
+bool finish_image() {
+    if (!lock()) return false;
+    const bool owned = runtime.operation == OP_INSTALL ||
+        (runtime.operation == OP_MANUAL && runtime.manual_image_started);
+    const bool ok = owned && image_writer.finish();
+    unlock();
+    return ok;
+}
+void abort_image() { if (lock()) { image_writer.abort(); unlock(); } }
 const OtaImage::Status &image_status() { return image_writer.status(); }
 
 const char *resmed_flash_blocked(bool from_manual_upload) {

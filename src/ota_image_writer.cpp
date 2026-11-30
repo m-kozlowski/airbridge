@@ -26,6 +26,7 @@ const char *encoding_name(Encoding encoding) {
 void Writer::abort() {
     if (handle_) esp_ota_abort(handle_);
     handle_ = 0;
+    prepared_ = false;
     partition_ = nullptr;
     aircannect::Memory::free(decoder_);
     aircannect::Memory::free(dictionary_);
@@ -44,7 +45,7 @@ bool Writer::fail(const char *error, const char *stage) {
     return false;
 }
 
-bool Writer::begin(size_t wire_size, size_t image_size, Encoding encoding) {
+bool Writer::prepare(size_t wire_size, size_t image_size, Encoding encoding) {
     abort();
     status_ = {};
     expected_encoding_ = encoding;
@@ -57,12 +58,38 @@ bool Writer::begin(size_t wire_size, size_t image_size, Encoding encoding) {
     if (image_size > partition_->size) return fail("artifact_too_large", "begin");
     snprintf(status_.partition, sizeof(status_.partition), "%s", partition_->label);
 
+    erased_ = 0;
+    erase_size_ = image_size ? (image_size + 4095) & ~size_t(4095) : partition_->size;
+    // Ask IDF to check partition admission/rollback before explicit erases.
+    esp_err_t err = esp_ota_begin(partition_, OTA_WITH_SEQUENTIAL_WRITES, &handle_);
+    if (err != ESP_OK) return fail(esp_err_to_name(err), "prepare");
+    err = esp_ota_abort(handle_);
+    handle_ = 0;
+    return err == ESP_OK || fail(esp_err_to_name(err), "prepare");
+}
+
+bool Writer::prepare_step(bool &done) {
+    done = false;
+    if (!partition_ || status_.error) return false;
+    if (erased_ < erase_size_) {
+        const size_t count = std::min(ERASE_BYTES, erase_size_ - erased_);
+        const esp_err_t err = esp_partition_erase_range(partition_, erased_, count);
+        if (err != ESP_OK) return fail(esp_err_to_name(err), "erase");
+        erased_ += count;
+    }
+    done = prepared_ = erased_ == erase_size_;
+    return true;
+}
+
+bool Writer::begin(size_t wire_size, size_t image_size, Encoding encoding) {
+    if (!prepared_ || wire_size != wire_size_ || image_size != image_size_ ||
+        encoding != expected_encoding_) return fail("prepare_required", "begin");
+    prepared_ = false;
     // IDF otherwise copies PSRAM data through a 32-byte bounce buffer.
     write_buffer_ = static_cast<uint8_t *>(heap_caps_malloc(
         WRITE_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
     if (!write_buffer_) return fail("ota_buffer_alloc_failed", "begin");
-    erased_ = std::min(ERASE_BYTES, size_t(partition_->size));
-    esp_err_t err = esp_ota_begin(partition_, erased_, &handle_);
+    esp_err_t err = esp_ota_resume(partition_, 0, 0, &handle_);
     return err == ESP_OK || fail(esp_err_to_name(err), "begin");
 }
 
@@ -104,12 +131,7 @@ bool Writer::write_image(const uint8_t *data, size_t len) {
 
     while (len) {
         const size_t chunk = std::min(WRITE_BYTES, len);
-        while (erased_ < status_.bytes + chunk) {
-            const size_t erase = std::min(ERASE_BYTES, size_t(partition_->size) - erased_);
-            esp_err_t err = esp_partition_erase_range(partition_, erased_, erase);
-            if (err != ESP_OK) return fail(esp_err_to_name(err), "erase");
-            erased_ += erase;
-        }
+        if (status_.bytes + chunk > erased_) return fail("image_size_exceeded", "write");
         memcpy(write_buffer_, data, chunk);
         esp_err_t err = esp_ota_write(handle_, write_buffer_, chunk);
         if (err != ESP_OK) return fail(esp_err_to_name(err), "write");
