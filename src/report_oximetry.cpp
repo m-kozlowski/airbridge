@@ -948,7 +948,7 @@ bool scan_live(const SdStorage::OximetryChange &changed, bool *capacity_failed, 
         if (*changed.source && strcasecmp(source, changed.source)) continue;
         const auto root = std::string(OximetryCsv::Root) + "/" + source;
         if (!recording_days(root, changed.day, capacity_failed, [&](const char *date) {
-            const auto directory = root + "/" + date;
+            const auto directory = OximetryCsv::day_directory(root, date);
             Items<LiveFile> files;
             {
                 Turn sd;

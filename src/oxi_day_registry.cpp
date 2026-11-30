@@ -122,7 +122,7 @@ template<class Row> bool recording_key(const Recording &r, Row &row, uint32_t id
     const auto name = path.substr(day.size() + 1);
     const auto date = day.substr(day.size() - 8);
     constexpr size_t prefix = sizeof(OximetryCsv::Root);
-    if (day.substr(prefix, day.size() - 9 - prefix) != r.source ||
+    if (day.substr(prefix, day.size() - 17 - prefix) != r.source ||
         (r.stride ? name.substr(name.size() - 4) != ".bin" :
                     (!OximetryCsv::live_file(name) || r.bin_revision))) return false;
 
@@ -157,7 +157,7 @@ bool restore_block(const V6::BlockRow &row, const DeviceBinding *binding, Part &
         OxiExport::recording(row.source, day, row.filename) != (row.stride ? OxiExport::Kind::Bin : OxiExport::Kind::Csv) ||
         (!row.stride && !OximetryCsv::live_file(row.filename))) return false;
     out = {};
-    const int length = snprintf(out.path, sizeof(out.path), "%s/%s/%s/%s", OximetryCsv::Root, row.source, day, row.filename);
+    const int length = snprintf(out.path, sizeof(out.path), "%s/%s", OximetryCsv::source_day(row.source, day).c_str(), row.filename);
     if (length < 0 || size_t(length) >= sizeof(out.path)) return false;
     strlcpy(out.source, row.source, sizeof(out.source));
     if (row.stride) {
@@ -1560,7 +1560,7 @@ bool Append::renamed_timestamp(const Recording &file, bool &mismatch) {
             strlcpy(row.source,from.source,sizeof(row.source));
             strlcpy(row.filename,from.file,sizeof(row.filename));
             row.folder_date = strtoul(from.day,nullptr,10);
-            const auto old = std::string(OximetryCsv::Root)+"/"+from.source+"/"+from.day+"/"+from.file;
+            const auto old = OximetryCsv::source_day(from.source,from.day)+"/"+from.file;
             OxiArchive::Turn sd;
             return sd.acquire() && sd.run([&](fs::FS &fs) {
                 bool exists;
@@ -1693,7 +1693,7 @@ bool Append::inventory(bool clocks, const char *only,
             })) return false;
         } else if (!recording_days_with_revisions(dir,only_day,capacity_failed,[&](const char *day, uint32_t revision) {
             Items<FileMeta> files;
-            if (!file_metadata(dir + "/" + day,files,[&](std::string_view name) {
+            if (!file_metadata(OximetryCsv::day_directory(dir,day),files,[&](std::string_view name) {
                 if (name.size()==22 && name.substr(18)==".rev") name.remove_suffix(4);
                 return OxiExport::recording(source,day,name) != OxiExport::Kind::Other;
             },capacity_failed)) return false;
@@ -2042,8 +2042,8 @@ bool Append::write_blocks(fs::FS &fs, Parts &parts, uint32_t binding) {
 
 void Append::export_path(const char *path) {
     if (!path || !strcmp(path,"/") || !strcasecmp(path,"/airbridge")) { export_full=true; return; }
-    if (strncasecmp(path,"/airbridge/oximetry",19)) return;
-    const auto *tail=strlen(path)>20 ? strchr(path+20,'/') : nullptr;
+    if (strncasecmp(path,OximetryCsv::Root,sizeof(OximetryCsv::Root)-1)) return;
+    const auto *tail=strlen(path)>sizeof(OximetryCsv::Root) ? strchr(path+sizeof(OximetryCsv::Root),'/') : nullptr;
     if (tail && !strncmp(tail,"/clock",6) && (!tail[6] || tail[6]=='/')) return;
     std::string name(path);
     if (name.size()>4 && name.substr(name.size()-4)==".rev" &&

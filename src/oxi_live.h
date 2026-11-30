@@ -8,7 +8,7 @@ class FS;
 }
 
 namespace OxiLive {
-inline constexpr char PendingDir[] = "/airbridge/oxi-index/live-pending";
+inline constexpr char PendingDir[] = "/airbridge/oxi-index/livebuf";
 void init();
 // Called at reception. A null BLE address denotes UDP; otherwise the six
 // bytes are in NimBLE wire order. No filesystem work or waiting here.

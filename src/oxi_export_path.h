@@ -21,9 +21,12 @@ inline std::string_view day_path(std::string_view path) {
     if (path.size() <= root.size() || path.substr(0, root.size()) != root || path[root.size()] != '/')
         return {};
     const auto start = root.size() + 1, slash = path.find('/', start);
-    if (slash == path.npos || path.size() < slash + 10 || path[slash + 9] != '/') return {};
-    return recording(path.substr(start, slash - start), path.substr(slash + 1, 8),
-                     path.substr(slash + 10)) == Kind::Other ? std::string_view{} : path.substr(0, slash + 9);
+    if (slash == path.npos || path.size() < slash + 18 ||
+        path[slash + 5] != '/' || path[slash + 8] != '/' || path[slash + 17] != '/') return {};
+    const auto day = path.substr(slash + 9, 8);
+    if (path.substr(slash + 1, 4) != day.substr(0, 4) || path.substr(slash + 6, 2) != day.substr(4, 2)) return {};
+    return recording(path.substr(start, slash - start), day, path.substr(slash + 18)) == Kind::Other
+        ? std::string_view{} : path.substr(0, slash + 17);
 }
 
 // Advance before rename: an interrupted publication may cause an extra scan,

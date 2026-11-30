@@ -174,9 +174,8 @@ struct Recording {
         if (!localtime_r(&utc, &local) || !strftime(date, sizeof(date), "%Y%m%d", &local)) return false;
         snprintf(id, sizeof(id), "live-%s-%lld-%08lx.csv", date, (long long)s.epoch_ms(),
                  (unsigned long)esp_random());
-        const std::string base = std::string(OximetryCsv::Root) + "/" + source + "/";
-        part = std::string(PendingDir) + "/" + source + "+" + id + ".part";
-        final = base + date + "/" + id;
+        part = OximetryCsv::day_directory(std::string(PendingDir), date) + "/" + source + "+" + id + ".part";
+        final = OximetryCsv::source_day(source, date) + "/" + id;
         buf = static_cast<char *>(aircannect::Memory::alloc_large(WRITE_CHUNK_BYTES));
         if (!buf) return false;
         used = snprintf(buf, WRITE_CHUNK_BYTES,

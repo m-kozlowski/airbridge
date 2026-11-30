@@ -26,7 +26,7 @@ bool partial_name(std::string_view s) {
 
 bool publish_partial(Session &sd, const std::string &part, const std::string &source, const std::string &id) {
     if (OxiLive::open_partial(part.c_str())) return true;
-    const auto final = std::string(Root) + "/" + source + "/" + id.substr(5, 8) + "/" + id;
+    const auto final = OximetryCsv::source_day(source, id.substr(5, 8)) + "/" + id;
     Reader file;
     if (!file.open(sd, part.c_str())) return false;
     char head[384], tail[112];
@@ -87,16 +87,15 @@ bool drain_directory(const std::string &directory, const std::string &legacy_sou
 }
 
 bool OxiLive::recover_partials(bool include_legacy) {
-    if (!drain_directory(PendingDir, {})) return false;
+    if (!recording_days(PendingDir,"",nullptr,[&](const char *day) {
+        return drain_directory(OximetryCsv::day_directory(std::string(PendingDir),day),{});
+    })) return false;
     if (!include_legacy) return true;
     Items<Name> sources;
-    {
-        RecoveryTurn sd;
-        if (!sd.acquire() || !names(sd, Root, sources, true, live_source)) return false;
-    }
-    for (size_t i = 0; i < sources.count; ++i) {
-        const auto source = sources.p[i].text;
-        if (!drain_directory(std::string(Root) + "/" + source, source)) return false;
+    if (!names(Root,sources,true,live_source)) return false;
+    for (size_t i=0;i<sources.count;++i) {
+        const auto source=sources.p[i].text;
+        if (!drain_directory(std::string(Root)+"/"+source,source)) return false;
     }
     return true;
 }

@@ -194,7 +194,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
     auto walk_day=[&](const Day &day,uint64_t rev,bool force) {
         const std::string source=day.source;
         char number[9]; snprintf(number,sizeof(number),"%08u",unsigned(day.date));
-        const std::string date=number, dir=std::string(OximetryCsv::Root)+"/"+source+"/"+date;
+        const std::string date=number, dir=OximetryCsv::source_day(source,date);
         const auto state=account+"/ox/"+source+"/"+date;
         uint64_t saved;
         if (stop()) return false;
@@ -237,7 +237,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             const auto &day=progress->days[i];
             char date[9]; snprintf(date,sizeof(date),"%08u",unsigned(day.date));
             uint64_t rev;
-            if (!revision(sd,std::string(OximetryCsv::Root)+"/"+day.source+"/"+date,rev) || !walk_day(day,rev,true)) return false;
+            if (!revision(sd,OximetryCsv::source_day(day.source,date),rev) || !walk_day(day,rev,true)) return false;
         }
     } else {
         Items<Name> sources;
@@ -245,29 +245,10 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
         for (size_t s=0; s<sources.count; ++s) {
             const auto source=sources.p[s].text;
             const std::string base=std::string(OximetryCsv::Root)+"/"+source;
-            struct Date { char text[9]; bool directory; uint64_t rev; };
-            Items<Date> dates;
-            if (stop() || !entries(sd,base,[&](const Reader::Entry &entry) {
-                std::string_view d(entry.name);
-                if (!entry.directory) {
-                    if (d.size()!=12 || d.substr(8)!=".rev") return true;
-                    d=d.substr(0,8);
-                }
-                if (!digits(d,8)) return true;
-                Date day{{},entry.directory,entry.directory ? 0 : entry.size};
-                d.copy(day.text,8);
-                return dates.push(day);
-            })) return false;
-            if (dates.count>1) std::sort(dates.p,dates.p+dates.count,[](const Date &a,const Date &b) {
-                const int cmp=strcmp(a.text,b.text);
-                return cmp ? cmp>0 : a.directory>b.directory;
-            });
-            for (size_t d=0; d<dates.count; ++d) {
-                if (!dates.p[d].directory) continue;
-                Day day{}; strcpy(day.source,source); day.date=strtoul(dates.p[d].text,nullptr,10);
-                const uint64_t rev=d+1<dates.count && !strcmp(dates.p[d].text,dates.p[d+1].text) ? dates.p[d+1].rev : 0;
-                if (!walk_day(day,rev,true)) return false;
-            }
+            if (stop() || !recording_days_with_revisions(base,"",nullptr,[&](const char *date,uint32_t revision) {
+                Day day{};strcpy(day.source,source);day.date=strtoul(date,nullptr,10);
+                return walk_day(day,revision,true);
+            }, &sd)) return false;
         }
     }
     return !stop() && progress->finish(sd,account,check_only);

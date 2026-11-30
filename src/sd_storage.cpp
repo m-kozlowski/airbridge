@@ -108,7 +108,7 @@ uint32_t file_scope_mask(const char *path) {
     if (strchr(path + 1, '~')) return all;
     for (const auto &root : roots)
         if (paths_overlap(path, root.path)) mask |= root.scopes;
-    if (paths_overlap(path, "/airbridge/oximetry")) {
+    if (paths_overlap(path, "/airbridge/oxidata")) {
         const char *ext = strrchr(strrchr(path, '/'), '.');
         if (!ext || !strcasecmp(ext, ".bin") || !strcasecmp(ext, ".csv") || !strcasecmp(ext, ".rev"))
             mask |= 1u << unsigned(FileScope::OximetryExport);
@@ -116,7 +116,7 @@ uint32_t file_scope_mask(const char *path) {
             mask |= 1u << unsigned(FileScope::Oximetry);
         // Creating clock/YYYY/MM before the first observation in a new month
         // does not touch any BIN in the source's recording directories.
-        constexpr char prefix[] = "/airbridge/oximetry/";
+        constexpr char prefix[] = "/airbridge/oxidata/";
         const char *sub = !strncasecmp(path, prefix, sizeof(prefix) - 1)
             ? strchr(path + sizeof(prefix) - 1, '/') : nullptr;
         const bool clock = sub && !strncasecmp(sub, "/clock", 6) && (!sub[6] || sub[6] == '/');
@@ -1626,14 +1626,17 @@ uint32_t files_revision(FileScope scope) {
 
 OximetryChange oximetry_folder(const char *path) {
     OximetryChange folder;
-    constexpr char prefix[] = "/airbridge/oximetry/";
+    constexpr char prefix[] = "/airbridge/oxidata/";
     if (!path || strncasecmp(path, prefix, sizeof(prefix) - 1)) return folder;
     const char *source = path + sizeof(prefix) - 1;
     const auto n = strcspn(source, "/");
     if (!n || n >= sizeof(folder.source) || memchr(source, '~', n)) return folder;
     memcpy(folder.source, source, n);
     if (source[n]) {
-        const auto *day = source + n + 1;
+        const auto *calendar = source + n + 1;
+        if (strlen(calendar) < 16 || calendar[4] != '/' || calendar[7] != '/') return folder;
+        const auto *day = calendar + 8;
+        if (strncmp(calendar,day,4) || strncmp(calendar+5,day+4,2)) return folder;
         if (strspn(day, "0123456789") == 8 && (!day[8] || day[8] == '/')) {
             memcpy(folder.day, day, 8);
             if (day[8]) {

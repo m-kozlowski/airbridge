@@ -5,9 +5,18 @@
 #include <cctype>
 #include <ctime>
 #include <string_view>
+#include <string>
 
 namespace OximetryCsv {
-inline constexpr char Root[] = "/airbridge/oximetry";
+inline constexpr char Root[] = "/airbridge/oxidata";
+// Physical hierarchy only; export names and recording IDs stay source/day/file.
+inline std::string day_directory(const std::string &source_root, std::string_view day) {
+    return source_root + "/" + std::string(day.substr(0, 4)) + "/" +
+           std::string(day.substr(4, 2)) + "/" + std::string(day);
+}
+inline std::string source_day(std::string_view source, std::string_view day) {
+    return day_directory(std::string(Root) + "/" + std::string(source), day);
+}
 inline constexpr char Columns[] =
     "Time,Oxygen Level,Pulse Rate,Motion,O2 Reminder,PR Reminder,UTC,PI\r\n";
 

@@ -411,7 +411,7 @@ bool export_csv(const std::string &base, const char *source, const Bin &b, Turn 
 
 bool convert(const std::string &root, const char *source, Bin &b, ReportOximetry::Parts *parts,
              bool &converted, bool *capacity_failed, bool incremental, BinScratch &scratch, bool &accepted) {
-    const auto base = root + "/" + std::string(b.id, 8) + "/" + b.id;
+    const auto base = OximetryCsv::day_directory(root, std::string_view(b.id, 8)) + "/" + b.id;
     const auto bin = base + ".bin";
     auto &track = *new (&scratch.track) ReportOximetry::Part{};
     strlcpy(track.source, source, sizeof(track.source));
@@ -621,7 +621,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
         bool day_has_asides = false;
         {
             Turn sd;
-            if (!sd.acquire() || !entries(sd, root + "/" + date, [&](const Reader::Entry &e) {
+            if (!sd.acquire() || !entries(sd, OximetryCsv::day_directory(root, date), [&](const Reader::Entry &e) {
                 const std::string_view n(e.name);
                 if (!day_has_asides && !e.directory && n.size() > 18 && n.substr(0, 8) == date &&
                     (!*file || n.substr(0, 14) == std::string_view(file).substr(0, 14)))
@@ -644,7 +644,7 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
             if (name[18] && (!f || strncmp(files.p[f-1].text,name,18)) &&
                 ReportOximetry::removing_folder(source,date)) {
                 // A recursive delete may have lost power between BIN and marker.
-                const auto original = root + "/" + date + "/" + std::string(name,18);
+                const auto original = OximetryCsv::day_directory(root, date) + "/" + std::string(name,18);
                 const auto marker = original + ".rev";
                 Turn sd;
                 if (!sd.acquire() || !sd.mutate(original.c_str(), [&](fs::FS &fs) {

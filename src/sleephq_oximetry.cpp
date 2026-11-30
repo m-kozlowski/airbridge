@@ -97,13 +97,13 @@ struct Receipts {
     std::string relative(const Original &o) const { return std::string(o.source) + "/" + std::string(day(o)); }
     File file(const Candidate &c) const {
         const auto path = relative(c) + "/" + c.name;
-        return {std::string(OximetryCsv::Root) + "/" + path, path, account + "/ox/" + path, c.stamp.size, c.stamp};
+        return {OximetryCsv::source_day(c.source,day(c)) + "/" + c.name, path, account + "/ox/" + path, c.stamp.size, c.stamp};
     }
     const Day *lookup(const Original &o) {
         for (const auto &d : cache) if (d.f.matches(o)) return &d;
         const auto path = relative(o);
         uint64_t rev, saved;
-        if (!OxiExport::revision(sd, std::string(OximetryCsv::Root) + "/" + path, rev)) return nullptr;
+        if (!OxiExport::revision(sd, OximetryCsv::source_day(o.source,day(o)), rev)) return nullptr;
         const auto receipt = OxiExport::read(sd, account + "/ox/" + path + ".done", saved);
         if (receipt == OxiExport::Read::Error) return nullptr;
         auto &d = cache[slot++ % 4];
@@ -148,7 +148,7 @@ struct Receipts {
         if (!d.revision || d.clean) return true;
         const auto path = std::string(d.f.source) + "/" + d.f.date;
         uint64_t current;
-        return OxiExport::revision(sd, std::string(OximetryCsv::Root) + "/" + path, current) &&
+        return OxiExport::revision(sd, OximetryCsv::source_day(d.f.source,d.f.date), current) &&
                current == d.revision && OxiExport::save(sd, account + "/ox/" + path + ".done", current);
     }
     bool acknowledge(const File &f) const {

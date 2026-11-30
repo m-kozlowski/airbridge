@@ -141,7 +141,9 @@ struct Root {
     Ref bindings, paths, utc, clocks, edf_windows;
     MonthEntry months[128];
     Ref clock_files; // Separate path tree; clock observations do not have sample blocks.
-    enum : uint32_t { DirectoryEntries = 1, IndexedClocks = 2 };
+    // 1/2 described the retired flat oximetry tree. Never reuse its
+    // metadata proof for the monthly originals namespace.
+    enum : uint32_t { DirectoryEntries = 3, IndexedClocks = 4 };
     uint32_t inventory_format, zone_crc, csv_rules;
     Ref export_days;
     // Tail of the same on-disk root page, not part of each in-memory root.

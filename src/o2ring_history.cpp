@@ -138,7 +138,7 @@ Result storage(uint32_t now) {
              !sd.publish_file(tmp.c_str(), clock_path.c_str(), false, nullptr);
         std::string().swap(observation);
     } else if (history.step == Step::Stat) {
-        final_path = std::string(Root) + "/" + source + "/" + std::string(history.id, 8) + "/" +
+        final_path = OximetryCsv::source_day(source, std::string_view(history.id, 8)) + "/" +
                      history.id + ".bin";
         part_path = final_path + "." + std::to_string(history.size) + ".part";
         bool conflict = false;
