@@ -98,6 +98,7 @@ uint32_t file_scope_mask(const char *path) {
         {"/airbridge/pending", recording},
         {"/airbridge/strjobs", recording},
         {"/airbridge/exports", exports},
+        {"/airbridge/report", reports},
         {"/airbridge/report-v2", reports},
         {"/airbridge/report-v2-gc.bin", reports},
         {"/airbridge/report-v2-gc.part", reports},
