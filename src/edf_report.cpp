@@ -66,6 +66,7 @@ Result::Result(Result &&other) noexcept
 #include "airsense_state.h"
 #include "edf_catalog.h"
 #include "edf_source_observations.h"
+#include "storage_cleanup.h"
 #include "debug_log.h"
 #include "memory_manager.h"
 #include "large_text_buffer.h"
@@ -4264,75 +4265,98 @@ struct LegacyCleanup : ReportWork {
     uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Reports);
     size_t directory_offset = 0;
     uint32_t progress = 0;
-    char path[192] = "/airbridge/report", first_file[192] = {};
+    char path[192] = "/airbridge/report";
     bool directories_done = false;
     SdStorage::Reader::Entry entry;
+    SdStorage::CleanupBatch batch;
+
     bool step(const SdStorage::Session &session) {
         if (cleanup_cancelled(const_cast<SdStorage::Session *>(&session))) return false;
-        // Visit children before parent files. Historical document.part ->
-        // shard/body rename aliases are detached while the parent still
-        // exists; remove_file checks that parent's entries as peers.
-        SdStorage::Reader directory;
-        if (!directory.open(session, path, true)) {
-            if (!directory.directory_missing()) return false;
-            // A failed sync may have removed the entry before reporting error.
-            if (!strcmp(path, "/airbridge/report")) { return true; }
-            *strrchr(path, '/') = 0; first_file[0] = 0;
-            directory_offset = 0; directories_done = false; ++progress;
-            return false;
+        if (batch.plan.count && (batch.files != SdStorage::files_revision() ||
+            batch.mount != SdStorage::mount_revision())) {
+            batch = {}; directory_offset = 0;
         }
-        bool end = false;
-        size_t position = 0, accepted = 0;
-        while (!end) {
-            if (!session.valid() || !AirSenseState::local_background_allowed()) return false;
-            if (position >= directory_offset && accepted &&
-                (accepted >= 16 || cleanup_cancelled(const_cast<SdStorage::Session *>(&session)))) return false;
-            if (!directory.next(entry, end)) return false;
-            if (end) break;
-            if (position++ < directory_offset) continue;
-            ++directory_offset; ++accepted; ++progress;
-            const char *name = strrchr(entry.name, '/'); name = name ? name + 1 : entry.name;
-            if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
-            if (entry.directory) {
-                const size_t length = strlen(path);
-                if (length + 1 + strlen(name) >= sizeof(path)) return false;
-                path[length] = '/'; strcpy(path + length + 1, name);
-                directory_offset = 0; first_file[0] = 0; directories_done = false;
+        if (!batch.plan.count) {
+            SdStorage::Reader directory;
+            if (!directory.open(session, path, true)) {
+                if (!directory.directory_missing()) return false;
+                if (!strcmp(path, "/airbridge/report")) return true;
+                *strrchr(path, '/') = 0;
+                directory_offset = 0; directories_done = false; ++progress;
                 return false;
             }
-            if (!first_file[0] && snprintf(first_file, sizeof(first_file), "%s/%s", path, name) >= int(sizeof(first_file)))
+            bool end = false;
+            size_t position = 0, accepted = 0;
+            while (!end && batch.plan.count < FF_DELETE_BATCH_MAX) {
+                if (!session.valid() || !AirSenseState::local_background_allowed()) return false;
+                if (position >= directory_offset && accepted &&
+                    (accepted >= 16 || cleanup_cancelled(const_cast<SdStorage::Session *>(&session)))) break;
+                if (!directory.next(entry, end)) { batch = {}; directory_offset = 0; return false; }
+                if (end) break;
+                if (position++ < directory_offset) continue;
+                const char *name = strrchr(entry.name, '/'); name = name ? name + 1 : entry.name;
+                if (entry.directory) {
+                    // Complete children before selecting parent files: an old
+                    // document.part may still share the shard body's chain.
+                    const size_t length = strlen(path);
+                    if (length + 1 + strlen(name) >= sizeof(path)) return false;
+                    path[length] = '/'; strcpy(path + length + 1, name);
+                    directory_offset = 0; directories_done = false;
+                    ++progress;
+                    return false;
+                }
+                if (directories_done) {
+                    char file[256];
+                    if (snprintf(file, sizeof(file), "%s/%s", path, name) >= int(sizeof(file))) return false;
+                    SdStorage::Reader selected;
+                    if (!selected.open(session, file) || !selected.select_cleanup(batch)) {
+                        batch = {}; directory_offset = 0; return false;
+                    }
+                }
+                ++directory_offset; ++accepted; ++progress;
+            }
+            directory.close();
+            if (!directories_done) {
+                if (end) { directories_done = true; directory_offset = 0; ++progress; }
                 return false;
-            if (directories_done) break;
+            }
+            if (!batch.plan.count && !end) return false;
         }
-        directory.close();
-        if (end) directories_done = true;
-        if (!directories_done) return false;
-        const char *target = first_file[0] ? first_file : path;
+        const bool empty = !batch.plan.count;
+        // Only a digest shard can have document.part in its parent. Direct
+        // day files have no rename partner in the wide legacy report root.
+        const char *leaf = strrchr(path, '/') + 1;
         char peer[192];
-        const char *parent = strrchr(path, '/');
-        snprintf(peer, sizeof(peer), "%.*s/_alias", int(parent - path), path);
+        const bool shard = !empty && strlen(leaf) == 2 && strspn(leaf, "0123456789abcdef") == 2;
+        if (shard) snprintf(peer, sizeof(peer), "%.*s/_alias", int(leaf - path - 1), path);
         const char *peers[] = {peer};
-        const bool removed = session.mutate("/airbridge/report", [&](fs::FS &) {
+        auto result = SdStorage::CleanupResult::Done;
+        const unsigned removed = batch.plan.removed, visited = batch.plan.visited, phase = batch.plan.phase;
+        const bool ok = session.mutate("/airbridge/report", [&](fs::FS &) {
             if (!AirSenseState::local_background_allowed() ||
                 files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
                 mount != SdStorage::mount_revision() || epoch != SdStorage::card_epoch()) return false;
-            return SdStorage::remove_file(target, peers, 1);
+            if (empty) return SdStorage::remove_file(path);
+            result = SdStorage::cleanup_step(path, batch, shard ? peers : nullptr, shard ? 1 : 0);
+            return result != SdStorage::CleanupResult::Failed;
         });
-        if (!removed) return false;
-        ++progress;
-        cache_usage_known = false;
-        if (!first_file[0]) {
+        if (!ok) { batch = {}; directory_offset = 0; return false; }
+        if (batch.plan.visited != visited || batch.plan.removed != removed || batch.plan.phase != phase) ++progress;
+        if (empty || batch.plan.removed != removed) cache_usage_known = false;
+        if (result != SdStorage::CleanupResult::Done) return false;
+        batch = {}; directory_offset = 0; ++progress;
+        if (empty) {
             if (!strcmp(path, "/airbridge/report")) {
                 Log::logf(CAT_REPORT, LOG_INFO, "Legacy report directory removed\n");
                 return true;
             }
             *strrchr(path, '/') = 0; directories_done = false;
         }
-        first_file[0] = 0; directory_offset = 0;
         return false;
     }
 };
-static_assert(sizeof(LegacyCleanup) <= 1024, "bounded legacy directory cursor");
+static_assert(sizeof(LegacyCleanup) <= 1536, "bounded legacy directory and batch cursors");
+
 std::unique_ptr<LegacyCleanup> legacy_cleanup;
 uint64_t legacy_epoch = 0;
 uint32_t legacy_mount = 0, legacy_files = UINT32_MAX;
@@ -4822,11 +4846,13 @@ bool work_once() {
         return false;
     }
     maintenance_wait("working");
+    bool legacy_progressed = false;
     if (!job && legacy_cleanup_pending()) {
         session.set_io_observer(nullptr);
         const bool progressed = cleanup_legacy_reports(session);
+        legacy_progressed = progressed && legacy_cleanup_pending();
         const bool yielded = session.yield_requested();
-        if (legacy_cleanup_pending() && (progressed || yielded || !session.valid() ||
+        if (legacy_cleanup_pending() && (yielded || !session.valid() ||
             !AirSenseState::local_background_allowed())) {
             session.end();
             return progressed || yielded;
@@ -4845,7 +4871,7 @@ bool work_once() {
         maintenance_wait("catalog_not_ready");
         defer_job(job, "catalog_not_ready");
         publish(State::WaitingStorage, "catalog_not_ready");
-        return false;
+        return legacy_progressed;
     }
     if (job) {
         if (!job->background && foreground_turns < FOREGROUND_BURST) ++foreground_turns;
@@ -5018,7 +5044,7 @@ bool work_once() {
         session.end();
         finish_maintenance_progress();
         publish(State::Ready);
-        return yielded || more || (cleaning && index_cleanup_pending()) || (collecting && artifact_cleanup_pending());
+        return legacy_progressed || yielded || more || (cleaning && index_cleanup_pending()) || (collecting && artifact_cleanup_pending());
     }
     xSemaphoreTake(mutex, portMAX_DELAY);
     const uint32_t current_data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);

@@ -2309,6 +2309,18 @@ bool Reader::next(Entry &entry, bool &end) {
 #endif
 }
 
+bool Reader::select_cleanup(CleanupBatch &batch) {
+#if AB_STORAGE_HAS_SDCARD
+    return session_.run([&](fs::FS &) {
+        auto *source = find_file(handle_);
+        return source && source->input && cleanup_select(batch, *source->input);
+    });
+#else
+    (void)batch;
+    return false;
+#endif
+}
+
 bool Reader::seek(uint64_t offset) {
 #if AB_STORAGE_HAS_SDCARD
     if (!handle_ || offset > size_ || offset > UINT32_MAX) return false;
