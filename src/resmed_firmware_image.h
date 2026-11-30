@@ -18,7 +18,6 @@ enum class Status : uint8_t {
 enum class IntegrityPatch : uint8_t {
     NotInspected, NotDetected, Unsafe, Safe, Partial,
 };
-enum class DumpExtension : uint8_t { Unknown, NotDetected, Recognized };
 
 struct Range {
     Block block;
@@ -72,7 +71,6 @@ struct Result {
     BlockCheck blocks[3];      // BLX, CCX, CDX as applicable, never CMX CRC.
     size_t block_count = 0;
     IntegrityPatch integrity_patch = IntegrityPatch::NotInspected;
-    DumpExtension dump_extension = DumpExtension::Unknown;
 
     bool crc_ok() const;
 };
@@ -89,7 +87,6 @@ Block parse_block(const char *name);
 // CRC streams each constituent block once. Scratch is borrowed, capped at 4KiB;
 // nullptr/0 uses a bounded 256-byte stack fallback. Other null/size pairs fail.
 // On failure, completed blocks remain factual; incomplete blocks are not valid.
-// Dump recognition is independent of integrity patches and is not a live probe.
 bool inspect(const Reader &reader, Result &out, const Options &options = {},
              uint8_t *scratch = nullptr, size_t scratch_size = 0);
 
