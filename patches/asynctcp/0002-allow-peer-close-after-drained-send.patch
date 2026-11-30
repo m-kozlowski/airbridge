@@ -5,7 +5,7 @@
  }
 
 +// Let a peer with a complete framed response close first. The PCB no longer
-+// refers to AsyncClient; the existing lwIP slow poll bounds this to 500 ms.
++// refers to AsyncClient; the existing lwIP slow poll allows a full 500 ms before the fallback FIN.
 +static err_t _tcp_close_after_peer(void *, tcp_pcb *pcb) {
 +  tcp_poll(pcb, nullptr, 0);
 +  tcp_recv(pcb, nullptr);
@@ -27,7 +27,7 @@
  static err_t _tcp_close_api(struct tcpip_api_call_data *api_call_msg) {
    // Unlike the other calls, this is not a direct wrapper of the LwIP function;
    // we perform the AsyncClient teardown interlocked safely with the LwIP task.
-@@ -680,7 +700,13 @@
+@@ -680,7 +700,14 @@
    if (*msg->pcb) {
      tcp_pcb *pcb = *msg->pcb;
      _reset_tcp_callbacks(pcb, msg->close);
@@ -35,9 +35,10 @@
 +    if (pcb->state == ESTABLISHED && !pcb->unsent && !pcb->unacked &&
 +        !pcb->refused_data && pcb->rcv_wnd == TCP_WND_MAX(pcb)) {
 +      // Handle peer FIN without retaining application state.
-+      // EOF-delimited peers still receive FIN at the next slow poll.
++      // Two ticks give 500-1000 ms regardless of the slow timer phase.
 +      tcp_recv(pcb, _tcp_recv_after_close);
-+      tcp_poll(pcb, _tcp_close_after_peer, 1);
++      pcb->polltmr = 0;
++      tcp_poll(pcb, _tcp_close_after_peer, 2);
 +    } else if (tcp_close(pcb) != ERR_OK) {
        // We do not permit failure here: abandon the pcb anyways.
        tcp_abort(pcb);
