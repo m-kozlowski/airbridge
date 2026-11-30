@@ -210,7 +210,7 @@ struct AppendRows<Row, true> {
     bool appending() const { return append != nullptr; }
 };
 
-template<class Traits, class Io = SessionIo, bool Bulk = false>
+template<class Traits, class Io = SessionIo, bool Bulk = false, bool RepairInvalid = false>
 struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
     using Base = Walk<Traits, Io>;
     using typename Base::Lookup;
@@ -320,8 +320,8 @@ struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
                 if (!empty.finish(banks[0].digest)) return false;
             }
             if (source < 0 || banks[0].foreign || banks[1].foreign ||
-                (banks[0].state == Lookup::Invalid && !banks[0].torn) ||
-                (banks[1].state == Lookup::Invalid && !banks[1].torn) ||
+                (!RepairInvalid && banks[0].state == Lookup::Invalid && !banks[0].torn) ||
+                (!RepairInvalid && banks[1].state == Lookup::Invalid && !banks[1].torn) ||
                 banks[0].state == Lookup::Failed || banks[1].state == Lookup::Failed) return false;
             offset = 0; rows.reset(); whole.reset(); phase = Hash; return false;
         }

@@ -63,7 +63,7 @@ inline bool arm(fs::FS &fs, uint32_t id, const char *target, uint32_t target_rev
     return !::close(fd) && ok && !::rename(pending, ready);
 }
 
-inline bool clear(fs::FS &fs) {
+inline bool clear(fs::FS &) {
     return remove_file("/.upload-restore");
 }
 

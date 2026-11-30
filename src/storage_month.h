@@ -1,7 +1,7 @@
 #pragma once
 
 #include "storage_banks.h"
-#include "storage_bank_file.h"
+namespace StorageBanks { struct FileIo; }
 #include <stdio.h>
 #include <type_traits>
 #include "memory_manager.h"
@@ -64,7 +64,10 @@ struct Table {
         static bool retain(const Row &old, const Row &next) { return strcmp(old.key, next.key); }
         static void retire(Row &) {}
     };
-    using Engine = StorageBanks::Rewrite<Traits, Io, true>;
+    // Only the newest valid bank is authoritative here. A failed candidate
+    // may be replaced from that bank; I/O errors and foreign formats still
+    // abort. Reports retain their stricter two-generation protection policy.
+    using Engine = StorageBanks::Rewrite<Traits, Io, true, true>;
     using Read = StorageBanks::Read<Traits, Io>;
     using Visitor = typename Engine::Visitor;
     using Checkpoint = bool (*)(void *);
@@ -100,7 +103,7 @@ struct Table {
         }
     }
     static State scan(fs::FS &fs, const char *prefix, Work &work, Visitor visit, void *context) {
-        StorageBanks::FileIo::Session access{work.reader.reader};
+        typename Io::Session access{work.reader.reader};
         return scan_on(access, prefix, work, visit, context);
     }
     static State scan_on(const typename Io::Session &access, const char *prefix, Work &work,
@@ -110,7 +113,7 @@ struct Table {
         while (e.walk_phase < 2) {
             if (checkpoint && !checkpoint(owner)) return State::Failed;
             const auto result = e.walk(access, prefix, nullptr, nullptr, work.bytes, nullptr,
-                                       work.reader, sizeof(work.bytes));
+                                       work.reader, sizeof(work.bytes), true);
             if (!access.valid()) return State::Failed;
             if (result == State::Failed || result == State::Invalid) return result;
         }
@@ -127,7 +130,7 @@ struct Table {
         while (e.walk_phase == unsigned(slot) + 2) {
             if (checkpoint && !checkpoint(owner)) return State::Failed;
             const auto result = e.walk(access, prefix, visit, context, work.bytes, nullptr,
-                                       work.reader, sizeof(work.bytes));
+                                       work.reader, sizeof(work.bytes), true);
             if (!access.valid()) return State::Failed;
             if (result == State::Failed || result == State::Invalid) return result;
         }
@@ -201,7 +204,7 @@ struct Table {
         }
     }
     static State get(fs::FS &fs, const char *prefix, const char *key, Work &work, Row &out) {
-        StorageBanks::FileIo::Session access{work.reader.reader};
+        typename Io::Session access{work.reader.reader};
         return get_on(access, prefix, key, work, out);
     }
     static State get_on(const typename Io::Session &access, const char *prefix, const char *key,
@@ -238,7 +241,7 @@ struct Table {
                     const uint8_t *data, size_t size, bool present, Work &work) {
         if (!stage(key, data, size, present, work)) return false;
         if (!directory(fs, prefix)) return false;
-        StorageBanks::FileIo::Session access{work.reader.reader};
+        typename Io::Session access{work.reader.reader};
         return update_on(access, prefix, work);
     }
     static bool put_on(const typename Io::Session &access, const char *prefix, const char *key,
@@ -250,7 +253,7 @@ struct Table {
     }
     static bool rewrite(fs::FS &fs, const char *prefix, Work &work, Visitor keep, void *context,
                         const Row *added = nullptr, typename Engine::Append append = nullptr, uint32_t count = 0) {
-        StorageBanks::FileIo::Session access{work.reader.reader};
+        typename Io::Session access{work.reader.reader};
         return initialize_on(access, prefix, work) &&
             rewrite_on(access, prefix, work, keep, context, added, append, count);
     }

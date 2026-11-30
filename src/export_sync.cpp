@@ -21,7 +21,7 @@
 #include "app_config.h"
 #include "background_operation_control.h"
 #include "crc.h"
-#include "export_records.h"
+#include "export_cleanup.h"
 #include "debug_log.h"
 #include "job_progress_watch.h"
 #include "memory_manager.h"
@@ -2022,7 +2022,7 @@ static bool take_sleephq_retry(Request &request) {
 
 static void retire_legacy_receipts() {
     static char account[48]{};
-    static SdStorage::CleanupBatch *cleanup = nullptr;
+    static ExportRecords::Retirement *cleanup = nullptr;
     static uint32_t revision = UINT32_MAX, mount = UINT32_MAX;
     static bool done = false;
     const auto current = SdStorage::files_revision();
@@ -2052,8 +2052,8 @@ static void retire_legacy_receipts() {
     }
     if (account[0]) {
         if (!cleanup) {
-            void *memory = aircannect::Memory::alloc_large(sizeof(SdStorage::CleanupBatch));
-            if (memory) cleanup = new (memory) SdStorage::CleanupBatch;
+            void *memory = aircannect::Memory::alloc_large(sizeof(ExportRecords::Retirement));
+            if (memory) cleanup = new (memory) ExportRecords::Retirement;
         }
         const auto result = cleanup ? ExportRecords::retire(access, account, *cleanup)
                                     : SdStorage::CleanupResult::Failed;

@@ -18,6 +18,7 @@
 #include "debug_log.h"
 #include "memory_manager.h"
 #include "sd_storage.h"
+#include "storage_bank_file.h"
 #include "storage_month.h"
 
 namespace EdfCatalog {

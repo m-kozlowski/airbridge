@@ -1,6 +1,7 @@
 #pragma once
 
 #include "edf_pending.h"
+#include "storage_bank_file.h"
 #include "storage_month.h"
 #include "storage_cleanup.h"
 
@@ -109,7 +110,7 @@ inline bool import(fs::FS &fs) {
         file.close();
         // Preserve each original independently, including an interrupted
         // replacement that is not the winning version of the pending record.
-        char proof[40]; snprintf(proof, sizeof(proof), "!%s", name);
+        char proof[40]; proof[0] = '!'; memcpy(proof + 1, name, length + 1);
         if (!Table::put(fs, month, proof, bytes, size, true, work)) return false;
         size_t selected_size = size;
         bool accepted = false, selected = false;

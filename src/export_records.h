@@ -1,7 +1,6 @@
 #pragma once
 
 #include "storage_month.h"
-#include "storage_cleanup.h"
 #include <memory>
 
 // ExportSync owns these records. Existing marker/journal codecs remain with
@@ -94,7 +93,7 @@ inline bool prepare(const SdStorage::Session &session, const char *legacy, Table
             if (!input.open(session, source) || input.size() != entry.size ||
                 input.read(bytes, entry.size) != entry.size) return false;
             input.close();
-            char proof[64]; snprintf(proof, sizeof(proof), "!%s", entry.name);
+            char proof[64]; proof[0] = '!'; memcpy(proof + 1, entry.name, length + 1);
             if (!raw_write(session, where, proof, bytes, entry.size, true, work)) return false;
             if (partial) continue;
             if (backup) {
@@ -114,71 +113,6 @@ inline bool prepare(const SdStorage::Session &session, const char *legacy, Table
     }
     const uint8_t complete = 1;
     return Table::put_on(session, manifest, "complete", &complete, 1, true, work);
-}
-// One verified retirement batch per owner turn. The source directory is
-// traversed once by FatFs for all selected identities, never once per file.
-inline SdStorage::CleanupResult retire(const SdStorage::Session &session, const char *legacy,
-                                      SdStorage::CleanupBatch &batch) {
-    char directory[48];
-    const char *slash = strchr(legacy + strlen("/airbridge/"), '/');
-    if (!slash || size_t(slash - legacy) >= sizeof(directory)) return SdStorage::CleanupResult::Failed;
-    memcpy(directory, legacy, slash - legacy); directory[slash - legacy] = 0;
-    if (batch.plan.count && (batch.files != SdStorage::files_revision() ||
-                            batch.mount != SdStorage::mount_revision())) batch = {};
-    if (!batch.plan.count) {
-        StorageMonths::Owned<Table> owned;
-        if (!owned.value || !prepare(session, legacy, *owned.value)) return SdStorage::CleanupResult::Failed;
-        SdStorage::Reader listing;
-        if (!listing.open(session, directory, true))
-            return listing.directory_missing() ? SdStorage::CleanupResult::Done : SdStorage::CleanupResult::Failed;
-        bool empty = true;
-        while (batch.plan.count < FF_DELETE_BATCH_MAX) {
-            SdStorage::Reader::Entry entry; bool end;
-            if (!listing.next(entry, end)) { batch = {}; return SdStorage::CleanupResult::Failed; }
-            if (end) break;
-            empty = false;
-            if (entry.directory) continue;
-            char path[128];
-            if (snprintf(path, sizeof(path), "%s/%s", directory, entry.name) >= int(sizeof(path))) {
-                batch = {}; return SdStorage::CleanupResult::Failed;
-            }
-            Address where;
-            if (!address(path, where) || strlen(entry.name) + 1 >= sizeof(where.key)) {
-                batch = {}; return SdStorage::CleanupResult::Failed;
-            }
-            char key[64]; snprintf(key, sizeof(key), "!%s", entry.name);
-            Table::Row proof;
-            const auto found = raw_read(session, where, key, *owned.value, proof);
-            if (found == State::Missing) continue;
-            if (found != State::Ready || !proof.present) { batch = {}; return SdStorage::CleanupResult::Failed; }
-            if (!session.run([&](fs::FS &) {
-                StorageBanks::FileIo::Reader source;
-                StorageBanks::FileIo::Session access{source};
-                return source.open(access, path) && source.size() == proof.size &&
-                    source.read(owned.value->bytes, proof.size) == proof.size &&
-                    !memcmp(owned.value->bytes, proof.data, proof.size) &&
-                    SdStorage::cleanup_select(batch, *source.file);
-            })) { batch = {}; return SdStorage::CleanupResult::Failed; }
-        }
-        listing.close();
-        if (empty) return session.mutate(directory, [&](fs::FS &) { return SdStorage::remove_file(directory); })
-            ? SdStorage::CleanupResult::Done : SdStorage::CleanupResult::Failed;
-        if (!batch.plan.count) return SdStorage::CleanupResult::Failed;
-    }
-    // Verification handles and the month workspace are released before the
-    // scan. Keep the FatFs cursor across background leases, just like GC.
-    do {
-        SdStorage::CleanupResult result = SdStorage::CleanupResult::Failed;
-        if (!session.mutate(directory, [&](fs::FS &) {
-                result = SdStorage::cleanup_step(directory, batch);
-                return result != SdStorage::CleanupResult::Failed;
-            })) {
-            if (batch.plan.phase == 4) batch = {};
-            return SdStorage::CleanupResult::Failed;
-        }
-        if (result == SdStorage::CleanupResult::Done) { batch = {}; return SdStorage::CleanupResult::More; }
-    } while (!session.yield_requested());
-    return SdStorage::CleanupResult::More;
 }
 inline State read(const SdStorage::Session &session, const char *legacy,
                   uint8_t *bytes, size_t capacity, size_t &size) {
