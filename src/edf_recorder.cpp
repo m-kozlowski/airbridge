@@ -3188,6 +3188,7 @@ static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
     snprintf(part, sizeof(part), "%s.part", path);
     snprintf(backup, sizeof(backup), "%s.bak", path);
     if (storage->exists(path) || storage->exists(part) || storage->exists(backup)) return false;
+    if (!EdfPending::Store::prepare_recording(*storage, status.file_prefix)) return false;
     EdfPending::Record previous;
     if (EdfPending::Store::read(*storage, status.file_prefix, previous) != StorageMonths::State::Missing)
         return false;

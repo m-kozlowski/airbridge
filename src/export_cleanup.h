@@ -10,6 +10,8 @@ namespace ExportRecords {
 struct Retirement {
     SdStorage::CleanupBatch batch;
     char directory[128]{};
+    char after[4][33]{};
+    bool retained = false;
 };
 inline SdStorage::CleanupResult retire(const SdStorage::Session &session, const char *legacy,
                                       Retirement &cursor) {
@@ -28,6 +30,11 @@ inline SdStorage::CleanupResult retire(const SdStorage::Session &session, const 
         SdStorage::Reader listing;
         if (!listing.open(session, directory, true))
             return listing.directory_missing() ? SdStorage::CleanupResult::Done : SdStorage::CleanupResult::Failed;
+        const char *ox_root = strstr(directory, "/ox");
+        unsigned level = 0;
+        if (ox_root) { level = 1; for (const char *p = ox_root + 3; *p; ++p) if (*p == '/') ++level; }
+        if (level > 3) return SdStorage::CleanupResult::Failed;
+        char child[33]{};
         bool empty = true;
         while (batch.plan.count < FF_DELETE_BATCH_MAX) {
             SdStorage::Reader::Entry entry; bool end;
@@ -47,15 +54,10 @@ inline SdStorage::CleanupResult retire(const SdStorage::Session &session, const 
                     else if (!strchr(tail + 1, '/'))
                         known = strlen(entry.name) == 8 && strspn(entry.name, "0123456789") == 8;
                 }
-                if (!known) continue;
-                // Finish selected siblings first. The path stays with the
-                // batch across yields, so no alias scan is replayed per file.
-                if (batch.plan.count) break;
-                const auto used = strlen(directory);
-                if (used + 1 + strlen(entry.name) >= sizeof(directory)) return SdStorage::CleanupResult::Failed;
-                directory[used] = '/'; strcpy(directory + used + 1, entry.name);
-                listing.close();
-                return SdStorage::CleanupResult::More;
+                if (!known || level == 3) continue;
+                if (strcmp(entry.name, cursor.after[level]) > 0 &&
+                    (!child[0] || strcmp(entry.name, child) < 0)) strcpy(child, entry.name);
+                continue;
             }
             char path[128];
             if (snprintf(path, sizeof(path), "%s/%s", directory, entry.name) >= int(sizeof(path))) {
@@ -70,34 +72,48 @@ inline SdStorage::CleanupResult retire(const SdStorage::Session &session, const 
             if (!derived) {
                 Address where;
                 if (!address(path, where) || strlen(entry.name) + 1 >= sizeof(where.key)) {
-                    batch = {}; return SdStorage::CleanupResult::Failed;
+                    continue;
                 }
                 char key[64]; snprintf(key, sizeof(key), "!%s", entry.name);
                 const auto found = raw_read(session, where, key, *owned.value, proof);
                 if (found == State::Missing) continue;
-                if (found != State::Ready || !proof.present) { batch = {}; return SdStorage::CleanupResult::Failed; }
+                if (found != State::Ready) { batch = {}; return SdStorage::CleanupResult::Failed; }
+                if (!proof.present) continue;
             }
             if (!session.run([&](fs::FS &) {
                 StorageBanks::FileIo::Reader source;
                 StorageBanks::FileIo::Session access{source};
-                return source.open(access, path) && (derived || (source.size() == proof.size &&
-                    source.read(owned.value->bytes, proof.size) == proof.size &&
-                    !memcmp(owned.value->bytes, proof.data, proof.size))) &&
-                    SdStorage::cleanup_select(batch, *source.file);
+                if (!source.open(access, path)) return false;
+                bool matches = derived || source.size() == proof.size;
+                if (matches && !derived) {
+                    if (source.read(owned.value->bytes, proof.size) != proof.size) return false;
+                    matches = !memcmp(owned.value->bytes, proof.data, proof.size);
+                }
+                return !matches || SdStorage::cleanup_select(batch, *source.file);
             })) { batch = {}; return SdStorage::CleanupResult::Failed; }
         }
         listing.close();
-        if (empty) {
-            if (!session.mutate(directory, [&](fs::FS &) { return SdStorage::remove_file(directory); }))
-                return SdStorage::CleanupResult::Failed;
-            char *parent = strrchr(directory, '/');
-            if (parent && !strncmp(parent, "/smb_", 5)) { cursor = {}; return SdStorage::CleanupResult::Done; }
-            if (parent && !strncmp(parent, "/shq_", 5)) { cursor = {}; return SdStorage::CleanupResult::Done; }
-            if (!parent) return SdStorage::CleanupResult::Failed;
-            *parent = 0;
+        if (!batch.plan.count && child[0]) {
+            const auto used = strlen(directory);
+            if (used + 1 + strlen(child) >= sizeof(directory)) return SdStorage::CleanupResult::Failed;
+            strcpy(cursor.after[level], child); cursor.after[level + 1][0] = 0;
+            directory[used] = '/'; strcpy(directory + used + 1, child);
             return SdStorage::CleanupResult::More;
         }
-        if (!batch.plan.count) return SdStorage::CleanupResult::Failed;
+        if (!batch.plan.count) {
+            if (empty) {
+                if (!session.mutate(directory, [&](fs::FS &) { return SdStorage::remove_file(directory); }))
+                    return SdStorage::CleanupResult::Failed;
+            } else cursor.retained = true;
+            if (!level) {
+                if (cursor.retained) Log::logf(CAT_EXPORT, LOG_INFO,
+                    "Receipt cleanup retained files without import proofs: %s\n", directory);
+                cursor = {};
+                return SdStorage::CleanupResult::Done;
+            }
+            *strrchr(directory, '/') = 0;
+            return SdStorage::CleanupResult::More;
+        }
     }
     // Verification handles and the month workspace are released before the
     // scan. Keep the FatFs cursor across background leases, just like GC.

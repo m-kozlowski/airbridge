@@ -135,6 +135,8 @@ bool card_identity(uint8_t (&out)[16]);
 void recorder_usb_ready(uint64_t epoch);
 fs::FS *filesystem();
 void refresh_usage();
+// SD executor only: current free clusters and allocation unit, not cached usage.
+bool allocation_space(uint64_t &free_bytes, uint32_t &cluster_bytes);
 void get_status(Status &out);
 const char *state_name(const Status &status);
 const char *format_result_name(FormatResult result);

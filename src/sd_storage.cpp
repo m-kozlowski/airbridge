@@ -1563,6 +1563,24 @@ fs::FS *filesystem() {
 #endif
 }
 
+bool allocation_space(uint64_t &free_bytes, uint32_t &cluster_bytes) {
+    free_bytes = cluster_bytes = 0;
+#if AB_STORAGE_HAS_SDCARD
+    char native[258]; FATFS *volume = nullptr; DWORD clusters = 0;
+    if (!mounted() || !fat_path("/", native) || f_getfree(native, &clusters, &volume) != FR_OK || !volume)
+        return false;
+#if FF_MAX_SS != FF_MIN_SS
+    cluster_bytes = uint32_t(volume->csize) * volume->ssize;
+#else
+    cluster_bytes = uint32_t(volume->csize) * FF_MIN_SS;
+#endif
+    free_bytes = uint64_t(clusters) * cluster_bytes;
+    return cluster_bytes != 0;
+#else
+    return false;
+#endif
+}
+
 void refresh_usage() {
 #if AB_STORAGE_HAS_SDCARD
     if (!mounted()) return;
@@ -2399,7 +2417,20 @@ bool Writer::open(const Session &session, const char *path, uint64_t append_at,
             }
         }
 
-        if (!append_at && !truncate_tail && !remove_file(path)) return false;
+        if (!append_at && !truncate_tail) {
+            char native[258];
+            if (!fat_path(path, native)) return false;
+            auto *output = new (std::nothrow) FIL{};
+            if (!output) return false;
+            const BYTE flags = FA_WRITE | FA_CREATE_NEW | (mode == Mode::Readback ? FA_READ : 0);
+            auto result = f_open(output, native, flags);
+            if (result == FR_EXIST && remove_file(path)) result = f_open(output, native, flags);
+            if (result != FR_OK) { delete output; return false; }
+            writer.input = output;
+            handle_ = retain_file(writer, {}, session.generation_);
+            strcpy(writer_path, path);
+            return true;
+        }
         fs::File file = mode == Mode::Readback
             ? fs.open(path, append_at || truncate_tail ? "r+" : "w+")
             : fs.open(path, append_at || truncate_tail ? FILE_APPEND : FILE_WRITE);
@@ -2428,7 +2459,10 @@ bool Writer::write(const uint8_t *data, size_t length) {
         const size_t take = std::min(length - at, WRITE_CHUNK_BYTES);
         if (!session_.run([&](fs::FS &) {
             OpenFile *file = find_file(handle_);
-            return file && write_exact(file->file, data + at, take);
+            if (!file) return false;
+            if (!file->input) return write_exact(file->file, data + at, take);
+            UINT written = 0;
+            return f_write(file->input, data + at, take, &written) == FR_OK && written == take;
         })) {
             close();
             return false;
@@ -2449,10 +2483,11 @@ bool Writer::read_at(uint64_t offset, uint8_t *data, size_t length) {
     bool restored = true;
     const bool complete = session_.run([&](fs::FS &) {
         OpenFile *file = find_file(handle_);
-        if (!file || !file->file || file->file.isDirectory()) return false;
-        const bool read = file->file.seek(static_cast<uint32_t>(offset)) &&
-            (!length || file->file.read(data, length) == length);
-        restored = file->file.seek(static_cast<uint32_t>(size_));
+        if (!file || !file->readable()) return false;
+        bool ok = true;
+        const bool read = file->seek(static_cast<uint32_t>(offset)) &&
+            (!length || (file->read(data, length, ok) == length && ok));
+        restored = file->seek(static_cast<uint32_t>(size_));
         if (!restored) file->close();
         return read && restored;
     });
@@ -2472,6 +2507,7 @@ bool Writer::flush(uint64_t expected_size) {
     return handle_ && size_ == expected_size && session_.run([&](fs::FS &) {
         OpenFile *file = find_file(handle_);
         if (!file) return false;
+        if (file->input) return f_sync(file->input) == FR_OK && f_size(file->input) == expected_size;
         file->file.flush();
         return file->file.size() == expected_size;
     });

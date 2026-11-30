@@ -252,20 +252,31 @@ static bool import_catalog(Months::Work &work, uint32_t &import_generation, uint
     }
     const uint32_t count = status.entries, generation = status.generation;
     import_generation = generation; import_count = count;
+    // Sort only row indexes: public catalog indexes and legacy bytes stay put.
+    // The scratch is bounded by MAX_ENTRIES and released before loading banks.
+    struct Order {
+        uint16_t *rows;
+        ~Order() { aircannect::Memory::free(rows); }
+    } order{count ? static_cast<uint16_t *>(aircannect::Memory::alloc_large(
+        size_t(count) * sizeof(uint16_t), count <= 128)) : nullptr};
+    if (count && !order.rows) return false;
+    for (uint32_t i = 0; i < count; ++i) order.rows[i] = i;
+    if (count) std::sort(order.rows, order.rows + count, [](uint16_t a, uint16_t b) {
+        const int month = memcmp(entries + size_t(a) * entry_stride + 8,
+                                 entries + size_t(b) * entry_stride + 8, 6);
+        return month ? month < 0 : a < b;
+    });
     struct MonthImport {
+        const uint16_t *rows;
         char date[7]{};
         uint32_t generation, count = 0, seen = 0;
-    } month{{}, generation};
-    for (uint32_t i = 0; i < count; ++i) {
-        Entry entry;
-        if (!metadata_entry(i, entry)) return false;
-        bool earlier = false;
-        for (uint32_t j = 0; j < i; ++j)
-            if (!memcmp(entries + size_t(j) * entry_stride + 8, entry.file_prefix, 6)) { earlier = true; break; }
-        if (earlier) continue;
-        memcpy(month.date, entry.file_prefix, 6); month.count = month.seen = 0;
-        for (uint32_t j = i; j < count; ++j)
-            if (!memcmp(entries + size_t(j) * entry_stride + 8, month.date, 6)) ++month.count;
+    } month{nullptr, {}, generation};
+    for (uint32_t i = 0; i < count;) {
+        month.rows = order.rows + i;
+        memcpy(month.date, entries + size_t(order.rows[i]) * entry_stride + 8, 6);
+        month.count = month.seen = 0;
+        do { ++i; ++month.count; }
+        while (i < count && !memcmp(entries + size_t(order.rows[i]) * entry_stride + 8, month.date, 6));
         char prefix[160];
         if (!Months::path(MONTHS_ROOT, month.date, prefix)) return false;
         const auto verified = Months::scan(*storage, prefix, work, [](const Months::Row &row, void *context) {
@@ -285,18 +296,15 @@ static bool import_catalog(Months::Work &work, uint32_t &import_generation, uint
             [](const Months::Row &, void *) { return false; }, &month, nullptr,
             [](uint32_t ordinal, Months::Row &row, void *context) {
                 const auto &m = *static_cast<MonthImport *>(context);
-                for (uint32_t index = 0; index < status.entries; ++index) {
-                    if (memcmp(entries + size_t(index) * entry_stride + 8, m.date, 6)) continue;
-                    if (ordinal--) continue;
-                    Entry entry;
-                    if (!metadata_entry(index, entry)) return false;
-                    row = {}; strcpy(row.key, entry.file_prefix); row.present = true; row.size = ENTRY_SIZE + 8;
-                    encode_entry(entry, row.data);
-                    SdStorage::put_le32(row.data + ENTRY_SIZE, index);
-                    SdStorage::put_le32(row.data + ENTRY_SIZE + 4, m.generation);
-                    return true;
-                }
-                return false;
+                if (ordinal >= m.count) return false;
+                const uint32_t index = m.rows[ordinal];
+                Entry entry;
+                if (!metadata_entry(index, entry)) return false;
+                row = {}; strcpy(row.key, entry.file_prefix); row.present = true; row.size = ENTRY_SIZE + 8;
+                encode_entry(entry, row.data);
+                SdStorage::put_le32(row.data + ENTRY_SIZE, index);
+                SdStorage::put_le32(row.data + ENTRY_SIZE + 4, m.generation);
+                return true;
             }, month.count)) return false;
     }
     uint8_t proof[8];
@@ -315,7 +323,7 @@ static bool load_catalog() {
     uint32_t import_generation = 0, import_count = 0;
     if (!import_catalog(work, import_generation, import_count)) { set_error("catalog import failed"); return false; }
     struct Scan {
-        uint32_t count = 0, generation = 1, seen = 0;
+        uint32_t count = 0, generation = 1, seen = 0, capacity = 0;
         uint8_t *bytes = nullptr;
     } scan;
     scan.generation = 1;
@@ -327,28 +335,37 @@ static bool load_catalog() {
         const uint32_t index = SdStorage::get_le32(row.data + ENTRY_SIZE);
         const uint32_t generation = SdStorage::get_le32(row.data + ENTRY_SIZE + 4);
         if (index >= MAX_ENTRIES || !generation) return false;
-        if (s.bytes) {
-            if (index >= s.count || s.bytes[size_t(index) * ENTRY_SIZE]) return false;
-            memcpy(s.bytes + size_t(index) * ENTRY_SIZE, row.data, ENTRY_SIZE);
-        } else s.count = std::max(s.count, index + 1);
+        if (index >= s.capacity) {
+            const uint32_t capacity = std::min<uint32_t>(MAX_ENTRIES,
+                std::max<uint32_t>(index + 1, std::max<uint32_t>(128, s.capacity * 2)));
+            auto *grown = static_cast<uint8_t *>(aircannect::Memory::realloc_large(
+                s.bytes, size_t(capacity) * ENTRY_SIZE, capacity <= 128));
+            if (!grown) return false;
+            memset(grown + size_t(s.capacity) * ENTRY_SIZE, 0,
+                   size_t(capacity - s.capacity) * ENTRY_SIZE);
+            s.bytes = grown; s.capacity = capacity;
+        }
+        if (s.bytes[size_t(index) * ENTRY_SIZE]) return false;
+        memcpy(s.bytes + size_t(index) * ENTRY_SIZE, row.data, ENTRY_SIZE);
+        s.count = std::max(s.count, index + 1);
         s.generation = std::max(s.generation, generation);
         ++s.seen;
         return true;
     };
     if (!Months::each(*storage, MONTHS_ROOT, work, visit, &scan) || scan.seen != scan.count ||
-        scan.count < import_count || (scan.count && scan.generation < import_generation)) {
+        scan.count < import_count || (scan.count && scan.generation < import_generation) ||
+        revision != SdStorage::files_revision(SdStorage::FileScope::Catalog)) {
+        aircannect::Memory::free(scan.bytes);
         set_error("catalog validation failed"); return false;
     }
-    if (scan.count) {
-        scan.bytes = static_cast<uint8_t *>(aircannect::Memory::alloc_large(size_t(scan.count) * ENTRY_SIZE, scan.count <= 128));
-        if (!scan.bytes) { set_error("catalog allocation failed"); return false; }
-        memset(scan.bytes, 0, size_t(scan.count) * ENTRY_SIZE);
-        scan.seen = 0;
-        if (!Months::each(*storage, MONTHS_ROOT, work, visit, &scan) || scan.seen != scan.count ||
-            revision != SdStorage::files_revision(SdStorage::FileScope::Catalog)) {
+    if (scan.count && scan.capacity != scan.count) {
+        auto *trimmed = static_cast<uint8_t *>(aircannect::Memory::realloc_large(
+            scan.bytes, size_t(scan.count) * ENTRY_SIZE, scan.count <= 128));
+        if (!trimmed) {
             aircannect::Memory::free(scan.bytes);
-            set_error("catalog validation failed"); return false;
+            set_error("catalog allocation failed"); return false;
         }
+        scan.bytes = trimmed;
     }
     if (!scan.count) scan.generation = import_generation;
     aircannect::Memory::free(entries);
@@ -425,6 +442,8 @@ bool commit(const Entry &entry) {
     SdStorage::put_le32(bytes + ENTRY_SIZE + 4, status.generation + 1);
     bool success = work.value && Months::path(MONTHS_ROOT, entry.file_prefix, prefix) &&
         Months::put(*storage, prefix, entry.file_prefix, bytes, sizeof(bytes), true, *work.value);
+    // Even a failed control read can follow a durable new generation.
+    if (!success) set_error("catalog month write failed");
     if (success) {
         uint8_t proof[8];
         SdStorage::put_le32(proof, count); SdStorage::put_le32(proof + 4, status.generation + 1);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "storage_month.h"
+#include "debug_log.h"
 #include <memory>
 
 // ExportSync owns these records. Existing marker/journal codecs remain with
@@ -108,6 +109,7 @@ inline bool prepare(const SdStorage::Session &session, const char *legacy, Table
     const char *slash = strchr(legacy + strlen("/airbridge/"), '/');
     if (!slash || size_t(slash - legacy) >= sizeof(directory)) return false;
     memcpy(directory, legacy, slash - legacy); directory[slash - legacy] = 0;
+    bool retained = false;
     SdStorage::Reader listing;
     if (!listing.open(session, directory, true)) {
         if (!listing.directory_missing()) return false;
@@ -122,32 +124,49 @@ inline bool prepare(const SdStorage::Session &session, const char *legacy, Table
             const size_t length = strlen(entry.name);
             const bool partial = length > 5 && !strcmp(entry.name + length - 5, ".part");
             const bool backup = length > 4 && !strcmp(entry.name + length - 4, ".bak");
+            const size_t base = length - (partial ? 5 : backup ? 4 : 0);
+            const bool known = (base == 12 && !strncmp(entry.name, "inflight.bin", base)) ||
+                (base == 16 && !strncmp(entry.name, "day_", 4) &&
+                 strspn(entry.name + 4, "0123456789") == 8 && !strncmp(entry.name + 12, ".bin", 4)) ||
+                (base == 20 && strspn(entry.name, "0123456789") == 8 && entry.name[8] == '_' &&
+                 strspn(entry.name + 9, "0123456789") == 6 && !strncmp(entry.name + 15, ".done", 5));
+            if (!known) { retained = true; continue; }
             char source[128];
-            if (snprintf(source, sizeof(source), "%s/%s", directory, entry.name) >= int(sizeof(source))) return false;
-            if (!address(source, where) || entry.size > sizeof(marker.data) || length + 1 >= sizeof(marker.key)) return false;
+            if (snprintf(source, sizeof(source), "%s/%s", directory, entry.name) >= int(sizeof(source))) { retained = true; continue; }
+            if (!address(source, where) || entry.size > sizeof(marker.data) || length + 1 >= sizeof(marker.key)) { retained = true; continue; }
             uint8_t bytes[80];
             SdStorage::Reader input;
             if (!input.open(session, source) || input.size() != entry.size ||
                 input.read(bytes, entry.size) != entry.size) return false;
             input.close();
             char proof[64]; proof[0] = '!'; memcpy(proof + 1, entry.name, length + 1);
-            if (!raw_write(session, where, proof, bytes, entry.size, true, work)) return false;
-            if (partial) continue;
+            if (partial) {
+                if (!raw_write(session, where, proof, bytes, entry.size, true, work)) return false;
+                continue;
+            }
             if (backup) {
                 source[strlen(source) - 4] = 0;
                 bool present;
                 if (!session.run([&](fs::FS &fs) { return SdStorage::path_present(fs, source, present); })) return false;
-                if (present) continue;
+                if (present) {
+                    if (!raw_write(session, where, proof, bytes, entry.size, true, work)) return false;
+                    continue;
+                }
                 if (!address(source, where)) return false;
             }
             Table::Row existing;
             state = raw_read(session, where, where.key, work, existing);
             if (state == State::Ready) {
-                if (!existing.present || existing.size != entry.size || memcmp(existing.data, bytes, entry.size)) return false;
+                if (!existing.present || existing.size != entry.size || memcmp(existing.data, bytes, entry.size)) {
+                    if (!raw_write(session, where, proof, nullptr, 0, false, work)) return false;
+                    retained = true; continue;
+                }
             } else if (state != State::Missing || !raw_write(session, where, where.key, bytes, entry.size, true, work)) return false;
+            if (!raw_write(session, where, proof, bytes, entry.size, true, work)) return false;
         }
         listing.close();
     }
+    if (retained) Log::logf(CAT_EXPORT, LOG_INFO, "Receipt import retained unrecognized or conflicting files: %s\n", directory);
     const uint8_t complete = 1;
     return Table::put_on(session, manifest, "complete", &complete, 1, true, work) && remember();
 }

@@ -398,6 +398,10 @@ bool collect(Job &job) {
             if (!child_path(parent, entry.name, strlen(entry.name), path))
                 return job.fail("invalid_child_path", parent);
             if (!job.add(path, entry.size, entry.directory, entry.modified)) return false;
+            // Rename does not use ZIP offsets. Count a conservative LFN+SFN
+            // size while this directory is already listed for the copy.
+            if (job.request.kind == Kind::Rename)
+                job.entries[i].offset += 32 * (1 + (strlen(entry.name) + 12) / 13);
         }
         job.close_input();
         if (job.request.kind == Kind::Delete && job.entry_count > children) {
@@ -439,6 +443,18 @@ const char *mutate(Job &job, uint32_t &changed) {
         };
         if (!job.session.run(check)) return error;
         if (!collect(job)) return "selection_unavailable";
+        uint64_t available; uint32_t cluster;
+        if (!job.session.run([&](fs::FS &) { return SdStorage::allocation_space(available, cluster); }))
+            return "space_unavailable";
+        // Also reserve clusters for newly created parent components and any
+        // growth of the destination parent's directory (existing ones cost 0).
+        uint64_t required = uint64_t(1 + std::count(destination, destination + strlen(destination), '/')) * cluster;
+        for (size_t i = 0; i < job.entry_count; ++i) {
+            const auto &entry = job.entries[i];
+            const uint64_t bytes = entry.directory ? uint64_t(entry.offset) + 64 : entry.size;
+            required += ((bytes + cluster - 1) / cluster) * cluster;
+        }
+        if (required > available) return "insufficient_space";
         if (!job.copy_buffer && !allocate_copy(job)) return "copy_no_memory";
         if (!job.session.ensure_parent(destination))
             return job.session.valid() ? "directory_failed" : "cancelled";
@@ -450,39 +466,59 @@ const char *mutate(Job &job, uint32_t &changed) {
         const size_t chunk = job.copy_capacity / 2;
         // Keep the entire source tree until every independent destination
         // chain has been closed and compared with the source bytes.
-        for (size_t i = 0; i < job.entry_count; ++i) {
-            if (job.cancelled.load() || !job.session.valid()) return "cancelled";
-            const auto &entry = job.entries[i];
-            char target[256];
-            if (snprintf(target, sizeof(target), "%s%s", destination,
-                         entry.path + source_length) >= int(sizeof(target))) return "invalid_path";
-            if (entry.directory) {
-                if (!job.session.mutate(target, [&](fs::FS &fs) { return fs.mkdir(target); }))
-                    return "directory_failed";
-                continue;
+        size_t attempted = 0;
+        const char *copy_error = [&]() -> const char * {
+            for (size_t i = 0; i < job.entry_count; ++i) {
+                if (job.cancelled.load() || !job.session.valid()) return "cancelled";
+                const auto &entry = job.entries[i];
+                char target[256];
+                if (snprintf(target, sizeof(target), "%s%s", destination,
+                             entry.path + source_length) >= int(sizeof(target))) return "invalid_path";
+                attempted = i + 1;
+                if (entry.directory) {
+                    if (!job.session.mutate(target, [&](fs::FS &fs) { return fs.mkdir(target); }))
+                        return "directory_failed";
+                    continue;
+                }
+                SdStorage::Reader source;
+                SdStorage::Writer output;
+                if (!source.open(job.session, entry.path) || source.size() != entry.size ||
+                    !output.open(job.session, target)) return "rename_failed";
+                for (uint64_t at = 0; at < entry.size;) {
+                    if (job.cancelled.load()) return "cancelled";
+                    const size_t take = std::min<uint64_t>(chunk, entry.size - at);
+                    if (source.read(job.copy_buffer, take) != take ||
+                        !output.write(job.copy_buffer, take)) return "rename_failed";
+                    at += take;
+                }
+                if (!output.finish(entry.size) || !source.seek(0)) return "rename_failed";
+                SdStorage::Reader verify;
+                if (!verify.open(job.session, target) || verify.size() != entry.size) return "rename_failed";
+                for (uint64_t at = 0; at < entry.size;) {
+                    if (job.cancelled.load()) return "cancelled";
+                    const size_t take = std::min<uint64_t>(chunk, entry.size - at);
+                    if (source.read(job.copy_buffer, take) != take ||
+                        verify.read(job.copy_buffer + chunk, take) != take ||
+                        memcmp(job.copy_buffer, job.copy_buffer + chunk, take)) return "rename_failed";
+                    at += take;
+                }
             }
-            SdStorage::Reader source;
-            SdStorage::Writer output;
-            if (!source.open(job.session, entry.path) || source.size() != entry.size ||
-                !output.open(job.session, target)) return "rename_failed";
-            for (uint64_t at = 0; at < entry.size;) {
-                if (job.cancelled.load()) return "cancelled";
-                const size_t take = std::min<uint64_t>(chunk, entry.size - at);
-                if (source.read(job.copy_buffer, take) != take ||
-                    !output.write(job.copy_buffer, take)) return "rename_failed";
-                at += take;
+            return nullptr;
+        }();
+        if (copy_error) {
+            // Revoked access may mean USB is already editing this path. Never
+            // reacquire and delete it later without a fresh ownership proof.
+            if (!job.session.valid()) return "move_partial_destination";
+            for (size_t i = attempted; i > 0; --i) {
+                char target[256];
+                snprintf(target, sizeof(target), "%s%s", destination, job.entries[i - 1].path + source_length);
+                if (!job.session.mutate(target, [&](fs::FS &fs) {
+                        bool present;
+                        return SdStorage::path_present(fs, target, present) &&
+                            (!present || SdStorage::remove_file(target));
+                    })) return "move_partial_destination";
             }
-            if (!output.finish(entry.size) || !source.seek(0)) return "rename_failed";
-            SdStorage::Reader verify;
-            if (!verify.open(job.session, target) || verify.size() != entry.size) return "rename_failed";
-            for (uint64_t at = 0; at < entry.size;) {
-                if (job.cancelled.load()) return "cancelled";
-                const size_t take = std::min<uint64_t>(chunk, entry.size - at);
-                if (source.read(job.copy_buffer, take) != take ||
-                    verify.read(job.copy_buffer + chunk, take) != take ||
-                    memcmp(job.copy_buffer, job.copy_buffer + chunk, take)) return "rename_failed";
-                at += take;
-            }
+            return copy_error;
         }
         // A cut here can leave two complete copies, never two directory
         // entries sharing one chain. Children are removed before parents.
@@ -490,7 +526,7 @@ const char *mutate(Job &job, uint32_t &changed) {
             const auto &entry = job.entries[i - 1];
             if (job.cancelled.load() || !job.session.mutate(entry.path, [&](fs::FS &) {
                     return SdStorage::remove_file(entry.path);
-                })) return "delete_failed";
+                })) return "move_source_cleanup_failed";
         }
         if (!job.session.mutate(job.request.path, destination, [&](fs::FS &fs) {
                 return SdStorage::file_edited(fs, job.request.path, destination, true);

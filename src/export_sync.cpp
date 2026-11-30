@@ -2024,40 +2024,49 @@ static void retire_legacy_receipts() {
     static char account[48]{};
     static ExportRecords::Retirement *cleanup = nullptr;
     static uint32_t revision = UINT32_MAX, mount = UINT32_MAX;
-    static bool done = false;
+    static bool done = false, select_next = true;
     const auto current = SdStorage::files_revision();
     const auto current_mount = SdStorage::mount_revision();
     if (revision != current || mount != current_mount) {
-        account[0] = 0; done = false; revision = current; mount = current_mount;
+        account[0] = 0; done = false; select_next = true; revision = current; mount = current_mount;
         if (cleanup) *cleanup = {};
     }
     if (done || !SdStorage::local_access_allowed() || !AirSenseState::device_standby()) return;
     SdStorage::Session access;
     if (!access.begin()) { access.end(); return; }
-    if (!account[0]) {
+    if (select_next) {
+        char next[sizeof(account)]{};
         SdStorage::Reader root;
+        bool complete = false;
         if (root.open(access, "/airbridge", true)) {
             for (;;) {
                 SdStorage::Reader::Entry entry; bool end;
                 if (!root.next(entry, end)) break;
-                if (end) { done = true; break; }
+                if (end) { complete = true; break; }
                 if (!entry.directory || strlen(entry.name) != 12 ||
                     (strncmp(entry.name, "smb_", 4) && strncmp(entry.name, "shq_", 4)) ||
                     strspn(entry.name + 4, "0123456789abcdefABCDEF") != 8) continue;
-                snprintf(account, sizeof(account), "/airbridge/%s/__import", entry.name);
-                break;
+                char candidate[sizeof(account)];
+                snprintf(candidate, sizeof(candidate), "/airbridge/%s/__import", entry.name);
+                if (strcmp(candidate, account) > 0 && (!next[0] || strcmp(candidate, next) < 0))
+                    strcpy(next, candidate);
             }
             root.close();
+            if (!complete) {
+                done = true;
+                Log::logf(CAT_EXPORT, LOG_WARN, "Receipt directory listing failed\n");
+            } else if (next[0]) { strcpy(account, next); select_next = false; }
+            else done = true;
         } else if (root.directory_missing()) done = true;
     }
-    if (account[0]) {
+    if (!done && !select_next) {
         if (!cleanup) {
             void *memory = aircannect::Memory::alloc_large(sizeof(ExportRecords::Retirement));
             if (memory) cleanup = new (memory) ExportRecords::Retirement;
         }
         const auto result = cleanup ? ExportRecords::retire(access, account, *cleanup)
                                     : SdStorage::CleanupResult::Failed;
-        if (result == SdStorage::CleanupResult::Done) account[0] = 0;
+        if (result == SdStorage::CleanupResult::Done) select_next = true;
         if (result == SdStorage::CleanupResult::Failed && access.valid() && !access.yield_requested()) {
             // External edits or damaged metadata need another owner revision,
             // not a repeated import/deletion loop on every idle task iteration.
@@ -2066,7 +2075,7 @@ static void retire_legacy_receipts() {
         }
     }
     access.end();
-    if ((done || !account[0]) && cleanup) {
+    if ((done || select_next) && cleanup) {
         aircannect::Memory::free(cleanup); cleanup = nullptr;
     }
 }
