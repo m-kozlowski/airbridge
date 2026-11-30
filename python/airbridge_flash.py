@@ -95,6 +95,10 @@ class FlashError(Exception):
     pass
 
 
+class HttpTransportError(FlashError):
+    pass
+
+
 @dataclass(frozen=True)
 class Target:
     scheme: str
@@ -205,7 +209,11 @@ def decode_response(response):
 
 def request_json(target, method, path, auth, timeout, *, allow_missing=False, payload=None):
     conn = connection(target, timeout)
+    started = time.monotonic()
+    stage = "connect"
     try:
+        conn.connect()
+        stage = "send"
         headers = {'Accept': 'application/json'}
         if auth:
             headers['Authorization'] = auth
@@ -213,11 +221,17 @@ def request_json(target, method, path, auth, timeout, *, allow_missing=False, pa
         if body is not None:
             headers['Content-Type'] = 'application/json'
         conn.request(method, target.base_path + path, body=body, headers=headers)
+        stage = "headers"
         response = conn.getresponse()
+        stage = "body"
         if allow_missing and response.status == 404:
             response.read()
             return None
         return decode_response(response)
+    except (OSError, http.client.HTTPException) as error:
+        raise HttpTransportError(
+            f"{method} {path} failed during {stage} after "
+            f"{time.monotonic() - started:.2f}s: {type(error).__name__}: {error}") from error
     finally:
         conn.close()
 
@@ -308,7 +322,7 @@ def wait_for_reboot(target, previous_uptime, started, auth, timeout, reboot_time
         try:
             status = request_json(target, 'GET', '/api/status', auth,
                                   min(timeout, 2.0, remaining))
-        except (OSError, http.client.HTTPException):
+        except (HttpTransportError, OSError, http.client.HTTPException):
             continue
         uptime = status.get('uptime')
         # Reachability alone does not prove reboot: the old app can still reply.
@@ -340,7 +354,16 @@ def flash_target(target, data, args, auth, encoding='plain', metadata=None):
                 if time.monotonic() >= deadline:
                     raise FlashError('prepare timed out; no image sent')
                 time.sleep(0.25)
-                prepared = request_json(target, 'GET', '/api/ota', auth, args.timeout)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise FlashError('prepare timed out; no image sent')
+                try:
+                    prepared = request_json(target, 'GET', '/api/ota', auth,
+                                            min(args.timeout, remaining))
+                except HttpTransportError as error:
+                    # Only observe the already accepted operation again. Never
+                    # repeat preparation or upload after an ambiguous failure.
+                    emit(target, f'{error}; reconnecting to read preparation status')
         upload(target, wire_data, auth, args.timeout, args.chunk_size,
                image_size=len(data), encoding=encoding)
         if args.no_reboot:
@@ -356,7 +379,7 @@ def flash_target(target, data, args, auth, encoding='plain', metadata=None):
             body = request_json(target, 'POST', '/api/reboot', auth, min(args.timeout, 2.0))
             if not is_ok(body):
                 raise FlashError(f'reboot rejected: {body}')
-        except (OSError, http.client.HTTPException) as error:
+        except (HttpTransportError, OSError, http.client.HTTPException) as error:
             emit(target, f'reboot request ended after {time.monotonic() - started:.1f}s: '
                  f'{type(error).__name__}: {error}; restart not yet confirmed')
         if not args.no_wait:
