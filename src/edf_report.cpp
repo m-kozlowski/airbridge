@@ -2638,7 +2638,8 @@ void append_event(Payload &body, const Event &event, bool &comma, const char *ty
     comma = true;
 }
 
-bool days_json(const SdStorage::Session &session, Job &job, bool include_archive = false) {
+bool days_json(const SdStorage::Session &session, Job &job, bool include_archive = false,
+               bool durable = false) {
     if (!dataset(session)) return note_issue(job, "dataset_identity");
     const size_t bytes = index_count * sizeof(uint16_t);
     auto *days = bytes ? static_cast<uint16_t *>(aircannect::Memory::alloc_large(bytes,
@@ -2652,7 +2653,9 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         if (index[i].key.present != 31 || index[i].key.checksums != 31) partial = true;
     }
     if (count) std::sort(days, days + count, std::greater<uint16_t>());
-    start_json(job.body, revision() + 1, job.data_revision);
+    // Runtime counters belong to the HTTP snapshot, not content-addressed SD data.
+    if (durable) job.body.print("{\"source\":\"edf\",");
+    else start_json(job.body, revision() + 1, job.data_revision);
     job.body.print("\"dataset\":\"%s\",\"partial\":%s,\"days\":[", dataset_id, partial ? "true" : "false");
     for (size_t n = 0; n < count;) {
         const uint16_t day = days[n];
@@ -2822,8 +2825,10 @@ ReportArtifact::Lookup index_shape(const aircannect::LargeTextBuffer &body) {
     const auto error = deserializeJson(parsed, body.c_str(), body.length());
     if (error == DeserializationError::NoMemory) return ReportArtifact::Lookup::Failed;
     const auto root = parsed.as<JsonObjectConst>();
-    if (error || root.size() != 7 || root["source"] != "edf" ||
-        !root["revision"].is<uint32_t>() || !root["data_revision"].is<uint32_t>() ||
+    // Recognize previously written counters as well, so GC can retire old roots.
+    const bool counters = root.size() == 7 && root["revision"].is<uint32_t>() &&
+        root["data_revision"].is<uint32_t>();
+    if (error || (root.size() != 5 && !counters) || root["source"] != "edf" ||
         !aircannect::sha256_text_valid(root["dataset"].as<const char *>()) ||
         !root["partial"].is<bool>() || !root["days"].is<JsonArrayConst>() ||
         !root["periods"].is<JsonArrayConst>() || measureJson(parsed) != body.length())
@@ -2965,7 +2970,7 @@ bool publish_index(const SdStorage::Session &session) {
     index_commit_pending = true;
     Job snapshot;
     snapshot.data_revision = data;
-    if (!days_json(session, snapshot)) return false;
+    if (!days_json(session, snapshot, false, true)) return false;
     ReportArtifact::Document document;
     uint8_t key[32];
     if (!ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(snapshot.body.c_str()), snapshot.body.length(), key) ||
