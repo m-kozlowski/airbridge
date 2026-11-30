@@ -192,7 +192,7 @@ bool acquire();
 bool try_acquire(bool reserve_next = false);
 // Metadata-only opportunistic access: queued work, FIFO turns and reservations
 // take precedence, and their admission state is never revoked. Release normally.
-bool try_acquire_idle(char *waiting_client = nullptr); // Optional 16-byte diagnostic snapshot.
+bool try_acquire_idle();
 void finish_maintenance();
 void cancel_acquire();
 bool maintenance_pending();

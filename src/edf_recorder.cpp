@@ -1899,39 +1899,13 @@ static_assert(AUDIT_SOURCE_BATCH * sizeof(EdfCatalog::Sources::Observation) <= 1
               "source observations must leave room for the verification bitmap");
 
 struct CatalogAudit {
-    enum IdleSite { NotIdle, MissingDirectory, RecoveryFiles, MissingSession, FinishScan };
-    enum Phase { Directory, Lookup, Record, Recovery, Admission, Setup, Phases };
-    struct Timing {
-        uint64_t us[Phases] = {}, turn_us = 0, denied_gap_us = 0, lookup_cpu_us = 0;
-        EdfCatalog::Sources::RecordTiming record;
-        uint32_t started_ms = 0, ended_us = 0, turns = 0, opens = 0, reopens = 0;
-        uint32_t days = 0, sessions = 0, names = 0, replay = 0, denied = 0, lookups = 0;
-        uint32_t begin_denied = 0, idle_denied[4] = {};
-        char idle_client[4][16] = {};
-        bool waiting = false, started = false;
-    } timing;
-    template <typename F> auto measure(Phase phase, F operation) -> decltype(operation()) {
-        const uint32_t started = micros();
-        auto result = operation();
-        timing.us[phase] += uint32_t(micros() - started);
-        return result;
-    }
-    bool acquire(IdleSite site = NotIdle) {
-        char client[16] = {};
-        const bool ok = measure(Admission, [&] { return site != NotIdle ? SdStorage::try_acquire_idle(client) : lease.begin(); });
-        if (!ok) {
-            ++timing.denied; timing.waiting = true;
-            if (site == NotIdle) ++timing.begin_denied;
-            else {
-                const unsigned at = unsigned(site) - 1;
-                ++timing.idle_denied[at];
-                if (timing.idle_denied[at] == 1 || strcmp(client, timing.idle_client[at])) {
-                    memcpy(timing.idle_client[at], client, sizeof(client));
-                    Log::logf(CAT_EDF, LOG_INFO, "SCAN idle_denied site=%u count=%u first=%s\n",
-                              unsigned(site), timing.idle_denied[at], client[0] ? client : "-");
-                }
-            }
-        }
+    struct Summary {
+        uint32_t started_ms = 0, days = 0, sessions = 0, turns = 0;
+        uint32_t denied_begin = 0, denied_idle = 0;
+    } summary;
+    bool acquire(bool idle = false) {
+        const bool ok = idle ? SdStorage::try_acquire_idle() : lease.begin();
+        if (!ok) ++(idle ? summary.denied_idle : summary.denied_begin);
         return ok;
     }
 
@@ -1952,10 +1926,12 @@ struct CatalogAudit {
 };
 static CatalogAudit audit;
 
-static void end_audit_read() {
+static void end_audit_read(bool abandon = true) {
     EdfCatalog::Sources::close_reader();
     audit.reader.close();
-    audit.lease.end();
+    // A refused begin owns a FIFO ticket, not a lease. Retain its place
+    // between turns; cancellation and invalidation still abandon it.
+    if (abandon || audit.lease.valid()) audit.lease.end();
     audit.index = 0;
 }
 
@@ -1968,7 +1944,7 @@ static void pop_item(AuditItem *&head) {
 static void reset_audit() {
     end_audit_read();
     audit.copy = {};
-    audit.timing = {};
+    audit.summary = {};
     EdfCatalog::Sources::reset();
     aircannect::Memory::free(audit.observations);
     audit.observations = nullptr;
@@ -2096,7 +2072,7 @@ static bool audit_can_continue() {
 static bool audit_slice() {
     if (!audit.sources_started) {
         if (!audit.lease.valid() && !audit.acquire()) return true;
-        const auto step = audit.measure(CatalogAudit::Setup, [&] { return EdfCatalog::Sources::begin(audit.lease); });
+        const auto step = EdfCatalog::Sources::begin(audit.lease);
         end_audit_read();
         if (step == EdfCatalog::Sources::Step::Error) return false;
         audit.sources_started = step == EdfCatalog::Sources::Step::Ready;
@@ -2111,13 +2087,9 @@ static bool audit_slice() {
             if (audit.reader) end_audit_read();
             if (!audit.acquire()) return true;
         }
-        if (!audit.reader && !audit.measure(CatalogAudit::Directory, [&] {
-            ++audit.timing.opens;
-            if (audit.processed) ++audit.timing.reopens;
-            return audit.reader.open(audit.lease, audit.dir, true);
-        })) {
+        if (!audit.reader && !audit.reader.open(audit.lease, audit.dir, true)) {
             end_audit_read();
-            if (!audit.acquire(CatalogAudit::MissingDirectory)) return true;
+            if (!audit.acquire(true)) return true;
             errno = 0;
             bool absent = !storage->exists(audit.dir) && errno == ENOENT;
             SdStorage::release();
@@ -2131,10 +2103,9 @@ static bool audit_slice() {
             if (!audit_can_continue()) { end_audit_read(); return true; }
             SdStorage::Reader::Entry entry{};
             bool end = false;
-            if (!audit.measure(CatalogAudit::Directory, [&] { return audit.reader.next(entry, end); })) { end_audit_read(); return false; }
+            if (!audit.reader.next(entry, end)) { end_audit_read(); return false; }
             if (end) { end_audit_read(); audit.listed = true; ++audit.progress; break; }
-            if (++audit.index <= audit.processed) { ++audit.timing.replay; continue; }
-            ++audit.timing.names;
+            if (++audit.index <= audit.processed) continue;
             if (!audit_item(entry)) return false;
             audit.processed = audit.index;
             ++audit.progress;
@@ -2143,12 +2114,12 @@ static bool audit_slice() {
         return true;
     }
     if (audit.root_done && (audit.partials || audit.sessions)) {
-        if (!audit.acquire(CatalogAudit::RecoveryFiles)) return true;
+        if (!audit.acquire(true)) return true;
         bool ok, recovered_partial = false;
         if (auto *p = audit.partials) {
             char path[96];
             snprintf(path, sizeof(path), "%s/%s", audit.dir, p->name);
-            ok = audit.measure(CatalogAudit::Recovery, [&] { return recover_partial_output(path, audit.copy); });
+            ok = recover_partial_output(path, audit.copy);
             if (ok && !audit.copy.copied) { pop_item(audit.partials); recovered_partial = audit.copy.published; ++audit.progress; }
         } else {
             const auto *entry = audit.sessions;
@@ -2166,16 +2137,13 @@ static bool audit_slice() {
             if (!audit.lease.valid() && !audit.acquire()) return true;
             EdfCatalog::Entry entry;
             auto found = EdfCatalog::Lookup::Unavailable;
-            if (!audit.measure(CatalogAudit::Lookup, [&] { return audit.lease.run([&](fs::FS &) {
-                const uint32_t started = micros();
+            if (!audit.lease.run([&](fs::FS &) {
                 found = EdfCatalog::lookup(observed.prefix, &entry);
-                audit.timing.lookup_cpu_us += uint32_t(micros() - started);
-                ++audit.timing.lookups;
                 return found != EdfCatalog::Lookup::Unavailable;
-            }); })) return false;
+            })) return false;
             if (found == EdfCatalog::Lookup::Missing && (observed.present & 1)) {
                 end_audit_read();
-                if (!audit.acquire(CatalogAudit::MissingSession)) return true;
+                if (!audit.acquire(true)) return true;
                 const bool ok = audit_catalog_entry(audit.days->name, audit.dir,
                                                     observed.prefix, observed.brp_modified);
                 found = ok ? EdfCatalog::lookup(observed.prefix, &entry) : EdfCatalog::Lookup::Unavailable;
@@ -2186,8 +2154,8 @@ static bool audit_slice() {
             // Copies in another day cannot describe the catalogued sources.
             if (found == EdfCatalog::Lookup::Found &&
                 !strcmp(entry.therapy_day, audit.days->name) &&
-                !audit.measure(CatalogAudit::Record, [&] { return EdfCatalog::Sources::record(audit.lease, entry, &observed, &audit.timing.record); })) return false;
-            ++audit.timing.sessions;
+                !EdfCatalog::Sources::record(audit.lease, entry, &observed)) return false;
+            ++audit.summary.sessions;
             ++audit.source_at;
             ++audit.progress;
             return true;
@@ -2206,7 +2174,7 @@ static bool audit_slice() {
         audit.source_at = audit.observation_count = 0;
         audit.source_after[0] = 0;
         end_audit_read();
-        ++audit.timing.days;
+        ++audit.summary.days;
         pop_item(audit.days);
         ++audit.progress;
     }
@@ -2214,11 +2182,11 @@ static bool audit_slice() {
     if (!audit.days) {
         if (!audit.sources_finished) {
             if (!audit.lease.valid() && !audit.acquire()) return true;
-            audit.sources_finished = audit.measure(CatalogAudit::Setup, [&] { return EdfCatalog::Sources::finish(audit.lease); });
+            audit.sources_finished = EdfCatalog::Sources::finish(audit.lease);
             end_audit_read();
             if (!audit.sources_finished) return false;
         }
-        if (!audit.acquire(CatalogAudit::FinishScan)) return true;
+        if (!audit.acquire(true)) return true;
         bool ok = save_segment_state("", "", false);
         SdStorage::release();
         if (ok) {
@@ -2253,13 +2221,8 @@ static void reconcile_in_standby() {
         audit.mount != SdStorage::mount_revision() || audit.epoch != SdStorage::card_epoch() ||
         EdfCatalog::Sources::stale())
         reset_audit();
-    auto &timing = audit.timing;
-    if (!timing.started) { timing.started = true; timing.started_ms = millis(); }
-    if (timing.ended_us && timing.waiting)
-        timing.denied_gap_us += uint32_t(micros() - timing.ended_us);
-    timing.waiting = false;
-    ++timing.turns;
-    const uint32_t turn_started = micros();
+    if (!audit.summary.turns) audit.summary.started_ms = millis();
+    ++audit.summary.turns;
     const uint32_t started = millis();
     // Useful work gets one bounded turn, then STR and frame/control handling
     // run in the existing recorder loop. Denial ends the turn immediately.
@@ -2280,30 +2243,13 @@ static void reconcile_in_standby() {
         }
         if (audit.progress == before || !segment_state.audit) break;
     }
-    end_audit_read();
-    timing.turn_us += uint32_t(micros() - turn_started);
-    timing.ended_us = micros();
+    end_audit_read(audit.retry_at != 0);
     if (!segment_state.audit) {
-        const uint64_t elapsed = uint64_t(uint32_t(millis() - timing.started_ms)) * 1000;
-        const uint64_t outside = elapsed > timing.turn_us ? elapsed - timing.turn_us : 0;
-        Log::logf(CAT_EDF, LOG_INFO, "SCAN denied begin=%u idle_missing_dir=%u recovery=%u missing_session=%u finish=%u\n",
-                  timing.begin_denied, timing.idle_denied[0], timing.idle_denied[1],
-                  timing.idle_denied[2], timing.idle_denied[3]);
-        Log::logf(CAT_EDF, LOG_INFO, "recorder card scan complete days=%u sessions=%u turns=%u elapsed_ms=%llu\n",
-                  timing.days, timing.sessions, timing.turns, elapsed / 1000);
-        Log::logf(CAT_EDF, LOG_INFO, "SCAN us turn=%llu outside=%llu denied_gap=%llu denied=%u\n",
-                  timing.turn_us, outside, timing.denied_gap_us, timing.denied);
-        Log::logf(CAT_EDF, LOG_INFO, "SCAN us dir=%llu lookup=%llu record=%llu recovery=%llu\n",
-                  timing.us[CatalogAudit::Directory], timing.us[CatalogAudit::Lookup],
-                  timing.us[CatalogAudit::Record], timing.us[CatalogAudit::Recovery]);
-        Log::logf(CAT_EDF, LOG_INFO, "SCAN us admission=%llu setup=%llu opens=%u reopens=%u names=%u replay=%u\n",
-                  timing.us[CatalogAudit::Admission], timing.us[CatalogAudit::Setup],
-                  timing.opens, timing.reopens, timing.names, timing.replay);
-        Log::logf(CAT_EDF, LOG_INFO, "SCAN lookup_inner_us=%llu calls=%u crc_us=%llu reads=%u\n",
-                  timing.lookup_cpu_us + timing.record.lookup_us, timing.lookups + timing.record.lookups,
-                  timing.record.crc_us, timing.record.crc_reads);
-        Log::logf(CAT_EDF, LOG_INFO, "SCAN sources_table_read_us=%llu records=%u\n",
-                  timing.record.table_us, timing.record.lookups);
+        const auto &s = audit.summary;
+        Log::logf(CAT_EDF, LOG_INFO,
+                  "recorder card scan complete days=%u sessions=%u turns=%u denied_begin=%u idle=%u elapsed_ms=%u\n",
+                  s.days, s.sessions, s.turns, s.denied_begin, s.denied_idle,
+                  uint32_t(millis() - s.started_ms));
     }
 }
 
