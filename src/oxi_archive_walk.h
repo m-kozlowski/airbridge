@@ -213,12 +213,12 @@ bool recording_days_with_revisions(const std::string &root, const char *day,
             const Session &sd = inherited ? *inherited : owned;
             if ((!inherited && !owned.acquire()) || !entries(sd,month,[&](const Reader::Entry &e) {
                 std::string_view name(e.name);
-                if (!e.directory) {
-                    if (name.size()!=12 || strcasecmp(e.name+8,".rev")) return true;
-                    name=name.substr(0,8);
-                }
+                const bool marker = name.size()==12 && !strcasecmp(e.name+8,".rev");
+                if (marker) name=name.substr(0,8);
+                else if (!e.directory) return true;
                 if (!digits(name,8) || strtoul(e.name,nullptr,10)/100!=ym) return true;
-                if (!e.directory && e.size>UINT32_MAX) return false;
+                // A marker with the wrong type is corrupt, not revision zero.
+                if (marker && (e.directory || e.size>UINT32_MAX)) return false;
                 Date date{};name.copy(date.text,8);date.directory=e.directory;
                 date.revision=e.directory?0:uint32_t(e.size);
                 return dates.push(date,capacity_failed);
