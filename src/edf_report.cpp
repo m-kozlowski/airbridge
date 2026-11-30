@@ -4266,15 +4266,31 @@ struct LegacyCleanup : ReportWork {
     size_t directory_offset = 0;
     uint32_t progress = 0;
     char path[192] = "/airbridge/report";
-    bool directories_done = false;
+    bool directories_done = false, prepared = false, root_prepared = false;
+    bool other_directories = false;
+    uint8_t shards[32] = {};
+    size_t shard_parent = 0;
     SdStorage::Reader::Entry entry;
     SdStorage::CleanupBatch batch;
 
     bool step(const SdStorage::Session &session) {
         if (cleanup_cancelled(const_cast<SdStorage::Session *>(&session))) return false;
-        if (batch.plan.count && (batch.files != SdStorage::files_revision() ||
-            batch.mount != SdStorage::mount_revision())) {
-            batch = {}; directory_offset = 0;
+        if (batch.plan.phase && (batch.files != SdStorage::files_revision() ||
+            batch.mount != SdStorage::mount_revision())) batch = {};
+        if (shard_parent && strlen(path) == shard_parent) {
+            for (unsigned shard = 0; shard < 256; ++shard) {
+                if (!(shards[shard / 8] & (1u << (shard % 8)))) continue;
+                if (shard_parent + 4 > sizeof(path)) return false;
+                snprintf(path + shard_parent, sizeof(path) - shard_parent, "/%02x", shard);
+                shards[shard / 8] &= ~(1u << (shard % 8));
+                // Published digest shards contain files. An unexpected child
+                // makes rmdir fail and falls back to the ordinary tree walk.
+                directories_done = true; directory_offset = 0; ++progress;
+                return false;
+            }
+            shard_parent = 0;
+            prepared = true; directories_done = !other_directories;
+            if (!strcmp(path, "/airbridge/report")) root_prepared = true;
         }
         if (!directories_done) {
             SdStorage::Reader directory;
@@ -4282,9 +4298,11 @@ struct LegacyCleanup : ReportWork {
                 if (!directory.directory_missing()) return false;
                 if (!strcmp(path, "/airbridge/report")) return true;
                 *strrchr(path, '/') = 0;
-                directory_offset = 0; ++progress;
-                return false;
+                directory_offset = 0;
+                prepared = !strcmp(path, "/airbridge/report") && root_prepared;
+                ++progress; return false;
             }
+            const bool discover = !prepared && !shard_parent;
             bool end = false;
             size_t position = 0, accepted = 0;
             while (!end) {
@@ -4294,26 +4312,49 @@ struct LegacyCleanup : ReportWork {
                 if (!directory.next(entry, end)) return false;
                 if (end) break;
                 if (position++ < directory_offset) continue;
-                ++directory_offset; ++accepted; ++progress;
                 const char *name = strrchr(entry.name, '/'); name = name ? name + 1 : entry.name;
                 if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
-                if (entry.directory) {
-                    const size_t length = strlen(path);
-                    if (length + 1 + strlen(name) >= sizeof(path)) return false;
-                    path[length] = '/'; strcpy(path + length + 1, name);
-                    directory_offset = 0; ++progress;
-                    return false;
+                if (discover && !entry.directory) {
+                    const size_t length = strlen(name);
+                    const bool part = !strcasecmp(name, "document.part") ||
+                        (length >= 14 && !strcasecmp(name + length - 14, ".document.part")) ||
+                        (strchr(name, '~') && length >= 4 && !strcasecmp(name + length - 4, ".par"));
+                    if (part) {
+                        const size_t parent = strlen(path), leaf = strlen(name);
+                        if (parent + 1 + leaf >= sizeof(entry.name)) return false;
+                        memmove(entry.name + parent + 1, name, leaf + 1);
+                        memcpy(entry.name, path, parent); entry.name[parent] = '/';
+                        directory.close();
+                        // No batch is active while discovering. Reuse its
+                        // storage for hashing instead of allocating 4 KiB.
+                        const bool ok = ReportArtifact::clear_document_part(session, entry.name,
+                            reinterpret_cast<uint8_t *>(&batch), sizeof(batch));
+                        batch = {};
+                        if (ok) { ++progress; cache_usage_known = false; }
+                        // The deleted entry no longer counts toward replay.
+                        return false;
+                    }
                 }
+                ++directory_offset; ++accepted; ++progress;
+                if (!entry.directory) continue;
+                if (discover) {
+                    if (strlen(name) == 2 && strspn(name, "0123456789abcdefABCDEF") == 2) {
+                        const unsigned shard = strtoul(name, nullptr, 16);
+                        shards[shard / 8] |= 1u << (shard % 8);
+                    } else other_directories = true;
+                    continue;
+                }
+                const size_t length = strlen(path);
+                if (length + 1 + strlen(name) >= sizeof(path)) return false;
+                path[length] = '/'; strcpy(path + length + 1, name);
+                directory_offset = 0; prepared = false;
+                if (!shard_parent) { memset(shards, 0, sizeof(shards)); other_directories = false; }
+                return false;
             }
-            directories_done = true; directory_offset = 0; ++progress;
-            return false;
+            directory_offset = 0; ++progress;
+            if (discover) { shard_parent = strlen(path); return false; }
+            directories_done = true;
         }
-        // Only digest shards can share a chain with their parent's document.part.
-        const char *leaf = strrchr(path, '/') + 1;
-        char peer[192];
-        const bool shard = strlen(leaf) == 2 && strspn(leaf, "0123456789abcdefABCDEF") == 2;
-        if (shard) snprintf(peer, sizeof(peer), "%.*s/_alias", int(leaf - path - 1), path);
-        const char *peers[] = {peer};
         auto result = SdStorage::CleanupResult::Done;
         bool empty = false;
         const unsigned removed = batch.plan.removed, visited = batch.plan.visited, phase = batch.plan.phase;
@@ -4321,7 +4362,7 @@ struct LegacyCleanup : ReportWork {
             if (!AirSenseState::local_background_allowed() ||
                 files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
                 mount != SdStorage::mount_revision() || epoch != SdStorage::card_epoch()) return false;
-            result = SdStorage::cleanup_step(path, batch, shard ? peers : nullptr, shard ? 1 : 0, true);
+            result = SdStorage::cleanup_step(path, batch, nullptr, 0, true);
             empty = result == SdStorage::CleanupResult::Done && !batch.plan.count;
             if (empty) return SdStorage::remove_file(path);
             return result != SdStorage::CleanupResult::Failed;
@@ -4337,10 +4378,13 @@ struct LegacyCleanup : ReportWork {
                 return true;
             }
             *strrchr(path, '/') = 0; directories_done = false;
+            prepared = !strcmp(path, "/airbridge/report") && root_prepared;
+            if (!shard_parent) { memset(shards, 0, sizeof(shards)); other_directories = false; }
         }
         return false;
     }
 };
+
 static_assert(sizeof(LegacyCleanup) <= 1536, "bounded legacy directory and batch cursors");
 
 std::unique_ptr<LegacyCleanup> legacy_cleanup;

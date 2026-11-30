@@ -737,26 +737,27 @@ static bool commit_document(const SdStorage::Session &session,
     return complete;
 }
 
-// An interrupted root-document rename can leave its content-addressed alias
+// An interrupted document rename can leave its content-addressed alias
 // in a shard. Recover that one peer from the temporary's actual bytes before
-// reusing its name; inspecting the root directory alone cannot find it.
-static bool clear_document_part(const SdStorage::Session &session, const char *prefix,
-                                DocumentScratch &scratch) {
-    if (!named_path(prefix, "document.part", scratch.part)) return false;
+// reusing/removing its name; inspecting its directory alone cannot find it.
+bool clear_document_part(const SdStorage::Session &session, const char *part,
+                         uint8_t *block, size_t capacity) {
+    if (!block || capacity < PATH_BYTES) return false;
     SdStorage::Reader reader;
-    if (!reader.open(session, scratch.part)) return reader.missing();
+    if (!reader.open(session, part)) return reader.missing();
     Digest content;
     for (uint64_t left = reader.size(); left;) {
-        const size_t bytes = std::min<uint64_t>(left, sizeof(scratch.block));
-        if (reader.read(scratch.block, bytes) != bytes || !content.add(scratch.block, bytes)) return false;
+        const size_t bytes = std::min<uint64_t>(left, capacity);
+        if (reader.read(block, bytes) != bytes || !content.add(block, bytes)) return false;
         left -= bytes;
     }
     uint8_t hash[32];
+    auto &path = *reinterpret_cast<char (*)[PATH_BYTES]>(block);
     reader.close();
-    if (!content.finish(hash) || !document_path(prefix, hash, scratch.path)) return false;
-    const char *peers[] = {scratch.path};
-    return session.mutate(scratch.part, scratch.path, [&](fs::FS &) {
-        return SdStorage::remove_file(scratch.part, peers, 1);
+    if (!content.finish(hash) || !document_path(part, hash, path)) return false;
+    const char *peers[] = {path};
+    return session.mutate(part, path, [&](fs::FS &) {
+        return SdStorage::remove_file(part, peers, 1);
     });
 }
 
@@ -787,7 +788,8 @@ static bool publish_document(const SdStorage::Session &session, const char *pref
         if (retired) *retired = replaced;
         return true;
     }
-    if (!clear_document_part(session, prefix, *scratch)) return false;
+    if (!named_path(prefix, "document.part", scratch->part) ||
+        !clear_document_part(session, scratch->part, scratch->block, sizeof(scratch->block))) return false;
     auto &path = scratch->path;
     auto &part = scratch->part;
     if (!document_path(prefix, out.digest, path) || !named_path(prefix, "document.part", part)) return false;

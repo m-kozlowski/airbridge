@@ -1,0 +1,14 @@
+--- a/ff.c
++++ b/ff.c
+@@ -5373,11 +5373,6 @@
+     if (all && !batch->phase && !batch->count) batch->phase = 5;
+     if (stop && stop(context)) return FR_OK;
+     res = f_opendir(&dir, batch->phase == 1 && batch->scanning ? peers[batch->scanning - 1] : directory);
+-    if ((res == FR_NO_PATH || res == FR_NO_FILE) && batch->phase == 1 && batch->scanning) {
+-        res = finish_batch_scan(batch);
+-        if (res != FR_OK) batch->phase = 4;
+-        return res;
+-    }
+     if (res != FR_OK) { batch->phase = 4; return res; }
+     UINT removed = batch->removed;
+     do {

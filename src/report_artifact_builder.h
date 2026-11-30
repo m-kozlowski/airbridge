@@ -109,6 +109,11 @@ bool document_read(const SdStorage::Session &session, const char *prefix,
                    const uint8_t *key, bool fallback = true,
                    bool (*cancelled)(void *) = nullptr, void *context = nullptr,
                    bool resume = false); // Resume only the same immutable body, without fallback.
+// Resolve a temporary document's cross-directory rename alias before removal.
+// Takes the exact temporary path (including an SFN left by interrupted rename)
+// and caller-owned read scratch. Missing temporary is already complete.
+bool clear_document_part(const SdStorage::Session &session, const char *part,
+                         uint8_t *block, size_t capacity);
 bool document_publish(const SdStorage::Session &session, const char *prefix,
                       const uint8_t key[32], const uint8_t *data, size_t length,
                       Document &out);
