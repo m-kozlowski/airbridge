@@ -320,24 +320,27 @@ def wait_for_reboot(target, previous_uptime, started, auth, timeout, reboot_time
     raise FlashError('upload succeeded, but reboot could not be confirmed before timeout')
 
 
-def flash_target(target, data, args, auth, encoding='plain'):
+def flash_target(target, data, args, auth, encoding='plain', metadata=None):
     OUTPUT_CONTEXT.value = OutputContext()
     if MULTI_OUTPUT is None:
         emit(target, f'target: {target.label}')
     try:
         wire_data = zlib.compress(data, level=6) if encoding == 'zlib' else data
-        emit(target, 'preparing OTA partition...')
-        prepared = request_json(target, 'POST', '/api/esp32/prepare', auth, args.timeout,
-                                payload={'wire_size': len(wire_data), 'image_size': len(data),
-                                         'encoding': encoding})
-        deadline = time.monotonic() + 65
-        while not prepared.get('upload_prepared'):
-            if prepared.get('error') or not prepared.get('upload_preparing'):
-                raise FlashError('prepare failed: ' + str(prepared.get('error') or prepared))
-            if time.monotonic() >= deadline:
-                raise FlashError('prepare timed out; no image sent')
-            time.sleep(0.25)
-            prepared = request_json(target, 'GET', '/api/ota', auth, args.timeout)
+        # Older firmware publishes neither preparation field. A failed prepare
+        # on newer firmware must never select the legacy upload sequence.
+        if any(key in (metadata or {}) for key in ('upload_preparing', 'upload_prepared')):
+            emit(target, 'preparing OTA partition...')
+            prepared = request_json(target, 'POST', '/api/esp32/prepare', auth, args.timeout,
+                                    payload={'wire_size': len(wire_data), 'image_size': len(data),
+                                             'encoding': encoding})
+            deadline = time.monotonic() + 65
+            while not prepared.get('upload_prepared'):
+                if prepared.get('error') or not prepared.get('upload_preparing'):
+                    raise FlashError('prepare failed: ' + str(prepared.get('error') or prepared))
+                if time.monotonic() >= deadline:
+                    raise FlashError('prepare timed out; no image sent')
+                time.sleep(0.25)
+                prepared = request_json(target, 'GET', '/api/ota', auth, args.timeout)
         upload(target, wire_data, auth, args.timeout, args.chunk_size,
                image_size=len(data), encoding=encoding)
         if args.no_reboot:
@@ -396,12 +399,14 @@ def main(argv=None):
         auth = None if args.no_auth else auth_header(args.user, args.password)
         environments = {}
         encodings = {}
+        ota_metadata = {}
         # Resolve all targets and validate all images before starting any upload.
         for target in targets:
             request_json(target, 'GET', '/api/status', auth, args.timeout)
             environment = None
             metadata = request_json(target, 'GET', '/api/ota', auth, args.timeout,
                                     allow_missing=True)
+            ota_metadata[target] = metadata
             blocked = (metadata or {}).get('upload_blocked')
             if blocked:
                 raise FlashError(f'{target_label(target)}: upload blocked: {blocked}')
@@ -432,7 +437,7 @@ def main(argv=None):
         try:
             with ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
                 results = list(pool.map(lambda target: flash_target(
-                    target, images[target], args, auth, encodings[target]), targets))
+                    target, images[target], args, auth, encodings[target], ota_metadata[target]), targets))
         finally:
             MULTI_OUTPUT = None
         if len(targets) > 1:
