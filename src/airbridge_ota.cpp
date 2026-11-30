@@ -18,6 +18,7 @@
 #include <atomic>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
+#include <esp_freertos_hooks.h>
 #include <esp_ota_ops.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
@@ -82,6 +83,13 @@ static uint32_t notes_generation = 0;
 static std::shared_ptr<const ReleaseNotes> published_notes;
 // A slow HTTP reader may retain one older publication, never unbounded history.
 static std::weak_ptr<const ReleaseNotes> notes_slots[2];
+
+static std::atomic<uint32_t> idle0_generation{0};
+
+bool observe_idle0() {
+    idle0_generation.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 
 bool lock(TickType_t timeout = portMAX_DELAY) {
     return !mutex || xSemaphoreTakeRecursive(mutex, timeout) == pdTRUE;
@@ -322,19 +330,35 @@ bool prepare_image(size_t wire_size, size_t image_size, OtaImage::Encoding encod
     if (!LiveStream::suspend_for_ota()) return false;
     error = "prepare_timeout";
     if (millis() - started >= UploadIdleSeconds * 1000) return false;
+    // Keep the hook for the process lifetime; it never retains worker state.
+    static const esp_err_t idle_hook_result =
+        esp_register_freertos_idle_hook_for_cpu(observe_idle0, 0);
+    if (idle_hook_result != ESP_OK) {
+        error = "prepare_idle_hook_failed";
+        return false;
+    }
     if (!image_writer.prepare(wire_size, image_size, encoding)) {
         error = image_writer.status().error;
         return false;
     }
     bool done = false;
+    bool erased = false;
+    uint32_t erase_idle_generation = 0;
     while (!done) {
         if (millis() - started >= UploadIdleSeconds * 1000) return false;
+        // A delay alone does not prove IDLE0 ran under competing load.
+        if (erased && idle0_generation.load(std::memory_order_relaxed) ==
+                          erase_idle_generation) {
+            vTaskDelay(1);
+            continue;
+        }
         if (!image_writer.prepare_step(done)) {
             error = image_writer.status().error;
             return false;
         }
-        // A blocking tick gives idle/WDT and the main-loop suspension work time.
-        vTaskDelay(pdMS_TO_TICKS(1));
+        erased = true;
+        erase_idle_generation = idle0_generation.load(std::memory_order_relaxed);
+        if (!done) vTaskDelay(1);
     }
     error = nullptr;
     return true;
