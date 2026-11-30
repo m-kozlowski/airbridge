@@ -3034,6 +3034,8 @@ static bool acquire_streams() {
 }
 
 static void clear_session_memory(bool remove_partial) {
+    // Even failed unlink can leave new names before the saved directory cursor.
+    if (remove_partial) EdfCatalog::Sources::invalidate();
     release_accumulator(brp, remove_partial);
     release_accumulator(pld, remove_partial);
     release_accumulator(sad, remove_partial);
