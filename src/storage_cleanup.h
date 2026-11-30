@@ -14,5 +14,5 @@ static_assert(sizeof(CleanupBatch) <= 1024, "bounded legacy cleanup batch");
 enum class CleanupResult { More, Done, Failed };
 bool cleanup_select(CleanupBatch &batch, const FIL &verified);
 CleanupResult cleanup_step(const char *directory, CleanupBatch &batch,
-                           const char *const *peers = nullptr, size_t count = 0);
+                           const char *const *peers = nullptr, size_t count = 0, bool all = false);
 }

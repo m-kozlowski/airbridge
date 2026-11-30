@@ -2075,14 +2075,26 @@ bool cleanup_select(CleanupBatch &batch, const FIL &verified) {
 }
 
 CleanupResult cleanup_step(const char *directory, CleanupBatch &batch,
-                           const char *const *peers, size_t count) {
+                           const char *const *peers, size_t count, bool all) {
     char native[258];
+    if (all && !batch.plan.phase && !batch.plan.count) {
+        batch.files = files_revision(); batch.mount = mount_revision();
+    }
     if (!fat_path(directory, native) || count > 16 || (count && !peers) ||
         batch.files != files_revision() || batch.mount != mount_revision()) {
         batch.plan.phase = 4;
         return CleanupResult::Failed;
     }
-    if (f_delete_batch_step(native, peers, count, &batch.plan) != FR_OK)
+    struct Turn { uint32_t started; const FF_DELETE_BATCH *plan; unsigned removed; };
+    Turn turn{millis(), &batch.plan, batch.plan.removed};
+    auto stop = [](void *context) -> int {
+        const auto &turn = *static_cast<Turn *>(context);
+        // A slow path lookup must not prevent all progress forever. Therapy
+        // always interrupts; the time budget interrupts after one removal.
+        return !background_allowed() || (turn.plan->removed != turn.removed &&
+            uint32_t(millis() - turn.started) >= BACKGROUND_TURN_MS);
+    };
+    if (f_delete_batch_run(native, peers, count, &batch.plan, all, stop, &turn) != FR_OK)
         return CleanupResult::Failed;
     return batch.plan.phase == 3 ? CleanupResult::Done : CleanupResult::More;
 }
@@ -2305,18 +2317,6 @@ bool Reader::next(Entry &entry, bool &end) {
         return true;
     });
 #else
-    return false;
-#endif
-}
-
-bool Reader::select_cleanup(CleanupBatch &batch) {
-#if AB_STORAGE_HAS_SDCARD
-    return session_.run([&](fs::FS &) {
-        auto *source = find_file(handle_);
-        return source && source->input && cleanup_select(batch, *source->input);
-    });
-#else
-    (void)batch;
     return false;
 #endif
 }

@@ -27,7 +27,7 @@ typedef struct {
     FATFS *filesystem;
     WORD volume;
     UINT count, removed, visited;
-    BYTE phase; /* 0=new, 1=scanning, 2=deleting, 3=done, 4=failed */
+    BYTE phase; /* 0=new, 1=scanning, 2=deleting, 3=done, 4=failed, 5=selecting all */
 } FF_DELETE_BATCH;
 
 /* Scan at most 64 entries, or remove one verified entry, per call.
@@ -38,6 +38,15 @@ typedef struct {
  * On any failure discard the plan and verify sources again before retry. */
 FRESULT f_delete_batch_step(const TCHAR *directory, const TCHAR *const *peers,
                             UINT peer_count, FF_DELETE_BATCH *batch);
+
+/* Bounded all-file selection, or verified identities supplied by the owner.
+ * Drain up to 16 deletions on one directory handle, checking stop before each.
+ * stop must only read owner state: no filesystem access while FatFs is locked.
+ * The batch layout and per-file sync ordering are unchanged. */
+typedef int (*FF_DELETE_STOP)(void* context);
+FRESULT f_delete_batch_run(const TCHAR *directory, const TCHAR *const *peers,
+                          UINT peer_count, FF_DELETE_BATCH *batch, BYTE all,
+                          FF_DELETE_STOP stop, void *context);
 
 #ifdef __cplusplus
 }

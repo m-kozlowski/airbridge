@@ -4276,71 +4276,57 @@ struct LegacyCleanup : ReportWork {
             batch.mount != SdStorage::mount_revision())) {
             batch = {}; directory_offset = 0;
         }
-        if (!batch.plan.count) {
+        if (!directories_done) {
             SdStorage::Reader directory;
             if (!directory.open(session, path, true)) {
                 if (!directory.directory_missing()) return false;
                 if (!strcmp(path, "/airbridge/report")) return true;
                 *strrchr(path, '/') = 0;
-                directory_offset = 0; directories_done = false; ++progress;
+                directory_offset = 0; ++progress;
                 return false;
             }
             bool end = false;
             size_t position = 0, accepted = 0;
-            while (!end && batch.plan.count < FF_DELETE_BATCH_MAX) {
+            while (!end) {
                 if (!session.valid() || !AirSenseState::local_background_allowed()) return false;
                 if (position >= directory_offset && accepted &&
-                    (accepted >= 16 || cleanup_cancelled(const_cast<SdStorage::Session *>(&session)))) break;
-                if (!directory.next(entry, end)) { batch = {}; directory_offset = 0; return false; }
+                    (accepted >= 16 || cleanup_cancelled(const_cast<SdStorage::Session *>(&session)))) return false;
+                if (!directory.next(entry, end)) return false;
                 if (end) break;
                 if (position++ < directory_offset) continue;
+                ++directory_offset; ++accepted; ++progress;
                 const char *name = strrchr(entry.name, '/'); name = name ? name + 1 : entry.name;
+                if (!strcmp(name, ".") || !strcmp(name, "..")) continue;
                 if (entry.directory) {
-                    // Complete children before selecting parent files: an old
-                    // document.part may still share the shard body's chain.
                     const size_t length = strlen(path);
                     if (length + 1 + strlen(name) >= sizeof(path)) return false;
                     path[length] = '/'; strcpy(path + length + 1, name);
-                    directory_offset = 0; directories_done = false;
-                    ++progress;
+                    directory_offset = 0; ++progress;
                     return false;
                 }
-                if (directories_done) {
-                    char file[256];
-                    if (snprintf(file, sizeof(file), "%s/%s", path, name) >= int(sizeof(file))) return false;
-                    SdStorage::Reader selected;
-                    if (!selected.open(session, file) || !selected.select_cleanup(batch)) {
-                        batch = {}; directory_offset = 0; return false;
-                    }
-                }
-                ++directory_offset; ++accepted; ++progress;
             }
-            directory.close();
-            if (!directories_done) {
-                if (end) { directories_done = true; directory_offset = 0; ++progress; }
-                return false;
-            }
-            if (!batch.plan.count && !end) return false;
+            directories_done = true; directory_offset = 0; ++progress;
+            return false;
         }
-        const bool empty = !batch.plan.count;
-        // Only a digest shard can have document.part in its parent. Direct
-        // day files have no rename partner in the wide legacy report root.
+        // Only digest shards can share a chain with their parent's document.part.
         const char *leaf = strrchr(path, '/') + 1;
         char peer[192];
-        const bool shard = !empty && strlen(leaf) == 2 && strspn(leaf, "0123456789abcdef") == 2;
+        const bool shard = strlen(leaf) == 2 && strspn(leaf, "0123456789abcdefABCDEF") == 2;
         if (shard) snprintf(peer, sizeof(peer), "%.*s/_alias", int(leaf - path - 1), path);
         const char *peers[] = {peer};
         auto result = SdStorage::CleanupResult::Done;
+        bool empty = false;
         const unsigned removed = batch.plan.removed, visited = batch.plan.visited, phase = batch.plan.phase;
         const bool ok = session.mutate("/airbridge/report", [&](fs::FS &) {
             if (!AirSenseState::local_background_allowed() ||
                 files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
                 mount != SdStorage::mount_revision() || epoch != SdStorage::card_epoch()) return false;
+            result = SdStorage::cleanup_step(path, batch, shard ? peers : nullptr, shard ? 1 : 0, true);
+            empty = result == SdStorage::CleanupResult::Done && !batch.plan.count;
             if (empty) return SdStorage::remove_file(path);
-            result = SdStorage::cleanup_step(path, batch, shard ? peers : nullptr, shard ? 1 : 0);
             return result != SdStorage::CleanupResult::Failed;
         });
-        if (!ok) { batch = {}; directory_offset = 0; return false; }
+        if (!ok) { batch = {}; directory_offset = 0; directories_done = false; return false; }
         if (batch.plan.visited != visited || batch.plan.removed != removed || batch.plan.phase != phase) ++progress;
         if (empty || batch.plan.removed != removed) cache_usage_known = false;
         if (result != SdStorage::CleanupResult::Done) return false;

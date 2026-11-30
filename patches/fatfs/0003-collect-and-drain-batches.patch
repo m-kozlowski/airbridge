@@ -1,0 +1,97 @@
+--- a/ff.c
++++ b/ff.c
+@@ -5236,6 +5236,36 @@
+     res = validate(&dir->obj, &fs);
+     if (res != FR_OK) LEAVE_FF(fs, res);
+     INIT_NAMBUF(fs);
++    if (batch->phase == 5) {
++        /* Selection uses directory identities, never opens individual files.
++         * Rewind afterwards: an alias may precede the selected entry. */
++        if (!batch->filesystem) {
++            batch->filesystem = fs; batch->volume = dir->obj.id;
++            batch->parent = dir->obj.sclust;
++        } else if (batch->filesystem != fs || batch->volume != dir->obj.id ||
++                   batch->parent != dir->obj.sclust) res = FR_INVALID_OBJECT;
++        if (res == FR_OK) res = dir_sdi(dir, batch->position);
++        for (steps = 0; res == FR_OK && steps < 64; ++steps) {
++            res = DIR_READ_FILE(dir);
++            if (res == FR_NO_FILE) { res = FR_OK; batch->phase = batch->count ? 0 : 3; break; }
++            if (res != FR_OK) break;
++            ++batch->visited;
++            if (!(dir->obj.attr & AM_DIR)) {
++                FF_DELETE_ITEM* item = &batch->files[batch->count++];
++                item->sector = dir->sect; item->slot = (WORD)(dir->dir - fs->win);
++                item->cluster = ld_clust(fs, dir->dir);
++                item->bytes = ld_dword(dir->dir + DIR_FileSize);
++            }
++            batch->position = dir->dptr + SZDIRE;
++            if (batch->count == FF_DELETE_BATCH_MAX) { batch->phase = 0; break; }
++            res = dir_next(dir, 0);
++            if (res == FR_NO_FILE) { res = FR_OK; batch->phase = batch->count ? 0 : 3; break; }
++        }
++        if (batch->phase != 5) batch->position = 0;
++        if (res != FR_OK) batch->phase = 4;
++        FREE_NAMBUF();
++        LEAVE_FF(fs, res);
++    }
+     if (!batch->count || batch->count > FF_DELETE_BATCH_MAX || batch->phase > 3) {
+         res = FR_INVALID_PARAMETER;
+     } else if (batch->phase == 0) {
+@@ -5330,8 +5360,9 @@
+     LEAVE_FF(fs, res);
+ }
+ 
+-FRESULT f_delete_batch_step (const TCHAR* directory, const TCHAR* const* peers,
+-                             UINT peer_count, FF_DELETE_BATCH* batch)
++static FRESULT delete_batch_run (const TCHAR* directory, const TCHAR* const* peers,
++                             UINT peer_count, FF_DELETE_BATCH* batch, UINT limit,
++                             BYTE all, FF_DELETE_STOP stop, void* context)
+ {
+     FF_DIR dir;
+     FRESULT res, closed;
+@@ -5339,6 +5370,8 @@
+         (batch->phase && batch->peer_count != peer_count)) return FR_INVALID_PARAMETER;
+     if (!batch->phase) batch->peer_count = peer_count;
+     if (batch->phase == 1 && batch->scanning > peer_count) return FR_INVALID_PARAMETER;
++    if (all && !batch->phase && !batch->count) batch->phase = 5;
++    if (stop && stop(context)) return FR_OK;
+     res = f_opendir(&dir, batch->phase == 1 && batch->scanning ? peers[batch->scanning - 1] : directory);
+     if ((res == FR_NO_PATH || res == FR_NO_FILE) && batch->phase == 1 && batch->scanning) {
+         res = finish_batch_scan(batch);
+@@ -5346,12 +5379,35 @@
+         return res;
+     }
+     if (res != FR_OK) { batch->phase = 4; return res; }
+-    res = delete_batch_locked(&dir, batch);
++    UINT removed = batch->removed;
++    do {
++        if (stop && stop(context)) { res = FR_OK; break; }
++        res = delete_batch_locked(&dir, batch);
++        if (limit == 1) break;
++        /* Keep this directory open across removals; check the owner between
++         * files. Each unlink still syncs before the next identity is used. */
++    } while (res == FR_OK && batch->phase == 2 &&
++             dir.obj.sclust == batch->parent && batch->removed - removed < limit);
+     closed = f_closedir(&dir);
+     if (res == FR_OK) res = closed;
+     if (res != FR_OK) batch->phase = 4;
+     return res;
+ }
++
++FRESULT f_delete_batch_step (const TCHAR* directory, const TCHAR* const* peers,
++                             UINT peer_count, FF_DELETE_BATCH* batch)
++{
++    return delete_batch_run(directory, peers, peer_count, batch, 1, 0, 0, 0);
++}
++
++FRESULT f_delete_batch_run (const TCHAR* directory, const TCHAR* const* peers,
++                            UINT peer_count, FF_DELETE_BATCH* batch, BYTE all,
++                            FF_DELETE_STOP stop, void* context)
++{
++    return delete_batch_run(directory, peers, peer_count, batch,
++                            FF_DELETE_BATCH_MAX, all, stop, context);
++}
++
+ 
+ 
+ /*-----------------------------------------------------------------------*/

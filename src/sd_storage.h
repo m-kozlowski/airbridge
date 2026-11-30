@@ -299,8 +299,6 @@ private:
     friend class Writer;
 };
 
-struct CleanupBatch;
-
 class Reader {
 public:
     struct Entry {
@@ -321,8 +319,6 @@ public:
     // Only a missing FAT path, not a failed admission, allocation or read.
     bool directory_missing() const { return missing_directory_; }
     bool next(Entry &entry, bool &end);
-    // Select this open file for guarded batch deletion; no second path lookup.
-    bool select_cleanup(CleanupBatch &batch);
     // Absolute file offset through UINT32_MAX, including EOF; failure keeps offset.
     bool seek(uint64_t offset);
     // One exact offset read, at most READ_CHUNK_BYTES, in one executor step.
