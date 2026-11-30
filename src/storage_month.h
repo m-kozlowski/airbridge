@@ -107,8 +107,13 @@ struct Table {
         return scan_on(access, prefix, work, visit, context);
     }
     static State scan_on(const typename Io::Session &access, const char *prefix, Work &work,
-                         Visitor visit, void *context, Checkpoint checkpoint = nullptr, void *owner = nullptr) {
+                         Visitor visit, void *context, Checkpoint checkpoint = nullptr, void *owner = nullptr,
+                           const typename Engine::Bank *verified = nullptr) {
         work.engine.reset();
+        if (verified) {
+            work.engine.banks[0]=verified[0]; work.engine.banks[1]=verified[1];
+            work.engine.walk_phase=2;
+        }
         auto &e = work.engine;
         while (e.walk_phase < 2) {
             if (checkpoint && !checkpoint(owner)) return State::Failed;
@@ -260,8 +265,13 @@ struct Table {
     static bool rewrite_on(const typename Io::Session &access, const char *prefix, Work &work,
                            Visitor keep, void *context, const Row *added = nullptr,
                            typename Engine::Append append = nullptr, uint32_t count = 0,
-                           Checkpoint checkpoint = nullptr, void *owner = nullptr) {
+                           Checkpoint checkpoint = nullptr, void *owner = nullptr,
+                           const typename Engine::Bank *verified = nullptr) {
         work.engine.reset();
+        if (verified) {
+            work.engine.banks[0]=verified[0]; work.engine.banks[1]=verified[1];
+            work.engine.walk_phase=2;
+        }
         auto &e = work.engine;
         e.append = append; e.append_count = count;
         for (;;) {
@@ -270,10 +280,11 @@ struct Table {
             const auto walk = e.walk_phase;
             const auto offset = e.offset;
             const auto pending = e.pending_input;
-            if (e.step(access, prefix, keep, context, work.bytes, work.reader,
+            if (e.template step<std::is_same<Io, StorageBanks::SessionIo>::value>(
+                       access, prefix, keep, context, work.bytes, work.reader,
                        sizeof(work.bytes), nullptr, added)) return access.valid();
             if (phase == e.phase && walk == e.walk_phase && offset == e.offset &&
-                pending == e.pending_input) return false;
+                pending == e.pending_input) { work.reader.reader.close(); return false; }
         }
     }
 };

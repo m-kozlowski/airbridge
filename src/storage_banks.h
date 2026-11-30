@@ -232,6 +232,7 @@ struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
         memset(header, 0, sizeof(header)); count = written = 0; pending_rows = pending_input = 0;
         source = -1; phase = Begin;
     }
+    template<bool Retained = false>
     bool chunk(const typename Io::Session &session, const char *prefix, Visitor keep,
                void *context, uint8_t *block, BankRead &io, size_t capacity, bool copying, bool (*cancelled)(void *), const Row *added) {
         const auto &bank = banks[source];
@@ -252,15 +253,16 @@ struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
             return true;
         }
         auto &reader = io.reader;
-        if (!Traits::path(prefix, unsigned(source), path) || !reader.open(session, path) ||
+        if (!Traits::path(prefix, unsigned(source), path)) return false;
+        if (!reader && (!reader.open(session, path) ||
             reader.read(block, HEADER_BYTES) != HEADER_BYTES ||
             SdStorage::get_le32(block + 12) != bank.generation ||
             SdStorage::get_le32(block + 16) != bank.count || memcmp(block + 24, bank.digest, 32) ||
-            crc32_ieee(block, 60) != SdStorage::get_le32(block + 60) ||
-            !reader.seek(HEADER_BYTES + uint64_t(offset) * ROW_BYTES)) return false;
+            crc32_ieee(block, 60) != SdStorage::get_le32(block + 60))) return false;
+        if (!reader.seek(HEADER_BYTES + uint64_t(offset) * ROW_BYTES)) return false;
         const size_t n = std::min<size_t>(capacity / ROW_BYTES, bank.count - offset);
         if (reader.read(block, n * ROW_BYTES) != n * ROW_BYTES) return false;
-        reader.close();
+        if (!Retained || offset + n == bank.count) reader.close();
         size_t used = 0;
         for (size_t i = 0; i < n; ++i) {
             auto &row = io.row;
@@ -298,6 +300,7 @@ struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
         SdStorage::put_le32(header + 20, Traits::identity(prefix)); memcpy(header + 24, hash, 32);
         SdStorage::put_le32(header + 60, crc32_ieee(header, 60));
     }
+    template<bool Retained = false>
     bool step(const typename Io::Session &session, const char *prefix, Visitor keep,
               void *context, uint8_t *block, BankRead &io, size_t capacity,
               bool (*cancelled)(void *), const Row *added = nullptr) {
@@ -307,7 +310,7 @@ struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
         if (!adding && cancelled && cancelled(context)) return false;
         if (phase == Begin) {
             if (walk_phase < 2) {
-                walk(session, prefix, nullptr, context, block, adding ? nullptr : cancelled, io, capacity);
+                walk(session, prefix, nullptr, context, block, adding ? nullptr : cancelled, io, capacity, Retained);
                 return false;
             }
             source = chosen_bank(banks);
@@ -327,7 +330,7 @@ struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
         }
         const auto &bank = banks[source];
         if (phase == Hash) {
-            if (offset < bank.count) { chunk(session, prefix, keep, context, block, io, capacity, false, cancelled, added); return false; }
+            if (offset < bank.count) { chunk<Retained>(session, prefix, keep, context, block, io, capacity, false, cancelled, added); return false; }
             phase = HashAdded; return false;
         }
         if (phase == HashAdded) {
@@ -363,7 +366,7 @@ struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
             offset = written = pending_input = 0; phase = Copy; return false;
         }
         if (phase == Copy) {
-            if (offset < bank.count) { chunk(session, prefix, keep, context, block, io, capacity, true, cancelled, added); return false; }
+            if (offset < bank.count) { chunk<Retained>(session, prefix, keep, context, block, io, capacity, true, cancelled, added); return false; }
             phase = CopyAdded; return false;
         }
         if (phase == CopyAdded) {
@@ -405,7 +408,7 @@ struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
         if (phase == Check) {
             const unsigned target = unsigned(source ^ 1);
             if (walk_phase == target) {
-                walk(session, prefix, nullptr, context, block, adding ? nullptr : cancelled, io, capacity);
+                walk(session, prefix, nullptr, context, block, adding ? nullptr : cancelled, io, capacity, Retained);
                 return false;
             }
             const auto &checked = banks[target];

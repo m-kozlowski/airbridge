@@ -87,6 +87,7 @@ struct Receipts {
     const Session &sd;
     const std::string &account;
     const OxiExport::Progress &progress;
+    ExportRecords::Batch &records;
     struct Day {
         Folder f;
         uint64_t revision = 0;
@@ -104,7 +105,7 @@ struct Receipts {
         const auto path = relative(o);
         uint64_t rev, saved;
         if (!OxiExport::revision(sd, OximetryCsv::source_day(o.source,day(o)), rev)) return nullptr;
-        const auto receipt = OxiExport::read(sd, account + "/ox/" + path + ".done", saved);
+        const auto receipt = OxiExport::read(sd, account + "/ox/" + path + ".done", saved, &records);
         if (receipt == OxiExport::Read::Error) return nullptr;
         auto &d = cache[slot++ % 4];
         bool force=progress.full;
@@ -120,7 +121,7 @@ struct Receipts {
         if (!d) return false;
         auto f = file(c);
         File::Stamp saved{};
-        const auto receipt = read(sd, f.receipt + ".done", saved);
+        const auto receipt = read(sd, f.receipt + ".done", saved, &records);
         if (receipt == Read::Error) return false;
         if (d->clean && receipt == Read::Ok) {
             c.published = c.confirmed = true;
@@ -140,7 +141,7 @@ struct Receipts {
         clean = d->clean;
         if (!clean) return true;
         File::Stamp stamp;
-        const auto receipt = OxiExport::read(sd, account + "/ox/" + relative(o) + "/" + o.name + ".done", stamp);
+        const auto receipt = OxiExport::read(sd, account + "/ox/" + relative(o) + "/" + o.name + ".done", stamp, &records);
         clean = receipt == OxiExport::Read::Ok;
         return receipt != OxiExport::Read::Error;
     }
@@ -149,12 +150,12 @@ struct Receipts {
         const auto path = std::string(d.f.source) + "/" + d.f.date;
         uint64_t current;
         return OxiExport::revision(sd, OximetryCsv::source_day(d.f.source,d.f.date), current) &&
-               current == d.revision && OxiExport::save(sd, account + "/ox/" + path + ".done", current);
+               current == d.revision && OxiExport::save(sd, account + "/ox/" + path + ".done", current, &records);
     }
     bool acknowledge(const File &f) const {
-        if (!OxiExport::save(sd, f.receipt + ".done", f.stamp)) return false;
+        if (!OxiExport::save(sd, f.receipt + ".done", f.stamp, &records)) return false;
         const auto journal = f.receipt + ".import";
-        return ExportRecords::erase(sd, journal.c_str());
+        return records.write(journal.c_str(),nullptr,0,false);
     }
 };
 
@@ -172,7 +173,8 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     if (pref.empty()) return true;
     auto *mem = aircannect::Memory::alloc_large(sizeof(CatalogWork), false);
     if (!mem) return false;
-    std::unique_ptr<CatalogWork, decltype(&aircannect::Memory::free)> work(new(mem) CatalogWork{},aircannect::Memory::free);
+    const auto destroy=[](CatalogWork *p) { p->~CatalogWork(); aircannect::Memory::free(p); };
+    std::unique_ptr<CatalogWork, decltype(destroy)> work(new(mem) CatalogWork{},destroy);
     auto &catalog = work->catalog;
     auto &progress=work->progress;
     auto policy=crc32_ieee_initial();
@@ -185,8 +187,8 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     if (!progress.full && !progress.count) return !stop();
     if (!catalog.open(sd,id)) return false;
     if (!progress.full) {
-        for (unsigned i=0; i<progress.view.changes.count && !progress.full; ++i) {
-            const auto &e=progress.view.changes.entries[i];
+        for (unsigned i=0; i<progress.view->changes.count && !progress.full; ++i) {
+            const auto &e=progress.view->changes.entries[i];
             if (e.generation<=progress.checkpoint.generation || e.to<=e.from) continue;
             UtcIndex::Cursor cursor{};
             for (;;) {
@@ -206,6 +208,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
             return order ? order<0 : a.date>b.date;
         });
     }
+    progress.release_changes();
     char selected[sizeof(Original::device)]{};
     if (pref != "auto" && !progress.full && *progress.checkpoint.device)
         strlcpy(selected,progress.checkpoint.device,sizeof(selected));
@@ -227,7 +230,8 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         if (ambiguous || !*selected) return !stop();
     }
     strlcpy(progress.checkpoint.device,selected,sizeof(progress.checkpoint.device));
-    Receipts receipts{sd,account,progress,{}};
+    ExportRecords::Batch records(sd);
+    Receipts receipts{sd,account,progress,records,{}};
     Receipts::Day folder;
     bool complete = true;
     auto finish = [&] {
@@ -236,7 +240,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
             OxiExport::Day d{}; strcpy(d.source,folder.f.source); d.date=strtoul(folder.f.date,nullptr,10);
             progress.pending(d);
         }
-        return count_only || !complete || receipts.finish(folder);
+        return (count_only || !complete || receipts.finish(folder)) && records.finish();
     };
     unsigned date_index=0;
     RecordingRow key{};

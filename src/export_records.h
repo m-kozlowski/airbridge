@@ -48,8 +48,19 @@ inline bool checkpoint_path(const char *legacy, char (&out)[160]) {
     Address where;
     return address(legacy, where) && snprintf(out, sizeof(out), "%s/ox.progress", where.account) < int(sizeof(out));
 }
+// Only ExportSync mutates receipts. External mutations use FileScope::Export.
+inline uint32_t writes = 0;
+struct ImportProof {
+    char account[80]{};
+    typename Table::Engine::Bank bank;
+    uint32_t mount = 0, revision = 0;
+    unsigned slot = 0;
+};
+inline ImportProof imports[2];
+inline unsigned import_slot = 0;
 inline bool raw_write(const SdStorage::Session &session, const Address &where,
                       const char *key, const uint8_t *bytes, size_t size, bool present, Table::Work &work) {
+    ++writes;
     return Table::put_on(session, where.month, key, bytes, size, present, work);
 }
 inline State raw_read(const SdStorage::Session &session, const Address &where,
@@ -63,9 +74,35 @@ inline bool prepare(const SdStorage::Session &session, const char *legacy, Table
     Address where;
     if (!address(legacy, where)) return false;
     char manifest[160]; snprintf(manifest, sizeof(manifest), "%s/import", where.account);
+    const auto mount=SdStorage::mount_revision();
+    const auto revision=SdStorage::files_revision(SdStorage::FileScope::Export);
+    for (const auto &proof:imports) if (!strcmp(proof.account,where.account) &&
+        proof.mount==mount && proof.revision==revision) {
+        if (!Table::Traits::path(manifest,proof.slot,work.reader.path)) return false;
+        auto &reader=work.reader.reader;
+        if (!reader.open(session,work.reader.path)) {
+            if (!reader.missing()) return false;
+            break;
+        }
+        if (reader.size()>=64 && reader.read(work.bytes,64)!=64) { reader.close(); return false; }
+        const bool same=reader.size()==64+uint64_t(proof.bank.count)*Table::Traits::ROW_BYTES+32 &&
+            work.engine.bound(work.bytes,proof.bank);
+        reader.close();
+        if (same) return true;
+        break;
+    }
+    const auto remember=[&] {
+        const int slot=StorageBanks::chosen_bank(work.engine.banks);
+        if (slot<0) return false;
+        auto &proof=imports[import_slot++%2];
+        strcpy(proof.account,where.account); proof.slot=slot; proof.bank=work.engine.banks[slot];
+        proof.mount=SdStorage::mount_revision();
+        proof.revision=SdStorage::files_revision(SdStorage::FileScope::Export);
+        return true;
+    };
     Table::Row marker;
     auto state = Table::get_on(session, manifest, "complete", work, marker);
-    if (state == State::Ready) return marker.present && marker.size == 1 && marker.data[0] == 1;
+    if (state == State::Ready) return marker.present && marker.size == 1 && marker.data[0] == 1 && remember();
     if (state != State::Missing) return false;
     char directory[48];
     const char *slash = strchr(legacy + strlen("/airbridge/"), '/');
@@ -112,7 +149,7 @@ inline bool prepare(const SdStorage::Session &session, const char *legacy, Table
         listing.close();
     }
     const uint8_t complete = 1;
-    return Table::put_on(session, manifest, "complete", &complete, 1, true, work);
+    return Table::put_on(session, manifest, "complete", &complete, 1, true, work) && remember();
 }
 inline State read(const SdStorage::Session &session, const char *legacy,
                   uint8_t *bytes, size_t capacity, size_t &size) {
@@ -138,4 +175,176 @@ inline bool write(const SdStorage::Session &session, const char *legacy,
 inline bool erase(const SdStorage::Session &session, const char *legacy) {
     return write(session, legacy, nullptr, 0, false);
 }
+
+// One export turn owns this cache. It stages only acknowledgements; remote
+// import identities still use write() and become durable before upload.
+class Batch {
+    struct Receipt {
+        char key[48]{};
+        uint8_t data[24]{};
+        uint8_t size = 0;
+        bool present = false, dirty = false;
+    };
+    struct Slot {
+        char month[160]{}, day[9]{};
+        typename Table::Engine::Bank banks[2];
+        Receipt records[6];
+        uint32_t writes = 0;
+        unsigned count = 0;
+        bool overflow = false;
+    };
+    using Ptr = std::unique_ptr<Slot, decltype(&aircannect::Memory::free)>;
+    Ptr slots[2]{{nullptr, aircannect::Memory::free}, {nullptr, aircannect::Memory::free}};
+    const SdStorage::Session &sd;
+    uint32_t revision, mount;
+    bool prepared = false;
+    unsigned next = 0;
+
+    bool valid() const {
+        return sd.valid() && revision == SdStorage::files_revision(SdStorage::FileScope::Export) &&
+               mount == SdStorage::mount_revision();
+    }
+    static const char *short_key(const char *key) { return key[8]=='/' ? key+9 : key; }
+    static bool matches(const Slot &s, const Table::Row &r, const Receipt &v) {
+        return !strncmp(r.key,s.day,8) && !strcmp(short_key(r.key),v.key);
+    }
+    bool load(Slot &slot, const Address &where, const char *legacy) {
+        StorageMonths::Owned<Table> work;
+        if (!work.value || !valid() || (!prepared && !prepare(sd,legacy,*work.value))) return false;
+        if (!prepared) revision=SdStorage::files_revision(SdStorage::FileScope::Export);
+        prepared=true;
+        slot={}; strcpy(slot.month,where.month); memcpy(slot.day,where.key,8);
+        struct Collect { Slot &slot; Table::Work &work; uint32_t generation=0; } collect{slot,*work.value};
+        const auto visitor=[](const Table::Row &row,void *ctx) {
+            auto &c=*static_cast<Collect *>(ctx); auto &s=c.slot;
+            const auto generation=c.work.engine.banks[c.work.engine.walk_phase&1].generation;
+            if (generation<c.generation) return true;
+            if (generation>c.generation) {
+                c.generation=generation; s.count=0; s.overflow=false;
+                for (auto &r:s.records) r={};
+            }
+            if (strncmp(row.key,s.day,8) || !row.present) return true;
+            const char *key=short_key(row.key);
+            const auto len=strlen(key);
+            if (len<5 || strcmp(key+len-5,".done")) return true;
+            if (s.count==6 || len>=sizeof(Receipt::key) || row.size>sizeof(Receipt::data)) {
+                s.overflow=true; return true;
+            }
+            auto &r=s.records[s.count++]; strcpy(r.key,key);
+            memcpy(r.data,row.data,row.size); r.size=row.size; r.present=true;
+            return true;
+        };
+        auto &engine=work.value->engine;
+        while (engine.walk_phase<2) {
+            const auto result=engine.walk(sd,slot.month,visitor,&collect,work.value->bytes,nullptr,
+                                         work.value->reader,sizeof(work.value->bytes),true);
+            if (result==State::Failed || result==State::Invalid) return false;
+        }
+        const int chosen=StorageBanks::chosen_bank(engine.banks);
+        auto state=chosen<0 ? StorageBanks::bank_failure(engine.banks) : State::Ready;
+        if (chosen>=0 && engine.banks[chosen].generation!=collect.generation) {
+            collect.generation=0; slot.count=0; slot.overflow=false;
+            for (auto &r:slot.records) r={};
+            state=Table::scan_on(sd,slot.month,*work.value,visitor,&collect);
+        }
+        slot.writes=ExportRecords::writes;
+        slot.banks[0]=work.value->engine.banks[0]; slot.banks[1]=work.value->engine.banks[1];
+        return valid() && (state==State::Ready || state==State::Missing);
+    }
+    Slot *get(const char *legacy, Address &where) {
+        if (!valid() || !address(legacy,where) || !strstr(where.month,"/ox/") ||
+            strspn(where.key,"0123456789")<8) return nullptr;
+        for (auto &p:slots) if (p && !strcmp(p->month,where.month) && !strncmp(p->day,where.key,8)) return p.get();
+        auto &p=slots[next++%2];
+        if (p && !flush(*p)) return nullptr;
+        if (!p) {
+            auto *mem=aircannect::Memory::alloc_large(sizeof(Slot),false);
+            if (!mem) return nullptr;
+            p.reset(new(mem) Slot{});
+        }
+        return load(*p,where,legacy) ? p.get() : nullptr;
+    }
+    bool flush(Slot &slot) {
+        unsigned count=0;
+        for (const auto &r:slot.records) count+=r.dirty;
+        if (!count) return valid();
+        StorageMonths::Owned<Table> work;
+        if (!work.value || !valid()) return false;
+        auto &w=*work.value;
+        bool same=true;
+        for (unsigned i=0;slot.writes!=ExportRecords::writes && i<2;++i) {
+            if (!Table::Traits::path(slot.month,i,w.reader.path)) return false;
+            auto &input=w.reader.reader;
+            if (!input.open(sd,w.reader.path)) {
+                if (!input.missing()) return false;
+                same &= slot.banks[i].state==State::Missing;
+            } else {
+                if (input.size()>=64 && input.read(w.bytes,64)!=64) { input.close(); return false; }
+                same &= slot.banks[i].state==State::Ready &&
+                    input.size()==64+uint64_t(slot.banks[i].count)*Table::Traits::ROW_BYTES+32 &&
+                    w.engine.bound(w.bytes,slot.banks[i]);
+                input.close();
+            }
+        }
+        if (!same) {
+            const auto state=Table::scan_on(sd,slot.month,w,nullptr,nullptr);
+            if (state!=State::Ready && state!=State::Missing) return false;
+            slot.banks[0]=w.engine.banks[0]; slot.banks[1]=w.engine.banks[1];
+        }
+        if (!Table::Traits::path(slot.month,0,w.reader.path) || !sd.ensure_parent(w.reader.path,false)) return false;
+        revision=SdStorage::files_revision(SdStorage::FileScope::Export);
+        ++ExportRecords::writes;
+        const bool ok=Table::rewrite_on(sd,slot.month,w,[](const Table::Row &row,void *ctx) {
+            const auto &s=*static_cast<Slot *>(ctx);
+            for (const auto &r:s.records) if (r.dirty && matches(s,row,r)) return false;
+            return true;
+        },&slot,nullptr,[](uint32_t index,Table::Row &row,void *ctx) {
+            const auto &s=*static_cast<Slot *>(ctx);
+            for (const auto &r:s.records) if (r.dirty && !index--) {
+                row={};
+                if (strlen(r.key)==13 && !strcmp(r.key+8,".done")) strcpy(row.key,r.key);
+                else snprintf(row.key,sizeof(row.key),"%s/%s",s.day,r.key);
+                row.present=r.present; row.size=r.size; memcpy(row.data,r.data,r.size);
+                return true;
+            }
+            return false;
+        },count,nullptr,nullptr,slot.banks);
+        if (!ok || !valid()) return false;
+        slot.banks[0]=w.engine.banks[0]; slot.banks[1]=w.engine.banks[1];
+        slot.writes=ExportRecords::writes;
+        for (auto &r:slot.records) r.dirty=false;
+        return true;
+    }
+public:
+    explicit Batch(const SdStorage::Session &session):sd(session),
+        revision(SdStorage::files_revision(SdStorage::FileScope::Export)),mount(SdStorage::mount_revision()) {}
+    State read(const char *legacy,uint8_t *bytes,size_t capacity,size_t &size) {
+        Address where; auto *s=get(legacy,where);
+        if (!s) return State::Failed;
+        for (const auto &r:s->records) if (!strcmp(r.key,short_key(where.key))) {
+            if (!r.present) return State::Missing;
+            if (r.size>capacity) return State::Invalid;
+            size=r.size; memcpy(bytes,r.data,size); return State::Ready;
+        }
+        return s->overflow ? ExportRecords::read(sd,legacy,bytes,capacity,size) : State::Missing;
+    }
+    bool write(const char *legacy,const uint8_t *bytes,size_t size,bool present=true) {
+        Address where; auto *s=get(legacy,where);
+        if (!s || size>sizeof(Receipt::data) || strlen(short_key(where.key))>=sizeof(Receipt::key)) return false;
+        Receipt *target=nullptr;
+        for (auto &r:s->records) if (!strcmp(r.key,short_key(where.key))) { target=&r; break; }
+        if (!target) for (auto &r:s->records) if (!*r.key) { target=&r; break; }
+        if (!target) {
+            if (!flush(*s)) return false;
+            target=&s->records[0]; s->overflow=true;
+        }
+        if (!strcmp(target->key,short_key(where.key)) && target->present==present &&
+            target->size==size && (!size || !memcmp(target->data,bytes,size))) return true;
+        *target={}; strcpy(target->key,short_key(where.key)); target->size=size;
+        target->present=present; target->dirty=true;
+        if (size) memcpy(target->data,bytes,size);
+        return true;
+    }
+    bool finish() { for (auto &s:slots) if (s && !flush(*s)) return false; return valid(); }
+};
 }

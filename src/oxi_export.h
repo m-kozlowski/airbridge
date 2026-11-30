@@ -16,10 +16,11 @@ inline Read open(const Session &sd, const std::string &path, Reader &file) {
     return sd.run([&](fs::FS &fs) { return !fs.exists(path.c_str()); }) ? Read::Missing : Read::Error;
 }
 
-template<class T> Read read(const Session &sd, const std::string &path, T &value) {
+template<class T> Read read(const Session &sd, const std::string &path, T &value, ExportRecords::Batch *batch = nullptr) {
     if constexpr (sizeof(T) <= 80) {
         size_t bytes = 0;
-        const auto state = ExportRecords::read(sd, path.c_str(), reinterpret_cast<uint8_t *>(&value), sizeof(value), bytes);
+        const auto state = batch ? batch->read(path.c_str(), reinterpret_cast<uint8_t *>(&value), sizeof(value), bytes) :
+            ExportRecords::read(sd, path.c_str(), reinterpret_cast<uint8_t *>(&value), sizeof(value), bytes);
         return state == ExportRecords::State::Missing ? Read::Missing :
             state == ExportRecords::State::Ready && bytes == sizeof(value) ? Read::Ok : Read::Error;
     }
@@ -32,9 +33,10 @@ template<class T> Read read(const Session &sd, const std::string &path, T &value
         ? Read::Ok : Read::Error;
 }
 
-template<class T> bool save(const Session &sd, const std::string &path, const T &value) {
+template<class T> bool save(const Session &sd, const std::string &path, const T &value, ExportRecords::Batch *batch = nullptr) {
     if constexpr (sizeof(T) <= 80)
-        return ExportRecords::write(sd, path.c_str(), reinterpret_cast<const uint8_t *>(&value), sizeof(value));
+        return batch ? batch->write(path.c_str(), reinterpret_cast<const uint8_t *>(&value), sizeof(value)) :
+            ExportRecords::write(sd, path.c_str(), reinterpret_cast<const uint8_t *>(&value), sizeof(value));
     char checkpoint[160];
     if (!ExportRecords::checkpoint_path(path.c_str(), checkpoint)) return false;
     const std::string target = checkpoint, part = target + ".part";
@@ -132,15 +134,21 @@ struct Progress {
         Day pending[Pending]{};
         uint32_t crc = 0;
     } checkpoint;
-    View view;
-    Day days[Days]{};
+    View *view = nullptr;
+    Day *days = nullptr;
+    uint64_t archive = 0;
+    uint32_t generation = 0;
     unsigned count = 0;
     bool full = true, ready = false, overflow = false;
 
+    ~Progress() { aircannect::Memory::free(view); aircannect::Memory::free(days); }
+    void release_changes() { aircannect::Memory::free(view); view = nullptr; }
     void add(const Day &day) {
         for (unsigned i=0; i<count; ++i) if (days[i]==day) return;
         if (count==Days) { full=true; return; }
-        days[count++]=day;
+        auto *next = static_cast<Day *>(aircannect::Memory::realloc_large(days, (count+1)*sizeof(Day)));
+        if (!next) { full=true; return; }
+        days=next; days[count++]=day;
     }
     void pending(const Day &day) {
         for (unsigned i=0; i<checkpoint.count; ++i) if (checkpoint.pending[i]==day) return;
@@ -148,13 +156,17 @@ struct Progress {
         checkpoint.pending[checkpoint.count++]=day;
     }
     void begin(const Session &sd,const std::string &account,uint32_t policy) {
-        ready=changes(view);
+        release_changes();
+        view=static_cast<View *>(aircannect::Memory::alloc_large(sizeof(View)));
+        if (view) new(view) View{};
+        ready=view && changes(*view);
+        archive=ready ? view->archive : 0; generation=ready ? view->generation : 0;
         const auto state=read(sd,account+"/ox.progress",checkpoint);
         const bool valid=state==Read::Ok && checkpoint.magic==0x3158504f && checkpoint.policy==policy &&
             checkpoint.count<=Pending && memchr(checkpoint.device,0,sizeof(checkpoint.device)) &&
             checkpoint.crc==crc32_ieee(reinterpret_cast<const uint8_t *>(&checkpoint),offsetof(Checkpoint,crc));
-        full=!ready || !valid || checkpoint.archive!=view.archive ||
-            checkpoint.generation<view.changes.floor || checkpoint.generation>view.generation;
+        full=!ready || !valid || checkpoint.archive!=archive ||
+            checkpoint.generation<view->changes.floor || checkpoint.generation>generation;
         if (!full) {
             for (unsigned i=0; i<checkpoint.count; ++i) {
                 const auto &d=checkpoint.pending[i];
@@ -162,8 +174,8 @@ struct Progress {
                     d.date<10000000 || d.date>99999999) { full=true; break; }
                 add(d);
             }
-            for (unsigned i=0; i<view.changes.count; ++i) {
-                const auto &e=view.changes.entries[i];
+            for (unsigned i=0; i<view->changes.count; ++i) {
+                const auto &e=view->changes.entries[i];
                 if (e.generation>checkpoint.generation) add(e.day);
             }
         }
@@ -173,11 +185,11 @@ struct Progress {
     }
     bool finish(const Session &sd,const std::string &account,bool count_only) {
         if (count_only || !ready || overflow ||
-            (!full && !count && checkpoint.generation==view.generation)) return true;
+            (!full && !count && checkpoint.generation==generation)) return true;
         View now;
-        if (!changes(now) || now.archive!=view.archive || now.generation!=view.generation) return false;
+        if (!changes(now) || now.archive!=archive || now.generation!=generation) return false;
         checkpoint.magic=0x3158504f;
-        checkpoint.archive=view.archive; checkpoint.generation=view.generation;
+        checkpoint.archive=archive; checkpoint.generation=generation;
         checkpoint.crc=crc32_ieee(reinterpret_cast<const uint8_t *>(&checkpoint),offsetof(Checkpoint,crc));
         return save(sd,account+"/ox.progress",checkpoint);
     }
@@ -189,8 +201,11 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
     using namespace OxiArchive;
     auto *mem=aircannect::Memory::alloc_large(sizeof(Progress),sizeof(Progress)<=4096);
     if (!mem) return false;
-    std::unique_ptr<Progress,decltype(&aircannect::Memory::free)> progress(new(mem) Progress{},aircannect::Memory::free);
+    const auto destroy=[](Progress *p) { p->~Progress(); aircannect::Memory::free(p); };
+    std::unique_ptr<Progress,decltype(destroy)> progress(new(mem) Progress{},destroy);
     progress->begin(sd,account,0);
+    progress->release_changes();
+    ExportRecords::Batch receipts(sd);
     auto walk_day=[&](const Day &day,uint64_t rev,bool force) {
         const std::string source=day.source;
         char number[9]; snprintf(number,sizeof(number),"%08u",unsigned(day.date));
@@ -198,7 +213,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
         const auto state=account+"/ox/"+source+"/"+date;
         uint64_t saved;
         if (stop()) return false;
-        const auto prior=read(sd,state+".done",saved);
+        const auto prior=read(sd,state+".done",saved,&receipts);
         if (prior==Read::Error) return false;
         if (!force && rev && prior==Read::Ok && saved==rev) return true;
         struct Filename { char text[41]; };
@@ -220,17 +235,17 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             if (!inspect(sd,source,name,kind,false,f,eligible)) return false;
             if (!eligible) { complete=false; continue; }
             File::Stamp confirmed{};
-            const auto receipt=read(sd,f.receipt+".done",confirmed);
+            const auto receipt=read(sd,f.receipt+".done",confirmed,&receipts);
             if (receipt==Read::Error) return false;
             if (receipt==Read::Ok && confirmed==f.stamp) continue;
-            if (!visit(f) || (!check_only && !save(sd,f.receipt+".done",f.stamp))) return false;
+            if (!visit(f) || (!check_only && !save(sd,f.receipt+".done",f.stamp,&receipts))) return false;
         }
         if (!complete) progress->pending(day);
         if (!check_only && complete && rev) {
             uint64_t now;
-            if (!revision(sd,dir,now) || now!=rev || !save(sd,state+".done",rev)) return false;
+            if (!revision(sd,dir,now) || now!=rev || !save(sd,state+".done",rev,&receipts)) return false;
         }
-        return true;
+        return receipts.finish();
     };
     if (!progress->full) {
         for (unsigned i=0; i<progress->count; ++i) {
