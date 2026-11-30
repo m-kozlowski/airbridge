@@ -15,6 +15,7 @@
 #include "wifi_setup.h"
 #include "live_stream.h"
 
+#include <algorithm>
 #include <atomic>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
@@ -344,22 +345,34 @@ bool prepare_image(size_t wire_size, size_t image_size, OtaImage::Encoding encod
     bool done = false;
     bool erased = false;
     uint32_t erase_idle_generation = 0;
+    uint32_t erase_ms = 0, max_erase_ms = 0, steps = 0;
     while (!done) {
-        if (millis() - started >= UploadIdleSeconds * 1000) return false;
+        if (millis() - started >= UploadIdleSeconds * 1000) break;
         // A delay alone does not prove IDLE0 ran under competing load.
         if (erased && idle0_generation.load(std::memory_order_relaxed) ==
                           erase_idle_generation) {
             vTaskDelay(1);
             continue;
         }
-        if (!image_writer.prepare_step(done)) {
+        const uint32_t step_started = millis();
+        const bool ok = image_writer.prepare_step(done);
+        const uint32_t step_ms = millis() - step_started;
+        erase_ms += step_ms;
+        max_erase_ms = std::max(max_erase_ms, step_ms);
+        ++steps;
+        if (!ok) {
             error = image_writer.status().error;
-            return false;
+            break;
         }
         erased = true;
         erase_idle_generation = idle0_generation.load(std::memory_order_relaxed);
         if (!done) vTaskDelay(1);
     }
+    Log::logf(CAT_OTA, LOG_INFO,
+        "Prepare result=%s steps=%u erase_ms=%u max_erase_ms=%u elapsed_ms=%u\n",
+        done ? "ready" : error, unsigned(steps), unsigned(erase_ms),
+        unsigned(max_erase_ms), unsigned(millis() - started));
+    if (!done) return false;
     error = nullptr;
     return true;
 }
