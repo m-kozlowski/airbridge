@@ -163,20 +163,25 @@ Step begin(const SdStorage::Session &session) {
 }
 
 bool record(const SdStorage::Session &session, const Entry &entry,
-            const Observation *observed) {
+            const Observation *observed, RecordTiming *timing) {
     if (!current()) return false;
     uint32_t index = 0;
     Entry candidate;
     if (!session.run([&](fs::FS &) {
-        return EdfCatalog::lookup(entry.file_prefix, &candidate, &index) == Lookup::Found &&
-            !strcmp(candidate.therapy_day, entry.therapy_day);
+        const uint32_t started = micros();
+        const auto found = EdfCatalog::lookup(entry.file_prefix, &candidate, &index);
+        if (timing) { timing->lookup_us += uint32_t(micros() - started); ++timing->lookups; }
+        return found == Lookup::Found && !strcmp(candidate.therapy_day, entry.therapy_day);
     }) || index >= LIMIT) return false;
     // A later audit import must not hide a row appended outside this scan.
     if (index > scan.count) { invalidate(); return false; }
     uint8_t row[ROW] = {}, old[ROW] = {};
     bool missing = true;
-    if (!load(session, HEADER + uint64_t(index) * ROW,
-              old, sizeof(old), missing, table_reader)) return false;
+    const uint32_t table_started = micros();
+    const bool loaded = load(session, HEADER + uint64_t(index) * ROW,
+                             old, sizeof(old), missing, table_reader);
+    if (timing) timing->table_us += uint32_t(micros() - table_started);
+    if (!loaded) return false;
     const bool reuse = scan.old_valid && !missing && matches(old, entry);
     memcpy(row, entry.therapy_day, 8);
     memcpy(row + 8, entry.file_prefix, 15);
@@ -199,8 +204,12 @@ bool record(const SdStorage::Session &session, const Entry &entry,
                      entry.therapy_day, entry.file_prefix, SESSION_SUFFIXES[i]);
             SdStorage::Reader reader;
             // It was present in this scan: even ENOENT means the scan raced a change.
-            if (!reader.open(session, path) || reader.size() != 8 ||
-                !reader.read_at(0, value, 8)) return false;
+            const uint32_t started = micros();
+            const bool ok = reader.open(session, path) && reader.size() == 8 &&
+                reader.read_at(0, value, 8);
+            reader.close();
+            if (timing) { timing->crc_us += uint32_t(micros() - started); ++timing->crc_reads; }
+            if (!ok) return false;
         }
         row[26] |= 1u << i;
     }
@@ -276,7 +285,7 @@ void reset() {}
 void close_reader() {}
 size_t scratch_bytes() { return 0; }
 Step begin(const SdStorage::Session &) { return Step::Error; }
-bool record(const SdStorage::Session &, const Entry &, const Observation *) { return false; }
+bool record(const SdStorage::Session &, const Entry &, const Observation *, RecordTiming *) { return false; }
 bool finish(const SdStorage::Session &) { return false; }
 bool ready() { return false; }
 bool stale() { return false; }
