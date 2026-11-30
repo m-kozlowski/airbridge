@@ -12,8 +12,7 @@
 namespace OtaImage {
 namespace {
 constexpr size_t WRITE_BYTES = 4096;
-// One physical sector bounds cache-off time; 64 KiB invokes block erase.
-constexpr size_t ERASE_BYTES = 4096;
+constexpr size_t ERASE_BYTES = 64 * 1024;
 }
 
 const char *encoding_name(Encoding encoding) {
