@@ -69,6 +69,7 @@ inline SdStorage::CleanupResult retire(const SdStorage::Session &session, const 
                  (!strcmp(extension, ".done") || !strcmp(extension, ".import") ||
                   !strcmp(extension, ".part") || !strcmp(extension, ".bak")));
             Table::Row proof;
+            bool superseded = false;
             if (!derived) {
                 Address where;
                 if (!address(path, where) || strlen(entry.name) + 1 >= sizeof(where.key)) {
@@ -76,16 +77,29 @@ inline SdStorage::CleanupResult retire(const SdStorage::Session &session, const 
                 }
                 char key[64]; snprintf(key, sizeof(key), "!%s", entry.name);
                 const auto found = raw_read(session, where, key, *owned.value, proof);
-                if (found == State::Missing) continue;
-                if (found != State::Ready) { batch = {}; return SdStorage::CleanupResult::Failed; }
-                if (!proof.present) continue;
+                if (found != State::Missing && found != State::Ready) {
+                    batch = {}; return SdStorage::CleanupResult::Failed;
+                }
+                if (found == State::Missing || !proof.present) {
+                    // A completed import makes the bank authoritative. Repair
+                    // retirement after an older importer skipped a valid main
+                    // record, without overwriting a newer acknowledgement.
+                    if (level || !legacy_name(entry.name, !strncmp(directory + strlen("/airbridge/"), "smb_", 4)) ||
+                        !extension || (!strcmp(extension, ".part") || !strcmp(extension, ".bak")) ||
+                        entry.size > sizeof(proof.data)) continue;
+                    const auto current = raw_read(session, where, where.key, *owned.value, proof);
+                    if (current == State::Missing) continue;
+                    if (current != State::Ready) { batch = {}; return SdStorage::CleanupResult::Failed; }
+                    if (!proof.present) continue;
+                    superseded = true;
+                }
             }
             if (!session.run([&](fs::FS &) {
                 StorageBanks::FileIo::Reader source;
                 StorageBanks::FileIo::Session access{source};
                 if (!source.open(access, path)) return false;
-                bool matches = derived || source.size() == proof.size;
-                if (matches && !derived) {
+                bool matches = derived || superseded || source.size() == proof.size;
+                if (matches && !derived && !superseded) {
                     if (source.read(owned.value->bytes, proof.size) != proof.size) return false;
                     matches = !memcmp(owned.value->bytes, proof.data, proof.size);
                 }

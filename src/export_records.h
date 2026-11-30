@@ -45,6 +45,26 @@ inline bool address(const char *legacy, Address &out) {
         return Table::path(out.account, date, out.month);
     return snprintf(out.month, sizeof(out.month), "%s/root", out.account) < int(sizeof(out.month));
 }
+// Public producers: ExportSync's session/root markers and SleepHqSync's
+// session markers, inflight journal and per-day journal. Keep retirement and
+// import on the same grammar; arbitrary .done names are not owner records.
+inline bool legacy_name(const char *name, bool smb) {
+    const size_t length = strlen(name);
+    const bool partial = length > 5 && !strcmp(name + length - 5, ".part");
+    const bool backup = length > 4 && !strcmp(name + length - 4, ".bak");
+    if (smb && backup) return false;
+    const size_t base = length - (partial ? 5 : backup ? 4 : 0);
+    if (base == 20 && strspn(name, "0123456789") == 8 && name[8] == '_' &&
+        strspn(name + 9, "0123456789") == 6 && !strncmp(name + 15, ".done", 5)) return true;
+    if (smb) {
+        for (const char *root : {"Identification.tgt.done", "Identification.crc.done", "STR.edf.done"})
+            if (base == strlen(root) && !strncmp(name, root, base)) return true;
+        return false;
+    }
+    return (base == 12 && !strncmp(name, "inflight.bin", base)) ||
+        (base == 16 && !strncmp(name, "day_", 4) && strspn(name + 4, "0123456789") == 8 &&
+         !strncmp(name + 12, ".bin", 4));
+}
 inline bool checkpoint_path(const char *legacy, char (&out)[160]) {
     Address where;
     return address(legacy, where) && snprintf(out, sizeof(out), "%s/ox.progress", where.account) < int(sizeof(out));
@@ -124,13 +144,9 @@ inline bool prepare(const SdStorage::Session &session, const char *legacy, Table
             const size_t length = strlen(entry.name);
             const bool partial = length > 5 && !strcmp(entry.name + length - 5, ".part");
             const bool backup = length > 4 && !strcmp(entry.name + length - 4, ".bak");
-            const size_t base = length - (partial ? 5 : backup ? 4 : 0);
-            const bool known = (base == 12 && !strncmp(entry.name, "inflight.bin", base)) ||
-                (base == 16 && !strncmp(entry.name, "day_", 4) &&
-                 strspn(entry.name + 4, "0123456789") == 8 && !strncmp(entry.name + 12, ".bin", 4)) ||
-                (base == 20 && strspn(entry.name, "0123456789") == 8 && entry.name[8] == '_' &&
-                 strspn(entry.name + 9, "0123456789") == 6 && !strncmp(entry.name + 15, ".done", 5));
-            if (!known) { retained = true; continue; }
+            if (!legacy_name(entry.name, !strncmp(directory + strlen("/airbridge/"), "smb_", 4))) {
+                retained = true; continue;
+            }
             char source[128];
             if (snprintf(source, sizeof(source), "%s/%s", directory, entry.name) >= int(sizeof(source))) { retained = true; continue; }
             if (!address(source, where) || entry.size > sizeof(marker.data) || length + 1 >= sizeof(marker.key)) { retained = true; continue; }
