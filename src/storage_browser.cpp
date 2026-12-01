@@ -639,17 +639,27 @@ bool immutable_file(const std::shared_ptr<Job> &transfer) {
         job.ready(503, "copy_no_memory", nullptr, 0);
         return job.fail("copy_no_memory");
     }
-    job.ready(job.request.range_count ? 206 : 200, nullptr, transfer, length);
-    if (!job.request.range_count) return copy_file(job);
+    if (job.request.range_count <= 1) {
+        // Start HTTP with body bytes already available. An empty first TCP
+        // callback otherwise waits for its poll even after the SD read ends.
+        const uint64_t first = std::min<uint64_t>(length, job.capacity);
+        if ((job.request.range_count && !file.seek(job.request.ranges[0].first)) ||
+            (first && !copy_file(job, nullptr, nullptr, first))) {
+            job.ready(503, "artifact_read_failed", nullptr, 0);
+            return job.fail("artifact_read_failed");
+        }
+        job.ready(job.request.range_count ? 206 : 200, nullptr, transfer, length);
+        return length == first || copy_file(job, nullptr, nullptr, length - first);
+    }
+    job.ready(206, nullptr, transfer, length);
     for (unsigned i = 0; i < job.request.range_count; ++i) {
         const auto &range = job.request.ranges[i];
-        if (job.request.range_count > 1 &&
-            !job.emit(reinterpret_cast<const uint8_t *>(header), range_header(job, i, header))) return false;
+        if (!job.emit(reinterpret_cast<const uint8_t *>(header), range_header(job, i, header))) return false;
         if (!file.seek(range.first) || !copy_file(job, nullptr, nullptr,
             uint64_t(range.last) - range.first + 1)) return job.fail("range_read_failed");
-        if (job.request.range_count > 1 && !job.emit(reinterpret_cast<const uint8_t *>("\r\n"), 2)) return false;
+        if (!job.emit(reinterpret_cast<const uint8_t *>("\r\n"), 2)) return false;
     }
-    return job.request.range_count == 1 || job.emit(reinterpret_cast<const uint8_t *>("--ab-range--\r\n"), 14);
+    return job.emit(reinterpret_cast<const uint8_t *>("--ab-range--\r\n"), 14);
 }
 
 bool archive(Job &job) {

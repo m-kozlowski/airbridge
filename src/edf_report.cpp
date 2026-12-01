@@ -5252,7 +5252,7 @@ bool work_once() {
     publish(State::Building);
     const uint32_t index_started = timing.stamp();
     bool recovered_index = false;
-    if (job && job->request.action == Action::Days && !index_ready) {
+    if (job && job->request.action == Action::Days && !job->request.selected_publications && !index_ready) {
         ReportArtifact::Document document;
         Payload saved;
         if (ReportArtifact::document_lookup(session, Paths::index, nullptr, document) == ReportArtifact::Lookup::Ready &&
