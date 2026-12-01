@@ -54,6 +54,7 @@ static size_t syslog_count = 0;
 static sockaddr_in syslog_remote = {};
 static char syslog_hostname[64] = {};
 static bool boot_pending = false;
+static uint32_t boot_ms;
 static uint32_t local_drops = 0, syslog_drops = 0, serial_drops = 0;
 static uint32_t udp_errors = 0, udp_retries = 0;
 static struct {
@@ -138,6 +139,7 @@ void Log::boot() {
     xSemaphoreTake(log_mutex, portMAX_DELAY);
     portENTER_CRITICAL(&queue_mux);
     local_drops += enqueue(local_queue, LOCAL_QUEUE_DEPTH, local_head, local_count, record);
+    boot_ms = millis();
     boot_pending = true;
     portEXIT_CRITICAL(&queue_mux);
     xSemaphoreGive(log_mutex);
@@ -377,19 +379,32 @@ void Log::poll() {
         char hostname[sizeof(syslog_hostname)];
         memcpy(hostname, syslog_hostname, sizeof(hostname));
         xSemaphoreGive(log_mutex);
-        if (sending_boot) record = boot_record();
+        if (sending_boot) {
+            record = boot_record();
+            const int64_t now = record_time();
+            if (now) record.epoch_ms = now - uint32_t(millis() - boot_ms);
+        }
 
         static const uint8_t severity[] = {3, 4, 6, 7};
         unsigned pri = 16 * 8 + (record.level <= LOG_DEBUG
                                  ? severity[record.level] : 6);
-        char timestamp[25] = "-";
+        char timestamp[30] = "-";
         if (record.epoch_ms) {
             time_t seconds = record.epoch_ms / 1000;
-            struct tm utc;
-            gmtime_r(&seconds, &utc);
-            strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%S", &utc);
-            snprintf(timestamp + 19, sizeof(timestamp) - 19, ".%03uZ",
-                     (unsigned)(record.epoch_ms % 1000));
+            struct tm local;
+            localtime_r(&seconds, &local);
+            char offset[8]{};
+            strftime(offset, sizeof(offset), "%z", &local);
+            strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%S", &local);
+            if (strlen(offset) == 5 && strcmp(offset, "+0000"))
+                snprintf(timestamp + 19, sizeof(timestamp) - 19, ".%03u%.3s:%.2s",
+                         unsigned(record.epoch_ms % 1000), offset, offset + 3);
+            else {
+                struct tm utc;
+                gmtime_r(&seconds, &utc);
+                strftime(timestamp, sizeof(timestamp), "%Y-%m-%dT%H:%M:%S", &utc);
+                snprintf(timestamp + 19, sizeof(timestamp) - 19, ".%03uZ", unsigned(record.epoch_ms % 1000));
+            }
         }
         char line[160];
         format_record(record, line, sizeof(line));
