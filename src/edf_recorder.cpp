@@ -1921,7 +1921,7 @@ struct CatalogAudit {
     AuditItem *days = nullptr, *partials = nullptr, *sessions = nullptr;
     char dir[40] = "/DATALOG";
     SdStorage::DirectoryCursor cursor;
-    bool root_done = false, listed = false;
+    bool root_done = false, listed = false, identity_restarted = false;
     uint32_t retry_at = 0, revision = 0, mount = 0;
     uint64_t epoch = 0;
 };
@@ -1954,7 +1954,7 @@ static void reset_audit() {
     for (auto list : {&audit.days, &audit.partials, &audit.sessions})
         while (*list) pop_item(*list);
     strcpy(audit.dir, "/DATALOG");
-    audit.root_done = audit.listed = false;
+    audit.root_done = audit.listed = audit.identity_restarted = false;
     audit.cursor.reset();
     audit.retry_at = 0;
     audit.revision = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
@@ -2092,6 +2092,12 @@ static bool audit_slice() {
         if (!audit.reader && !audit.reader.open(audit.lease, audit.dir, true, false, &audit.cursor)) {
             end_audit_read();
             if (!audit.cursor.valid()) { reset_audit(); return true; }
+            if (audit.cursor.replaced) {
+                if (audit.identity_restarted) return false;
+                reset_audit();
+                audit.identity_restarted = true;
+                return true;
+            }
             if (!audit.acquire(true)) return true;
             errno = 0;
             bool absent = !storage->exists(audit.dir) && errno == ENOENT;
@@ -2148,14 +2154,14 @@ static bool audit_slice() {
                 return found != EdfCatalog::Lookup::Unavailable;
             })) return false;
             if (found == EdfCatalog::Lookup::Missing && (observed.present & 1)) {
-                end_audit_read();
-                if (!audit.acquire(true)) return true;
-                const bool ok = audit_catalog_entry(audit.days->name, audit.dir,
-                                                    observed.prefix, observed.brp_modified);
-                found = ok ? EdfCatalog::lookup(observed.prefix, &entry) : EdfCatalog::Lookup::Unavailable;
-                SdStorage::release();
-                if (found == EdfCatalog::Lookup::Unavailable) return false;
-                if (!audit.acquire()) return true;
+                // Keep the admitted turn: releasing it before an idle-only
+                // probe repeats this prefix while an export waits in the FIFO.
+                if (!audit.lease.run([&](fs::FS &) {
+                    if (!audit_catalog_entry(audit.days->name, audit.dir,
+                                             observed.prefix, observed.brp_modified)) return false;
+                    found = EdfCatalog::lookup(observed.prefix, &entry);
+                    return found != EdfCatalog::Lookup::Unavailable;
+                })) return false;
             }
             // Copies in another day cannot describe the catalogued sources.
             if (found == EdfCatalog::Lookup::Found &&
@@ -2193,9 +2199,11 @@ static bool audit_slice() {
             end_audit_read();
             if (!audit.sources_finished) return false;
         }
-        if (!audit.acquire(true)) return true;
-        bool ok = save_segment_state("", "", false);
-        SdStorage::release();
+        if (!audit.lease.valid() && !audit.acquire()) return true;
+        const bool ok = audit.lease.run([](fs::FS &) {
+            return save_segment_state("", "", false);
+        });
+        end_audit_read();
         if (ok) {
             aircannect::Memory::free(audit.observations);
             audit.observations = nullptr;

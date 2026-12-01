@@ -306,6 +306,7 @@ struct DirectoryCursor {
     uint64_t epoch = 0;
     uint32_t mount = 0, revision = 0;
     uint32_t cluster = 0, parent = 0, offset = 0;
+    bool replaced = false;
     void reset();
     bool valid() const;
 };

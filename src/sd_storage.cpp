@@ -2282,8 +2282,10 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
             if (position && position->cluster) {
                 char volume[4];
                 snprintf(volume, sizeof(volume), "%u:/", unsigned(local_fat_drive));
+                int replaced = 0;
                 result = f_opendir_cursor(cursor, volume, native, position->cluster,
-                                          position->parent, position->offset);
+                                          position->parent, position->offset, &replaced);
+                position->replaced = replaced;
             } else {
                 // The first cursor must be the root of the audited namespace.
                 if (position && strcmp(path, "/DATALOG")) { delete cursor; return false; }
