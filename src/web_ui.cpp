@@ -1102,7 +1102,7 @@ private:
 
 static bool reportQueryKeys(AsyncWebServerRequest *request) {
     const char *keys[] = {"source", "action", "view", "day", "period", "job",
-                          "revision", "archive_id", "archive", "part", "level", "from_ms", "to_ms", "channels"};
+                          "revision", "archive_id", "archive", "part", "level", "from_ms", "to_ms", "channels", "publications"};
     const size_t count = request->params();
     if (count > sizeof(keys) / sizeof(keys[0])) return false;
     for (size_t i = 0; i < count; i++) {
@@ -1250,6 +1250,10 @@ static void handleReport(AsyncWebServerRequest *request) {
     local.day = static_cast<uint16_t>(day);
     local.period = SleepReport::period_days(static_cast<uint16_t>(period));
     local.revision = static_cast<uint32_t>(revision);
+    if (const auto *selection = request->getParam("publications")) {
+        if (local.action != EdfReport::Action::Days || selection->value() != "selected") { invalid(); return; }
+        local.selected_publications = true;
+    }
     if (local.action == EdfReport::Action::Window || request->hasParam("from_ms") ||
         request->hasParam("to_ms") || request->hasParam("channels")) {
         uint64_t channels = 0;

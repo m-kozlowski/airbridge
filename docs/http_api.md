@@ -360,6 +360,11 @@ completed recording; device reports select the last day the device saved.
 For EDF, `action=summary&view=period&period=1&day=D` returns the seven
 days ending on D, inclusive. Device period requests do not accept `day`.
 Optional EDF `revision` takes the returned `data_revision`.
+For a day picker, `action=days&publications=selected&day=D` lists all dates
+and session counts. It verifies the publication for D (zero selects latest)
+and includes other references already verified by the worker. A response
+marked `publications: "selected"` can omit existing references. The default
+`action=days` verifies the full set.
 
 An EDF period response includes `nights`, ordered by therapy date. Each
 entry contains `day`, `usage` (seconds), `ahi` (events/h), and sample means

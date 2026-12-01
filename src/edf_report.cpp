@@ -18,13 +18,14 @@ namespace EdfReport {
 bool Request::operator==(const Request &other) const {
     return action == other.action && view == other.view && day == other.day &&
         period == other.period && revision == other.revision && archive_id == other.archive_id &&
-        archive == other.archive && part == other.part && raw == other.raw &&
+        archive == other.archive && part == other.part && raw == other.raw && selected_publications == other.selected_publications &&
         from_ms == other.from_ms && to_ms == other.to_ms && channels == other.channels;
 }
 
 bool valid(const Request &request) {
     if (request.action > Action::Window || uint8_t(request.action) == 2 || request.view > View::Period ||
         request.day == UINT16_MAX) return false;
+    if (request.selected_publications && (request.action != Action::Days || request.view != View::Day)) return false;
     if (request.action != Action::Window && (request.channels || request.from_ms || request.to_ms)) return false;
     if (request.action == Action::Oximetry)
         return request.day && request.archive_id && request.archive && request.view == View::Day && (!request.raw || request.part);
@@ -706,7 +707,7 @@ void invalidate_publications() {
     publication_files_revision = SdStorage::files_revision(SdStorage::FileScope::Reports);
 }
 
-CachedPublication *publication_entry(uint16_t day, uint16_t period) {
+CachedPublication *publication_entry(uint16_t day, uint16_t period, bool create = true) {
     if (publication_files_revision != SdStorage::files_revision(SdStorage::FileScope::Reports)) invalidate_publications();
     // Descending days followed by periods: normal cold discovery appends, and
     // index serialization finds retained metadata without another linear scan.
@@ -723,11 +724,15 @@ CachedPublication *publication_entry(uint16_t day, uint16_t period) {
         (period || publications[slot].day == day)) {
         auto &entry = publications[slot];
         // Only the selected end date is retained for each of the six periods.
-        if (entry.day != day) entry = {};
+        if (entry.day != day) {
+            if (!create) return nullptr;
+            entry = {};
+        }
         entry.day = day;
         entry.period = period;
         return &entry;
     }
+    if (!create) return nullptr;
     if (publication_count == publication_capacity) {
         const size_t capacity = std::min(index_count + sizeof(PERIODS) / sizeof(PERIODS[0]),
             std::max(size_t(16), publication_capacity * 2));
@@ -760,9 +765,9 @@ void remember_publication(uint16_t day, uint16_t period, const ReportArtifact::D
 }
 
 ReportArtifact::Lookup lookup_publication(const SdStorage::Session &session,
-    uint16_t day, uint16_t period, const char *prefix, ReportArtifact::Document &document) {
+    uint16_t day, uint16_t period, const char *prefix, ReportArtifact::Document &document, bool read = true) {
     if (!session.valid()) return ReportArtifact::Lookup::Failed;
-    auto *entry = publication_entry(day, period);
+    auto *entry = publication_entry(day, period, read);
     if (entry && entry->state != ReportArtifact::Lookup::Failed) {
         document = {};
         memcpy(document.digest, entry->digest, sizeof(document.digest));
@@ -771,6 +776,7 @@ ReportArtifact::Lookup lookup_publication(const SdStorage::Session &session,
         document.alias = entry->alias;
         return entry->state;
     }
+    if (!read) return ReportArtifact::Lookup::Missing;
     const auto state = ReportArtifact::document_lookup(session, prefix, nullptr, document);
     if (state == ReportArtifact::Lookup::Ready) {
         Payload verified;
@@ -2860,6 +2866,8 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     if (durable) job.body.print("{\"source\":\"edf\",");
     else start_json(job.body, revision() + 1, job.data_revision);
     job.body.print("\"dataset\":\"%s\",\"partial\":%s,\"days\":[", dataset_id, partial ? "true" : "false");
+    const bool focused = job.request.selected_publications;
+    const uint16_t focus = last_day(job.request);
     for (size_t end = ordered_sessions; end;) {
         if (end != ordered_sessions && (checkpoint_preempted() || aborted(&job, session, false))) return false;
         const uint16_t day = index[day_order[end - 1]].day;
@@ -2871,7 +2879,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         publication_prefix(day, prefix);
         Request request; request.day = day;
         ReportArtifact::Document document;
-        if (lookup_publication(session, day, 0, prefix, document) == ReportArtifact::Lookup::Ready &&
+        if (lookup_publication(session, day, 0, prefix, document, !focused || day == focus) == ReportArtifact::Lookup::Ready &&
             publication_key(request, key)) {
             char digest[65], identity[65];
             aircannect::hex_encode(document.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
@@ -2893,7 +2901,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         char prefix[96]; uint8_t key[32];
         period_prefix(request, prefix);
         ReportArtifact::Document document;
-        if (lookup_publication(session, request.day, period, prefix, document) != ReportArtifact::Lookup::Ready ||
+        if (lookup_publication(session, request.day, period, prefix, document, !focused) != ReportArtifact::Lookup::Ready ||
             !publication_key(request, key)) continue;
         char digest[65];
         aircannect::hex_encode(document.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
@@ -2903,6 +2911,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         period_comma = true;
     }
     job.body.print("]");
+    if (focused) job.body.print(",\"publications\":\"selected\"");
     if (include_archive && !ReportOximetry::days(session, job.body, job.archive)) return false;
     return job.body.print("}") && job.body.good();
 }

@@ -2851,11 +2851,13 @@ async function loadArtifactReport(view, selection, generation, signal) {
     (reportCalendar.publicationsChanged || reportCalendar.cache.stale) &&
     reportCalendar.days.some(d => d.day === selection && d.session_count);
   let days = !offline && reportCalendar.publicationsChanged && !verifyDay ? null : reportCalendar.cache;
+  if (!offline && view !== 'day' && days?.publications === 'selected') days = null;
   if (!days) {
     if (offline) days = await reportCachedBinary(reportIndexCacheKey);
     else {
       const artifacts = reportArtifactRevision;
-      days = await edfReportRequest('days','action=days',generation,signal);
+      const query = view === 'day' ? 'action=days&publications=selected&day='+selection : 'action=days';
+      days = await edfReportRequest('days',query,generation,signal);
       if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
       reportCalendar.publicationsChanged = artifacts !== reportArtifactRevision;
       await reportStoreBinary(reportIndexCacheKey,days);

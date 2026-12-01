@@ -2251,23 +2251,28 @@ bool Session::ensure_parent(const char *path, bool notify) const {
     if (!end[1]) return false;
     if (end == parent) return valid();
     *end = 0;
-    bool present = false;
-    if (!mutate(parent, [&](fs::FS &) {
+    if (access_ == Access::ReadOnly) return false;
+    char *missing = nullptr;
+    for (char *p = end; p > parent;) {
+        const char saved = *p;
+        *p = 0;
         FileInfo directory;
-        if (!file_info(parent, directory)) return false;
-        present = directory.present;
-        return !present || directory.directory;
-    })) return false;
-    if (present) return valid();
-    for (char *p = parent + 1;; ++p) {
-        if (*p && *p != '/') continue;
+        const bool ok = run([&](fs::FS &) { return file_info(parent, directory); });
+        *p = saved;
+        if (!ok) return false;
+        if (directory.present) {
+            if (!directory.directory) return false;
+            break;
+        }
+        missing = p;
+        do { --p; } while (p > parent && *p != '/');
+    }
+    // A read elsewhere under /airbridge can run while we create this branch.
+    // Only missing directories require a mutation and its reader exclusion.
+    for (char *p = missing; p;) {
         const char saved = *p;
         *p = 0;
         const bool ok = mutate(parent, [&](fs::FS &fs) {
-            if (fs.exists(parent)) {
-                fs::File directory = fs.open(parent);
-                return directory && directory.isDirectory();
-            }
             if (!can_extend(generation_, 1) || !fs.mkdir(parent)) return false;
             if (notify) notify_files_changed(parent);
             return true;
@@ -2275,6 +2280,7 @@ bool Session::ensure_parent(const char *path, bool notify) const {
         *p = saved;
         if (!ok) return false;
         if (!saved) break;
+        do { ++p; } while (*p && *p != '/');
     }
     return valid();
 #else
