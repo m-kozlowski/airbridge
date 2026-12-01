@@ -1236,17 +1236,22 @@ bool Producer::record(const ReportEdf::Header &header, const uint8_t *data, size
             return w.fail("artifact_record");
         const uint32_t base = w.written_records * track.samples_per_record;
         auto *groups = w.groups[w.record_channel];
-        for (; w.record_sample < track.samples_per_record; ++w.record_sample) {
-            if (!(w.record_sample & 255) && !w.active()) return false;
-            const uint32_t end = base + w.record_sample + 1;
+        while (w.record_sample < track.samples_per_record) {
+            const uint32_t first = w.record_sample;
+            const uint32_t start = base + first;
+            if ((!first || !(start & 255)) && !w.active()) return false;
+            const uint32_t count = std::min(track.samples_per_record - first,
+                FIRST_FACTOR - (start & (FIRST_FACTOR - 1)));
+            const uint32_t end = start + count;
             const bool final = end == track.count;
             const bool emit = final || !(end & (FIRST_FACTOR - 1));
-            // No cancellation or SD access between consuming this sample and
-            // emitting its completed cells. Re-entry starts at the next sample.
+            // Reserve room before reducing a cell. On a yield the entire group
+            // is still unread; the cursor advances together with its extrema.
             if (emit && sizeof(w.input) - w.used < MAX_LEVELS * 8 && !w.flush_cells()) return false;
-            const auto value = samples.raw(w.record_sample);
-            if (value.valid) {
-                auto &cell = groups[0];
+            auto cell = groups[0];
+            for (uint32_t slot = first; slot < first + count; ++slot) {
+                const auto value = samples.raw(slot);
+                if (!value.valid) continue;
                 if (!cell.valid) cell.low = cell.high = value.raw;
                 else {
                     cell.low = std::min(cell.low, value.raw);
@@ -1254,6 +1259,8 @@ bool Producer::record(const ReportEdf::Header &header, const uint8_t *data, size
                 }
                 ++cell.valid;
             }
+            groups[0] = cell;
+            w.record_sample += count;
             if (!emit) continue;
             for (size_t l = 0; l < track.level_count; ++l) {
                 const uint32_t factor = track.levels[l].factor;

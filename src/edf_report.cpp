@@ -103,6 +103,7 @@ constexpr size_t MAX_DISK_EVENTS = 65536;
 constexpr size_t MAX_BODY = 512 * 1024;
 constexpr size_t INTERNAL_BODY = 16 * 1024;
 constexpr size_t INTERNAL_WORK = 8 * 1024;
+constexpr uint32_t REPORT_STACK_BYTES = 9216;
 constexpr uint32_t RETAIN_MS = 6 * 60 * 60 * 1000;
 constexpr uint32_t DELIVERY_MS = 30000;
 constexpr uint32_t FOREGROUND_QUIET_MS = 1000;
@@ -2633,6 +2634,121 @@ struct PrepareWork : ReportWork {
     ReportArtifact::Document histogram;
 };
 
+// Keep this phase's publication buffers off the stack of the other phases.
+__attribute__((noinline)) bool prepare_numeric(const SdStorage::Session &session, Job &job, uint16_t day) {
+    auto &work = *job.preparation;
+    auto &comma = work.comma;
+    Log::ScopedMicros measured(job.prepare_numeric_us, job.diagnostics);
+    const auto sessions = sessions_between(day, day);
+    for (; work.next < sessions.size(); ++work.next) {
+        const auto i = sessions.first[work.next];
+        const auto &entry = index[i];
+        if (aborted(&job, session)) return false;
+        if (!work.loaded) {
+            work.numeric_missing = false;
+            for (uint8_t kind = 0; kind < 3; ++kind) {
+                if (!(entry.key.present & (1u << kind))) continue;
+                char prefix[96]; uint8_t key[32];
+                ReportArtifact::Publication publication;
+                if (!artifact_identity(entry, kind, prefix, key)) return note_issue(job, "artifact_digest");
+                const auto found = ReportArtifact::lookup(session, prefix, key, publication);
+                if (found == ReportArtifact::Lookup::Missing) work.numeric_missing = true;
+                else if (found != ReportArtifact::Lookup::Ready) return note_issue(job, "artifact_lookup", prefix);
+            }
+            work.loaded = true;
+        }
+        if (work.numeric_missing) {
+            std::unique_ptr<SessionData> data(new (std::nothrow) SessionData);
+            if (!data) return note_issue(job, "artifact_alloc");
+            if (!session_data(session, job, entry, *data, true)) return false;
+        }
+        Payload references;
+        bool reference_comma = comma;
+        for (uint8_t kind = 0; kind < 3; ++kind) {
+            if (!(entry.key.present & (1u << kind))) continue;
+            char prefix[96], digest[65]; uint8_t key[32];
+            ReportArtifact::Publication publication;
+            if (!artifact_identity(entry, kind, prefix, key) ||
+                ReportArtifact::lookup(session, prefix, key, publication) != ReportArtifact::Lookup::Ready)
+                return note_issue(job, "artifact_unavailable", entry.entry.file_prefix);
+            aircannect::hex_encode(publication.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
+            references.print("%s{\"session\":%u,\"day\":\"%s\",\"kind\":\"%s\",\"digest\":\"%s\",\"bytes\":%u}",
+                           reference_comma ? "," : "", unsigned(i), entry.entry.therapy_day, SUFFIXES[kind], digest, publication.bytes);
+            reference_comma = true;
+        }
+        if (!references.good() || !job.body.append(references.c_str(), references.length())) return false;
+        comma = reference_comma;
+        work.loaded = false;
+    }
+    job.body.print("],\"event_groups\":[");
+    comma = false;
+    work.loaded = false;
+    work.next = 0;
+    work.phase = PrepareWork::Events;
+    return true;
+}
+
+__attribute__((noinline)) bool prepare_events(const SdStorage::Session &session, Job &job, uint16_t day) {
+    auto &work = *job.preparation;
+    auto &comma = work.comma;
+    Log::ScopedMicros measured(job.prepare_events_us, job.diagnostics);
+    const auto sessions = sessions_between(day, day);
+    for (; work.next < sessions.size(); ++work.next) {
+        const auto i = sessions.first[work.next];
+        const auto &entry = index[i];
+        if (!work.data) work.data.reset(new (std::nothrow) SessionData);
+        if (!work.data) return note_issue(job, "session_alloc");
+        auto &data = *work.data;
+        if (!work.loaded) {
+            if (!session_data(session, job, entry, data)) return false;
+            work.loaded = true;
+        }
+        auto &histogram = work.histogram;
+        if (!histogram.bytes) {
+            Log::ScopedMicros histogram_time(job.prepare_histograms_us, job.diagnostics);
+            ReportArtifact::Document published;
+            if (!publish_histograms(session, entry, data, published))
+                return note_issue(job, "histogram_publish");
+            histogram = published;
+        }
+        auto &events = work.events;
+        if (!work.events_ready) {
+            bool truncated = false;
+            if (!events.length()) events.print("{\"events\":[");
+            if (!window_events(session, job, entry, data.header, 0, INT64_MAX,
+                events, work.event_comma, truncated, work.next_event, work.csr) || truncated)
+                return note_issue(job, "event_limit");
+            events.print("]}");
+            work.events_ready = true;
+        }
+        char prefix[96], digest[65];
+        cache_path(entry, "events", prefix);
+        uint8_t event_key[32];
+        ReportArtifact::Document publication;
+        if (!events.good() || !ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(events.c_str()), events.length(), event_key) ||
+            !ReportArtifact::document_publish(session, prefix, event_key,
+                reinterpret_cast<const uint8_t *>(events.c_str()), events.length(), publication)) return note_issue(job, "events_publish");
+        aircannect::hex_encode(publication.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
+        job.body.print("%s{\"session\":%u,\"day\":\"%s\",\"digest\":\"%s\",\"bytes\":%u,",
+            comma ? "," : "", unsigned(i), entry.entry.therapy_day, digest, publication.bytes);
+        aircannect::hex_encode(histogram.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
+        job.body.print("\"histogram\":{\"day\":\"%s\",\"digest\":\"%s\",\"bytes\":%u}}",
+            entry.entry.therapy_day, digest, histogram.bytes);
+        comma = true;
+        work.data.reset();
+        work.loaded = work.event_comma = work.events_ready = false;
+        work.histogram = {};
+        work.next_event = 0;
+        work.csr = {};
+        work.events.~Payload();
+        new (&work.events) Payload;
+    }
+    job.body.print("],\"summary\":");
+    work.envelope.swap(job.body);
+    work.phase = PrepareWork::Summary;
+    return true;
+}
+
 bool prepare_json(const SdStorage::Session &session, Job &job) {
     if (job.request.view == View::Period) return prepare_period(session, job);
     const uint16_t day = last_day(job.request);
@@ -2650,9 +2766,9 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
             auto *cached = cached_day_entry(day, true);
             const bool checked = cached && cached->artifacts_checked &&
                 !memcmp(cached->artifact_key, manifest_key, sizeof(manifest_key));
-            for (size_t i = 0; !checked && i < index_count; ++i) {
+            const auto unchecked = checked ? SessionRange{} : sessions_between(day, day);
+            for (auto i : unchecked) {
                 const auto &entry = index[i];
-                if (!selected(entry, day, day)) continue;
                 for (uint8_t kind = 0; kind < 3; ++kind) {
                     if (!(entry.key.present & (1u << kind))) continue;
                     char prefix[96]; uint8_t key[32];
@@ -2685,111 +2801,8 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
         job.body.print("\"dataset\":\"%s\",\"identity\":\"%s\",\"day\":%u,\"tile_format\":2,\"artifacts\":[", dataset_id, identity, day);
     }
     auto &work = *job.preparation;
-    auto &comma = work.comma;
-    if (work.phase == PrepareWork::Numeric) {
-        Log::ScopedMicros measured(job.prepare_numeric_us, job.diagnostics);
-        for (size_t &i = work.next; i < index_count; ++i) {
-            const auto &entry = index[i];
-            if (!selected(entry, day, day)) continue;
-            if (aborted(&job, session)) return false;
-            if (!work.loaded) {
-                work.numeric_missing = false;
-                for (uint8_t kind = 0; kind < 3; ++kind) {
-                    if (!(entry.key.present & (1u << kind))) continue;
-                    char prefix[96]; uint8_t key[32];
-                    ReportArtifact::Publication publication;
-                    if (!artifact_identity(entry, kind, prefix, key)) return note_issue(job, "artifact_digest");
-                    const auto found = ReportArtifact::lookup(session, prefix, key, publication);
-                    if (found == ReportArtifact::Lookup::Missing) work.numeric_missing = true;
-                    else if (found != ReportArtifact::Lookup::Ready) return note_issue(job, "artifact_lookup", prefix);
-                }
-                work.loaded = true;
-            }
-            if (work.numeric_missing) {
-                std::unique_ptr<SessionData> data(new (std::nothrow) SessionData);
-                if (!data) return note_issue(job, "artifact_alloc");
-                if (!session_data(session, job, entry, *data, true)) return false;
-            }
-            Payload references;
-            bool reference_comma = comma;
-            for (uint8_t kind = 0; kind < 3; ++kind) {
-                if (!(entry.key.present & (1u << kind))) continue;
-                char prefix[96], digest[65]; uint8_t key[32];
-                ReportArtifact::Publication publication;
-                if (!artifact_identity(entry, kind, prefix, key) ||
-                    ReportArtifact::lookup(session, prefix, key, publication) != ReportArtifact::Lookup::Ready)
-                    return note_issue(job, "artifact_unavailable", entry.entry.file_prefix);
-                aircannect::hex_encode(publication.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
-                references.print("%s{\"session\":%u,\"day\":\"%s\",\"kind\":\"%s\",\"digest\":\"%s\",\"bytes\":%u}",
-                               reference_comma ? "," : "", unsigned(i), entry.entry.therapy_day, SUFFIXES[kind], digest, publication.bytes);
-                reference_comma = true;
-            }
-            if (!references.good() || !job.body.append(references.c_str(), references.length())) return false;
-            comma = reference_comma;
-            work.loaded = false;
-        }
-        job.body.print("],\"event_groups\":[");
-        comma = false;
-        work.loaded = false;
-        work.next = 0;
-        work.phase = PrepareWork::Events;
-    }
-    if (work.phase == PrepareWork::Events) {
-        Log::ScopedMicros measured(job.prepare_events_us, job.diagnostics);
-        for (size_t &i = work.next; i < index_count; ++i) {
-            const auto &entry = index[i];
-            if (!selected(entry, day, day)) continue;
-            if (!work.data) work.data.reset(new (std::nothrow) SessionData);
-            if (!work.data) return note_issue(job, "session_alloc");
-            auto &data = *work.data;
-            if (!work.loaded) {
-                if (!session_data(session, job, entry, data)) return false;
-                work.loaded = true;
-            }
-            auto &histogram = work.histogram;
-            if (!histogram.bytes) {
-                Log::ScopedMicros histogram_time(job.prepare_histograms_us, job.diagnostics);
-                ReportArtifact::Document published;
-                if (!publish_histograms(session, entry, data, published))
-                    return note_issue(job, "histogram_publish");
-                histogram = published;
-            }
-            auto &events = work.events;
-            if (!work.events_ready) {
-                bool truncated = false;
-                if (!events.length()) events.print("{\"events\":[");
-                if (!window_events(session, job, entry, data.header, 0, INT64_MAX,
-                    events, work.event_comma, truncated, work.next_event, work.csr) || truncated)
-                    return note_issue(job, "event_limit");
-                events.print("]}");
-                work.events_ready = true;
-            }
-            char prefix[96], digest[65];
-            cache_path(entry, "events", prefix);
-            uint8_t event_key[32];
-            ReportArtifact::Document publication;
-            if (!events.good() || !ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(events.c_str()), events.length(), event_key) ||
-                !ReportArtifact::document_publish(session, prefix, event_key,
-                    reinterpret_cast<const uint8_t *>(events.c_str()), events.length(), publication)) return note_issue(job, "events_publish");
-            aircannect::hex_encode(publication.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
-            job.body.print("%s{\"session\":%u,\"day\":\"%s\",\"digest\":\"%s\",\"bytes\":%u,",
-                comma ? "," : "", unsigned(i), entry.entry.therapy_day, digest, publication.bytes);
-            aircannect::hex_encode(histogram.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
-            job.body.print("\"histogram\":{\"day\":\"%s\",\"digest\":\"%s\",\"bytes\":%u}}",
-                entry.entry.therapy_day, digest, histogram.bytes);
-            comma = true;
-            work.data.reset();
-            work.loaded = work.event_comma = work.events_ready = false;
-            work.histogram = {};
-            work.next_event = 0;
-            work.csr = {};
-            work.events.~Payload();
-            new (&work.events) Payload;
-        }
-        job.body.print("],\"summary\":");
-        work.envelope.swap(job.body);
-        work.phase = PrepareWork::Summary;
-    }
+    if (work.phase == PrepareWork::Numeric && !prepare_numeric(session, job, day)) return false;
+    if (work.phase == PrepareWork::Events && !prepare_events(session, job, day)) return false;
     if (work.phase == PrepareWork::Summary) {
         Log::ScopedMicros measured(job.prepare_summary_us, job.diagnostics);
         if (!summary_json(session, job)) return false;
@@ -2834,6 +2847,10 @@ void append_event(Payload &body, const Event &event, bool &comma, const char *ty
 bool days_json(const SdStorage::Session &session, Job &job, bool include_archive = false,
                bool durable = false) {
     if (!dataset(session)) return note_issue(job, "dataset_identity");
+    const auto checkpoint_preempted = [&]() {
+        return durable && (session.yield_requested() ||
+            job.foreground_epoch != __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE));
+    };
     bool partial = false;
     for (size_t i = 0; i < ordered_sessions; ++i) {
         const auto &key = index[day_order[i]].key;
@@ -2844,7 +2861,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     else start_json(job.body, revision() + 1, job.data_revision);
     job.body.print("\"dataset\":\"%s\",\"partial\":%s,\"days\":[", dataset_id, partial ? "true" : "false");
     for (size_t end = ordered_sessions; end;) {
-        if (end != ordered_sessions && aborted(&job, session, false)) return false;
+        if (end != ordered_sessions && (checkpoint_preempted() || aborted(&job, session, false))) return false;
         const uint16_t day = index[day_order[end - 1]].day;
         size_t begin = end - 1;
         while (begin && index[day_order[begin - 1]].day == day) --begin;
@@ -2871,6 +2888,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     bool period_comma = false;
     for (uint16_t period : PERIODS) {
         if (!ordered_sessions) break;
+        if (checkpoint_preempted()) return false;
         Request request; request.view = View::Period; request.period = period; request.day = last_day(request);
         char prefix[96]; uint8_t key[32];
         period_prefix(request, prefix);
@@ -3156,6 +3174,7 @@ bool publish_index(const SdStorage::Session &session) {
     index_commit_pending = true;
     Job snapshot;
     snapshot.data_revision = data;
+    snapshot.foreground_epoch = __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE);
     if (!days_json(session, snapshot, false, true)) return false;
     ReportArtifact::Document document;
     uint8_t key[32];
@@ -3382,10 +3401,10 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
     auto &csr_seconds = work.csr_seconds;
     auto &leak_high_seconds = work.leak_high_seconds;
     const auto *nights = work.nights.get();
-    for (size_t &n = work.next; n < (nights ? nights->count : index_count); ++n) {
-        const size_t i = nights ? nights->order[n] : n;
+    const auto sessions_in_view = nights ? SessionRange{} : sessions_between(first, last);
+    for (size_t &n = work.next; n < (nights ? nights->count : sessions_in_view.size()); ++n) {
+        const size_t i = nights ? nights->order[n] : sessions_in_view.first[n];
         auto &entry = index[i];
-        if (!selected(entry, first, last)) continue;
         if (aborted(&job, session)) return false;
         if (!(entry.key.present & 7)) {
             note_issue(job, "numeric_files_missing", entry.entry.file_prefix);
@@ -5345,10 +5364,12 @@ bool work_once() {
         if (discover_backfill) {
             // Discover one candidate with the existing owner path, even while
             // one long foreground job remains queued. No extra job slot.
+            const auto before_day = backfill_before;
+            const auto before_period = backfill_period;
             const bool more = enqueue_backfill(session);
-            if (!more) {
-                // A matching foreground job already serves this candidate, or
-                // both work slots are occupied. Let that work advance first.
+            if (!more || before_day != backfill_before || before_period != backfill_period) {
+                // Checking a current or refused night is useful backfill work.
+                // Return to the request instead of walking every prepared night.
                 backfill_due = false;
                 backfill_work_ms = 0;
                 foreground_turns = 0;
@@ -5417,7 +5438,7 @@ bool work_once() {
             Log::ScopedMicros resumed_phase(phase_time ? *phase_time : job->prepare_resume_us,
                 job->diagnostics && job->request.action == Action::Prepare && phase_time);
             const IndexedSession *entry = nullptr;
-            for (size_t i = 0; i < index_count; ++i)
+            for (auto i : sessions_between(job->build->header.day, job->build->header.day))
                 if (job->build->matches(index[i], job->build->artifacts)) { entry = &index[i]; break; }
             if (!entry) job->build.reset();
             else resumed = build_session(session, *job, *entry, *job->build);
@@ -5455,11 +5476,9 @@ bool work_once() {
     const bool yielded = !success && (job->storage_yielded || session.yield_requested());
     if (success && !job->background && job->request.action == Action::Prepare &&
         !interrupted && !changed && !yielded) {
-        Log::ScopedMicros measured(job->prepare_publish_us, job->diagnostics);
-        // Includes post-therapy preparation before export. Failure to checkpoint
-        // must not invalidate an independently committed day publication.
+        // The selected document is durable. Reconcile the calendar on a worker
+        // turn after returning this result, including after post-therapy builds.
         index_commit_pending = true;
-        if (!publish_index(session)) Log::logf(CAT_REPORT, LOG_DEBUG, "Report index publication deferred\n");
     }
     if (job->background && !interrupted && !changed && !yielded) {
         foreground_turns = 0;
@@ -5525,7 +5544,7 @@ void worker(void *) {
             if (minimum < logged_stack_minimum) {
                 logged_stack_minimum = minimum;
                 Log::logf(CAT_REPORT, LOG_DEBUG,
-                    "Report worker stack minimum free=%u/8192 bytes\n", unsigned(minimum));
+                    "Report worker stack minimum free=%u/%u bytes\n", unsigned(minimum), unsigned(REPORT_STACK_BYTES));
             }
         }
         if (more) continue;
@@ -5580,10 +5599,10 @@ void init() {
     aircannect::Memory::set_reclaimer(reclaim_result);
     BaseType_t created = pdFAIL;
     if (aircannect::Memory::psram_available())
-        created = xTaskCreatePinnedToCoreWithCaps(worker, "edf_report", 8192, nullptr, 1,
+        created = xTaskCreatePinnedToCoreWithCaps(worker, "edf_report", REPORT_STACK_BYTES, nullptr, 1,
             &worker_task, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (created != pdPASS)
-        created = xTaskCreatePinnedToCoreWithCaps(worker, "edf_report", 8192, nullptr, 1,
+        created = xTaskCreatePinnedToCoreWithCaps(worker, "edf_report", REPORT_STACK_BYTES, nullptr, 1,
             &worker_task, 0, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (created != pdPASS) {
         Log::logf(CAT_REPORT, LOG_ERROR, "EDF worker task allocation failed\n");

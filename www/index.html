@@ -1947,7 +1947,7 @@ let reportController = null, reportJobs = null, reportPublishedSource = null;
 let reportDataRevision = null, reportArtifactRevision = null, reportDataEpoch = 0, reportLoading = false, reportDirty = false, reportRefreshQueued = false;
 const reportReads = {};
 let reportArchiveRevision = 0, reportArchiveId = null;
-const reportCalendar = {days:[], month:null, cache:null, epoch:0};
+const reportCalendar = {days:[], month:null, cache:null, publicationsChanged:false, epoch:0};
 const reportIndexCacheKey = 'current-index-tiles2';
 const reportPeriodDays = [1,7,30,90,180,365];
 // Origin-local therapy data. Failure/denial of IndexedDB only loses persistence,
@@ -2523,8 +2523,8 @@ function applyReportStatus(d) {
   }
   if (d.report_artifact_revision !== undefined && d.report_artifact_revision !== reportArtifactRevision) {
     reportArtifactRevision = d.report_artifact_revision;
-    // Completion changes the index, not the identity of downloaded blocks.
-    reportCalendar.cache = null;
+    // A selected night can ask its owner directly using the displayed calendar.
+    reportCalendar.publicationsChanged = true;
   }
   renderReportAvailability();
   if (changed && document.getElementById('p-report').classList.contains('active')) loadReport();
@@ -2847,12 +2847,17 @@ function renderReport(data) {
 async function loadArtifactReport(view, selection, generation, signal) {
   const epoch = reportDataEpoch;
   const offline = lastStatus.report_available !== true;
-  let days = reportCalendar.cache;
+  const verifyDay = !offline && view === 'day' && selection && reportCalendar.cache &&
+    (reportCalendar.publicationsChanged || reportCalendar.cache.stale) &&
+    reportCalendar.days.some(d => d.day === selection && d.session_count);
+  let days = !offline && reportCalendar.publicationsChanged && !verifyDay ? null : reportCalendar.cache;
   if (!days) {
     if (offline) days = await reportCachedBinary(reportIndexCacheKey);
     else {
+      const artifacts = reportArtifactRevision;
       days = await edfReportRequest('days','action=days',generation,signal);
       if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
+      reportCalendar.publicationsChanged = artifacts !== reportArtifactRevision;
       await reportStoreBinary(reportIndexCacheKey,days);
     }
   }
@@ -2914,13 +2919,15 @@ async function loadArtifactReport(view, selection, generation, signal) {
     }
   }
   if (manifest?.tile_format !== 2) manifest = null;
-  if ((!manifest || chosen?.stale) && !offline) {
+  if ((!manifest || chosen?.stale || verifyDay) && !offline) {
     try {
       manifest = await edfReportRequest('summary','action=prepare&day='+day,generation,signal);
       stale = false;
-      // The new head is discovered through the owner index, never synthesized.
-      reportCalendar.cache = null;
-    } catch (error) { if (!manifest || error.name === 'AbortError') throw error; }
+      reportCalendar.publicationsChanged = true;
+    } catch (error) {
+      if (!manifest || error.name === 'AbortError') throw error;
+      stale = true;
+    }
   }
   if (manifest?.tile_format !== 2 || manifest.dataset !== days.dataset || !Array.isArray(manifest.artifacts)) throw new Error('report_publication_unavailable');
   if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
