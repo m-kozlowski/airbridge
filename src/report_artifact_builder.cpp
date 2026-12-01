@@ -903,7 +903,7 @@ struct Producer::Work {
     static_assert(sizeof(Timings) <= 152, "bounded producer phase counters");
     enum class Phase : uint8_t {
         Records, Restore, RestoreBytes, RestoreCommit, Header, Tiles, Checkpoint,
-        Seal, VerifyPart, PublishContent, CopyContent, VerifyExisting, RemovePart,
+        Seal, VerifyPart, PublishContent, VerifyExisting, RemovePart,
         Reference, PublishReference, Done
     };
     SdStorage::Session session;
@@ -1338,6 +1338,11 @@ struct Producer::Work {
     bool publish() {
         Log::ScopedMicros measured(timing.publish, timing.enabled && phase != Phase::VerifyExisting);
         char final[PATH_BYTES], reference[PATH_BYTES];
+        const auto move_part = [&](const char *destination) {
+            return session.mutate(part_path, destination, [&](fs::FS &fs) {
+                return fs.rename(part_path, destination);
+            });
+        };
         if (day_prefix(prefix)) {
             DayRecord row;
             if (!row_identity(prefix, false, row)) return fail("artifact_path");
@@ -1346,30 +1351,18 @@ struct Producer::Work {
             if (phase == Phase::PublishContent) {
                 if (!commit_active) start_commit(DayCommit::Alias, row);
                 if (!commit_step(prefix, nullptr, "artifact_alias")) return false;
-                publication.alias = day_commit.row.alias; verified = 0;
+                publication.alias = day_commit.row.alias;
                 const bool exists = day_commit.exists;
+                // An unreferenced candidate is selected only after its full SHA matches.
+                const bool verified_orphan = exists && !day_commit.mapped;
                 end_commit();
-                if (exists) { verification.reset(); phase = Phase::VerifyExisting; }
-                else phase = Phase::CopyContent;
+                if (!alias_path(prefix, publication.alias, false, final)) return fail("artifact_path");
+                if (!exists && !move_part(final)) return fail("artifact_publish");
+                verification.reset(); verified = 0;
+                phase = verified_orphan ? Phase::RemovePart : Phase::VerifyExisting;
                 return true;
             }
             if (!alias_path(prefix, publication.alias, false, final)) return fail("artifact_path");
-            if (phase == Phase::CopyContent) {
-                if (!reader && (!reader.open(session, part_path) || (verified && !reader.seek(verified)))) return fail("artifact_copy_read");
-                if (!writer_open) {
-                    if (!writer.open(session, final, verified, verified != 0)) return fail("artifact_copy_write");
-                    writer_open = true;
-                }
-                while (verified < publication.bytes) {
-                    if (!active()) return false;
-                    const size_t count = std::min(sizeof(input), size_t(publication.bytes - verified));
-                    if (reader.read(input, count) != count || !writer.write(input, count)) return fail("artifact_copy");
-                    verified += count;
-                }
-                if (!writer.finish(publication.bytes)) return fail("artifact_copy_finish");
-                writer_open = false; reader.close(); verification.reset(); verified = 0;
-                phase = Phase::VerifyExisting; return true;
-            }
             if (phase == Phase::VerifyExisting) {
                 if (!verify(final)) return false;
                 phase = Phase::RemovePart; return true;
@@ -1392,9 +1385,7 @@ struct Producer::Work {
                 verification.reset(); verified = 0;
                 phase = Phase::VerifyExisting;
             } else {
-                bool moved = false;
-                session.mutate(part_path, final, [&](fs::FS &fs) { moved = fs.rename(part_path, final); return moved; });
-                if (!moved) return fail("artifact_publish");
+                if (!move_part(final)) return fail("artifact_publish");
                 phase = Phase::Reference;
             }
             return true;
@@ -1512,7 +1503,7 @@ uint64_t Producer::progress() const {
     case Phase::Header: case Phase::Tiles: case Phase::Checkpoint: case Phase::Seal:
         phase = 2; bytes = w.made; break;
     case Phase::VerifyPart: phase = 3; bytes = w.verified; break;
-    case Phase::PublishContent: case Phase::CopyContent: phase = 4; break;
+    case Phase::PublishContent: phase = 4; break;
     case Phase::VerifyExisting: phase = 4; bytes = w.verified; break;
     case Phase::RemovePart: phase = 5; break;
     case Phase::Reference: phase = 6; break;
@@ -1692,7 +1683,7 @@ bool Producer::finish(Publication &out) {
             if (!flushed || !w.content.snapshot(w.publication.digest)) return w.fail("artifact_finish");
             w.publication.bytes = w.metadata.bytes;
             memcpy(w.publication.source, w.metadata.source, 32);
-            w.phase = Work::Phase::VerifyPart;
+            w.phase = day_prefix(w.prefix) ? Work::Phase::PublishContent : Work::Phase::VerifyPart;
             break;
         }
         case Work::Phase::VerifyPart:
