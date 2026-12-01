@@ -4220,10 +4220,16 @@ static bool prepare_storage() {
     if (next_storage_ms && int32_t(millis() - next_storage_ms) < 0) return false;
     const system_state_t state = Arbiter::get_state();
     if (state != SYS_IDLE && state != SYS_ERROR && state != SYS_THERAPY) return false;
-    next_storage_ms = millis() + 5000;
-    if (!SdStorage::mounted()) SdStorage::init();
+    if (!SdStorage::mounted()) {
+        SdStorage::init();
+        if (!SdStorage::mounted()) {
+            next_storage_ms = millis() + 5000;
+            return false;
+        }
+    }
     end_audit_read();
     if (!SdStorage::try_acquire()) return false;
+    next_storage_ms = millis() + 5000;
     storage = SdStorage::filesystem();
     if (storage) {
         const uint32_t started_us = micros();
@@ -4362,7 +4368,11 @@ static void recorder_task(void *) {
                 !uxQueueMessagesWaiting(control_queue)) OxiLive::drain(*storage);
         } else if (have_storage) {
             reconcile_in_standby();
-            if (audit.maintenance == CatalogAudit::Maintenance::None) process_pending();
+            if (audit.maintenance == CatalogAudit::Maintenance::None) {
+                if (EdfCatalog::Sources::remainder_paused() && pending_scanned && !status.pending_str)
+                    SdStorage::cancel_acquire();
+                else process_pending();
+            }
             cleanup_pending_import();
             if (AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
                 !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&

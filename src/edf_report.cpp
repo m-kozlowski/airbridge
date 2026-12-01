@@ -5847,7 +5847,7 @@ void init() {
 
 void tick() {
     static uint32_t observed_catalog = 0, observed_sources = 0, checked_results = 0;
-    static uint32_t loaded_generation = 0;
+    static uint32_t loaded_generation = 0, waiting_for_date = 0;
     static bool checked_access = false;
     static OximetryInputs checked_oxi_inputs{};
     const bool local = SdStorage::local_access_allowed();
@@ -5909,7 +5909,10 @@ void tick() {
     else if (!mounted) publish(State::Blocked, "no_sd");
     else if (!available && worker_task) publish(State::Blocked, "not_idle");
     const uint32_t sources = EdfCatalog::Sources::revision();
-    if (wake && (changed || observed_catalog != catalog || observed_sources != sources)) {
+    const uint32_t wanted = EdfCatalog::Sources::wanted_day();
+    const bool day_checked = waiting_for_date && wanted != waiting_for_date;
+    waiting_for_date = wanted;
+    if (wake && (changed || observed_catalog != catalog || observed_sources != sources || day_checked)) {
         observed_sources = sources;
         observed_catalog = catalog;
         xSemaphoreGive(wake);
