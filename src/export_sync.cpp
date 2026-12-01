@@ -1,4 +1,5 @@
 #include "export_sync.h"
+#include "work_progress.h"
 #include "edf_report.h"
 
 #include "board.h"
@@ -1739,6 +1740,14 @@ static void finish_month(const ExportRecords::MonthProof &proof, uint32_t end, b
 }
 
 static void refresh_backlog() {
+    static WorkProgress progress;
+    const auto &config = Config::get();
+    if (!config.smb_enabled && !config.sleephq_enabled) {
+        progress = {};
+        __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
+        storage.end(); // Also withdraw a previous unsuccessful admission.
+        return;
+    }
     if (ox_queue.changed()) request_backlog_refresh();
     const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
     EdfCatalog::Changes changes;
@@ -1757,16 +1766,7 @@ static void refresh_backlog() {
     run.section = Config::Section::Smb;
     run.config_revision = smb_revision;
     run.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
-    const uint32_t started = run.trace_sd ? millis() : 0;
     run.sd_phase = "sessions";
-    const auto finish_turn = [&](const char *result) {
-        if (run.trace_sd)
-            Log::logf(CAT_EXPORT, LOG_DEBUG, "Backlog %s phase=%s reason=%s client=%s turn=%lums\n",
-                result, run.storage_yielded && run.yield_phase ? run.yield_phase : run.sd_phase,
-                run.storage_yielded && run.yield_reason.reason ? run.yield_reason.reason : "-",
-                run.storage_yielded && run.yield_reason.client[0] ? run.yield_reason.client : "-",
-                (unsigned long)(millis() - started));
-    };
     __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
     const bool files_changed = __atomic_exchange_n(&backlog_files_changed, false, __ATOMIC_ACQ_REL) ||
         files_revision != backlog_files_revision;
@@ -1779,8 +1779,8 @@ static void refresh_backlog() {
     smb.files_revision = shq.files_revision = files_revision;
     SmbConfig smb_config = {};
     SleepHqSync::Config shq_config = {};
-    smb.known = snapshot_smb_config(smb_config, smb.error, sizeof(smb.error), false);
-    shq.known = snapshot_sleephq_config(shq_config, shq.error, sizeof(shq.error), false);
+    smb.known = config.smb_enabled && snapshot_smb_config(smb_config, smb.error, sizeof(smb.error), false);
+    shq.known = config.sleephq_enabled && snapshot_sleephq_config(shq_config, shq.error, sizeof(shq.error), false);
 
     bool cache_ready = true;
     if (catalog.entries > backlog_entry_count) {
@@ -1822,8 +1822,11 @@ static void refresh_backlog() {
     const auto smb_account = endpoint_hash(smb_config);
     const auto shq_account = SleepHqSync::account_hash(shq_config);
     for (uint32_t i = 0; i < catalog.entries && (smb.known || shq.known); ++i) {
+        uint32_t rate;
+        if (progress.sample(millis(), i, rate))
+            Log::logf(CAT_EXPORT, LOG_INFO, "backlog sessions=%u/%u rate=%u sessions/h\n",
+                      progress.frontier, catalog.entries, rate);
         if (uxQueueMessagesWaiting(request_queue) || run_aborted(&run)) {
-            finish_turn(run.storage_yielded ? "yield" : run_interrupted(run) ? "interrupted" : "request_queued");
             storage.end();
             __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
             return;
@@ -1878,7 +1881,6 @@ static void refresh_backlog() {
             // Keep the last lookup pending when handoff precedes sealing.
             if (smb_month.candidate && i + 1 == smb_month.span.end) cached.flags &= ~SMB_VALID;
             if (shq_month.candidate && i + 1 == shq_month.span.end) cached.flags &= ~SHQ_VALID;
-            finish_turn(run.storage_yielded ? "yield" : "interrupted");
             storage.end();
             __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
             return;
@@ -1929,13 +1931,11 @@ static void refresh_backlog() {
         for (uint32_t i = 0; i < backlog_entry_count; ++i)
             backlog_entries[i].flags = 0;
         roots_cached = false;
-        finish_turn("invalidated");
         storage.end();
         __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
         return;
     }
     if (run.storage_yielded) {
-        finish_turn("yield");
         storage.end();
         __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
         return;
@@ -1954,7 +1954,8 @@ static void refresh_backlog() {
     portEXIT_CRITICAL(&sleephq_status_mux);
     log_backlog_result("SMB", previous_smb, smb);
     log_backlog_result("SleepHQ", previous_shq, shq);
-    finish_turn("finished");
+    if (run.trace_sd) Log::logf(CAT_EXPORT, LOG_DEBUG, "Backlog finished sessions=%u/%u\n", catalog.entries, catalog.entries);
+    progress = {};
     publish_change();
 }
 
