@@ -2518,11 +2518,11 @@ function applyReportStatus(d) {
   if (d.report_data_revision !== undefined) {
     if (reportDataRevision !== null && d.report_data_revision !== reportDataRevision) {
       reportDataEpoch++;
-      invalidateReportDays();
+      invalidateReportDays(true);
       if (source === 'edf' && (reportLoading || (reportPlot.summary && reportPlot.summary.data_revision !== d.report_data_revision))) queueReportRefresh();
     }
     reportDataRevision = d.report_data_revision;
-    if (reportCalendar.cache && reportCalendar.cache.data_revision !== reportDataRevision) invalidateReportDays();
+    if (reportCalendar.cache && reportCalendar.cache.data_revision !== reportDataRevision) invalidateReportDays(true);
   }
   if (Array.isArray(d.report_ready_jobs) && Array.isArray(d.report_pending_jobs)) {
     reportJobs = {last:d.report_last_job, ready:d.report_ready_jobs, pending:d.report_pending_jobs,
@@ -2560,10 +2560,11 @@ function reportReconnect() {
   for (const read of Object.values(reportReads)) if (read.job) read.seen = true;
 }
 
-function invalidateReportDays() {
+function invalidateReportDays(keepDates = false) {
   reportCalendar.epoch++;
   reportCalendar.cache = null;
-  reportCalendar.days = [];
+  // A click checks the current catalog while its replacement list is loading.
+  if (!keepDates) reportCalendar.days = [];
 }
 
 function edfReportRequest(slot, query, generation, signal, archiveId = null) {
