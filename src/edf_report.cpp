@@ -431,6 +431,7 @@ struct Job {
     const char *wait_reason = "queued";
     bool indexing = false;
     uint32_t listed_days = 0;
+    uint32_t selected_before_listing = 0;
     Payload body;
     mutable std::unique_ptr<SessionBuild> build;
     std::unique_ptr<SummaryWork> summary;
@@ -868,6 +869,11 @@ void complete_job(Job &job) {
 // interrupt a long foreground history request using the same owner epoch.
 bool short_read(Action action) {
     return action == Action::Days || action == Action::Window;
+}
+
+bool selected_night(const Job &job) {
+    return !job.background && job.request.action == Action::Prepare &&
+        job.request.view == View::Day && job.request.day;
 }
 
 // Caller holds mutex; publish only fully admitted slots, before returning IDs.
@@ -2854,8 +2860,21 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
                bool durable = false) {
     if (!dataset(session)) return note_issue(job, "dataset_identity");
     const auto checkpoint_preempted = [&]() {
-        return durable && (session.yield_requested() ||
-            job.foreground_epoch != __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE));
+        const uint32_t epoch = __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE);
+        if (durable) return session.yield_requested() || job.foreground_epoch != epoch;
+        if (job.request.selected_publications || job.selected_before_listing || job.foreground_epoch == epoch)
+            return false;
+        job.foreground_epoch = epoch;
+        portENTER_CRITICAL(&status_mux);
+        for (size_t i = 0; i < jobs.count; ++i) {
+            if (status.jobs.ids[i] && jobs.data[i].state == JobState::Queued && selected_night(jobs.data[i])) {
+                job.selected_before_listing = jobs.data[i].id;
+                break;
+            }
+        }
+        portEXIT_CRITICAL(&status_mux);
+        job.storage_yielded = job.selected_before_listing != 0;
+        return job.storage_yielded;
     };
     bool partial = false;
     for (size_t i = 0; i < ordered_sessions; ++i) {
@@ -5158,11 +5177,17 @@ bool work_once() {
     const bool protected_backfill = (foreground || days) && backfill &&
         (backfill_due || foreground_turns >= FOREGROUND_BURST);
     const bool protected_foreground = days && foreground && days_turns >= FOREGROUND_BURST;
-    Job *job = space_cleanup.pending || discover_backfill ? nullptr : protected_backfill ? backfill : protected_foreground ? foreground :
+    // Let one selected night finish before a full API listing. A second night
+    // cannot displace the same listing again.
+    const bool serve_night = days && days->request.action == Action::Days &&
+        !days->request.selected_publications && foreground && selected_night(*foreground) &&
+        (!days->selected_before_listing || days->selected_before_listing == foreground->id);
+    if (serve_night) days->selected_before_listing = foreground->id;
+    Job *job = space_cleanup.pending || discover_backfill ? nullptr : protected_backfill ? backfill : (serve_night || protected_foreground) ? foreground :
         days ? days : foreground ? foreground : backfill;
     if (job) {
         job->state = JobState::Running;
-        job->protected_turn = protected_backfill || protected_foreground;
+        job->protected_turn = protected_backfill || (protected_foreground && !serve_night);
         job->turn_budget_ms = protected_backfill ? BACKGROUND_TURN_MS - backfill_work_ms : DAYS_PROTECTED_TURN_MS;
         job->backfill_waiting = (backfill || backfill_pending) && !job->background;
         job->foreground_epoch = __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE);

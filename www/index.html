@@ -2359,9 +2359,17 @@ async function reportArtifactSeries(request, px, signal, publish) {
   data.eventsLoading = wanted('Events') && !!manifest.event_groups?.length;
   const exact = new Map();
   let mask=0;
-  for (const artifact of manifest.artifacts) {
-    if (reportPlot.hiddenSessions.has(artifact.session)) continue;
-    const allTracks = await reportArtifactTracks(manifest,artifact,signal);
+  const artifacts = manifest.artifacts.filter(a=>!reportPlot.hiddenSessions.has(a.session));
+  // StorageBrowser admits two reads. Keep one following file in flight while
+  // decoding the current file, retaining manifest order for the segments.
+  const readTracks = a => reportArtifactTracks(manifest,a,signal)
+    .then(tracks=>({tracks}),error=>({error}));
+  let next = artifacts.length ? readTracks(artifacts[0]) : null;
+  for (const [i,artifact] of artifacts.entries()) {
+    const current = next;
+    next = i+1 < artifacts.length ? readTracks(artifacts[i+1]) : null;
+    const {tracks:allTracks,error} = await current;
+    if (error) throw error;
     const tracks = allTracks.filter(track=>!reportPlot.oxi?.device || !['SpO2','Pulse'].includes(track.id));
     for (const track of tracks) {
       if (!channels.has(track.id)) channels.set(track.id,{id:track.id,label:track.label,unit:track.unit,segments:[],loading:true});
@@ -3077,7 +3085,7 @@ async function refreshReportOximetry() {
   const summary = reportPlot.summary, gen = reportGeneration, signal = reportController.signal;
   if (!summary || lastStatus.report_available !== true) return;
   let index;
-  try { index = await edfReportRequest('oxi-days','action=days',gen,signal); }
+  try { index = await edfReportRequest('oxi-days','action=days&publications=selected&day='+summary.day,gen,signal); }
   catch(e) { if (gen === reportGeneration && summary === reportPlot.summary) reportOxiError(e); return; }
   if (gen !== reportGeneration || summary !== reportPlot.summary || index.dataset !== summary.artifact_manifest?.dataset ||
       !currentReportArchive(index) || index.archive !== reportArchiveRevision) return;
