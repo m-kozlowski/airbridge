@@ -363,7 +363,10 @@ Optional EDF `revision` takes the returned `data_revision`.
 For a day picker, `action=days&publications=selected&day=D` lists all dates
 and session counts. It verifies the publication for D (zero selects latest)
 and includes other references already verified by the worker. A response
-marked `publications: "selected"` can omit existing references. The default
+marked `publications: "selected"` can omit existing references. During the
+card scan, `source_audit_pending: true` identifies dates and counts from
+the saved catalog. A request to prepare a night then checks its directory
+before building the report. The default
 `action=days` verifies the full set.
 
 An EDF period response includes `nights`, ordered by therapy date. Each

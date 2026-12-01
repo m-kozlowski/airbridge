@@ -2327,8 +2327,10 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
                                           position->parent, position->offset, &replaced);
                 position->replaced = replaced;
             } else {
-                // The first cursor must be the root of the audited namespace.
-                if (position && strcmp(path, "/DATALOG")) { delete cursor; return false; }
+                // A prioritized day can already have been popped from the root
+                // listing. Resolve its fresh position by name under that root.
+                if (position && (position->offset || (strcmp(path, "/DATALOG") &&
+                    (!position->parent || strchr(path + 9, '/'))))) { delete cursor; return false; }
                 result = f_opendir(cursor, native);
                 if (result == FR_OK && position) position->cluster = cursor->obj.sclust;
             }

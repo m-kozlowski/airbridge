@@ -38,7 +38,8 @@ uint32_t forced = 0, completed = 0, requested = 0;
 uint64_t verified_epoch = 0;
 uint32_t verified_mount = 0, verified_files = 0, verified_catalog_files = 0, verified_force = 0, verified_request = 0;
 uint32_t verified_count = 0;
-bool verified = false, scan_failed = false;
+uint32_t priority_date = 0, verified_date = 0, last_full_force = 0;
+bool verified = false, scan_failed = false, pause_scan = false;
 portMUX_TYPE publication_mux = portMUX_INITIALIZER_UNLOCKED;
 
 bool current() {
@@ -91,6 +92,7 @@ void reset() {
     scan = {};
     portENTER_CRITICAL(&publication_mux);
     verified = false;
+    verified_date = 0;
     auto *previous = seen;
     seen = nullptr;
     portEXIT_CRITICAL(&publication_mux);
@@ -107,7 +109,7 @@ void fail() {
     __atomic_store_n(&scan_failed, true, __ATOMIC_RELEASE);
     __atomic_add_fetch(&completed, 1u, __ATOMIC_ACQ_REL);
 }
-bool ready() {
+bool ready(uint32_t date) {
     Status catalog;
     get_status(catalog);
     const uint64_t epoch = SdStorage::card_epoch();
@@ -115,7 +117,7 @@ bool ready() {
     const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
     const uint32_t catalog_files = SdStorage::files_revision(SdStorage::FileScope::Catalog);
     portENTER_CRITICAL(&publication_mux);
-    const bool result = verified && catalog.entries == verified_count &&
+    const bool result = (verified || (catalog.ready && date && date == verified_date)) && catalog.entries == verified_count &&
         verified_epoch == epoch && verified_mount == mount &&
         verified_files == files && verified_catalog_files == catalog_files && verified_force == __atomic_load_n(&forced, __ATOMIC_ACQUIRE) &&
         verified_request == __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
@@ -148,7 +150,7 @@ Step begin(const SdStorage::Session &session) {
         !memcmp(header, "ABSO", 4) && SdStorage::get_le16(header + 4) == 2 &&
         SdStorage::get_le16(header + 6) == ROW &&
         !memcmp(header + 8, scan.cid, sizeof(scan.cid));
-    scan.old_valid = valid && scan.force == verified_force;
+    scan.old_valid = valid && scan.force == last_full_force;
     if (!valid) {
         memset(header, 0, sizeof(header));
         memcpy(header, "ABSO", 4);
@@ -207,11 +209,42 @@ bool record(const SdStorage::Session &session, const Entry &entry,
     seal(row, ROW);
     if ((missing || memcmp(row, old, ROW)) &&
         !store(session, HEADER + uint64_t(index) * ROW, row, ROW)) return false;
+    portENTER_CRITICAL(&publication_mux);
     seen[index / 8] |= uint8_t(1u << (index % 8));
+    portEXIT_CRITICAL(&publication_mux);
     if (index == scan.count) ++scan.count;
     return current();
 }
 
+void pause_remainder(bool paused) { __atomic_store_n(&pause_scan, paused, __ATOMIC_RELEASE); }
+bool remainder_paused() { return __atomic_load_n(&pause_scan, __ATOMIC_ACQUIRE); }
+void request_day(uint32_t date) {
+    __atomic_store_n(&priority_date, date, __ATOMIC_RELEASE);
+}
+uint32_t wanted_day() {
+    return __atomic_load_n(&priority_date, __ATOMIC_ACQUIRE);
+}
+static void publish_inventory(uint32_t date) {
+    portENTER_CRITICAL(&publication_mux);
+    verified_epoch = scan.epoch;
+    verified_mount = scan.mount;
+    verified_files = scan.files;
+    verified_catalog_files = scan.catalog_files;
+    verified_force = scan.force;
+    verified_request = scan.request;
+    verified_count = scan.count;
+    verified_date = date;
+    verified = date == 0;
+    portEXIT_CRITICAL(&publication_mux);
+}
+bool finish_day(const char *day) {
+    uint32_t date = strtoul(day, nullptr, 10);
+    if (date != wanted_day()) return true;
+    if (!current()) return false;
+    publish_inventory(date);
+    __atomic_compare_exchange_n(&priority_date, &date, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    return true;
+}
 bool finish(const SdStorage::Session &session) {
     if (!current()) return false;
     Status catalog;
@@ -221,17 +254,10 @@ bool finish(const SdStorage::Session &session) {
     close_reader();
     // Rows are hints even after a successful write. Only this RAM bitmap and
     // completed inventory authorize their use during the current mount.
-    portENTER_CRITICAL(&publication_mux);
-    verified_epoch = scan.epoch;
-    verified_mount = scan.mount;
-    verified_files = scan.files;
-    verified_catalog_files = scan.catalog_files;
-    verified_force = scan.force;
-    verified_request = scan.request;
-    verified_count = catalog.entries;
+    publish_inventory(0);
+    last_full_force = scan.force;
+    request_day(0);
     __atomic_add_fetch(&completed, 1u, __ATOMIC_ACQ_REL);
-    verified = true;
-    portEXIT_CRITICAL(&publication_mux);
     scan.active = false;
     __atomic_store_n(&scan_failed, false, __ATOMIC_RELEASE);
     Log::logf(CAT_EDF, LOG_DEBUG,
@@ -242,17 +268,18 @@ bool finish(const SdStorage::Session &session) {
 }
 
 bool read(const SdStorage::Session &session, uint32_t index,
-          const Entry &entry, Key &key, SdStorage::Reader *shared) {
+          const Entry &entry, Key &key, SdStorage::Reader *shared, uint32_t date, bool *absent) {
     const uint32_t version = revision();
-    if (!ready()) return false;
+    if ((date && date != strtoul(entry.therapy_day, nullptr, 10)) || !ready(date)) return false;
     portENTER_CRITICAL(&publication_mux);
-    const bool valid = verified && index < verified_count;
+    const bool valid = (verified || (date && verified_date == date)) && seen && index < verified_count;
     const bool observed = valid && (seen[index / 8] & (1u << (index % 8)));
     portEXIT_CRITICAL(&publication_mux);
     if (!valid) return false;
     key = {};
+    if (absent) *absent = !observed;
     if (!observed)
-        return ready() && version == revision();
+        return ready(date) && version == revision();
     SdStorage::Reader local;
     auto &reader = shared ? *shared : local;
     uint8_t row[ROW] = {};
@@ -267,7 +294,7 @@ bool read(const SdStorage::Session &session, uint32_t index,
         key.modified[i] = SdStorage::get_le32(row + 32 + i * 8);
         memcpy(key.sidecars[i], row + 108 + i * 8, 8);
     }
-    return ready() && version == revision();
+    return ready(date) && version == revision();
 }
 }
 #else
@@ -278,13 +305,18 @@ size_t scratch_bytes() { return 0; }
 Step begin(const SdStorage::Session &) { return Step::Error; }
 bool record(const SdStorage::Session &, const Entry &, const Observation *) { return false; }
 bool finish(const SdStorage::Session &) { return false; }
-bool ready() { return false; }
+bool ready(uint32_t) { return false; }
+void pause_remainder(bool) {}
+bool remainder_paused() { return false; }
+void request_day(uint32_t) {}
+uint32_t wanted_day() { return 0; }
+bool finish_day(const char *) { return false; }
 bool stale() { return false; }
 bool failed() { return false; }
 void fail() {}
 uint32_t revision() { return 0; }
 void force_recheck() {}
 void invalidate() {}
-bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &, SdStorage::Reader *) { return false; }
+bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &, SdStorage::Reader *, uint32_t, bool *) { return false; }
 }
 #endif

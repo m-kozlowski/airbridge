@@ -31,7 +31,14 @@ bool record(const SdStorage::Session &session, const Entry &entry,
             const Observation *observed);
 bool finish(const SdStorage::Session &session);
 // These publications contain no I/O. A forced REINDEX also forbids CRC reuse.
-bool ready();
+bool ready(uint32_t date = 0);
+// A report can prioritize one YYYYMMDD inside the recorder's current scan.
+void request_day(uint32_t date);
+uint32_t wanted_day();
+bool finish_day(const char *day);
+// Only while a foreground report uses its already-audited night.
+void pause_remainder(bool paused);
+bool remainder_paused();
 bool stale();
 bool failed();
 void fail();
@@ -39,6 +46,7 @@ uint32_t revision();
 void force_recheck();
 void invalidate();
 bool read(const SdStorage::Session &session, uint32_t index,
-          const Entry &entry, Key &key, SdStorage::Reader *shared = nullptr);
+          const Entry &entry, Key &key, SdStorage::Reader *shared = nullptr, uint32_t date = 0,
+          bool *absent = nullptr);
 
 }  // namespace EdfCatalog::Sources

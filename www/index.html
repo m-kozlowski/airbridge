@@ -2868,7 +2868,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
       days = await edfReportRequest('days',query,generation,signal);
       if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
       reportCalendar.publicationsChanged = artifacts !== reportArtifactRevision;
-      await reportStoreBinary(reportIndexCacheKey,days);
+      if (!days.source_audit_pending) await reportStoreBinary(reportIndexCacheKey,days);
     }
   }
   if (!days?.dataset) throw new Error('report_no_cached_index');

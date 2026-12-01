@@ -114,6 +114,9 @@ AlignmentState alignment(uint32_t generation, uint32_t index, Alignment &out, Al
 void init();
 // Data APIs also require SD ownership: stale snapshots reload before access.
 bool commit(const Entry &entry);
+// Enumerate a single already-loaded generation. The callback only copies RAM.
+using EntryVisitor = bool (*)(uint32_t, const Entry &);
+bool visit_loaded(uint32_t generation, EntryVisitor visit);
 bool read(uint32_t index, Entry &entry);
 struct MonthSpan {
     char date[7]{};

@@ -2075,7 +2075,7 @@ static bool audit_item(const SdStorage::Reader::Entry &entry) {
 }
 
 static bool audit_can_continue() {
-    return AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
+    return !EdfCatalog::Sources::remainder_paused() && AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
         !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
         !uxQueueMessagesWaiting(raw_queue) && !uxQueueMessagesWaiting(control_queue);
@@ -2225,11 +2225,25 @@ static bool audit_slice() {
         audit.source_after[0] = 0;
         end_audit_read();
         ++audit.summary.days;
+        if (!EdfCatalog::Sources::finish_day(audit.days->name)) return false;
         pop_item(audit.days);
         ++audit.progress;
     }
     if (!audit.root_done) audit.cursor.parent = audit.cursor.cluster;
     audit.root_done = true;
+    const uint32_t wanted = EdfCatalog::Sources::wanted_day();
+    if (wanted && !EdfCatalog::Sources::ready(wanted)) {
+        char date[16];
+        snprintf(date, sizeof(date), "%08lu", static_cast<unsigned long>(wanted));
+        auto **link = &audit.days;
+        while (*link && strcmp((*link)->name, date)) link = &(*link)->next;
+        if (*link) {
+            auto *item = *link;
+            *link = item->next;
+            item->next = audit.days;
+            audit.days = item;
+        } else if (!push_item(audit.days, date, 0, true)) return false;
+    }
     if (!audit.days) {
         if (!audit.sources_finished) {
             if (!audit.lease.valid() && !audit.acquire()) return true;
