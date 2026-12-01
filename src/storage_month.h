@@ -12,12 +12,12 @@ namespace StorageBanks { struct FileIo; }
 namespace StorageMonths {
 // RAM certificates contain a 128-bit SHA-256 prefix, as cleanup proofs do.
 // Header/size checks still run on every open. Only full body verification
-// can insert a certificate; external changes discard the entire set.
+// can insert a certificate; external changes invalidate certificates for their owner's files.
 struct VerificationCache {
     static constexpr unsigned CAPACITY = 256;
     uint8_t (*keys)[16] = nullptr;
     uint64_t epoch = 0;
-    uint32_t mount = 0, revision = 0;
+    uint32_t mount = 0;
     unsigned count = 0, next = 0;
     bool allocating = false;
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
@@ -26,30 +26,31 @@ struct VerificationCache {
         count = next = 0;
         portEXIT_CRITICAL(&mux);
     }
-    void bind(uint64_t e, uint32_t m, uint32_t r) {
-        if (e != epoch || m != mount || r != revision) {
+    void bind(uint64_t e, uint32_t m) {
+        if (e != epoch || m != mount) {
             count = next = 0;
-            epoch = e; mount = m; revision = r;
+            epoch = e; mount = m;
         }
     }
     template<class Bank>
-    bool key(const char *prefix, const Bank &bank, uint8_t (&out)[32]) {
+    bool key(SdStorage::FileScope scope, const char *prefix, const Bank &bank, uint8_t (&out)[32]) {
+        const auto revision = SdStorage::files_revision(scope);
         StorageBanks::Digest digest;
         return digest.add(reinterpret_cast<const uint8_t *>(prefix), strlen(prefix) + 1) &&
             digest.add(reinterpret_cast<const uint8_t *>(&bank.generation), sizeof(bank.generation)) &&
             digest.add(reinterpret_cast<const uint8_t *>(&bank.count), sizeof(bank.count)) &&
-            digest.add(bank.digest, sizeof(bank.digest)) && digest.finish(out);
+            digest.add(bank.digest, sizeof(bank.digest)) &&
+            digest.add(reinterpret_cast<const uint8_t *>(&revision), sizeof(revision)) && digest.finish(out);
     }
     template<class Bank>
-    bool contains(const char *prefix, const Bank &bank) {
+    bool contains(SdStorage::FileScope scope, const char *prefix, const Bank &bank) {
         uint8_t hash[32];
-        if (!key(prefix, bank, hash)) return false;
+        if (!key(scope, prefix, bank, hash)) return false;
         const auto e = SdStorage::card_epoch();
         const auto m = SdStorage::mount_revision();
-        const auto r = SdStorage::files_revision();
         bool found = false;
         portENTER_CRITICAL(&mux);
-        bind(e, m, r);
+        bind(e, m);
         for (unsigned i = 0; i < count; ++i) {
             if (!memcmp(keys[i], hash, 16)) { found = true; break; }
         }
@@ -57,9 +58,9 @@ struct VerificationCache {
         return found;
     }
     template<class Bank>
-    void remember(const char *prefix, const Bank &bank) {
+    void remember(SdStorage::FileScope scope, const char *prefix, const Bank &bank) {
         uint8_t hash[32];
-        if (!key(prefix, bank, hash)) return;
+        if (!key(scope, prefix, bank, hash)) return;
         portENTER_CRITICAL(&mux);
         const bool allocate = !keys && !allocating;
         if (allocate) allocating = true;
@@ -68,9 +69,8 @@ struct VerificationCache {
             aircannect::Memory::alloc_large(CAPACITY * 16, false)) : nullptr;
         const auto e = SdStorage::card_epoch();
         const auto m = SdStorage::mount_revision();
-        const auto r = SdStorage::files_revision();
         portENTER_CRITICAL(&mux);
-        bind(e, m, r);
+        bind(e, m);
         if (allocate) allocating = false;
         if (!keys) { keys = fresh; fresh = nullptr; }
         if (keys) {
@@ -105,7 +105,8 @@ struct Owned {
     Owned &operator=(const Owned &) = delete;
 };
 
-template<size_t Payload, size_t Key = 32, class Io = StorageBanks::FileIo>
+template<size_t Payload, size_t Key = 32, class Io = StorageBanks::FileIo,
+         SdStorage::FileScope Scope = SdStorage::FileScope::All>
 struct Table {
     struct Row {
         char key[Key]{};
@@ -146,11 +147,11 @@ struct Table {
         static void retire(Row &) {}
         template<class Bank>
         static bool verified(const char *prefix, const Bank &bank) {
-            return verification.contains(prefix, bank);
+            return verification.contains(Scope, prefix, bank);
         }
         template<class Bank>
         static void remember(const char *prefix, const Bank &bank) {
-            verification.remember(prefix, bank);
+            verification.remember(Scope, prefix, bank);
         }
     };
     // Only the newest valid bank is authoritative here. A failed candidate
@@ -198,6 +199,23 @@ struct Table {
     static State scan_on(const typename Io::Session &access, const char *prefix, Work &work,
                          Visitor visit, void *context, Checkpoint checkpoint = nullptr, void *owner = nullptr,
                            const typename Engine::Bank *verified = nullptr) {
+        const auto state = select_on(access, prefix, work, checkpoint, owner, verified);
+        if (state != State::Ready) return state;
+        auto &e = work.engine;
+        const int slot = e.newest;
+        e.walk_phase = unsigned(slot) + 2;
+        while (e.walk_phase == unsigned(slot) + 2) {
+            if (checkpoint && !checkpoint(owner)) return State::Failed;
+            const auto result = e.walk(access, prefix, visit, context, work.bytes, nullptr,
+                                       work.reader, sizeof(work.bytes), true);
+            if (!access.valid()) return State::Failed;
+            if (result == State::Failed || result == State::Invalid) return result;
+        }
+        return State::Ready;
+    }
+    static State select_on(const typename Io::Session &access, const char *prefix, Work &work,
+                           Checkpoint checkpoint = nullptr, void *owner = nullptr,
+                           const typename Engine::Bank *verified = nullptr) {
         work.engine.reset();
         work.engine.reuse_verified = true;
         if (verified) {
@@ -221,15 +239,12 @@ struct Table {
         }
         // Only the latest committed generation describes current records.
         e.newest = slot;
-        e.walk_phase = unsigned(slot) + 2;
-        while (e.walk_phase == unsigned(slot) + 2) {
-            if (checkpoint && !checkpoint(owner)) return State::Failed;
-            const auto result = e.walk(access, prefix, visit, context, work.bytes, nullptr,
-                                       work.reader, sizeof(work.bytes), true);
-            if (!access.valid()) return State::Failed;
-            if (result == State::Failed || result == State::Invalid) return result;
-        }
         return State::Ready;
+    }
+    static bool certain(const Work &work) {
+        for (const auto &bank : work.engine.banks)
+            if (bank.state != State::Ready && bank.state != State::Missing) return false;
+        return true;
     }
     // A new month first commits a canonical empty generation. A power cut
     // during that seed can be retried only if every persisted byte matches it.

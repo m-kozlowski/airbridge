@@ -8,7 +8,7 @@
 
 namespace EdfPending {
 namespace Store {
-using Table = StorageMonths::Table<WIRE_SIZE, 40>;
+using Table = StorageMonths::Table<WIRE_SIZE, 40, StorageBanks::FileIo, SdStorage::FileScope::PendingBanks>;
 using State = StorageMonths::State;
 constexpr const char *Root = "/airbridge/strjobs";
 constexpr unsigned RECOVERY_COPIES = 128;

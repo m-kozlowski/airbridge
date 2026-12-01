@@ -22,6 +22,7 @@
 #include "background_operation_control.h"
 #include "crc.h"
 #include "export_cleanup.h"
+#include "export_month.h"
 #include "debug_log.h"
 #include "job_progress_watch.h"
 #include "memory_manager.h"
@@ -1091,6 +1092,18 @@ static bool smb_oximetry(const SmbConfig &config, StorageSmbClient &client, uint
         }, run, error, error_size, pending);
 }
 
+// A hit advances over a contiguous catalog span. Late imports can make a
+// month noncontiguous; the same proof covers every span of that month.
+static bool skip_complete_month(uint32_t &remaining, uint32_t &first, bool smb,
+                                uint32_t account, uint32_t generation) {
+    if (remaining > first) return false;
+    ExportRecords::MonthProof proof;
+    const bool complete = proof.inspect(storage, smb, account, remaining - 1, generation);
+    first = proof.span.first;
+    if (complete) remaining = first + 1;
+    return complete;
+}
+
 static bool run_smb(const Request &request, RunContext &run) {
     portENTER_CRITICAL(&status_mux);
     status.files_seen = 0;
@@ -1149,6 +1162,7 @@ static bool run_smb(const Request &request, RunContext &run) {
     uint32_t waiting_sessions = 0;
     run.sd_phase = "sessions";
     if (success && request.kind != RequestKind::Oximetry) {
+        uint32_t first = catalog.entries;
         for (uint32_t i = catalog.entries; success && i > 0; i--) {
             SmbSource checkpoint{nullptr, false};
             bool changed = false;
@@ -1156,6 +1170,7 @@ static bool run_smb(const Request &request, RunContext &run) {
                 success = false;
                 break;
             }
+            if (skip_complete_month(i, first, true, endpoint_hash(config), catalog.generation)) continue;
             EdfCatalog::Entry entry;
             run.progress_step = uint64_t(catalog.entries - i + 1) << 32;
             if (!storage.run([&](fs::FS &) { return EdfCatalog::read(i - 1, entry); })) {
@@ -1438,11 +1453,14 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     bool backlog_changed = changes.other_entries;
     aircannect::LargeTextBuffer visited(65536, 4096);
     uint32_t selected_days = 0, waiting_sessions = 0;
+    uint32_t first = catalog.entries;
     for (uint32_t i = supplement ? 0 : catalog.entries; success && i > 0; i--) {
         if (!step([&] { return !run_aborted(&run); })) {
             success = false;
             break;
         }
+        if (request.action != Action::Repair && skip_complete_month(i, first, false,
+                SleepHqSync::account_hash(config), catalog.generation)) continue;
         EdfCatalog::Entry entry;
         if (!storage.run([&](fs::FS &) { return EdfCatalog::read(i - 1, entry); })) {
             copy_text(error, sizeof(error), "catalog_read");
@@ -1683,6 +1701,43 @@ static bool take_oximetry_request(Request &request) {
     return false;
 }
 
+static uint32_t backlog_receipt_writes = 0;
+
+static bool month_receipts_complete(uint32_t index, void *owner) {
+    const bool smb = *static_cast<const bool *>(owner);
+    const auto &entry = backlog_entries[index];
+    const uint8_t valid = smb ? SMB_VALID : SHQ_VALID;
+    return (entry.flags & (valid | WAITING)) == valid &&
+        (smb ? !entry.smb_files : !entry.shq_files && !(entry.flags & SHQ_PENDING));
+}
+
+static void restore_month(ExportRecords::MonthProof &proof, uint32_t ordinal, bool smb,
+                          uint32_t account, uint32_t generation) {
+    if (ordinal < proof.span.end || !proof.inspect(storage, smb, account, ordinal, generation)) return;
+    if (proof.span.end > backlog_entry_count) return;
+    for (uint32_t i = ordinal; i < proof.span.end; ++i) {
+        auto &row = backlog_entries[i];
+        row.flags &= ~WAITING;
+        if (smb) {
+            row.smb_files = 0;
+            row.flags |= SMB_VALID;
+        } else {
+            row.shq_files = 0;
+            row.flags = (row.flags & ~SHQ_PENDING) | SHQ_VALID;
+        }
+    }
+}
+
+static void finish_month(const ExportRecords::MonthProof &proof, uint32_t end, bool smb,
+                         uint32_t account, uint32_t generation) {
+    if (end != proof.span.end || !proof.candidate || ExportRecords::writes != backlog_receipt_writes ||
+        backlog_files_revision != SdStorage::files_revision(SdStorage::FileScope::Export))
+        return;
+    if (storage.run([&](fs::FS &) {
+            return EdfCatalog::month_matches(proof.span, generation, month_receipts_complete, &smb);
+        })) proof.save(storage, smb, account);
+}
+
 static void refresh_backlog() {
     if (ox_queue.changed()) request_backlog_refresh();
     const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
@@ -1693,7 +1748,7 @@ static void refresh_backlog() {
     const uint32_t shq_revision = Config::revision(Config::Section::SleepHq);
     if (!__atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) &&
         catalog.generation == backlog_catalog_generation &&
-        files_revision == backlog_files_revision &&
+        files_revision == backlog_files_revision && backlog_receipt_writes == ExportRecords::writes &&
         smb_revision == backlog_smb_revision && shq_revision == backlog_shq_revision) return;
     if (uxQueueMessagesWaiting(request_queue) || !catalog.ready ||
         !AirSenseState::device_standby() || !storage.begin()) return;
@@ -1741,7 +1796,9 @@ static void refresh_backlog() {
         }
     }
     uint8_t invalidate = 0;
-    if (!incremental || files_changed) invalidate = SMB_VALID | SHQ_VALID;
+    if (!incremental || files_changed || backlog_receipt_writes != ExportRecords::writes)
+        invalidate = SMB_VALID | SHQ_VALID;
+    backlog_receipt_writes = ExportRecords::writes;
     if (smb_revision != backlog_smb_revision) invalidate |= SMB_VALID;
     if (shq_revision != backlog_shq_revision) invalidate |= SHQ_VALID;
     for (uint32_t i = 0; i < backlog_entry_count; ++i)
@@ -1761,6 +1818,9 @@ static void refresh_backlog() {
         copy_text(shq.error, sizeof(shq.error), "backlog_alloc");
     }
 
+    ExportRecords::MonthProof smb_month, shq_month;
+    const auto smb_account = endpoint_hash(smb_config);
+    const auto shq_account = SleepHqSync::account_hash(shq_config);
     for (uint32_t i = 0; i < catalog.entries && (smb.known || shq.known); ++i) {
         if (uxQueueMessagesWaiting(request_queue) || run_aborted(&run)) {
             finish_turn(run.storage_yielded ? "yield" : run_interrupted(run) ? "interrupted" : "request_queued");
@@ -1769,6 +1829,10 @@ static void refresh_backlog() {
             return;
         }
         auto &cached = backlog_entries[i];
+        if (smb.known && !(cached.flags & SMB_VALID))
+            restore_month(smb_month, i, true, smb_account, catalog.generation);
+        if (shq.known && !(cached.flags & SHQ_VALID))
+            restore_month(shq_month, i, false, shq_account, catalog.generation);
         const bool read_smb = smb.known && !(cached.flags & SMB_VALID);
         const bool read_shq = shq.known && !(cached.flags & SHQ_VALID);
         EdfCatalog::Entry entry = {};
@@ -1816,6 +1880,8 @@ static void refresh_backlog() {
             __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
             return;
         }
+        if (smb.known) finish_month(smb_month, i + 1, true, smb_account, catalog.generation);
+        if (shq.known) finish_month(shq_month, i + 1, false, shq_account, catalog.generation);
     }
     if (smb.known && (!roots_cached || roots_endpoint != endpoint_hash(smb_config) ||
                       roots_catalog_generation != catalog.generation)) {

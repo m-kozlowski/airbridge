@@ -115,6 +115,16 @@ void init();
 // Data APIs also require SD ownership: stale snapshots reload before access.
 bool commit(const Entry &entry);
 bool read(uint32_t index, Entry &entry);
+struct MonthSpan {
+    char date[7]{};
+    uint32_t first = 0, end = 0, generation = 0;
+    uint8_t digest[32]{};
+};
+// Same-prefix contiguous ordinals, backed by the verified month bank. A day
+// journal in a different month needs ordinary per-session checks.
+bool month_span(uint32_t ordinal, uint32_t catalog_generation, MonthSpan &out);
+bool month_matches(const MonthSpan &month, uint32_t catalog_generation,
+                   bool (*accepted)(uint32_t, void *), void *context);
 enum class Lookup { Found, Missing, Unavailable };
 Lookup lookup(const char *file_prefix, Entry *entry = nullptr,
               uint32_t *index = nullptr);

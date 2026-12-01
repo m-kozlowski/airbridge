@@ -221,7 +221,7 @@ static bool load_legacy_catalog(const char *path) {
     return true;
 }
 
-using Months = StorageMonths::Table<ENTRY_SIZE + 8, 16>;
+using Months = StorageMonths::Table<ENTRY_SIZE + 8, 16, StorageBanks::FileIo, SdStorage::FileScope::Catalog>;
 constexpr const char *MONTHS_ROOT = "/airbridge/catalog";
 constexpr const char *IMPORT_PREFIX = "/airbridge/catalog/import";
 
@@ -478,6 +478,48 @@ bool read(uint32_t index, Entry &entry) {
     const bool success = load_catalog() && metadata_entry(index, entry);
     xSemaphoreGive(mutex);
     return success;
+}
+
+bool month_span(uint32_t ordinal, uint32_t catalog_generation, MonthSpan &out) {
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
+    bool ok = load_catalog() && status.generation == catalog_generation && ordinal < status.entries;
+    if (ok) {
+        const auto prefix = [](uint32_t i) { return entries + size_t(i) * entry_stride + 8; };
+        memcpy(out.date, prefix(ordinal), 6);
+        out.first = ordinal;
+        out.end = ordinal + 1;
+        while (out.first && !memcmp(prefix(out.first - 1), out.date, 6)) --out.first;
+        while (out.end < status.entries && !memcmp(prefix(out.end), out.date, 6)) ++out.end;
+        MonthWork owned;
+        char path[160];
+        ok = owned.value && Months::path(MONTHS_ROOT, out.date, path);
+        if (ok) {
+            StorageBanks::FileIo::Session access{owned.value->reader.reader};
+            ok = Months::select_on(access, path, *owned.value) == StorageMonths::State::Ready &&
+                Months::certain(*owned.value);
+            if (ok) {
+                const auto &engine = owned.value->engine;
+                const auto &bank = engine.banks[engine.newest];
+                out.generation = bank.generation;
+                memcpy(out.digest, bank.digest, sizeof(out.digest));
+            }
+        }
+    }
+    xSemaphoreGive(mutex);
+    return ok;
+}
+
+bool month_matches(const MonthSpan &month, uint32_t catalog_generation,
+                   bool (*accepted)(uint32_t, void *), void *context) {
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
+    bool ok = load_catalog() && status.generation == catalog_generation;
+    for (uint32_t i = 0; ok && i < status.entries; ++i) {
+        const auto *row = entries + size_t(i) * entry_stride;
+        if (!memcmp(row + 8, month.date, 6))
+            ok = !memcmp(row, month.date, 6) && accepted(i, context);
+    }
+    xSemaphoreGive(mutex);
+    return ok;
 }
 
 Lookup lookup(const char *file_prefix, Entry *entry, uint32_t *index) {

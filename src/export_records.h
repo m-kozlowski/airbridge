@@ -8,7 +8,7 @@
 // SMB and SleepHQ; this adapter only groups their opaque records by month.
 namespace ExportRecords {
 using State = StorageMonths::State;
-using Table = StorageMonths::Table<80, 64, StorageBanks::SessionIo>;
+using Table = StorageMonths::Table<80, 64, StorageBanks::SessionIo, SdStorage::FileScope::ReceiptBanks>;
 struct Address {
     char account[80]{}, month[160]{}, key[64]{};
 };
