@@ -1900,6 +1900,9 @@ static_assert(AUDIT_SOURCE_BATCH * sizeof(EdfCatalog::Sources::Observation) <= 1
               "source observations must leave room for the verification bitmap");
 
 struct CatalogAudit {
+    enum class Maintenance : uint8_t { None, Import, Finish };
+    Maintenance maintenance = Maintenance::None;
+    bool import_checked = false;
     struct Summary {
         uint32_t started_ms = 0, days = 0, sessions = 0, turns = 0;
         uint32_t denied_begin = 0, denied_idle = 0;
@@ -1942,6 +1945,9 @@ static void pop_item(AuditItem *&head) {
 }
 
 static void reset_audit() {
+    if (audit.maintenance != CatalogAudit::Maintenance::None) SdStorage::cancel_acquire();
+    audit.maintenance = CatalogAudit::Maintenance::None;
+    audit.import_checked = false;
     end_audit_read();
     audit.copy = {};
     audit.summary = {};
@@ -2072,6 +2078,29 @@ static bool audit_can_continue() {
 }
 
 static bool audit_slice() {
+    if (audit.maintenance != CatalogAudit::Maintenance::None) {
+        // Retry this exact recorder-owned write, without reacquiring a
+        // background lease or letting STR consume its reservation.
+        if (!SdStorage::maintenance_ready() || !SdStorage::try_acquire(true)) return true;
+        bool ok;
+        if (audit.maintenance == CatalogAudit::Maintenance::Import) {
+            const auto &observed = audit.observations[audit.source_at];
+            ok = audit_catalog_entry(audit.days->name, audit.dir,
+                                     observed.prefix, observed.brp_modified);
+            audit.import_checked = ok;
+        } else {
+            ok = save_segment_state("", "", false);
+            if (ok) {
+                aircannect::Memory::free(audit.observations);
+                audit.observations = nullptr;
+            }
+        }
+        SdStorage::release();
+        SdStorage::finish_maintenance();
+        audit.maintenance = CatalogAudit::Maintenance::None;
+        if (ok) ++audit.progress;
+        return ok;
+    }
     if (!audit.sources_started) {
         if (!audit.lease.valid() && !audit.acquire()) return true;
         const auto step = EdfCatalog::Sources::begin(audit.lease);
@@ -2153,20 +2182,25 @@ static bool audit_slice() {
                 found = EdfCatalog::lookup(observed.prefix, &entry);
                 return found != EdfCatalog::Lookup::Unavailable;
             })) return false;
-            if (found == EdfCatalog::Lookup::Missing && (observed.present & 1)) {
-                // Keep the admitted turn: releasing it before an idle-only
-                // probe repeats this prefix while an export waits in the FIFO.
+            if (found == EdfCatalog::Lookup::Missing && (observed.present & 1) && !audit.import_checked) {
+                bool complete = false;
                 if (!audit.lease.run([&](fs::FS &) {
-                    if (!audit_catalog_entry(audit.days->name, audit.dir,
-                                             observed.prefix, observed.brp_modified)) return false;
-                    found = EdfCatalog::lookup(observed.prefix, &entry);
-                    return found != EdfCatalog::Lookup::Unavailable;
+                    errno = 0;
+                    complete = session_files_complete_at(audit.dir, observed.prefix);
+                    return complete || !errno || errno == ENOENT;
                 })) return false;
+                if (complete) {
+                    end_audit_read();
+                    audit.maintenance = CatalogAudit::Maintenance::Import;
+                    ++audit.progress;
+                    return true;
+                }
             }
             // Copies in another day cannot describe the catalogued sources.
             if (found == EdfCatalog::Lookup::Found &&
                 !strcmp(entry.therapy_day, audit.days->name) &&
                 !EdfCatalog::Sources::record(audit.lease, entry, &observed)) return false;
+            audit.import_checked = false;
             ++audit.summary.sessions;
             ++audit.source_at;
             ++audit.progress;
@@ -2199,18 +2233,9 @@ static bool audit_slice() {
             end_audit_read();
             if (!audit.sources_finished) return false;
         }
-        if (!audit.lease.valid() && !audit.acquire()) return true;
-        const bool ok = audit.lease.run([](fs::FS &) {
-            return save_segment_state("", "", false);
-        });
-        end_audit_read();
-        if (ok) {
-            aircannect::Memory::free(audit.observations);
-            audit.observations = nullptr;
-            ++audit.progress;
-
-        }
-        return ok;
+        audit.maintenance = CatalogAudit::Maintenance::Finish;
+        ++audit.progress;
+        return true;
     }
     snprintf(audit.dir, sizeof(audit.dir), "/DATALOG/%.8s", audit.days->name);
     audit.cursor.cluster = audit.days->cluster;
@@ -2228,6 +2253,7 @@ static void reconcile_in_standby() {
         segment_state.audit = true;
     }
     if (!audit_can_continue()) {
+        if (audit.maintenance != CatalogAudit::Maintenance::None) SdStorage::cancel_acquire();
         end_audit_read();
         return;
     }
@@ -2263,9 +2289,10 @@ static void reconcile_in_standby() {
     if (!segment_state.audit) {
         const auto &s = audit.summary;
         Log::logf(CAT_EDF, LOG_INFO,
-                  "recorder card scan complete days=%u sessions=%u turns=%u denied_begin=%u idle=%u elapsed_ms=%u\n",
+                  "recorder card scan complete days=%u sessions=%u turns=%u denied_begin=%u idle=%u elapsed_ms=%u stack_free=%u\n",
                   s.days, s.sessions, s.turns, s.denied_begin, s.denied_idle,
-                  uint32_t(millis() - s.started_ms));
+                  uint32_t(millis() - s.started_ms),
+                  unsigned(uxTaskGetStackHighWaterMark(nullptr)));
     }
 }
 
@@ -4309,7 +4336,7 @@ static void recorder_task(void *) {
                 !uxQueueMessagesWaiting(control_queue)) OxiLive::drain(*storage);
         } else if (have_storage) {
             reconcile_in_standby();
-            process_pending();
+            if (audit.maintenance == CatalogAudit::Maintenance::None) process_pending();
             cleanup_pending_import();
             if (AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
                 !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
