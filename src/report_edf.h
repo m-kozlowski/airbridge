@@ -23,7 +23,9 @@ struct Signal {
     uint32_t samples_per_record = 0, record_offset = 0;
     bool annotation = false, crc = false;
 
-    bool valid(int32_t raw) const;
+    bool valid(int32_t raw) const {
+        return !crc && !annotation && raw >= digital_min && raw <= digital_max;
+    }
     bool same_scale(const Signal &other) const;
     double physical(int32_t raw) const;
 };
@@ -57,7 +59,16 @@ struct RecordSamples {
     const Signal *signal = nullptr, *pressure = nullptr;
     const uint8_t *data = nullptr, *paired = nullptr;
     Sample operator[](size_t slot) const;  // slot < signal->samples_per_record
-    RawSample raw(size_t slot) const;  // Same bounds/validity, no physical conversion.
+    RawSample raw(size_t slot) const {
+        // EDF stores little-endian words, possibly unaligned.
+        const auto read_i16 = [slot](const uint8_t *base) -> int16_t {
+            const uint8_t *p = base + slot * 2;
+            const int32_t bits = p[0] | (uint32_t(p[1]) << 8);
+            return static_cast<int16_t>(bits < 32768 ? bits : bits - 65536);
+        };
+        const int16_t value = read_i16(data);
+        return {value, signal->valid(value) && (!pressure || pressure->valid(read_i16(paired)))};
+    }
 };
 
 enum class EventKind : uint8_t {

@@ -2251,6 +2251,14 @@ bool Session::ensure_parent(const char *path, bool notify) const {
     if (!end[1]) return false;
     if (end == parent) return valid();
     *end = 0;
+    bool present = false;
+    if (!mutate(parent, [&](fs::FS &) {
+        FileInfo directory;
+        if (!file_info(parent, directory)) return false;
+        present = directory.present;
+        return !present || directory.directory;
+    })) return false;
+    if (present) return valid();
     for (char *p = parent + 1;; ++p) {
         if (*p && *p != '/') continue;
         const char saved = *p;

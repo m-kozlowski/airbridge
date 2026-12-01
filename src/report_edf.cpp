@@ -76,23 +76,9 @@ const Signal *paired_pressure(const Header &header, const Signal &signal) {
         ? &header.signals[index] : nullptr;
 }
 
-RawSample decode_raw_sample(const Signal &signal, const uint8_t *bytes,
-                           const Signal *pressure, const uint8_t *paired) {
-    // Decode explicitly; no host endian/alignment dependency.
-    const uint16_t bits = bytes[0] | (uint16_t(bytes[1]) << 8);
-    RawSample value;
-    value.raw = static_cast<int16_t>(bits < 32768 ? bits : int32_t(bits) - 65536);
-    value.valid = signal.valid(value.raw);
-    if (pressure) {
-        const uint16_t p = paired[0] | (uint16_t(paired[1]) << 8);
-        value.valid &= pressure->valid(static_cast<int16_t>(p < 32768 ? p : int32_t(p) - 65536));
-    }
-    return value;
-}
-
 Sample decode_sample(const Signal &signal, const uint8_t *bytes,
                      const Signal *pressure, const uint8_t *paired) {
-    const auto value = decode_raw_sample(signal, bytes, pressure, paired);
+    const auto value = RecordSamples{&signal, pressure, bytes, paired}.raw(0);
     return {value.raw, value.valid ? signal.physical(value.raw) : 0, value.valid};
 }
 
@@ -135,10 +121,6 @@ bool Signal::same_scale(const Signal &other) const {
     return !strcmp(label, other.label) && !strcmp(unit, other.unit) &&
            digital_min == other.digital_min && digital_max == other.digital_max &&
            physical_min == other.physical_min && physical_max == other.physical_max;
-}
-
-bool Signal::valid(int32_t raw) const {
-    return !crc && !annotation && raw >= digital_min && raw <= digital_max;
 }
 
 double Signal::physical(int32_t raw) const {
@@ -290,10 +272,6 @@ bool read_samples(const Reader &reader, const Header &header, size_t index,
 
 Sample RecordSamples::operator[](size_t slot) const {
     return decode_sample(*signal, data + slot * 2, pressure, paired ? paired + slot * 2 : nullptr);
-}
-
-RawSample RecordSamples::raw(size_t slot) const {
-    return decode_raw_sample(*signal, data + slot * 2, pressure, paired ? paired + slot * 2 : nullptr);
 }
 
 bool record_samples(const Header &header, const uint8_t *record, size_t bytes,
