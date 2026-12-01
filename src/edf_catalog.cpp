@@ -480,16 +480,27 @@ bool read(uint32_t index, Entry &entry) {
     return success;
 }
 
-bool month_span(uint32_t ordinal, uint32_t catalog_generation, MonthSpan &out) {
+// Both receipt formats require a ready recording. SleepHQ additionally
+// consults a day journal whose bank follows therapy_day, not file_prefix.
+static bool receipt_in_month(const uint8_t *row, bool day_journal) {
+    constexpr uint8_t required = ENTRY_LIVE_COMPLETE | ENTRY_IDENTIFICATION_READY;
+    return (row[23] & required) == required && (!day_journal || !memcmp(row, row + 8, 6));
+}
+
+bool month_span(uint32_t ordinal, uint32_t catalog_generation, bool day_journal, MonthSpan &out) {
     if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
-    bool ok = load_catalog() && status.generation == catalog_generation && ordinal < status.entries;
+    bool ok = load_catalog() && status.generation == catalog_generation && ordinal < status.entries &&
+        receipt_in_month(entries + size_t(ordinal) * entry_stride, day_journal);
     if (ok) {
-        const auto prefix = [](uint32_t i) { return entries + size_t(i) * entry_stride + 8; };
-        memcpy(out.date, prefix(ordinal), 6);
+        memcpy(out.date, entries + size_t(ordinal) * entry_stride + 8, 6);
+        const auto member = [&](uint32_t i) {
+            const auto *row = entries + size_t(i) * entry_stride;
+            return !memcmp(row + 8, out.date, 6) && receipt_in_month(row, day_journal);
+        };
         out.first = ordinal;
         out.end = ordinal + 1;
-        while (out.first && !memcmp(prefix(out.first - 1), out.date, 6)) --out.first;
-        while (out.end < status.entries && !memcmp(prefix(out.end), out.date, 6)) ++out.end;
+        while (out.first && member(out.first - 1)) --out.first;
+        while (out.end < status.entries && member(out.end)) ++out.end;
         MonthWork owned;
         char path[160];
         ok = owned.value && Months::path(MONTHS_ROOT, out.date, path);
@@ -509,14 +520,14 @@ bool month_span(uint32_t ordinal, uint32_t catalog_generation, MonthSpan &out) {
     return ok;
 }
 
-bool month_matches(const MonthSpan &month, uint32_t catalog_generation,
+bool month_matches(const MonthSpan &month, uint32_t catalog_generation, bool day_journal,
                    bool (*accepted)(uint32_t, void *), void *context) {
     if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
     bool ok = load_catalog() && status.generation == catalog_generation;
     for (uint32_t i = 0; ok && i < status.entries; ++i) {
         const auto *row = entries + size_t(i) * entry_stride;
-        if (!memcmp(row + 8, month.date, 6))
-            ok = !memcmp(row, month.date, 6) && accepted(i, context);
+        if (!memcmp(row + 8, month.date, 6) && receipt_in_month(row, day_journal))
+            ok = accepted(i, context);
     }
     xSemaphoreGive(mutex);
     return ok;

@@ -17,7 +17,7 @@ struct MonthProof {
         span.first = ordinal;
         span.end = ordinal + 1;
         if (!sd.run([&](fs::FS &) {
-                return EdfCatalog::month_span(ordinal, catalog_generation, span);
+                return EdfCatalog::month_span(ordinal, catalog_generation, !smb, span);
             })) return false;
 
         char legacy[64], month[160], path[192];
@@ -30,7 +30,7 @@ struct MonthProof {
             const auto &engine = work.value->engine;
             const auto &bank = engine.banks[engine.newest];
             const auto epoch = SdStorage::card_epoch();
-            const uint32_t versions[] = {1, SdStorage::mount_revision(), span.generation, bank.generation};
+            const uint32_t versions[] = {2, SdStorage::mount_revision(), span.generation, bank.generation};
             StorageBanks::Digest hash;
             if (!epoch || !hash.add(reinterpret_cast<const uint8_t *>(month), strlen(month)) ||
                 !hash.add(reinterpret_cast<const uint8_t *>(&epoch), sizeof(epoch)) ||

@@ -122,8 +122,8 @@ struct MonthSpan {
 };
 // Same-prefix contiguous ordinals, backed by the verified month bank. A day
 // journal in a different month needs ordinary per-session checks.
-bool month_span(uint32_t ordinal, uint32_t catalog_generation, MonthSpan &out);
-bool month_matches(const MonthSpan &month, uint32_t catalog_generation,
+bool month_span(uint32_t ordinal, uint32_t catalog_generation, bool day_journal, MonthSpan &out);
+bool month_matches(const MonthSpan &month, uint32_t catalog_generation, bool day_journal,
                    bool (*accepted)(uint32_t, void *), void *context);
 enum class Lookup { Found, Missing, Unavailable };
 Lookup lookup(const char *file_prefix, Entry *entry = nullptr,

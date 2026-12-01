@@ -1734,7 +1734,7 @@ static void finish_month(const ExportRecords::MonthProof &proof, uint32_t end, b
         backlog_files_revision != SdStorage::files_revision(SdStorage::FileScope::Export))
         return;
     if (storage.run([&](fs::FS &) {
-            return EdfCatalog::month_matches(proof.span, generation, month_receipts_complete, &smb);
+            return EdfCatalog::month_matches(proof.span, generation, !smb, month_receipts_complete, &smb);
         })) proof.save(storage, smb, account);
 }
 
@@ -1875,6 +1875,9 @@ static void refresh_backlog() {
         shq.sessions += (cached.flags & SHQ_PENDING) ? 1 : 0;
         if (run_aborted(&run)) {
             if (!storage.valid()) cached.flags = 0;
+            // Keep the last lookup pending when handoff precedes sealing.
+            if (smb_month.candidate && i + 1 == smb_month.span.end) cached.flags &= ~SMB_VALID;
+            if (shq_month.candidate && i + 1 == shq_month.span.end) cached.flags &= ~SHQ_VALID;
             finish_turn(run.storage_yielded ? "yield" : "interrupted");
             storage.end();
             __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
