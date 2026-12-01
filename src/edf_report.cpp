@@ -3530,6 +3530,13 @@ void observe_report_jobs(bool force, bool retained, const Job *io_job, const SdS
     const uint32_t now = millis();
     if (!force && uint32_t(now - observed_ms) < 250) return;
     observed_ms = now;
+    if (index_ready && backfill_enabled && ordered_days &&
+        (backfill_before || backfill_period < sizeof(PERIODS) / sizeof(PERIODS[0]))) {
+        uint32_t rate;
+        if (backfill_log.sample(now, backfill_checked, rate))
+            Log::logf(CAT_REPORT, LOG_INFO, "report build days_checked=%u/%u rate=%u days/h periods_checked=%u/%u\n",
+                unsigned(backfill_checked), unsigned(ordered_days), rate, backfill_period, unsigned(sizeof(PERIODS) / sizeof(PERIODS[0])));
+    }
     // The exact SD wait belongs to this caller; other queued work uses the
     // admission hint without masking an unrelated operation's stalled I/O.
     for (auto &work : maintenance_progress)
@@ -4860,13 +4867,6 @@ bool work_once() {
     session.set_admission_notify([](void *) { if (wake) xSemaphoreGive(wake); });
     maintenance_io = nullptr;
     finish_maintenance_progress();
-    if (index_ready && backfill_enabled && ordered_days &&
-        (backfill_before || backfill_period < sizeof(PERIODS) / sizeof(PERIODS[0]))) {
-        uint32_t rate;
-        if (backfill_log.sample(millis(), backfill_checked, rate))
-            Log::logf(CAT_REPORT, LOG_INFO, "report build days_checked=%u/%u rate=%u days/h periods_checked=%u/%u\n",
-                unsigned(backfill_checked), unsigned(ordered_days), rate, backfill_period, unsigned(sizeof(PERIODS) / sizeof(PERIODS[0])));
-    }
     observe_report_jobs(true);
     Job *foreground = nullptr, *days = nullptr, *backfill = nullptr;
     xSemaphoreTake(mutex, portMAX_DELAY);
