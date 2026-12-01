@@ -18,15 +18,20 @@ namespace EdfReport {
 bool Request::operator==(const Request &other) const {
     return action == other.action && view == other.view && day == other.day &&
         period == other.period && revision == other.revision && archive_id == other.archive_id &&
-        archive == other.archive && part == other.part && raw == other.raw;
+        archive == other.archive && part == other.part && raw == other.raw &&
+        from_ms == other.from_ms && to_ms == other.to_ms && channels == other.channels;
 }
 
 bool valid(const Request &request) {
-    if (request.action > Action::Oximetry || uint8_t(request.action) == 2 || request.view > View::Period ||
+    if (request.action > Action::Window || uint8_t(request.action) == 2 || request.view > View::Period ||
         request.day == UINT16_MAX) return false;
+    if (request.action != Action::Window && (request.channels || request.from_ms || request.to_ms)) return false;
     if (request.action == Action::Oximetry)
         return request.day && request.archive_id && request.archive && request.view == View::Day && (!request.raw || request.part);
     if (request.archive_id || request.archive || request.part || request.raw) return false;
+    if (request.action == Action::Window)
+        return request.view == View::Day && request.day && request.channels && request.to_ms > request.from_ms &&
+            request.to_ms <= 9007199254740991ull && request.to_ms - request.from_ms <= 86400000;
     if (request.action == Action::History && request.view != View::Day) return false;
     if (request.action == Action::Reindex && (request.view != View::Day || request.revision)) return false;
     if (request.view == View::Period && request.period != 1 && request.period != 7 &&
@@ -373,6 +378,7 @@ struct SessionBuild;
 struct SummaryWork;
 struct HistoryWork;
 struct PrepareWork;
+struct WindowWork;
 struct Job;
 struct RetainedIssue {
     const char *reason = nullptr;
@@ -428,6 +434,7 @@ struct Job {
     std::unique_ptr<SummaryWork> summary;
     std::unique_ptr<HistoryWork> history;
     std::unique_ptr<PrepareWork> preparation;
+    std::unique_ptr<WindowWork> window;
 };
 
 void observe_report_jobs(bool force = false, bool retained = false,
@@ -473,7 +480,7 @@ struct SourceIssueScope {
 
 const char *action_name(Action action) {
     return action == Action::Days ? "days" : action == Action::Summary ? "summary" :
-        action == Action::Oximetry ? "oximetry" :
+        action == Action::Window ? "window" : action == Action::Oximetry ? "oximetry" :
         action == Action::History ? "history" : action == Action::Prepare ? "prepare" : "reindex";
 }
 
@@ -634,6 +641,12 @@ struct SpaceCleanup {
     uint64_t epoch = 0;
     uint32_t data = 0, files = 0;
     bool attempted = false, pending = false;
+    bool foreground = false;
+    uint16_t requested = 0;
+    size_t session = 0;
+    uint8_t kind = 0;
+    uint64_t target = 0, offset = 0;
+    uint32_t rest_crc = crc32_ieee_initial(), mount = 0;
 } space_cleanup;
 
 struct CachedPublication {
@@ -676,7 +689,7 @@ struct IndexScan {
 } index_scan;
 bool cache_usage_known = false;
 uint64_t cache_bytes = 0;
-uint32_t cache_generation = 0;
+uint32_t cache_generation = 0, eviction_generation = 0;
 enum class IndexFailure : uint8_t { Error, WaitingCatalog, Preempted };
 IndexFailure index_failure = IndexFailure::Error;
 const char *index_error = nullptr;
@@ -844,13 +857,19 @@ void complete_job(Job &job) {
     portEXIT_CRITICAL(&status_mux);
 }
 
+// Calendar discovery and native zoom are short interactive reads. They can
+// interrupt a long foreground history request using the same owner epoch.
+bool short_read(Action action) {
+    return action == Action::Days || action == Action::Window;
+}
+
 // Caller holds mutex; publish only fully admitted slots, before returning IDs.
 void admit_job(Job &job) {
     job.admitted_ms = millis();
     portENTER_CRITICAL(&status_mux);
     status.jobs.ids[&job - jobs.data] = job.id;
     status.jobs.last_admitted = job.id;
-    if (!job.background && job.request.action == Action::Days)
+    if (!job.background && short_read(job.request.action))
         __atomic_add_fetch(&days_epoch, 1, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
 }
@@ -896,8 +915,12 @@ bool aborted(const Job *job, const SdStorage::Session &session, bool cooperative
         if (job) job->storage_yielded = true;
         return true;
     }
+    if (cooperative && job && job->background && StorageBrowser::downloading()) {
+        job->storage_yielded = true;
+        return true;
+    }
     const bool backfill_limit = cooperative && job && !job->background &&
-        job->request.action != Action::Days && job->backfill_waiting &&
+        !short_read(job->request.action) && job->backfill_waiting &&
         uint32_t(millis() - job->turn_started_ms) >= FOREGROUND_TURN_MS;
     const bool turn_limit = cooperative && job && job->protected_turn &&
         uint32_t(millis() - job->turn_started_ms) >= job->turn_budget_ms;
@@ -920,7 +943,7 @@ bool aborted(const Job *job, const SdStorage::Session &session, bool cooperative
         (backfill_turn || (turn_limit && advanced) ||
          (!job->protected_turn &&
           ((job->background && job->foreground_epoch != __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE)) ||
-           (job->request.action != Action::Days && job->days_epoch != __atomic_load_n(&days_epoch, __ATOMIC_ACQUIRE)))))) {
+           (!short_read(job->request.action) && job->days_epoch != __atomic_load_n(&days_epoch, __ATOMIC_ACQUIRE)))))) {
         job->storage_yielded = true;
         return true;
     }
@@ -1122,10 +1145,13 @@ struct Input {
     SdStorage::Reader file;
     ReportEdf::Reader reader;
     ReportEdf::Header *header = nullptr;
-    uint8_t *record = nullptr;
+    uint8_t *buffer = nullptr, *record = nullptr;
+    uint64_t window_start = 0;
+    size_t window_bytes = 0;
     size_t record_capacity = 0;
     uint64_t record_offset = UINT64_MAX;
     size_t record_loaded = 0;
+    uint32_t first_used_record = 0;
     bool header_ready = false, reading_header = false;
     char path[96] = {};
     SdStorage::Session session;
@@ -1138,7 +1164,7 @@ struct Input {
     }
     ~Input() {
         aircannect::Memory::free(header);
-        aircannect::Memory::free(record);
+        aircannect::Memory::free(buffer);
     }
     size_t read_source(uint64_t offset, uint8_t *out, size_t bytes) {
         const uint32_t started = job->diagnostics ? micros() : 0;
@@ -1168,6 +1194,7 @@ struct Input {
     }
     bool open_file(const char *source) {
         if (!header) return note_issue(*job, "header_alloc");
+        window_bytes = 0;
         record_offset = UINT64_MAX;
         record_loaded = 0;
         header_ready = false;
@@ -1178,7 +1205,7 @@ struct Input {
             auto &input = *static_cast<Input *>(ctx);
             if (aborted(input.job, input.session, !input.reading_header)) return false;
             const auto &header = *input.header;
-            if (input.record && header.record_bytes && offset >= header.header_bytes &&
+            if (!input.reading_header && input.record && header.record_bytes && offset >= header.header_bytes &&
                 offset + count <= header.header_bytes + uint64_t(header.records) * header.record_bytes) {
                 const uint64_t base = header.header_bytes +
                     ((offset - header.header_bytes) / header.record_bytes) * header.record_bytes;
@@ -1200,35 +1227,49 @@ struct Input {
         return true;
     }
     bool prepare_record() {
-        if (header->record_bytes > record_capacity) {
-            // One actual record, at most the reader's validated 64 KiB limit.
-            void *grown = aircannect::Memory::realloc_large(record, header->record_bytes,
-                                                           header->record_bytes <= INTERNAL_WORK);
+        const size_t wanted = std::max<size_t>(header->record_bytes,
+            std::min<uint64_t>(uint64_t(header->records) * header->record_bytes, SdStorage::READ_CHUNK_BYTES));
+        if (wanted > record_capacity) {
+            size_t capacity = wanted;
+            void *grown = aircannect::Memory::realloc_large(buffer, capacity, capacity <= INTERNAL_WORK);
+            if (!grown && record_capacity < header->record_bytes && header->record_bytes < wanted) {
+                capacity = header->record_bytes;
+                grown = aircannect::Memory::realloc_large(buffer, capacity, capacity <= INTERNAL_WORK);
+            }
             if (grown) {
-                record = static_cast<uint8_t *>(grown);
-                record_capacity = header->record_bytes;
+                buffer = static_cast<uint8_t *>(grown);
+                record_capacity = capacity;
             }
         }
-        if (record_capacity < header->record_bytes) return note_issue(*job, "record_alloc", path);
-        return true;
+        record = buffer;
+        return record_capacity >= header->record_bytes || note_issue(*job, "record_alloc", path);
     }
 
     bool load_record(uint32_t index) {
-        if (aborted(job, session) || index >= header->records || !record ||
+        if (aborted(job, session) || index >= header->records || !buffer || !header->record_bytes ||
             record_capacity < header->record_bytes) return false;
-        const uint64_t base = header->header_bytes + uint64_t(index) * header->record_bytes;
-        if (base != record_offset) {
+        const size_t size = header->record_bytes;
+        const uint64_t base = header->header_bytes + uint64_t(index) * size;
+        if (base < window_start || base + size > window_start + window_bytes) {
+            const size_t span = std::min<size_t>(header->records - index, record_capacity / size) * size;
+            if (base != window_start) {
+                window_start = base;
+                window_bytes = 0;
+            }
             record_offset = base;
-            record_loaded = 0;
+            record_loaded = std::min(window_bytes, size);
+            while (window_bytes < span) {
+                if (aborted(job, session)) return false;
+                const size_t take = std::min(span - window_bytes, SdStorage::READ_CHUNK_BYTES);
+                if (read_source(base + window_bytes, buffer + window_bytes, take) != take)
+                    return note_issue(*job, "source_read", path);
+                window_bytes += take;
+                record_loaded = std::min(window_bytes, size);
+            }
         }
-        if (record_loaded == header->record_bytes) return true;
-        while (record_loaded < header->record_bytes) {
-            if (aborted(job, session)) return false;
-            const size_t take = std::min<size_t>(header->record_bytes - record_loaded, SdStorage::READ_CHUNK_BYTES);
-            if (read_source(base + record_loaded, record + record_loaded, take) != take)
-                return note_issue(*job, "source_read", path);
-            record_loaded += take;
-        }
+        record_offset = base;
+        record_loaded = size;
+        record = buffer + (base - window_start);
         return true;
     }
 
@@ -1635,16 +1676,29 @@ bool scan_channels(Input &input, uint8_t file, SessionData &data, uint32_t &next
         signals[c] = ReportEdf::find_signal(*input.header, CHANNELS[c].signal);
         if (signals[c] < 0) return false;
     }
+    const int coverage = file == 1 ? (signals[0] >= 0 ? 0 : signals[1] >= 0 ? 1 : signals[2] >= 0 ? 2 : -1) : -1;
     if (!input.scan_records(signals, CHANNEL_COUNT, next, input.header->records,
-        [&](size_t c, uint64_t, const ReportEdf::RecordSamples &samples) {
+        [&](size_t c, uint64_t first, const ReportEdf::RecordSamples &samples) {
             auto &channel = data.header.channels[c];
             auto hist = histogram(channel, data.bins + offsets[c]);
             const uint32_t count = samples.signal->samples_per_record;
+            const auto prior = hist.count;
             for (uint32_t slot = 0; slot < count; ++slot) {
-                const auto sample = samples[slot];
+                const auto sample = samples.raw(slot);
                 if (!ReportEdf::add_sample(hist, sample.raw, sample.valid)) return false;
                 if (c == 3 && sample.valid && channel.signal.physical(sample.raw) > LEAK_THRESHOLD)
                     data.header.leak_high_seconds += input.header->record_seconds / count;
+            }
+            if (int(c) == coverage && hist.count != prior) {
+                const uint32_t record = first / count;
+                const double start = input.header->start_seconds + record * input.header->record_seconds;
+                if (!data.header.recorded) {
+                    input.first_used_record = record;
+                    data.header.start_ms = llround(start * 1000);
+                }
+                data.header.recorded = data.header.usage_known = true;
+                data.header.end_ms = llround((start + input.header->record_seconds) * 1000);
+                data.header.used_seconds = (record - input.first_used_record + 1) * input.header->record_seconds;
             }
             channel.count = hist.count;
             channel.missing = hist.missing;
@@ -1731,7 +1785,7 @@ struct SessionBuild : SessionData {
     std::unique_ptr<CacheStore> cache_store;
     CsrPairing csr;
     RetainedIssue accepted_issue;
-    ReportEdf::RecordScanPosition bounds_position;
+
     char prefix[32] = {};
     uint32_t rebuild = 0, next_record = 0, event_count = 0;
     uint8_t header_kind = 0, numeric_kind = 0, event_kind = 3, readable_numeric = 0;
@@ -1887,26 +1941,7 @@ bool build_session(const SdStorage::Session &session, const Job &job,
             else out.header.chart_start_ms = std::min(out.header.chart_start_ms, start);
             out.header.chart_end_ms = std::max(out.header.chart_end_ms, end);
         }
-        if (kind == 1) {
-            out.header.usage_known = input.header->records == 0;
-            int coverage = -1;
-            for (const char *name : {"Press.2s", "EprPress.2s", "MaskPress.2s"}) {
-                coverage = ReportEdf::find_signal(*input.header, name);
-                if (coverage >= 0) break;
-            }
-            if (coverage >= 0) {
-                ReportEdf::RecordedBounds bounds;
-                if (!ReportEdf::recorded_bounds(input.reader, *input.header, coverage, bounds, &work.bounds_position))
-                    return false;
-                out.header.recorded = bounds.present;
-                out.header.usage_known |= bounds.present;
-                if (bounds.present) {
-                    out.header.start_ms = llround(bounds.begin_seconds * 1000);
-                    out.header.end_ms = llround(bounds.end_seconds * 1000);
-                    out.header.used_seconds = bounds.end_seconds - bounds.begin_seconds;
-                }
-            }
-        }
+        if (kind == 1) out.header.usage_known = !input.header->records;
         input.file.close();
     }
     // Cap event retention, but count every supported event independently.
@@ -2089,7 +2124,7 @@ void start_json(Payload &body, uint32_t publication, uint32_t dataset) {
 }
 
 bool summary_json(const SdStorage::Session &session, Job &job);
-bool history_json(const SdStorage::Session &session, Job &job, bool build);
+bool history_json(const SdStorage::Session &session, Job &job);
 bool window_events(const SdStorage::Session &session, const Job &job,
                    const IndexedSession &entry, const CacheHeader &header,
                    int64_t from, int64_t to, Payload &out, bool &comma, bool &truncated,
@@ -2162,8 +2197,8 @@ void period_prefix(const Request &request, char (&path)[96]) {
 bool publication_key(const Request &request, uint8_t (&key)[32]) {
     Payload identity;
     const uint16_t last = last_day(request);
-    const uint16_t first = request.view == View::Day ? (last > 13 ? last - 13 : 0) : first_day(request, last);
-    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 4u : 3u, dataset_id, first, last, request.period,
+    const uint16_t first = first_day(request, last);
+    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 5u : 3u, dataset_id, first, last, request.period,
                    static_cast<unsigned long>(rebuild_generation));
     auto [begin, end] = sessions_between(first, last);
     // Only the report worker reads this vector. Hash the selected range in
@@ -2376,37 +2411,146 @@ bool save_cleanup_snapshot(const SdStorage::Session &session) {
     return failed();
 }
 
+// Observed complete nights, including FAT allocation of each EDF, its CRC
+// sidecar and each day directory. Extrapolate a short history to thirty nights.
+uint64_t recording_reserve(uint32_t cluster) {
+    constexpr uint64_t full_day = 1440ull;
+    const uint64_t fallback = full_day * (Air10Edf::record_size(Air10Edf::brp_schema(true)) +
+        Air10Edf::record_size(Air10Edf::pld_schema()) + Air10Edf::record_size(Air10Edf::sad_schema()));
+    uint64_t bytes = 0;
+    unsigned nights = 0;
+    for (size_t end = ordered_sessions; end && nights < 30;) {
+        const auto day = index[day_order[end - 1]].day;
+        uint64_t allocated = 0;
+        do {
+            const auto &key = index[day_order[--end]].key;
+            for (unsigned k = 0; k < 5; ++k) {
+                if (key.present & (1u << k)) allocated += (uint64_t(key.sizes[k]) + cluster - 1) / cluster * cluster;
+                if (key.checksums & (1u << k)) allocated += cluster;
+            }
+        } while (end && index[day_order[end - 1]].day == day);
+        if (allocated) { bytes += allocated + cluster; ++nights; }
+    }
+    const uint64_t thirty = nights ? (bytes * 30 + nights - 1) / nights : 30 * fallback;
+    return std::max(thirty, fallback) + 366ull * Air10Edf::record_size(Air10Edf::str_schema()) + 65536;
+}
+
 bool artifact_headroom(const SdStorage::Session &session, uint16_t day, const Job &job) {
     Log::ScopedMicros measured(job.headroom_us, job.diagnostics);
     if (job.diagnostics) ++job.headroom_calls;
-    SdStorage::Status storage;
-    if (!session.run([](fs::FS &) { SdStorage::refresh_usage(); return true; })) return false;
-    SdStorage::get_status(storage);
+    uint64_t free = 0;
+    uint32_t cluster = 0;
+    if (!session.run([&](fs::FS &) { return SdStorage::allocation_space(free, cluster); }) || !cluster)
+        return note_issue(job, "space_unavailable");
     uint64_t needed = 128 * 1024;
     for (uint16_t i : sessions_between(day, day))
         for (size_t kind = 0; kind < 3; ++kind) needed += index[i].key.sizes[kind] * 3;
-    // Preserve room for another complete 24h numeric recording in the largest
-    // supported schema, plus STR. Artifacts are optional, source EDF is not.
-    const uint64_t reserve = 1440ull * (Air10Edf::record_size(Air10Edf::brp_schema(true)) +
-        Air10Edf::record_size(Air10Edf::pld_schema()) + Air10Edf::record_size(Air10Edf::sad_schema())) +
-        366ull * Air10Edf::record_size(Air10Edf::str_schema()) + 65536;
-    if (storage.total_bytes > storage.used_bytes && storage.total_bytes - storage.used_bytes >= needed + reserve) return true;
+    const uint64_t reserve = recording_reserve(cluster);
+    if (free >= needed + reserve) return true;
     const uint32_t data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
     const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Reports);
     const uint64_t epoch = SdStorage::card_epoch();
     if (!space_cleanup.attempted || space_cleanup.data != data || space_cleanup.files != files ||
-        space_cleanup.epoch != epoch) {
+        space_cleanup.epoch != epoch || (!job.background && (!space_cleanup.foreground || space_cleanup.requested != day))) {
         space_cleanup = {epoch, data, files, true, true};
+        space_cleanup.requested = day;
+        space_cleanup.foreground = !job.background;
+        space_cleanup.target = needed + reserve;
+        space_cleanup.mount = SdStorage::mount_revision();
         clear_cleanup_proofs();
         cleanup_snapshot.phase = CleanupSnapshot::Loaded;
         index_cleanup.files = UINT32_MAX;
         artifact_cleanup.files = UINT32_MAX;
         Log::logf(CAT_REPORT, LOG_INFO, "Report reclaim before preparation: free=%llu required=%llu\n",
-            static_cast<unsigned long long>(storage.total_bytes > storage.used_bytes ? storage.total_bytes - storage.used_bytes : 0),
+            static_cast<unsigned long long>(free),
             static_cast<unsigned long long>(needed + reserve));
     }
     if (space_cleanup.pending) job.storage_yielded = true;
     else note_issue(job, "recording_headroom");
+    return false;
+}
+
+// Keep summary, event/histogram documents, day tables and their hash bindings.
+// The numeric body alone is optional while the source that produced it exists.
+bool reclaim_oldest_tiles(const SdStorage::Session &session) {
+    auto &work = space_cleanup;
+    uint64_t free = 0;
+    uint32_t cluster = 0;
+    if (!session.run([&](fs::FS &) { return SdStorage::allocation_space(free, cluster); })) return false;
+    if (work.epoch != SdStorage::card_epoch() || work.mount != SdStorage::mount_revision() ||
+        work.data != __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE) ||
+        work.files != SdStorage::files_revision(SdStorage::FileScope::Reports)) {
+        work.attempted = false;
+        return true;
+    }
+    if (free >= work.target || work.session >= ordered_sessions) return true;
+    const auto &entry = index[day_order[work.session]];
+    if (entry.day == work.requested || (!work.foreground && entry.day >= work.requested) ||
+        entry.key.present != 31 || entry.key.checksums != 31 || work.kind == 3) {
+        ++work.session;
+        work.kind = 0;
+        work.offset = 0;
+        return false;
+    }
+    if (session.yield_requested() || !AirSenseState::local_background_allowed() ||
+        __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE)) return false;
+    uint8_t key[32]; char prefix[96];
+    if (!artifact_identity(entry, work.kind, prefix, key)) return true;
+    ReportArtifact::Publication image;
+    const auto state = ReportArtifact::lookup(session, prefix, key, image);
+    if (state == ReportArtifact::Lookup::Ready) {
+        char original[96], path[192];
+        source_path(entry, work.kind, "edf", original);
+        SdStorage::Reader input;
+        const uint64_t total = entry.key.sizes[work.kind];
+        const auto *crc = entry.key.sidecars[work.kind];
+        // Recompute the recorder's fixed-header and remaining-file CRCs. A
+        // surviving name and equal length alone cannot establish rebuildability.
+        if (!input.open(session, original) || input.size() != total || total < 256) {
+            if (session.valid()) { ++work.kind; work.offset = 0; }
+            return false;
+        }
+        std::unique_ptr<uint8_t, decltype(&aircannect::Memory::free)> block(
+            static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES, false)),
+            aircannect::Memory::free);
+        if (!block) return true;
+        if (!work.offset) {
+            if (!input.read_at(0, block.get(), 256) || crc32_ieee(block.get(), 256) != SdStorage::get_le32(crc)) {
+                if (session.valid()) ++work.kind;
+                return false;
+            }
+            work.offset = 256;
+            work.rest_crc = crc32_ieee_initial();
+        }
+        const uint32_t began = millis();
+        while (work.offset < total) {
+            if (!AirSenseState::local_background_allowed() || session.yield_requested() ||
+                uint32_t(millis() - began) >= 50) return false;
+            const size_t count = std::min<uint64_t>(SdStorage::READ_CHUNK_BYTES, total - work.offset);
+            if (!input.read_at(work.offset, block.get(), count)) {
+                if (session.valid()) { ++work.kind; work.offset = 0; }
+                return false;
+            }
+            work.rest_crc = crc32_ieee_update(work.rest_crc, block.get(), count);
+            work.offset += count;
+        }
+        input.close();
+        if (crc32_ieee_finish(work.rest_crc) != SdStorage::get_le32(crc + 4)) {
+            ++work.kind;
+            work.offset = 0;
+            return false;
+        }
+        if (ReportArtifact::resolve_content(session, prefix, image.digest, false, path) != ReportArtifact::Lookup::Ready)
+            return session.valid();
+        if (!session.mutate(CACHE_DIR, [&](fs::FS &) {
+                return !__atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) && SdStorage::remove_file(path);
+            })) return session.valid() && !__atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE);
+        invalidate_day(entry.day);
+        cleanup_proof(entry.day, nullptr);
+        __atomic_add_fetch(&eviction_generation, 1, __ATOMIC_RELEASE);
+    } else if (state == ReportArtifact::Lookup::Failed && !session.valid()) return false;
+    ++work.kind;
+    work.offset = 0;
     return false;
 }
 
@@ -2479,7 +2623,7 @@ bool publish_histograms(const SdStorage::Session &session, const IndexedSession 
 }
 
 struct PrepareWork : ReportWork {
-    enum Phase { Numeric, Events, History, Summary, Publish } phase = Numeric;
+    enum Phase { Numeric, Events, Summary, Publish } phase = Numeric;
     size_t next = 0;
     bool comma = false, loaded = false, numeric_missing = false, event_comma = false, events_ready = false;
     uint32_t next_event = 0;
@@ -2500,6 +2644,7 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
     if (!job.preparation) {
         const auto known = ReportArtifact::document_lookup(session, manifest, manifest_key, saved);
         if (known == ReportArtifact::Lookup::Ready) {
+            bool missing_tile = false;
             // Revalidate references only after a source/storage change or eviction.
             // scan_index clears this owner cache when files_revision changes.
             auto *cached = cached_day_entry(day, true);
@@ -2512,8 +2657,10 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
                     if (!(entry.key.present & (1u << kind))) continue;
                     char prefix[96]; uint8_t key[32];
                     ReportArtifact::Publication publication;
-                    if (!artifact_identity(entry, kind, prefix, key) ||
-                        ReportArtifact::lookup(session, prefix, key, publication) != ReportArtifact::Lookup::Ready)
+                    if (!artifact_identity(entry, kind, prefix, key)) return false;
+                    const auto tile = ReportArtifact::lookup(session, prefix, key, publication);
+                    if (tile == ReportArtifact::Lookup::Missing) missing_tile = true;
+                    else if (tile != ReportArtifact::Lookup::Ready)
                         return note_issue(job, "artifact_lookup", entry.entry.file_prefix);
                 }
             }
@@ -2521,8 +2668,11 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
                 memcpy(cached->artifact_key, manifest_key, sizeof(manifest_key));
                 cached->artifacts_checked = true;
             }
-            if (ReportArtifact::document_read(session, manifest, saved, job.body, manifest_key)) return true;
-            return note_issue(job, "publication_read", manifest);
+            if (!missing_tile) {
+                if (ReportArtifact::document_read(session, manifest, saved, job.body, manifest_key)) return true;
+                return note_issue(job, "publication_read", manifest);
+            }
+            if (cached) cached->artifacts_checked = false;
         }
         if (known == ReportArtifact::Lookup::Failed || known == ReportArtifact::Lookup::Invalid)
             return note_issue(job, "publication_read", manifest);
@@ -2532,7 +2682,7 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
         job.body.clear();
         aircannect::hex_encode(manifest_key, 32, identity, sizeof(identity), aircannect::HexCase::Lower);
         start_json(job.body, revision() + 1, job.data_revision);
-        job.body.print("\"dataset\":\"%s\",\"identity\":\"%s\",\"day\":%u,\"artifacts\":[", dataset_id, identity, day);
+        job.body.print("\"dataset\":\"%s\",\"identity\":\"%s\",\"day\":%u,\"tile_format\":2,\"artifacts\":[", dataset_id, identity, day);
     }
     auto &work = *job.preparation;
     auto &comma = work.comma;
@@ -2638,13 +2788,6 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
         }
         job.body.print("],\"summary\":");
         work.envelope.swap(job.body);
-        work.phase = PrepareWork::History;
-    }
-    // History uses the same exact session statistics, never browser aggregates.
-    if (work.phase == PrepareWork::History) {
-        Log::ScopedMicros measured(job.prepare_history_us, job.diagnostics);
-        if (!history_json(session, job, true)) return false;
-        job.body.clear();
         work.phase = PrepareWork::Summary;
     }
     if (work.phase == PrepareWork::Summary) {
@@ -3074,7 +3217,7 @@ struct Aggregate {
     }
 };
 
-bool history_json(const SdStorage::Session &session, Job &job, bool build);
+bool history_json(const SdStorage::Session &session, Job &job);
 
 // Group catalog IDs in RAM so the period needs just one night's scales and
 // totals, even for a year. Session IDs still refer to the original catalog.
@@ -3337,7 +3480,6 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
         if (job.request.view == View::Day) str.settings_json(job.body, last);
         work.totals_written = true;
     }
-    if (job.request.view == View::Day && !history_json(session, job, false)) return false;
     job.body.print("}");
     work.complete = job.body.good();
     return work.complete;
@@ -3409,7 +3551,6 @@ aircannect::JobProgressPoint report_progress_point(const Job &job) {
         const auto &work = *job.preparation;
         phase += work.phase;
         item = work.next;
-        history = work.phase == PrepareWork::History;
         summary = work.phase == PrepareWork::Summary;
         if (work.phase == PrepareWork::Publish) phase = 6;
         if (work.phase == PrepareWork::Events && work.loaded) {
@@ -3433,13 +3574,6 @@ aircannect::JobProgressPoint report_progress_point(const Job &job) {
         if (work.header_kind < 5) {
             part = 1 + work.header_kind;
             units = source;
-            if (work.header_kind == 1 && input.header) {
-                const auto &position = work.bounds_position;
-                const uint64_t offset = input.header->header_bytes +
-                    uint64_t(position.record) * input.header->record_bytes;
-                units = uint64_t(position.ordinal) * input.header->record_bytes +
-                    (input.record_offset == offset ? input.record_loaded : 0);
-            }
         } else if (work.numeric_kind < 3) {
             part = 10 + work.numeric_kind;
             // Count partial reads as well as spool/output work. The source
@@ -3593,14 +3727,14 @@ void observe_report_io(void *context, SdStorage::IoEvent event, const char *path
     else if (work) work->wait_reason = previous;
 }
 
-bool history_json(const SdStorage::Session &session, Job &job, bool build) {
+bool history_json(const SdStorage::Session &session, Job &job) {
     constexpr size_t DAYS = HistoryWork::DAYS, METRICS = DailyValues::metric_count;
     const uint16_t last = last_day(job.request), first = last > DAYS - 1 ? last - DAYS + 1 : 0;
     if (!job.history) {
         job.history.reset(new (std::nothrow) HistoryWork);
         if (!job.history) return false;
         for (size_t d = 0; d < DAYS; ++d) {
-            job.history->cached[d] = cached_day(first + d, job.history->days[d], build);
+            job.history->cached[d] = cached_day(first + d, job.history->days[d], true);
             job.history->complete &= job.history->days[d].ready;
         }
     }
@@ -3615,7 +3749,7 @@ bool history_json(const SdStorage::Session &session, Job &job, bool build) {
         day.present = true;
         auto &header = work->header;
         if (!cached_summary_header(session, entry, header) &&
-            (!build || !build_summary_header(session, job, entry, header))) {
+            !build_summary_header(session, job, entry, header)) {
             if (aborted(&job, session)) return false;
             job.accepted_issue.capture(job);
             day.ready = complete = false;
@@ -3718,15 +3852,6 @@ bool window_events(const SdStorage::Session &session, const Job &job,
     return out.good();
 }
 
-Job::~Job() = default;
-
-void clear_assembly(Job &job) {
-    job.preparation.reset();
-    job.summary.reset();
-    job.history.reset();
-    job.accepted_issue = {};
-}
-
 void error_body(Job &job, int code, const char *error) {
     job.body.~Payload();
     new (&job.body) Payload;
@@ -3734,6 +3859,104 @@ void error_body(Job &job, int code, const char *error) {
     job.error = error;
     job.body.print("{\"source\":\"edf\",\"error\":\"%s\"}", error);
 }
+
+struct WindowWork : ReportWork {
+    Input input;
+    size_t session = 0;
+    uint8_t kind = 0;
+    uint32_t record = 0, samples = 0;
+    bool started = false, comma = false;
+    WindowWork(const SdStorage::Session &session, Job &job) : input(session, job) {}
+};
+
+bool window_json(const SdStorage::Session &session, Job &job) {
+    const auto &request = job.request;
+    if (!job.window) {
+        job.window.reset(new (std::nothrow) WindowWork(session, job));
+        if (!job.window) return note_issue(job, "window_alloc");
+        uint8_t key[32]; char identity[65];
+        if (!dataset(session) || !publication_key(request, key) ||
+            !aircannect::hex_encode(key, sizeof(key), identity, sizeof(identity), aircannect::HexCase::Lower))
+            return note_issue(job, "publication_key");
+        start_json(job.body, revision() + 1, job.data_revision);
+        job.body.print("\"day\":%u,\"identity\":\"%s\",\"blocks\":[", request.day, identity);
+    }
+    auto &work = *job.window;
+    auto &input = work.input;
+    auto range = sessions_between(request.day, request.day);
+    for (; work.session < range.size(); ++work.session, work.kind = 0) {
+        const auto ordinal = range.first[work.session];
+        const auto &entry = index[ordinal];
+        for (; work.kind < 3; ++work.kind, work.started = false) {
+            if (!(entry.key.present & (1u << work.kind))) continue;
+            uint16_t mask = 0;
+            for (size_t c = 0; c <= CHANNEL_COUNT; ++c)
+                if ((!c ? 0 : CHANNELS[c - 1].file) == work.kind) mask |= (1u << c);
+            mask &= request.channels;
+            if (!mask) continue;
+            if (!input.open(session, entry, work.kind)) return false;
+            const auto &h = *input.header;
+            const uint64_t origin = h.start_seconds * 1000ull;
+            const uint64_t us = llround(h.record_seconds * 1000000);
+            if (!us || request.to_ms <= origin || !h.records ||
+                (request.from_ms > origin && request.from_ms - origin >= (us * h.records + 999) / 1000)) {
+                input.file.close();
+                continue;
+            }
+            const uint64_t from = request.from_ms > origin ? (request.from_ms - origin) * 1000 : 0;
+            const uint64_t to = std::min<uint64_t>((request.to_ms - origin) * 1000, us * h.records);
+            if (!work.started) {
+                work.record = from / us;
+                work.started = true;
+            }
+            int signals[CHANNEL_COUNT + 1];
+            for (size_t c = 0; c <= CHANNEL_COUNT; ++c)
+                signals[c] = (mask & (1u << c)) ? ReportEdf::find_signal(h, c ? CHANNELS[c-1].signal : "Flow.40ms") : -1;
+            const uint32_t stop = (to + us - 1) / us;
+            for (; work.record < stop; ++work.record) {
+                if (!input.load_record(work.record)) return false;
+                const uint64_t begin = uint64_t(work.record) * us;
+                for (size_t c = 0; c <= CHANNEL_COUNT; ++c) {
+                    if (signals[c] < 0) continue;
+                    ReportEdf::RecordSamples data;
+                    if (!ReportEdf::record_samples(h, input.record, h.record_bytes, signals[c], data))
+                        return note_issue(job, "source_record", input.path);
+                    const uint32_t spr = data.signal->samples_per_record;
+                    const uint32_t first = from > begin ? ((from - begin) * spr + us - 1) / us : 0;
+                    const uint32_t end = (std::min(us, to - begin) * spr + us - 1) / us;
+                    if (first >= end) continue;
+                    if (end - first > 32768 - work.samples) {
+                        error_body(job, 413, "window_too_large");
+                        return false;
+                    }
+                    work.samples += end - first;
+                    job.body.print("%s[%u,%u,%lu",work.comma ? "," : "", unsigned(ordinal), unsigned(c),
+                                   static_cast<unsigned long>(work.record * spr + first));
+                    work.comma = true;
+                    for (uint32_t slot = first; slot < end; ++slot) {
+                        const auto value = data.raw(slot);
+                        if (value.valid) job.body.print(",%d", int(value.raw));
+                        else job.body.print(",null");
+                    }
+                    if (!job.body.print("]")) return false;
+                }
+            }
+            input.file.close();
+        }
+    }
+    return job.body.print("]}") && job.body.good();
+}
+Job::~Job() = default;
+
+void clear_assembly(Job &job) {
+    job.preparation.reset();
+    job.summary.reset();
+    job.history.reset();
+    job.window.reset();
+    job.accepted_issue = {};
+}
+
+
 
 // A collection proof lives for one unchanged set of publications. Only small documents
 // are traversed; numeric payloads are never rehashed to decide reachability.
@@ -3939,7 +4162,7 @@ struct DayCleanup {
                 publication.alias = row.alias; publication.bytes = row.bytes;
                 memcpy(publication.digest, row.digest, sizeof(publication.digest));
                 memcpy(publication.source, row.source, sizeof(publication.source));
-                const auto checked = ReportArtifact::validate_content(session, logical, publication);
+                const auto checked = ReportArtifact::validate_content(session, logical, publication, true);
                 if (checked != Lookup::Ready) return checked;
                 memcpy(file->source, row.source, sizeof(file->source));
                 file->verified = true;
@@ -4163,7 +4386,9 @@ struct DayCleanup {
                     if (file.verified) { file.discard = true; continue; }
                     uint8_t header[ReportArtifact::HEADER_BYTES];
                     if (!read(file, header, sizeof(header))) return Lookup::Failed;
-                    if (!memcmp(header, "ABTILE01", 8) && SdStorage::get_le16(header + 8) == ReportArtifact::VERSION &&
+                    const bool owned = (!memcmp(header, "ABTILE02", 8) && SdStorage::get_le16(header + 8) == 2) ||
+                        (!memcmp(header, "ABTILE01", 8) && SdStorage::get_le16(header + 8) == 1);
+                    if (owned &&
                         SdStorage::get_le32(header + 12) == file.bytes) file.discard = true;
                     continue;
                 }
@@ -4214,7 +4439,9 @@ struct DayCleanup {
                     } else return Lookup::Invalid;
                     continue;
                 }
-                if (root.size() != 9 || !root["event_groups"].is<JsonArrayConst>() ||
+                const bool tile_format = (root.size() == 10 && root["tile_format"] == 2) ||
+                                         (root.size() == 9 && root["tile_format"].isNull());
+                if (!tile_format || !root["event_groups"].is<JsonArrayConst>() ||
                     !root["summary"].is<JsonObjectConst>() || root["dataset"] != dataset_id) return Lookup::Invalid;
                 const bool replacement = !memcmp(document.digest, current.digest, 32);
                 const bool covered = covered_manifest(root);
@@ -4886,12 +5113,14 @@ bool work_once() {
     for (auto &candidate : jobs) {
         if (candidate.state != JobState::Queued) continue;
         Job *&oldest = candidate.background ? backfill :
-            candidate.request.action == Action::Days ? days : foreground;
+            short_read(candidate.request.action) ? days : foreground;
         if (!oldest || int32_t(candidate.id - oldest->id) < 0) oldest = &candidate;
     }
     // Serve foreground promptly, but reserve a useful bounded backfill turn
     // after a burst. SD ownership and peer turns remain SdStorage's decision.
-    const bool backfill_pending = backfill_enabled &&
+    const bool downloading = StorageBrowser::downloading();
+    if (downloading) backfill = nullptr;
+    const bool backfill_pending = !downloading && backfill_enabled &&
         (!background_retry || int32_t(millis() - background_retry) >= 0) &&
         (backfill_revision != __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE) || backfill_before ||
          backfill_period < sizeof(PERIODS) / sizeof(PERIODS[0]));
@@ -4922,6 +5151,10 @@ bool work_once() {
         observe_report_jobs(true);
         defer_job(job, blocked);
         publish(State::Blocked, blocked);
+        return false;
+    }
+    if (!job && downloading && !space_cleanup.pending && !dirty()) {
+        session.end();
         return false;
     }
     if (!job && !space_cleanup.pending && !dirty() && !index_commit_pending && !retired_index.bytes && !index_cleanup_pending() && !artifact_cleanup_pending() && !legacy_cleanup_pending() && published_index_artifacts == status.artifact_revision &&
@@ -4965,8 +5198,8 @@ bool work_once() {
     }
     if (job) {
         if (!job->background && foreground_turns < FOREGROUND_BURST) ++foreground_turns;
-        if (!job->background && job->request.action != Action::Days) days_turns = 0;
-        else if (job->request.action == Action::Days && days_turns < FOREGROUND_BURST) ++days_turns;
+        if (!job->background && !short_read(job->request.action)) days_turns = 0;
+        else if (short_read(job->request.action) && days_turns < FOREGROUND_BURST) ++days_turns;
         job->turn_started_ms = millis();
         job->turn_progress_set = false;
         job->progress.attempt();
@@ -5062,6 +5295,22 @@ bool work_once() {
         Log::logf(CAT_REPORT, LOG_INFO, "EDF index recovered\n");
         reported_index_error = nullptr;
     }
+    // Report-owned writes, including index and period publications, share the
+    // same physical FAT allocation floor. Cache the measured allocation unit
+    // until the local mount changes.
+    static uint32_t cluster = 0, reserve_mount = 0;
+    const auto mount = SdStorage::mount_revision();
+    if (mount != reserve_mount || !cluster) {
+        uint64_t available;
+        cluster = 0;
+        session.run([&](fs::FS &) { return SdStorage::allocation_space(available, cluster); });
+        reserve_mount = mount;
+    }
+    if (!cluster || !session.reserve_free_bytes(recording_reserve(cluster))) {
+        session.end();
+        defer_job(job, "space_unavailable");
+        return false;
+    }
     if (!recovered_index && !load_cleanup_snapshot(session)) {
         const bool again = session.valid() && AirSenseState::local_background_allowed();
         session.end();
@@ -5072,10 +5321,10 @@ bool work_once() {
         // Forced collection precedes both backfill and the parked request's
         // final headroom decision; no retry timer or new worker is needed.
         session.set_io_observer(observe_report_io);
-        bool progressed = true;
+        bool progressed = !__atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE);
         if (index_cleanup_pending()) progressed = maintenance_work(session, MaintenancePhase::IndexGc, cleanup_indexes);
         else if (artifact_cleanup_pending()) progressed = maintenance_work(session, MaintenancePhase::ArtifactGc, cleanup_artifacts);
-        if (!index_cleanup_pending() && !artifact_cleanup_pending()) {
+        if (!index_cleanup_pending() && !artifact_cleanup_pending() && reclaim_oldest_tiles(session)) {
             space_cleanup.pending = false;
             space_cleanup.data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
             space_cleanup.files = SdStorage::files_revision(SdStorage::FileScope::Reports);
@@ -5162,7 +5411,6 @@ bool work_once() {
             if (job->preparation) switch (job->preparation->phase) {
                 case PrepareWork::Numeric: phase_time = &job->prepare_numeric_us; break;
                 case PrepareWork::Events: phase_time = &job->prepare_events_us; break;
-                case PrepareWork::History: phase_time = &job->prepare_history_us; break;
                 case PrepareWork::Summary: phase_time = &job->prepare_summary_us; break;
                 case PrepareWork::Publish: phase_time = &job->prepare_publish_us; break;
             }
@@ -5179,6 +5427,7 @@ bool work_once() {
         if (!resumed) success = false;
         else if (recovered_index) success = true;
         else if (job->request.action == Action::Reindex) success = reindex(session, *job);
+        else if (job->request.action == Action::Window) success = window_json(session, *job);
         else if (job->request.action == Action::Oximetry) {
             if (job->request.part) job->oxi_inputs = oximetry_inputs();
             const int code = ReportOximetry::read(session, job->request.day, job->request.archive,
@@ -5191,7 +5440,7 @@ bool work_once() {
                 start_json(job->body, revision() + 1, job->data_revision);
                 job->body.print("\"day\":%u", last_day(job->request));
             }
-            success = history_json(session, *job, true);
+            success = history_json(session, *job);
             if (success) job->body.print("}");
         } else if (job->request.action == Action::Prepare) success = prepare_json(session, *job);
         else success = job->request.action == Action::Days ? days_json(session, *job, true) : summary_json(session, *job);
@@ -5228,6 +5477,7 @@ bool work_once() {
         } else if (!success && (!job->issue || strcmp(job->issue, "recording_headroom"))) background_retry = millis() + 30000;
     }
     if (job->build) job->build->pause();
+    if (job->window) job->window->input.file.close();
     if (interrupted || yielded) maintenance_wait(interrupted ? "not_idle" : "storage_busy");
     observe_report_jobs(true);
     session.end();
@@ -5237,7 +5487,7 @@ bool work_once() {
     xSemaphoreTake(mutex, portMAX_DELAY);
     if (job->cancelled) error_body(*job, 410, "cancelled");
     else if (interrupted || changed || yielded) {
-        if (!job->preparation && !job->summary && !job->history) {
+        if (!job->preparation && !job->summary && !job->history && !job->window) {
             job->body.~Payload();
             new (&job->body) Payload;
         }
@@ -5256,7 +5506,7 @@ bool work_once() {
     job->build.reset();
     clear_assembly(*job);
     job->completed_ms = millis();
-    job->cache_generation = __atomic_load_n(&cache_generation, __ATOMIC_ACQUIRE);
+    job->cache_generation = __atomic_load_n(job->request.action == Action::Prepare ? &eviction_generation : &cache_generation, __ATOMIC_ACQUIRE);
     job->artifact_revision = status.artifact_revision;
     complete_job(*job);
     log_result(*job);
@@ -5316,6 +5566,7 @@ void init() {
     }
     mutex = xSemaphoreCreateMutex();
     wake = xSemaphoreCreateBinary();
+    StorageBrowser::downloading([]() { if (wake) xSemaphoreGive(wake); });
     portENTER_CRITICAL(&status_mux);
     status.supported = true;
     status.data_revision = data_revision;
@@ -5453,8 +5704,8 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
             job.request == request && !inputs.stale(job, publication.data_revision) &&
             !(publication.jobs.stale & (uint32_t(1) << (&job - jobs.data))) &&
             (request.action != Action::Days || job.artifact_revision == publication.artifact_revision) &&
-            ((request.action != Action::Summary && request.action != Action::History && request.action != Action::Days) ||
-             job.cache_generation == __atomic_load_n(&cache_generation, __ATOMIC_ACQUIRE)) &&
+            ((request.action != Action::Summary && request.action != Action::History && request.action != Action::Days && request.action != Action::Prepare) ||
+             job.cache_generation == __atomic_load_n(request.action == Action::Prepare ? &eviction_generation : &cache_generation, __ATOMIC_ACQUIRE)) &&
             uint32_t(millis() - job.completed_ms) < RETAIN_MS) {
             if (job.consumers == UINT16_MAX) { xSemaphoreGive(mutex); return reject("busy"); }
             ++job.consumers;
@@ -5473,7 +5724,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
             portENTER_CRITICAL(&status_mux);
             background_active |= job.background;
             portEXIT_CRITICAL(&status_mux);
-            days_active |= job.request.action == Action::Days;
+            days_active |= short_read(job.request.action);
         }
         if (reusable(job)) slot = &job;
         if (evictable(job)) {
@@ -5486,7 +5737,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     if (!slot) slot = delivered;
     // A backfill and a foreground build must leave room for calendar discovery.
     // Only one extra Days selector is admitted; normal work keeps its bound.
-    const bool calendar_slot = request.action == Action::Days && active == SLOT_COUNT &&
+    const bool calendar_slot = short_read(request.action) && active == SLOT_COUNT &&
         background_active && !days_active;
     if (!slot || (active >= SLOT_COUNT && !calendar_slot)) { xSemaphoreGive(mutex); return reject("busy"); }
     if (!reset_job(*slot)) { xSemaphoreGive(mutex); return reject("busy"); }
@@ -5551,6 +5802,12 @@ bool resolve_artifact(const SdStorage::Session &session, StorageBrowser::Request
     if (length_written <= 0 || size_t(length_written) >= sizeof(prefix) ||
         ReportArtifact::resolve_content(session, prefix, digest, document, path) != ReportArtifact::Lookup::Ready)
         return false;
+    if (!document) {
+        uint8_t header[10];
+        SdStorage::Reader reader;
+        if (!reader.open(session, path) || !reader.read_at(0, header, sizeof(header)) ||
+            memcmp(header, "ABTILE02", 8) || SdStorage::get_le16(header + 8) != ReportArtifact::VERSION) return false;
+    }
     snprintf(operation.path, sizeof(operation.path), "%s", path);
     return true;
 }

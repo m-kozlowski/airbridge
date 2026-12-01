@@ -88,7 +88,7 @@ Lookup lookup(const SdStorage::Session &session, const char *prefix,
 // alone is not a validated publication: its referenced content must also pass.
 Lookup lookup_reference(const SdStorage::Session &session, const char *prefix,
                         const uint8_t fingerprint[32], Publication &out);
-Lookup validate_content(const SdStorage::Session &session, const char *prefix, const Publication &publication);
+Lookup validate_content(const SdStorage::Session &session, const char *prefix, const Publication &publication, bool old_gc = false);
 bool fingerprint(const uint8_t *bytes, size_t length, uint8_t out[32]);
 
 struct Document {
@@ -137,10 +137,8 @@ Lookup index_candidate(const SdStorage::Session &session, const uint8_t digest[3
                        bool (*cancelled)(void *) = nullptr, void *context = nullptr, bool resume = false);
 
 // One source, one record traversal, all selected tracks. Scratch lives in PSRAM
-// and is independent of duration. Base transposition and x4 passes read the
-// private binary spool, never source EDF again. The same 4 KiB input buffer
-// batches nearby spans; reduction checks cancellation at most 64 cells apart.
-// No global state or new worker.
+// and is independent of duration. Each input record closes pyramid cells
+// directly into the sequential output buffer. Full detail is read from EDF.
 class Producer {
 public:
     // The token is copied; cancellation context must outlive the producer.
@@ -158,14 +156,10 @@ public:
     uint32_t processed_records() const;
     // Logical phase and completed bytes; stable across pause/resume.
     uint64_t progress() const;
-    // Retry the same record after interruption. Only a complete spool record
-    // advances processed_records() and the source digest.
+    // Retry the same record after a cooperative pause. The input digest and
+    // record counter advance together after all of its channels are complete.
     bool record(const ReportEdf::Header &header, const uint8_t *data, size_t bytes);
-    // False with error()=="interrupted" is resumable, including inside a tile
-    // or verification pass. Successful finish is idempotent. Reboot rebuilds
-    // the source spool; tile checkpoints follow level boundaries after 1 MiB
-    // of new output, never after the final level. Lost tile output can span
-    // that budget plus one complete level, which can itself be large.
+    // Verify the closed package before the day table exposes its reference.
     bool finish(Publication &out);
     const char *error() const;
 

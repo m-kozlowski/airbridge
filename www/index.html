@@ -1948,7 +1948,7 @@ let reportDataRevision = null, reportArtifactRevision = null, reportDataEpoch = 
 const reportReads = {};
 let reportArchiveRevision = 0, reportArchiveId = null;
 const reportCalendar = {days:[], month:null, cache:null, epoch:0};
-const reportIndexCacheKey = 'current-index-v2';
+const reportIndexCacheKey = 'current-index-tiles2';
 const reportPeriodDays = [1,7,30,90,180,365];
 // Origin-local therapy data. Failure/denial of IndexedDB only loses persistence,
 // never access to the live API or the bounded RAM cache.
@@ -2167,12 +2167,22 @@ async function reportArtifactRanges(dataset, artifact, document, signal, request
       batch.push({first:range.first,last}); budget -= last-range.first+1;
       if (!budget || batch.length === 8) break;
     }
-    const full = document && batch.length === 1 && batch[0].first === 0 && batch[0].last === artifact.bytes-1;
+    const full = batch.length === 1 && batch[0].first === 0 && batch[0].last === artifact.bytes-1;
     const key = prefix+batch.map(range => range.first+'-'+range.last).join(',');
     const flight = (async () => {
       const headers = full ? {} : {Range:'bytes='+batch.map(range => range.first+'-'+range.last).join(',')};
-      const response = await api('/api/report/artifact?day='+encodeURIComponent(artifact.day)
-        +'&hash='+artifact.digest+'&kind='+(document ? 'document' : 'tiles'),{signal,headers});
+      const url='/api/report/artifact?day='+encodeURIComponent(artifact.day)
+        +'&hash='+artifact.digest+'&kind='+(document ? 'document' : 'tiles');
+      let response = await api(url,{signal,headers});
+      if (response?.status === 404 && !document) {
+        const manifest = reportPlot.summary?.artifact_manifest, generation = reportGeneration;
+        if (manifest?.dataset === dataset && !reportPlot.summary.stale && manifest.artifacts.includes(artifact)) {
+          const restored = await edfReportRequest('restore','action=prepare&day='+manifest.day,generation,signal);
+          if (generation === reportGeneration && restored.identity === manifest.identity &&
+              restored.artifacts?.some(a=>a.digest === artifact.digest))
+            response = await api(url,{signal,headers});
+        }
+      }
       if (!response || response.status !== (full ? 200 : 206)) throw new Error('Artifact read failed ('+(response?.status || 'network')+')');
       const fetched = decodeReportRanges(response,await response.arrayBuffer(),batch,artifact.bytes,full);
       // A malformed/truncated multipart response publishes none of its parts.
@@ -2204,8 +2214,8 @@ async function reportArtifactBytes(dataset, artifact, document, signal, first = 
 const reportSignalIds = ['Flow','Press','EprPress','MaskPress','Leak','MinVent','RespRate','TidVol','SpO2','Pulse','FlowLim','Snore','TgtVent','Ti','IERatio','AlvMinVent'];
 function decodeReportMetadata(buffer, bytes) {
   const view = new DataView(buffer), text = new TextDecoder();
-  if (buffer.byteLength < 64 || text.decode(new Uint8Array(buffer,0,8)) !== 'ABTILE01'
-      || view.getUint16(8,true) !== 1 || view.getUint32(12,true) !== bytes || view.getUint16(18,true) !== 512)
+  if (buffer.byteLength < 64 || text.decode(new Uint8Array(buffer,0,8)) !== 'ABTILE02'
+      || view.getUint16(8,true) !== 2 || view.getUint32(12,true) !== bytes || view.getUint16(18,true) !== 512)
     throw new Error('Unsupported artifact');
   const length = view.getUint16(10,true), count = view.getUint16(16,true);
   if (length > 4672 || length > buffer.byteLength || length < 64 || !count || count > 16) throw new Error('Invalid artifact header');
@@ -2235,20 +2245,22 @@ function decodeReportMetadata(buffer, bytes) {
     ids.add(id);
     const track = {id:reportSignalIds[id],unit:string(at+56,16),label:string(at+72,24),samples,origin,
       step:record/spr/1000,scale:(pmax-pmin)/(dmax-dmin),bias:pmin-dmin*(pmax-pmin)/(dmax-dmin),levels:[]};
-    if (track.step < 1 || samples*track.step > 86400000) throw new Error('Invalid track axis');
-    at += 96; let factor = 1;
+    if (samples%spr || track.step < 1 || samples*track.step > 86400000) throw new Error('Invalid track axis');
+    track.spr=spr; track.recordMs=record/1000;
+    at += 96; let factor = 32;
     for (let l = 0; l < levels; l++,factor *= 4) {
       if (at+16 > length) throw new Error('Truncated level');
-      const size = Math.ceil(samples/factor), tile = l ? 4096 : 1088, total = Math.ceil(size/512)*tile;
+      const size = Math.ceil(samples/factor), width = factor<=255 ? 5 : factor<=65535 ? 6 : 8, total = size*width;
       if (view.getUint32(at,true) !== factor || view.getUint32(at+4,true) !== size
           || view.getUint32(at+8,true) !== offset || view.getUint32(at+12,true) !== total || offset+total > bytes)
         throw new Error('Invalid level layout');
-      track.levels.push({factor,count:size,offset,bytes:total,tile}); offset += total; at += 16;
+      track.levels.push({factor,count:size,offset,bytes:total,width}); offset += total; at += 16;
     }
     if (track.levels.at(-1).count > 512 || (levels > 1 && track.levels.at(-2).count <= 512)) throw new Error('Invalid pyramid');
     tracks.push(track);
   }
-  if (at !== length || offset !== bytes) throw new Error('Invalid artifact length');
+  if (at !== length || offset+32 !== bytes || tracks.some(track=>track.samples/track.spr!==tracks[0].samples/tracks[0].spr
+    || track.recordMs!==tracks[0].recordMs || track.origin!==tracks[0].origin)) throw new Error('Invalid artifact length');
   return tracks;
 }
 
@@ -2256,74 +2268,74 @@ const reportTrackHeaders=new WeakMap();
 async function reportArtifactTracks(manifest, artifact, signal) {
   const cached=reportTrackHeaders.get(artifact);
   if (cached) return cached;
-  const first = await reportArtifactBytes(manifest.dataset,artifact,false,signal,0,Math.min(artifact.bytes,4672)-1);
+  const first = await reportArtifactBytes(manifest.dataset,artifact,false,signal,0,
+    artifact.bytes <= 128*1024 ? artifact.bytes-1 : Math.min(artifact.bytes,4672)-1);
   const tracks=decodeReportMetadata(first,artifact.bytes);
   reportTrackHeaders.set(artifact,tracks);
   return tracks;
 }
 
 function reportTrackLevel(track, view, px) {
-  // Choose detail from the viewport, before aligning reusable transport blocks.
-  if (track.step >= 1000 && track.levels[0].bytes <= 64*1024) return track.levels[0];
-  const visible = Math.max(0,Math.min(view[1],track.origin+track.samples*track.step)-Math.max(view[0],track.origin))/track.step;
-  let level = track.levels[0];
-  for (const next of track.levels.slice(1)) { if (visible/next.factor < px) break; level = next; }
+  const count = Math.max(0,Math.min(view[1],track.origin+track.samples*track.step)-Math.max(view[0],track.origin))/track.step;
+  let level=track.levels[0];
+  for (const next of track.levels.slice(1)) { if (count/next.factor<px) break; level=next; }
   return level;
 }
 
-function reportTrackPlan(track, range, px, adjacent = false) {
-  const level = reportTrackLevel(track,range,px), step = track.step*level.factor;
-  const first = Math.max(0,Math.floor((range[0]-track.origin)/step)-1);
-  const last = Math.min(level.count,Math.ceil((range[1]-track.origin)/step)+1);
-  const groups = [], span = 512*16*step;
-  if (adjacent) groups.push(...new Set([Math.floor((range[0]-track.origin)/span)-1,Math.floor((range[1]-track.origin)/span)+1]));
-  else if (first < last) for (let group = Math.floor(first/8192); group <= Math.floor((last-1)/8192); group++) groups.push(group);
-  const ranges = [];
-  for (const group of groups) {
-    const from = level.offset+group*16*level.tile;
-    if (group < 0 || from >= level.offset+level.bytes) continue;
-    ranges.push({first:from,last:Math.min(level.offset+level.bytes,from+16*level.tile)-1});
-  }
-  return {track,level,step,first,last,ranges};
+// The encoder closes cells at sample boundaries, including each partial
+// final cell. Both skipped tracks and unused levels contribute to offsets.
+function reportPyramidPrefix(track, sample) {
+  const cells=sample===track.samples ? Math.ceil : Math.floor;
+  return track.levels.reduce((sum,l)=>sum+cells(sample/l.factor)*l.width,0);
 }
 
-async function reportArtifactTrackBlocks(manifest, artifact, tracks, range, px, signal, adjacent = false) {
-  // Only a complete owner summary can prove a channel has no valid samples.
+async function reportArtifactTrackBlocks(manifest, artifact, tracks, visible, range, px, signal) {
+  const axis=tracks[0], records=axis.samples/axis.spr;
+  if (!records || !visible.length || range[0]>=axis.origin+records*axis.recordMs || range[1]<=axis.origin) return [];
   const empty = new Set(manifest.summary?.partial === false
-    ? (manifest.summary.channels || []).filter(channel => channel.count === 0).map(channel => channel.id) : []);
-  const plans = tracks.filter(track => !empty.has(track.id)).map(track => reportTrackPlan(track,range,px,adjacent));
-  const buffers = await reportArtifactRanges(manifest.dataset,artifact,false,signal,plans.flatMap(plan => plan.ranges));
-  let at = 0;
-  for (const plan of plans) { plan.blocks = buffers.slice(at,at+plan.ranges.length); at += plan.ranges.length; }
-  return plans;
-}
-
-function reportTrackSegment(plan) {
-  const {track,level,step,first,last} = plan;
-  if (first >= last) return null;
-  const segment = {from_ms:track.origin+first*step,step_ms:step,raw:level.factor === 1,
-    end_ms:Math.min(track.origin+last*step,track.origin+track.samples*track.step),points:[]};
-  let block = null, blockIndex = -1;
-  for (let i = first; i < last; i++) {
-    const tile = Math.floor(i/512), group = Math.floor(tile/16)*16;
-    if (group !== blockIndex) {
-      block = new DataView(plan.blocks[Math.floor(i/8192)-Math.floor(first/8192)]);
-      blockIndex = group;
+    ? (manifest.summary.channels || []).filter(channel=>channel.count===0).map(channel=>channel.id) : []);
+  const plans=visible.filter(track=>!empty.has(track.id)).map(track=>{
+    const level=reportTrackLevel(track,range,px), step=track.step*level.factor;
+    const first=Math.max(0,Math.floor((range[0]-track.origin)/step)-1);
+    const last=Math.min(level.count,Math.ceil((range[1]-track.origin)/step)+1);
+    return {track,level,step,first,last};
+  }).filter(plan=>plan.first<plan.last);
+  if (!plans.length) return [];
+  const closure=(track,level,i)=>Math.min(track.samples,(i+1)*level.factor);
+  const rec=(track,end)=>Math.floor((end-1)/track.spr);
+  const firstRecord=Math.min(...plans.map(p=>rec(p.track,closure(p.track,p.level,p.first))));
+  const endRecord=Math.max(...plans.map(p=>rec(p.track,closure(p.track,p.level,p.last-1))))+1;
+  const before=record=>tracks.reduce((sum,t)=>sum+reportPyramidPrefix(t,record*t.spr),0);
+  const header=tracks[0].levels[0].offset, base=before(firstRecord);
+  const bytes=new DataView(await reportArtifactBytes(manifest.dataset,artifact,false,signal,header+base,header+before(endRecord)-1));
+  for (const p of plans) {
+    const {track,level,first,last}=p, levels=track.levels, points=[];
+    let priorRecord=-1, start=0;
+    for (let i=first;i<last;i++) {
+      const end=closure(track,level,i), r=rec(track,end);
+      if (r!==priorRecord) {
+        start=before(r)-base-reportPyramidPrefix(track,r*track.spr);
+        for (const t of tracks) {
+          if (t===track) break;
+          start+=reportPyramidPrefix(t,(r+1)*t.spr)-reportPyramidPrefix(t,r*t.spr);
+        }
+        priorRecord=r;
+      }
+      let at=start+reportPyramidPrefix(track,end-1);
+      for (const finer of levels) {
+        if (finer===level) break;
+        at+=finer.width;
+      }
+      const low=bytes.getInt16(at,true), high=bytes.getInt16(at+2,true);
+      const n=level.width===5 ? bytes.getUint8(at+4) : level.width===6 ? bytes.getUint16(at+4,true) : bytes.getUint32(at+4,true);
+      const expected=Math.min(level.factor,track.samples-i*level.factor);
+      if (n>expected || (n && low>high)) throw new Error('Invalid artifact cell');
+      points.push(n ? [low*track.scale+track.bias,high*track.scale+track.bias,n,expected] : null);
     }
-    const at = (tile-blockIndex)*level.tile, slot = i%512;
-    let low, high, count;
-    if (segment.raw) {
-      count = (block.getUint8(at+1024+Math.floor(slot/8)) >>> (slot%8)) & 1;
-      low = high = block.getInt16(at+slot*2,true);
-    } else {
-      low = block.getInt16(at+slot*8,true); high = block.getInt16(at+slot*8+2,true);
-      count = block.getUint32(at+slot*8+4,true);
-    }
-    const expected = Math.min(level.factor,track.samples-i*level.factor);
-    if (count > expected || (count && low > high)) throw new Error('Invalid artifact cell');
-    segment.points.push(count ? [low*track.scale+track.bias,high*track.scale+track.bias,count,expected] : null);
+    p.segment={from_ms:track.origin+first*p.step,step_ms:p.step,raw:false,
+      end_ms:Math.min(track.origin+last*p.step,track.origin+track.samples*track.step),points};
   }
-  return segment;
+  return plans;
 }
 
 async function reportArtifactSeries(request, px, signal, publish) {
@@ -2345,20 +2357,31 @@ async function reportArtifactSeries(request, px, signal, publish) {
     data.eventError = previous.eventError;
   }
   data.eventsLoading = wanted('Events') && !!manifest.event_groups?.length;
+  const exact = new Map();
+  let mask=0;
   for (const artifact of manifest.artifacts) {
     if (reportPlot.hiddenSessions.has(artifact.session)) continue;
-    const tracks = (await reportArtifactTracks(manifest,artifact,signal)).filter(track =>
-      !reportPlot.oxi?.device || !['SpO2','Pulse'].includes(track.id));
+    const allTracks = await reportArtifactTracks(manifest,artifact,signal);
+    const tracks = allTracks.filter(track=>!reportPlot.oxi?.device || !['SpO2','Pulse'].includes(track.id));
     for (const track of tracks) {
       if (!channels.has(track.id)) channels.set(track.id,{id:track.id,label:track.label,unit:track.unit,segments:[],loading:true});
     }
     data.channels = [...channels.values()]; if (!previous) publish(data);
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
     const visible = tracks.filter(track => wanted(track.id) && visibleAtStart.has(track.id));
+    const coarse = visible.filter(track=>{
+      if (!reportPlot.full || request.view[1]-request.view[0]>=reportPlot.full[1]-reportPlot.full[0] ||
+          (request.view[1]-request.view[0])/track.step>Math.min(4096,px*2) ||
+          request.view[1]<=track.origin || request.view[0]>=track.origin+track.samples*track.step) return true;
+      const id=reportSignalIds.indexOf(track.id);
+      exact.set(artifact.session+':'+id,track);
+      mask|=1<<id;
+      return false;
+    });
     try {
-      const plans = visible.length ? await reportArtifactTrackBlocks(manifest,artifact,visible,request.view,px,signal) : [];
+      const plans = coarse.length ? await reportArtifactTrackBlocks(manifest,artifact,allTracks,coarse,request.view,px,signal) : [];
       for (const plan of plans) {
-        const segment = reportTrackSegment(plan);
+        const segment = plan.segment;
         if (segment) channels.get(plan.track.id).segments.push(segment);
       }
     } catch (e) {
@@ -2366,6 +2389,32 @@ async function reportArtifactSeries(request, px, signal, publish) {
       for (const track of visible) channels.get(track.id).error=e;
     }
     if (!previous) publish(data);
+  }
+  if (mask) {
+    const from=Math.max(0,Math.floor(request.view[0])), to=Math.ceil(request.view[1]);
+    const query='action=window&day='+manifest.day+'&channels='+mask+'&from_ms='+from+'&to_ms='+to;
+    const cacheKey='edf-window:'+manifest.dataset+':'+manifest.identity+':'+mask+':'+from+':'+to;
+    try {
+      let raw=await reportCachedBinary(cacheKey);
+      if (!raw) {
+        if (lastStatus.report_available===false || reportPlot.summary.stale) throw new Error('report_range_not_cached');
+        const revision=reportPlot.summary.data_revision ?? lastStatus.report_data_revision;
+        raw=await edfReportRequest('window',query+(revision ? '&revision='+revision : ''),request.generation,signal);
+        if (raw.day!==manifest.day || raw.identity!==manifest.identity || !Array.isArray(raw.blocks)) throw new Error('Invalid EDF window');
+        await reportStoreBinary(cacheKey,raw);
+      }
+      for (const [session,id,first,...values] of raw.blocks) {
+        const track=exact.get(session+':'+id);
+        if (!track) continue;
+        const segment={from_ms:track.origin+first*track.step, step_ms:track.step,raw:true,
+          end_ms:track.origin+(first+values.length)*track.step,
+          points:values.map(v=>v===null ? null : [v*track.scale+track.bias,v*track.scale+track.bias,1,1])};
+        channels.get(track.id).segments.push(segment);
+      }
+    } catch (e) {
+      if (signal.aborted || e.name==='AbortError') throw e;
+      for (const track of exact.values()) channels.get(track.id).error=e;
+    }
   }
   if (wanted('Events')) {
     data.events=[]; data.eventError=null;
@@ -2853,7 +2902,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
       artifact_manifest:{dataset:days.dataset,artifacts:[],event_groups:[]}};
   }
   let manifest = null, stale = !!chosen?.stale || !!days.stale || offline;
-  const saved = await reportCachedBinary('day:'+days.dataset+':'+day);
+  const saved = await reportCachedBinary('tile2-day:'+days.dataset+':'+day);
   if (saved && (offline || saved.identity === chosen?.identity)) manifest = saved;
   if (!manifest && chosen?.publication) {
     try {
@@ -2864,6 +2913,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
       manifest = saved; stale = true;
     }
   }
+  if (manifest?.tile_format !== 2) manifest = null;
   if ((!manifest || chosen?.stale) && !offline) {
     try {
       manifest = await edfReportRequest('summary','action=prepare&day='+day,generation,signal);
@@ -2872,9 +2922,9 @@ async function loadArtifactReport(view, selection, generation, signal) {
       reportCalendar.cache = null;
     } catch (error) { if (!manifest || error.name === 'AbortError') throw error; }
   }
-  if (!manifest || manifest.dataset !== days.dataset || !Array.isArray(manifest.artifacts)) throw new Error('report_publication_unavailable');
+  if (manifest?.tile_format !== 2 || manifest.dataset !== days.dataset || !Array.isArray(manifest.artifacts)) throw new Error('report_publication_unavailable');
   if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
-  await reportStoreBinary('day:'+manifest.dataset+':'+manifest.day,manifest);
+  await reportStoreBinary('tile2-day:'+manifest.dataset+':'+manifest.day,manifest);
   reportPlot.selection = 'view=day&day='+manifest.day;
   return {...manifest.summary,data_revision:days.data_revision,artifact_manifest:manifest,stale,archiveIndex};
 }
@@ -2933,6 +2983,10 @@ async function loadReport(latest = false, refresh = false) {
     }
     if (generation !== reportGeneration) return;
     renderReport(data);
+    if (source === 'edf' && day && data.day && !data.stale && lastStatus.report_available) {
+      if (data.artifact_manifest?.artifacts.length) reportPlot.historyPending = true;
+      else loadReportHistory(data.day, generation);
+    }
     if (focus && day && priorDay === data.day && priorDataset === data.artifact_manifest?.dataset)
       reportPlot.restoreFocus = focus;
     if (source === 'edf' && day && lastStatus.report_available === true && reportArchiveRevision &&
@@ -3569,6 +3623,19 @@ function clearReportHistory() {
   svg.replaceChildren(); picker.replaceChildren();
 }
 
+function loadReportHistory(day, generation) {
+  const epoch = reportDataEpoch;
+  edfReportRequest('history','action=history&day='+day,generation,reportController.signal).then(result=>{
+    if (generation !== reportGeneration || reportDataEpoch !== epoch || day !== result.day) return;
+    reportPlot.history = result.history;
+    renderReportSummaryNumbers();
+    renderReportHistory();
+  }).catch(error=>{
+    if (generation === reportGeneration && error.name !== 'AbortError')
+      uiText(document.getElementById('reportHistoryNote'),uiError(error));
+  });
+}
+
 function renderReportHistory() {
   const metric = reportMetrics.find(m => m.id === reportPlot.historyMetric);
   if (!metric) { clearReportHistory(); return; }
@@ -3952,6 +4019,10 @@ async function drainReportSeries() {
     uiText(note, allHidden ? uiMessage('report.noSessions') : uiMessage('common.value', {value:{items:
       [data.partial ? uiMessage('report.chartPartial') : null, data.events_truncated ? uiMessage('report.chartZoom') : null].filter(Boolean), separator:' '}}));
     presentReportChannels(data);
+    if (reportPlot.historyPending) {
+      reportPlot.historyPending = false;
+      loadReportHistory(reportPlot.summary.day,request.generation);
+    }
     if (!request.retry && !data.channels.some(c=>c.error) && data.channels.some(c=>c.segments.length)) reportPlot.afterDraw = {request,signal};
   } catch(e) {
     if (request.generation === reportGeneration && request.serial === reportPlot.serial && e.name !== 'AbortError') {
@@ -4054,10 +4125,14 @@ async function prefetchReportPublications(request, parent) {
   for (const artifact of current.artifacts) {
     if (reportPlot.hiddenSessions.has(artifact.session)) continue;
     if (signal.aborted || reportPlot.gesture || reportLoading) return;
-    const tracks = (await reportArtifactTracks(current,artifact,signal))
-      .filter(track => reportTrackVisible(track)
+    const all = await reportArtifactTracks(current,artifact,signal);
+    const tracks = all.filter(track => reportTrackVisible(track)
         && (!reportPlot.oxi?.device || !['SpO2','Pulse'].includes(track.id)));
-    await reportArtifactTrackBlocks(current,artifact,tracks,request.view,request.px || 800,signal,true);
+    const width=request.view[1]-request.view[0], axis=reportPlot.full;
+    for (const range of [[Math.max(axis[0],request.view[0]-width),request.view[0]],
+      [request.view[1],Math.min(axis[1],request.view[1]+width)]]) {
+      if (range[1]>range[0]) await reportArtifactTrackBlocks(current,artifact,all,tracks,range,request.px || 800,signal);
+    }
   }
   const day = reportPlot.summary.day;
   const days = [...reportCalendar.days].filter(d => d.publication && !d.stale && d.day !== day);
@@ -4069,16 +4144,15 @@ async function prefetchReportPublications(request, parent) {
     const buffer = await reportArtifactBytes(dataset,item.publication,true,signal);
     const manifest = JSON.parse(new TextDecoder().decode(buffer));
     if (manifest.dataset !== dataset) return;
-    await reportStoreBinary('day:'+dataset+':'+manifest.day,manifest);
+    await reportStoreBinary('tile2-day:'+dataset+':'+manifest.day,manifest);
     for (const group of manifest.event_groups || []) await reportArtifactBytes(dataset,group,true,signal);
     const sessions = manifest.summary.sessions.filter(s => Number.isFinite(s.start_ms) && Number.isFinite(s.end_ms));
     if (!sessions.length) continue;
     const range = [Math.min(...sessions.map(s => s.start_ms)),Math.max(...sessions.map(s => s.end_ms))];
     for (const artifact of manifest.artifacts) {
       if (signal.aborted || reportPlot.gesture) return;
-      const tracks = (await reportArtifactTracks(manifest,artifact,signal))
-        .filter(reportTrackVisible);
-      await reportArtifactTrackBlocks(manifest,artifact,tracks,range,800,signal);
+      const all=await reportArtifactTracks(manifest,artifact,signal);
+      await reportArtifactTrackBlocks(manifest,artifact,all,all.filter(reportTrackVisible),range,800,signal);
     }
   }
 }

@@ -65,6 +65,9 @@ struct MutationStatus {
 // Started. An active slot outlives the producer until its response is released.
 StartResult start(const Request &request, Ready ready, std::weak_ptr<Transfer> &active,
                   Released released = nullptr, ListSink listing = {}, Resolve resolve = nullptr);
+// File and archive producers can release SD before their HTTP response drains.
+// Wake the report worker when the last queued or running download releases SD.
+bool downloading(Released wake_on_end = nullptr);
 void mutation_status(MutationStatus &out);
 
 }  // namespace StorageBrowser

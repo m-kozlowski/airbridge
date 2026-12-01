@@ -7,10 +7,13 @@
 // ownership here; EdfReport owns their production and publication.
 namespace ReportArtifact {
 
-constexpr uint16_t VERSION = 1;
+constexpr uint16_t VERSION = 2;
 constexpr size_t TILE_SAMPLES = 512;
-constexpr size_t RAW_TILE_BYTES = TILE_SAMPLES * 2 + TILE_SAMPLES / 8;
-constexpr size_t REDUCED_TILE_BYTES = TILE_SAMPLES * 8;
+constexpr uint32_t FIRST_FACTOR = 32;
+constexpr size_t SOURCE_HASH_BYTES = 32;
+constexpr unsigned cell_bytes(uint32_t factor) {
+    return 4 + (factor <= UINT8_MAX ? 1 : factor <= UINT16_MAX ? 2 : 4);
+}
 constexpr size_t MAX_TRACKS = 16;
 constexpr size_t MAX_LEVELS = 12;
 constexpr size_t HEADER_BYTES = 64;
@@ -56,18 +59,16 @@ struct Cell {
     uint32_t valid = 0;
 };
 
-// Canonical track-major layout. Every level contains fixed-size tiles; unused
-// positions in the last tile are zero, not additional samples or missing time.
+// Cells are emitted in source-record order. Within a record, each track
+// emits the cells completed by each sample, finest first. Each level's
+// offset is its logical offset in the deinterleaved pyramid. The final
+// record also emits incomplete cells. The source SHA follows the body.
 bool layout(Metadata &metadata);
 bool encode(const Metadata &metadata, uint8_t *out, size_t capacity);
 bool decode(const uint8_t *data, size_t length, uint64_t file_bytes, Metadata &out);
-uint32_t tile_count(uint32_t positions);
 uint32_t expected(const Track &track, const Level &level, uint32_t position);
 
-void put_raw(uint8_t *tile, size_t position, int16_t raw, bool valid);
-Cell raw_cell(const uint8_t *tile, size_t position);
-void put_cell(uint8_t *tile, size_t position, const Cell &cell);
-Cell get_cell(const uint8_t *tile, size_t position);
+void put_cell(uint8_t *out, uint32_t factor, const Cell &cell);
 bool merge(Cell &out, const Cell &next);
 
 }  // namespace ReportArtifact

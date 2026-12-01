@@ -214,6 +214,9 @@ public:
     bool begin(Access access = Access::Background, const char *read_root = nullptr);
     void end();
     bool valid() const;
+    // Allocation floor for this background lease. Check on the SD executor
+    // immediately before directory creation or a Writer grows a file.
+    bool reserve_free_bytes(uint64_t bytes) const;
     bool invalidate_card() const;  // Explicit reindex, on the SD worker.
     // Cooperative checkpoint hint for background work, not revocation. Admitted
     // readers finish their whole transfer; recording and USB still revoke them.

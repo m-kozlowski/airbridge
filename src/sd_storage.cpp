@@ -236,6 +236,7 @@ struct Lease {
 };
 // Slot zero is the sole background/exclusive owner; the other slots are readers.
 Lease sessions[3];
+uint64_t background_write_floor = 0;
 uint32_t active_sessions = 0;
 uint32_t exclusive_waiter = 0;
 // A yielded owner retries within 1 s. Reserve its next turn without keeping an
@@ -621,6 +622,7 @@ void process_request(Request &value) {
         __atomic_store_n(&slot->generation, request->generation, __ATOMIC_RELEASE);
         __atomic_add_fetch(&active_sessions, 1, __ATOMIC_RELEASE);
         if (background) {
+            background_write_floor = 0;
             __atomic_store_n(&background_turn_at, millis(), __ATOMIC_RELEASE);
             if (background_resume_pending &&
                 uint32_t(millis() - background_resume_at) < BACKGROUND_RESUME_MS)
@@ -1547,6 +1549,30 @@ void recorder_usb_ready(uint64_t epoch) {
 #endif
 }
 
+bool Session::reserve_free_bytes(uint64_t bytes) const {
+#if AB_STORAGE_HAS_SDCARD
+    return access_ == Access::Background && run([&](fs::FS &) {
+        background_write_floor = bytes;
+        return true;
+    });
+#else
+    (void)bytes;
+    return false;
+#endif
+}
+
+#if AB_STORAGE_HAS_SDCARD
+// A create or rename may extend the parent's directory as well. Keep two
+// clusters for the final directory entry and its verified publication.
+static bool can_extend(uint32_t lease, uint64_t bytes) {
+    if (!background_write_floor || sessions[0].access != Access::Background || sessions[0].generation != lease) return true;
+    uint64_t free = 0;
+    uint32_t cluster = 0;
+    return allocation_space(free, cluster) && free >= background_write_floor &&
+        free - background_write_floor >= ((bytes + cluster - 1) / cluster + 2) * cluster;
+}
+#endif
+
 bool Session::invalidate_card() const {
 #if AB_STORAGE_HAS_SDCARD
     if (access_ == Access::ReadOnly) return false;
@@ -2234,7 +2260,7 @@ bool Session::ensure_parent(const char *path, bool notify) const {
                 fs::File directory = fs.open(parent);
                 return directory && directory.isDirectory();
             }
-            if (!fs.mkdir(parent)) return false;
+            if (!can_extend(generation_, 1) || !fs.mkdir(parent)) return false;
             if (notify) notify_files_changed(parent);
             return true;
         });
@@ -2481,6 +2507,7 @@ bool Writer::open(const Session &session, const char *path, uint64_t append_at,
         }
 
         if (!append_at && !truncate_tail) {
+            if (!can_extend(session.generation_, 0)) return false;
             char native[258];
             if (!fat_path(path, native)) return false;
             auto *output = new (std::nothrow) FIL{};
@@ -2523,6 +2550,7 @@ bool Writer::write(const uint8_t *data, size_t length) {
         if (!session_.run([&](fs::FS &) {
             OpenFile *file = find_file(handle_);
             if (!file) return false;
+            if (!can_extend(session_.generation_, take)) return false;
             if (!file->input) return write_exact(file->file, data + at, take);
             UINT written = 0;
             return f_write(file->input, data + at, take, &written) == FR_OK && written == take;

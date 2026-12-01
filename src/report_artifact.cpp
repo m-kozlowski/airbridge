@@ -61,9 +61,12 @@ bool geometry(Metadata &out, bool initialize) {
     uint32_t header = HEADER_BYTES;
     for (size_t c = 0; c < out.track_count; ++c) {
         auto &track = out.tracks[c];
-        if (!valid_track(track)) return false;
+        if (!valid_track(track) || track.count % track.samples_per_record) return false;
+        const auto &axis = out.tracks[0];
+        if (track.start_ms != axis.start_ms || track.record_us != axis.record_us ||
+            track.count / track.samples_per_record != axis.count / axis.samples_per_record) return false;
         for (size_t i = 0; i < c; ++i) if (out.tracks[i].id == track.id) return false;
-        uint32_t count = track.count;
+        uint32_t count = track.count / FIRST_FACTOR + (track.count % FIRST_FACTOR != 0);
         uint16_t levels = 1;
         while (count > TILE_SAMPLES) {
             count = count / 4 + (count % 4 != 0);
@@ -78,10 +81,10 @@ bool geometry(Metadata &out, bool initialize) {
     uint64_t offset = header;
     for (size_t c = 0; c < out.track_count; ++c) {
         auto &track = out.tracks[c];
-        uint32_t count = track.count, factor = 1;
+        uint32_t factor = FIRST_FACTOR;
+        uint32_t count = track.count / factor + (track.count % factor != 0);
         for (size_t l = 0; l < track.level_count; ++l) {
-            const uint64_t bytes = uint64_t(tile_count(count)) *
-                (l ? REDUCED_TILE_BYTES : RAW_TILE_BYTES);
+            const uint64_t bytes = uint64_t(count) * cell_bytes(factor);
             if (offset + bytes > UINT32_MAX) return false;
             auto &level = track.levels[l];
             if (initialize) level = {factor, count, uint32_t(offset), uint32_t(bytes)};
@@ -92,14 +95,13 @@ bool geometry(Metadata &out, bool initialize) {
             factor *= 4;
         }
     }
+    offset += SOURCE_HASH_BYTES;
+    if (offset > UINT32_MAX) return false;
     if (initialize) out.bytes = offset;
     return out.bytes == offset;
 }
 }  // namespace
 
-uint32_t tile_count(uint32_t positions) {
-    return positions / TILE_SAMPLES + (positions % TILE_SAMPLES != 0);
-}
 uint32_t expected(const Track &track, const Level &level, uint32_t position) {
     const uint64_t begin = uint64_t(position) * level.factor;
     return begin < track.count ? std::min<uint64_t>(level.factor, track.count - begin) : 0;
@@ -112,7 +114,7 @@ bool encode(const Metadata &metadata, uint8_t *out, size_t capacity) {
         metadata.header_bytes > MAX_METADATA_BYTES || capacity < metadata.header_bytes ||
         !metadata.track_count || metadata.track_count > MAX_TRACKS) return false;
     memset(out, 0, metadata.header_bytes);
-    memcpy(out, "ABTILE01", 8);
+    memcpy(out, "ABTILE02", 8);
     put_le16(out + 8, VERSION);
     put_le16(out + 10, metadata.header_bytes);
     put_le32(out + 12, metadata.bytes);
@@ -153,7 +155,7 @@ bool encode(const Metadata &metadata, uint8_t *out, size_t capacity) {
 
 bool decode(const uint8_t *data, size_t length, uint64_t file_bytes, Metadata &out) {
     out = {};
-    if (!data || length < HEADER_BYTES || memcmp(data, "ABTILE01", 8) ||
+    if (!data || length < HEADER_BYTES || memcmp(data, "ABTILE02", 8) ||
         get_le16(data + 8) != VERSION || get_le16(data + 18) != TILE_SAMPLES ||
         get_le32(data + 12) != file_bytes) return false;
     const size_t bytes = get_le16(data + 10);
@@ -193,25 +195,12 @@ bool decode(const uint8_t *data, size_t length, uint64_t file_bytes, Metadata &o
     return at == bytes && geometry(out, false);
 }
 
-void put_raw(uint8_t *tile, size_t position, int16_t raw, bool valid) {
-    put_le16(tile + position * 2, uint16_t(raw));
-    auto &bits = tile[TILE_SAMPLES * 2 + position / 8];
-    const uint8_t mask = 1u << (position % 8);
-    bits = valid ? bits | mask : bits & ~mask;
-}
-Cell raw_cell(const uint8_t *tile, size_t position) {
-    const auto raw = int16_t(get_le16(tile + position * 2));
-    return {raw, raw, uint32_t((tile[TILE_SAMPLES * 2 + position / 8] >> (position % 8)) & 1)};
-}
-void put_cell(uint8_t *tile, size_t position, const Cell &cell) {
-    uint8_t *p = tile + position * 8;
-    put_le16(p, uint16_t(cell.low));
-    put_le16(p + 2, uint16_t(cell.high));
-    put_le32(p + 4, cell.valid);
-}
-Cell get_cell(const uint8_t *tile, size_t position) {
-    const uint8_t *p = tile + position * 8;
-    return {int16_t(get_le16(p)), int16_t(get_le16(p + 2)), get_le32(p + 4)};
+void put_cell(uint8_t *out, uint32_t factor, const Cell &cell) {
+    put_le16(out, uint16_t(cell.low));
+    put_le16(out + 2, uint16_t(cell.high));
+    if (factor <= UINT8_MAX) out[4] = cell.valid;
+    else if (factor <= UINT16_MAX) put_le16(out + 4, cell.valid);
+    else put_le32(out + 4, cell.valid);
 }
 bool merge(Cell &out, const Cell &next) {
     if (!next.valid) return true;

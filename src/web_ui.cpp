@@ -1102,7 +1102,7 @@ private:
 
 static bool reportQueryKeys(AsyncWebServerRequest *request) {
     const char *keys[] = {"source", "action", "view", "day", "period", "job",
-                          "revision", "archive_id", "archive", "part", "level"};
+                          "revision", "archive_id", "archive", "part", "level", "from_ms", "to_ms", "channels"};
     const size_t count = request->params();
     if (count > sizeof(keys) / sizeof(keys[0])) return false;
     for (size_t i = 0; i < count; i++) {
@@ -1229,6 +1229,7 @@ static void handleReport(AsyncWebServerRequest *request) {
     if (const auto *param = request->getParam("action")) {
         if (param->value() == "days") local.action = EdfReport::Action::Days;
         else if (param->value() == "reindex") local.action = EdfReport::Action::Reindex;
+        else if (param->value() == "window") local.action = EdfReport::Action::Window;
         else if (param->value() == "history") local.action = EdfReport::Action::History;
         else if (param->value() == "oximetry") local.action = EdfReport::Action::Oximetry;
         else if (param->value() == "prepare") local.action = EdfReport::Action::Prepare;
@@ -1249,6 +1250,15 @@ static void handleReport(AsyncWebServerRequest *request) {
     local.day = static_cast<uint16_t>(day);
     local.period = SleepReport::period_days(static_cast<uint16_t>(period));
     local.revision = static_cast<uint32_t>(revision);
+    if (local.action == EdfReport::Action::Window || request->hasParam("from_ms") ||
+        request->hasParam("to_ms") || request->hasParam("channels")) {
+        uint64_t channels = 0;
+        if (local.action != EdfReport::Action::Window || !request->hasParam("from_ms") ||
+            !reportNumber(request, "from_ms", 9007199254740991ull, local.from_ms) ||
+            !reportNumber(request, "to_ms", 9007199254740991ull, local.to_ms) ||
+            !reportNumber(request, "channels", UINT16_MAX, channels)) { invalid(); return; }
+        local.channels = channels;
+    }
     if (scoped || request->hasParam("archive") || request->hasParam("part")) {
         uint64_t archive = 0, part = 0;
         if (local.action != EdfReport::Action::Oximetry || !reportNumber(request, "archive", UINT32_MAX, archive) ||

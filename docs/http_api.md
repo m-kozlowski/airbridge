@@ -352,7 +352,7 @@ save, read the active settings again. The flat POST format remains supported.
 
 Report defaults: `action=summary`, `view=day`; default source is `edf` on SD
 builds, otherwise `device`. EDF actions: `days`, `summary`, `history`,
-`prepare`, `oximetry`, `reindex`. `prepare` returns an artifact manifest. Device reports
+`prepare`, `window`, `oximetry`, `reindex`. `prepare` returns a day manifest with `tile_format=2`. Request the 14-day trend separately with `action=history`. Device reports
 support only `summary`. Query `period=0..5` selects 1, 7, 30, 90, 180 or 365
 days and requires `view=period`. `day` is a day number; use values returned
 by the report API. With `day=0`, EDF selects the latest date with a
@@ -439,6 +439,16 @@ explicit closed byte ranges (`206`), e.g. `Range: bytes=0-255`. Up to eight
 sorted, non-overlapping ranges and 256 KiB total are accepted; invalid
 ranges return `416`. Full downloads return `200`. Artifacts are immutable
 and may be cached.
+
+Numeric packages use `ABTILE02` with reduced minimum, maximum and valid
+counts. Clients that decode binary tiles must support version 2. Native
+samples use `GET /api/report?source=edf&action=window&day=D&from_ms=A&to_ms=B&channels=M`.
+A and B delimit a half-open interval on the EDF millisecond axis. M is a
+16-bit mask with bit positions matching the package signal identifiers.
+Each response block contains the session ordinal, signal identifier, first
+sample ordinal and signed digital values or nulls. Apply the track's
+calibration when displaying values. The response identity must match the
+day manifest. A window exceeding 32768 samples returns 413.
 
 ## Events and live data
 

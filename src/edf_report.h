@@ -10,7 +10,7 @@
 namespace EdfReport {
 
 enum class State : uint8_t { Ready, WaitingStorage, Building, Blocked, Error };
-enum class Action : uint8_t { Days = 0, Summary = 1, History = 3, Prepare = 4, Reindex = 5, Oximetry = 6 };
+enum class Action : uint8_t { Days = 0, Summary = 1, History = 3, Prepare = 4, Reindex = 5, Oximetry = 6, Window = 7 };
 enum class View : uint8_t { Day, Period };
 
 constexpr size_t MAX_SESSION_COUNT = 8192;
@@ -24,6 +24,8 @@ struct Request {
     uint32_t archive = 0, part = 0;
     bool raw = false;
     uint64_t archive_id = 0;
+    uint64_t from_ms = 0, to_ms = 0;
+    uint16_t channels = 0;
     bool operator==(const Request &other) const;
 };
 

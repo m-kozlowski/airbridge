@@ -31,7 +31,8 @@ constexpr uint32_t CONSUMER_TIMEOUT_MS = 30000;
 constexpr unsigned MAX_ACTIVE_READS = 2;
 constexpr unsigned MAX_PENDING_READS = 4;
 class Job;
-std::atomic<unsigned> active_operations{0};
+std::atomic<unsigned> active_operations{0}, downloads{0};
+std::atomic<Released> wake_after_download{nullptr};
 std::shared_ptr<Job> pending_reads[MAX_PENDING_READS];
 unsigned pending_count = 0;
 bool exclusive_operation = false, dispatching = false;
@@ -136,7 +137,9 @@ public:
     size_t copy_capacity = 0;
     std::atomic<uint32_t> produced{0}, consumed{0};
     std::atomic<bool> cancelled{false}, done{false}, error{false};
-    bool registered = false;
+    // Both flags share the existing ownership byte on the 2 MiB boards.
+    bool registered : 1;
+    bool downloading : 1;
     uint32_t started_ms = millis();
     const char *failure = nullptr;
     log_level_t failure_level = LOG_WARN;
@@ -147,6 +150,7 @@ public:
     uint64_t representation = 0;
     uint64_t representation_size() const override { return representation; }
 
+    Job() : registered(false), downloading(false) {}
     ~Job() override {
         // Releasing an HTTP response also happens on success. Only unread
         // producer output proves that its consumer stopped early.
@@ -166,6 +170,12 @@ public:
     }
 
     void release_owner() {
+        if (downloading) {
+            downloading = false;
+            if (downloads.fetch_sub(1) == 1) {
+                if (const auto wake = wake_after_download.load()) wake();
+            }
+        }
         const auto notify = released;
         released = nullptr;
         if (notify) notify();
@@ -952,7 +962,11 @@ StartResult start(const Request &request, Ready ready, std::weak_ptr<Transfer> &
     }
     // Publish release ownership before a concurrent slot release can promote
     // this descriptor. Pending jobs hold no SD session.
-    if (accepted) job->released = released;
+    if (accepted) {
+        job->released = released;
+        job->downloading = !exclusive && request.kind != Kind::List;
+        if (job->downloading) ++downloads;
+    }
     portEXIT_CRITICAL(&admission_mux);
     if (!accepted) {
         job->report(LOG_DEBUG, exclusive ? "storage_busy" : "read_queue_full");
@@ -970,6 +984,11 @@ StartResult start(const Request &request, Ready ready, std::weak_ptr<Transfer> &
         dispatch_pending();
     } else activate(job);
     return StartResult::Started;
+}
+
+bool downloading(Released wake_on_end) {
+    if (wake_on_end) wake_after_download.store(wake_on_end);
+    return downloads.load() != 0;
 }
 
 void mutation_status(MutationStatus &out) {
