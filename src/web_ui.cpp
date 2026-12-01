@@ -419,19 +419,6 @@ static void appendResmedOperation(Output &json, const ResmedOta::Status &status)
     appendFirmwareImage(json, status.image);
 }
 
-static void statusClocks(char (&esp_time)[20], char (&resmed_time)[20]) {
-    strcpy(esp_time, "--");
-    time_t now = time(nullptr);
-    if (now > 1700000000) {
-        struct tm t;
-        localtime_r(&now, &t);
-        snprintf(esp_time, sizeof(esp_time), "%04d-%02d-%02d %02d:%02d",
-                 t.tm_year + 1900, t.tm_mon + 1, t.tm_mday,
-                 t.tm_hour, t.tm_min);
-    }
-    Air10Clock::status_time(resmed_time);
-}
-
 enum StatusFields : uint16_t {
     STATUS_THERAPY = 1, STATUS_OXI = 2, STATUS_HEALTH = 4,
     STATUS_CONFIG = 8, STATUS_IDENTITY = 16, STATUS_REPORT = 32,
@@ -445,12 +432,11 @@ enum StatusFields : uint16_t {
 };
 
 template<class Output>
-static void appendStatusIdentity(Output &json, bool comma = true) {
-    AirSenseState::Identity identity;
-    AirSenseState::identity(identity);
-    jsonAddString(json, "version", airbridge_version(), comma);
-    jsonAddString(json, "built", airbridge_build_date());
-    jsonAddString(json, "target", AB_OTA_RELEASE_TARGET);
+static void appendStatusIdentity(Output &json, const DeviceStatus::Identity &identity,
+                                 bool comma = true) {
+    jsonAddString(json, "version", identity.version, comma);
+    jsonAddString(json, "built", identity.built);
+    jsonAddString(json, "target", identity.target);
     jsonAddString(json, "pna", identity.pna);
     jsonAddString(json, "srn", identity.srn);
 }
@@ -462,199 +448,245 @@ static void appendWifiAddresses(Output &json, uint32_t sta, uint32_t ap) {
 }
 
 template<class Output>
-static void appendStatusFields(Output &json, const DeviceStatus::Snapshot &status,
-                                uint16_t fields) {
-    if (fields & STATUS_THERAPY) {
-        jsonAddString(json, "system", system_state_name(status.sys));
-        jsonAddInt(json, "rop", status.rop);
-        jsonAddInt(json, "mhr", status.mhr);
-        char mode[24];
-        ClinicalSettings::mode_label(status.mop, mode, sizeof(mode));
-        jsonAddString(json, "mode", mode);
-    }
-    if (fields & STATUS_HEALTH) {
-        char esp_time[20], resmed_time[20];
-        statusClocks(esp_time, resmed_time);
-        jsonAddString(json, "esp_time", esp_time);
-        jsonAddString(json, "resmed_time", resmed_time);
-        jsonAddInt(json, "heap", ESP.getFreeHeap());
-        jsonAddInt(json, "psram_free", aircannect::Memory::psram_available() ?
-                   static_cast<int>(ESP.getFreePsram()) : -1);
-        jsonAddString(json, "ssid", WiFiSetup::connected_ssid());
-        jsonAddInt(json, "rssi", WiFiSetup::current_rssi());
-        appendWifiAddresses(json, status.ip, status.ap_ip);
-        jsonAddInt(json, "uptime", millis() / 1000);
-    }
-    if (fields & STATUS_STORAGE) {
-        const auto &sd = status.storage;
-        jsonAddString(json, "sd", SdStorage::state_name(sd));
+static void appendStatusGroup(Output &json, const DeviceStatus::Therapy &status,
+                              bool http_details = false) {
+    jsonAddString(json, "system", system_state_name(status.sys));
+    jsonAddInt(json, "rop", status.rop);
+    jsonAddInt(json, "mhr", status.mhr);
+    jsonAddString(json, "mode", status.mode);
+}
+
+template<class Output>
+static void appendStatusGroup(Output &json, const DeviceStatus::Health &status,
+                              bool http_details = false) {
+    jsonAddString(json, "esp_time", status.esp_time);
+    jsonAddString(json, "resmed_time", status.resmed_time);
+    jsonAddInt(json, "heap", status.heap);
+    jsonAddInt(json, "psram_free", status.psram_available ?
+               static_cast<int>(status.psram_free) : -1);
+    jsonAddString(json, "ssid", status.ssid);
+    jsonAddInt(json, "rssi", status.rssi);
+    appendWifiAddresses(json, status.ip, status.ap_ip);
+    jsonAddInt(json, "uptime", status.sample_ms / 1000);
+}
+
+template<class Output>
+static void appendStatusGroup(Output &json, const DeviceStatus::Storage &status,
+                              bool http_details = false) {
+    const auto &sd = status.storage;
+    jsonAddString(json, "sd", SdStorage::state_name(sd));
 #if AB_STORAGE_HAS_SDCARD
-        jsonAddString(json, "sd_bus", SdStorage::bus_name(sd.bus));
-        jsonAddBool(json, "sd_bus_active", sd.bus_active);
-        jsonAddInt(json, "sd_bus_width", sd.bus_width);
-        jsonAddUInt32(json, "sd_bus_clock_khz", sd.bus_clock_khz);
-        jsonAddUInt32(json, "sd_bus_clock_limit_khz", sd.bus_clock_limit_khz);
-        jsonAddString(json, "sd_card_type", SdStorage::card_type_name(sd.card_type));
-        jsonAddInt(json, "sd_total_mb", sd.card_bytes / (1024 * 1024));
-        jsonAddInt(json, "sd_used_mb", sd.used_bytes / (1024 * 1024));
-        jsonAddBool(json, "sd_usb_supported", sd.usb_supported);
-        jsonAddString(json, "sd_error", sd.error);
-        jsonAddString(json, "sd_format_result", SdStorage::format_result_name(sd.format_result));
-        jsonAddString(json, "sd_format_error", sd.format_error);
-        jsonAddString(json, "sd_upload_recovery", sd.mounted ? sd.upload_recovery : "");
-        const auto &error = sd.spi_error;
-        jsonAddBool(json, "sd_spi_error", error.valid);
-        if (error.valid) {
-            jsonAddBool(json, "sd_spi_write", error.write);
-            jsonAddInt(json, "sd_spi_drive", error.drive);
-            jsonAddInt(json, "sd_spi_command", error.command);
-            jsonAddUInt32(json, "sd_spi_argument", error.argument);
-            jsonAddUInt32(json, "sd_spi_sector", error.sector);
-            jsonAddUInt32(json, "sd_spi_count", error.count);
-            jsonAddUInt32(json, "sd_spi_occurred_ms", error.occurred_ms);
-            jsonAddUInt32(json, "sd_spi_elapsed_ms", error.elapsed_ms);
-            jsonAddInt(json, "sd_spi_response", error.response);
-            jsonAddInt(json, "sd_spi_disk_result", error.disk_result);
-            jsonAddString(json, "sd_spi_phase", error.phase);
-        }
+    jsonAddString(json, "sd_bus", SdStorage::bus_name(sd.bus));
+    jsonAddBool(json, "sd_bus_active", sd.bus_active);
+    jsonAddInt(json, "sd_bus_width", sd.bus_width);
+    jsonAddUInt32(json, "sd_bus_clock_khz", sd.bus_clock_khz);
+    jsonAddUInt32(json, "sd_bus_clock_limit_khz", sd.bus_clock_limit_khz);
+    jsonAddString(json, "sd_card_type", SdStorage::card_type_name(sd.card_type));
+    jsonAddInt(json, "sd_total_mb", sd.card_bytes / (1024 * 1024));
+    jsonAddInt(json, "sd_used_mb", sd.used_bytes / (1024 * 1024));
+    jsonAddBool(json, "sd_usb_supported", sd.usb_supported);
+    jsonAddString(json, "sd_error", sd.error);
+    jsonAddString(json, "sd_format_result", SdStorage::format_result_name(sd.format_result));
+    jsonAddString(json, "sd_format_error", sd.format_error);
+    jsonAddString(json, "sd_upload_recovery", sd.mounted ? sd.upload_recovery : "");
+    const auto &error = sd.spi_error;
+    jsonAddBool(json, "sd_spi_error", error.valid);
+    if (error.valid) {
+        jsonAddBool(json, "sd_spi_write", error.write);
+        jsonAddInt(json, "sd_spi_drive", error.drive);
+        jsonAddInt(json, "sd_spi_command", error.command);
+        jsonAddUInt32(json, "sd_spi_argument", error.argument);
+        jsonAddUInt32(json, "sd_spi_sector", error.sector);
+        jsonAddUInt32(json, "sd_spi_count", error.count);
+        jsonAddUInt32(json, "sd_spi_occurred_ms", error.occurred_ms);
+        jsonAddUInt32(json, "sd_spi_elapsed_ms", error.elapsed_ms);
+        jsonAddInt(json, "sd_spi_response", error.response);
+        jsonAddInt(json, "sd_spi_disk_result", error.disk_result);
+        jsonAddString(json, "sd_spi_phase", error.phase);
+    }
+#endif
+    if (http_details) {
+#if AB_STORAGE_HAS_SDCARD
+        jsonAddString(json, "edf", status.edf);
+        jsonAddString(json, "edf_prefix", status.edf_prefix);
+        jsonAddInt(json, "edf_dropped", status.edf_dropped);
+        jsonAddInt(json, "edf_errors", status.edf_errors);
+        jsonAddInt(json, "edf_post_errors", status.edf_post_errors);
+        jsonAddInt(json, "edf_str_records", status.edf_str_records);
+        jsonAddInt(json, "edf_pending_str", status.edf_pending_str);
+        jsonAddString(json, "edf_identification", status.edf_identification ? "ready" : "missing");
+        jsonAddInt(json, "edf_catalog_entries", status.edf_catalog_entries);
+        jsonAddInt(json, "edf_catalog_generation", status.edf_catalog_generation);
+        jsonAddString(json, "smb_sync", status.smb_sync);
+        jsonAddInt(json, "smb_files_uploaded", status.smb_files_uploaded);
+        jsonAddInt(json, "smb_files_skipped", status.smb_files_skipped);
+        jsonAddString(json, "smb_error", status.smb_error);
+        jsonAddString(json, "sleephq_sync", status.sleephq_sync);
+        jsonAddInt(json, "sleephq_files_uploaded", status.sleephq_files_uploaded);
+        jsonAddInt(json, "sleephq_files_skipped", status.sleephq_files_skipped);
+        jsonAddInt(json, "sleephq_import_id", status.sleephq_import_id);
+        jsonAddString(json, "sleephq_import_status", status.sleephq_import_status);
+        jsonAddString(json, "sleephq_error", status.sleephq_error);
+#else
+        jsonAddString(json, "edf", "unsupported");
+        jsonAddString(json, "smb_sync", "unsupported");
+        jsonAddString(json, "sleephq_sync", "unsupported");
 #endif
     }
-    if (fields & STATUS_OXI) {
-        const auto &r = status.reading;
-        jsonAddString(json, "oxi", oxi_state_name(status.oxi));
-        jsonAddUInt32(json, "ble_revision", OxiBle::revision());
-        jsonAddString(json, "oxi_addr", status.oxi_source);
-        jsonAddString(json, "oxi_name", status.oxi_name);
-        jsonAddString(json, "feeding", status.feeding ? "yes" : "no");
-        jsonAddInt(json, "spo2", r.valid ? r.spo2 : -1);
-        jsonAddInt(json, "pulse", r.valid ? r.pulse_bpm : -1);
-    }
-    if (fields & STATUS_CONFIG) {
-        jsonAddUInt32(json, "config_revision", Config::revision());
-        jsonAddInt(json, "onboarding_complete", Config::onboarding_complete());
-        jsonAddString(json, "ui_language", status.ui_language);
-        jsonAddString(json, "ui_theme", status.ui_theme);
-    }
-    if (fields & STATUS_REPORT) {
-        jsonAddString(json, "report_source", SleepReport::source_name(status.report_source));
-        jsonAddUInt32(json, "report_revision", status.report_revision);
+}
+
+template<class Output>
+static void appendStatusGroup(Output &json, const DeviceStatus::Oximetry &status,
+                              bool http_details = false) {
+    const auto &r = status.reading;
+    jsonAddString(json, "oxi", oxi_state_name(status.oxi));
+    jsonAddUInt32(json, "ble_revision", status.ble_revision);
+    jsonAddString(json, "oxi_addr", status.oxi_source);
+    jsonAddString(json, "oxi_name", status.oxi_name);
+    jsonAddString(json, "feeding", status.feeding ? "yes" : "no");
+    jsonAddInt(json, "spo2", r.valid ? r.spo2 : -1);
+    jsonAddInt(json, "pulse", r.valid ? r.pulse_bpm : -1);
+}
+
+template<class Output>
+static void appendStatusGroup(Output &json, const DeviceStatus::Configuration &status,
+                              bool http_details = false) {
+    jsonAddUInt32(json, "config_revision", status.config_revision);
+    jsonAddInt(json, "onboarding_complete", status.onboarding_complete);
+    jsonAddString(json, "ui_language", status.ui_language);
+    jsonAddString(json, "ui_theme", status.ui_theme);
+}
+
+template<class Output>
+static void appendStatusGroup(Output &json, const DeviceStatus::Report &status,
+                              bool http_details = false) {
+    jsonAddString(json, "report_source", SleepReport::source_name(status.report_source));
+    jsonAddUInt32(json, "report_revision", status.report_revision);
 #if AB_STORAGE_HAS_SDCARD
-        const auto &jobs = status.report_jobs;
-        char archive_id[21];
-        snprintf(archive_id, sizeof(archive_id), "%llu", (unsigned long long)status.report_archive_id);
-        jsonAddString(json, "report_archive_id", archive_id);
-        jsonAddUInt32(json, "report_last_job", jobs.last_admitted);
-        const struct { const char *key; uint32_t slots; } groups[] = {
-            {",\"report_ready_jobs\":[", jobs.ready}, {",\"report_pending_jobs\":[", jobs.pending()},
-            {",\"report_stale_jobs\":[", jobs.stale}
-        };
-        for (const auto &group : groups) {
-            jsonAppend(json, group.key);
-            bool first = true;
-            for (size_t i = 0; i < EdfReport::JobList::Capacity; ++i) {
-                if (!jobs.ids[i] || !(group.slots & (uint32_t(1) << i))) continue;
-                char id[13];
-                snprintf(id, sizeof(id), "%s%lu", first ? "" : ",", (unsigned long)jobs.ids[i]);
-                jsonAppend(json, id);
-                first = false;
-            }
-            jsonAppend(json, "]");
+    const auto &jobs = status.report_jobs;
+    char archive_id[21];
+    snprintf(archive_id, sizeof(archive_id), "%llu", (unsigned long long)status.report_archive_id);
+    jsonAddString(json, "report_archive_id", archive_id);
+    jsonAddUInt32(json, "report_last_job", jobs.last_admitted);
+    const struct { const char *key; uint32_t slots; } groups[] = {
+        {",\"report_ready_jobs\":[", jobs.ready}, {",\"report_pending_jobs\":[", jobs.pending()},
+        {",\"report_stale_jobs\":[", jobs.stale}
+    };
+    for (const auto &group : groups) {
+        jsonAppend(json, group.key);
+        bool first = true;
+        for (size_t i = 0; i < EdfReport::JobList::Capacity; ++i) {
+            if (!jobs.ids[i] || !(group.slots & (uint32_t(1) << i))) continue;
+            char id[13];
+            snprintf(id, sizeof(id), "%s%lu", first ? "" : ",", (unsigned long)jobs.ids[i]);
+            jsonAppend(json, id);
+            first = false;
         }
+        jsonAppend(json, "]");
+    }
 #endif
-        jsonAddUInt32(json, "report_data_revision", status.report_data_revision);
-        jsonAddUInt32(json, "report_artifact_revision", status.report_artifact_revision);
-        jsonAddUInt32(json, "report_oximetry_revision", status.report_oximetry_revision);
-        jsonAddString(json, "report_state", EdfReport::state_name(status.report_state));
-        jsonAddString(json, "report_error", status.report_error);
-        jsonAddBool(json, "report_available", status.report_available);
-    }
-    if (fields & STATUS_CLINICAL)
-        jsonAddUInt32(json, "clinical_revision", status.clinical_revision);
-    if (fields & STATUS_FIRMWARE) {
-        jsonAddUInt32(json, "firmware_repository_revision", status.firmware_repository.revision);
-        jsonAddBool(json, "firmware_repository_supported", status.firmware_repository.supported);
-        jsonAddBool(json, "firmware_repository_available", status.firmware_repository.available);
-        jsonAppend(json, ",\"file_upload\":{");
-        appendFirmwareUpload(json, status.file_upload);
-        jsonAppend(json, "}");
-        jsonAppend(json, ",\"resmed\":{");
-        appendResmedOperation(json, status.resmed);
-        jsonAppend(json, "}");
-    }
-    if (fields & STATUS_IDENTITY) appendStatusIdentity(json);
+    jsonAddUInt32(json, "report_data_revision", status.report_data_revision);
+    jsonAddUInt32(json, "report_artifact_revision", status.report_artifact_revision);
+    jsonAddUInt32(json, "report_oximetry_revision", status.report_oximetry_revision);
+    jsonAddString(json, "report_state", EdfReport::state_name(status.report_state));
+    jsonAddString(json, "report_error", status.report_error);
+    jsonAddBool(json, "report_available", status.report_available);
+}
+
+template<class Output>
+static void appendStatusGroup(Output &json, const DeviceStatus::Clinical &status,
+                              bool http_details = false) {
+    jsonAddUInt32(json, "clinical_revision", status.clinical_revision);
+}
+
+template<class Output>
+static void appendStatusGroup(Output &json, const DeviceStatus::Firmware &status,
+                              bool http_details = false) {
+    jsonAddUInt32(json, "firmware_repository_revision", status.firmware_repository.revision);
+    jsonAddBool(json, "firmware_repository_supported", status.firmware_repository.supported);
+    jsonAddBool(json, "firmware_repository_available", status.firmware_repository.available);
+    jsonAppend(json, ",\"file_upload\":{");
+    appendFirmwareUpload(json, status.file_upload);
+    jsonAppend(json, "}");
+    jsonAppend(json, ",\"resmed\":{");
+    appendResmedOperation(json, status.resmed);
+    jsonAppend(json, "}");
+}
+
+template<class Output>
+static void appendStatusGroup(Output &json, const DeviceStatus::Identity &status,
+                              bool http_details = false) {
+    appendStatusIdentity(json, status, !http_details);
+}
+
 #if AB_WIREGUARD_ENABLED
-    if (fields & STATUS_VPN) {
-        jsonAddString(json, "vpn_mode", aircannect::wireguard_mode_name(status.vpn.mode));
-        jsonAddString(json, "vpn_state", aircannect::wireguard_state_name(status.vpn.state));
-        jsonAddBool(json, "vpn_default_route", status.vpn.default_route);
-        jsonAddInt(json, "vpn_handshake_age", status.vpn.handshake_age_s);
-        jsonAddUInt32(json, "vpn_connects", status.vpn.connects);
-        jsonAddString(json, "vpn_error", status.vpn.error);
-    }
+template<class Output>
+static void appendStatusGroup(Output &json, const DeviceStatus::Vpn &status,
+                              bool http_details = false) {
+    jsonAddString(json, "vpn_mode", aircannect::wireguard_mode_name(status.vpn.mode));
+    jsonAddString(json, "vpn_state", aircannect::wireguard_state_name(status.vpn.state));
+    jsonAddBool(json, "vpn_default_route", status.vpn.default_route);
+    jsonAddInt(json, "vpn_handshake_age", status.vpn.handshake_age_s);
+    jsonAddUInt32(json, "vpn_connects", status.vpn.connects);
+    jsonAddString(json, "vpn_error", status.vpn.error);
+}
+
+#endif
+
+template<class Group>
+static Group &publishedStatus() {
+    static Group previous;
+    return previous;
+}
+
+template<class Group, class Output>
+static void __attribute__((noinline)) appendReadStatusGroup(Output &json, bool http_details) {
+    Group status;
+    DeviceStatus::read(status);
+    appendStatusGroup(json, status, http_details);
+}
+
+template<class Group, class Output>
+static void appendSelectedStatusGroup(Output &json, bool published, bool http_details) {
+    if (published) appendStatusGroup(json, publishedStatus<Group>(), http_details);
+    else appendReadStatusGroup<Group>(json, http_details);
+}
+
+template<class Output>
+static void appendStatusFields(Output &json, uint16_t fields,
+                               bool published = false, bool http_details = false) {
+    if (fields & STATUS_THERAPY)
+        appendSelectedStatusGroup<DeviceStatus::Therapy>(json, published, http_details);
+    if (fields & STATUS_HEALTH)
+        appendSelectedStatusGroup<DeviceStatus::Health>(json, published, http_details);
+    if (fields & STATUS_STORAGE)
+        appendSelectedStatusGroup<DeviceStatus::Storage>(json, published, http_details);
+    if (fields & STATUS_OXI)
+        appendSelectedStatusGroup<DeviceStatus::Oximetry>(json, published, http_details);
+    if (fields & STATUS_CONFIG)
+        appendSelectedStatusGroup<DeviceStatus::Configuration>(json, published, http_details);
+    if (fields & STATUS_REPORT)
+        appendSelectedStatusGroup<DeviceStatus::Report>(json, published, http_details);
+    if (fields & STATUS_CLINICAL)
+        appendSelectedStatusGroup<DeviceStatus::Clinical>(json, published, http_details);
+    if (fields & STATUS_FIRMWARE)
+        appendSelectedStatusGroup<DeviceStatus::Firmware>(json, published, http_details);
+    if (fields & STATUS_IDENTITY)
+        appendSelectedStatusGroup<DeviceStatus::Identity>(json, published, http_details);
+#if AB_WIREGUARD_ENABLED
+    if (fields & STATUS_VPN)
+        appendSelectedStatusGroup<DeviceStatus::Vpn>(json, published, http_details);
 #endif
 }
 
 static size_t buildStatusJson(char *out, size_t cap) {
     if (!out || cap == 0) return 0;
     out[0] = '\0';
-
-    const auto status = DeviceStatus::snapshot();
-#if AB_STORAGE_HAS_SDCARD
-    EdfRecorder::Status edf;
-    EdfRecorder::get_status(edf);
-    EdfCatalog::Status catalog;
-    EdfCatalog::get_status(catalog);
-    ExportSync::Status export_status;
-    ExportSync::get_status(export_status);
-    ExportSync::SleepHqStatus sleephq_status;
-    ExportSync::get_sleephq_status(sleephq_status);
-#endif
-
     FixedJson json = {out, cap, 0, false};
     fixedJsonPut(json, '{');
-    appendStatusIdentity(json, false);
-    appendStatusFields(json, status, STATUS_ALL & ~STATUS_IDENTITY);
-#if AB_STORAGE_HAS_SDCARD
-    fixedJsonAddString(json, "edf", !edf.supported ? "unsupported" :
-                       edf.active ? "recording" :
-                       edf.post_processing ? "post-processing" :
-                       edf.ready ? "ready" : "unavailable");
-    fixedJsonAddString(json, "edf_prefix", edf.file_prefix);
-    fixedJsonAddInt(json, "edf_dropped", edf.raw_dropped);
-    fixedJsonAddInt(json, "edf_errors", edf.write_errors);
-    fixedJsonAddInt(json, "edf_post_errors", edf.post_errors);
-    fixedJsonAddInt(json, "edf_str_records", edf.str_records);
-    fixedJsonAddInt(json, "edf_pending_str", edf.pending_str);
-    fixedJsonAddString(json, "edf_identification",
-                       edf.identification_ready ? "ready" : "missing");
-    fixedJsonAddInt(json, "edf_catalog_entries", catalog.entries);
-    fixedJsonAddInt(json, "edf_catalog_generation", catalog.generation);
-    fixedJsonAddString(json, "smb_sync",
-                       ExportSync::state_name(export_status.state));
-    fixedJsonAddInt(json, "smb_files_uploaded",
-                    export_status.files_uploaded);
-    fixedJsonAddInt(json, "smb_files_skipped",
-                    export_status.files_skipped);
-    fixedJsonAddString(json, "smb_error", export_status.last_error);
-    fixedJsonAddString(json, "sleephq_sync",
-                       ExportSync::state_name(sleephq_status.state));
-    fixedJsonAddInt(json, "sleephq_files_uploaded",
-                    sleephq_status.files_uploaded);
-    fixedJsonAddInt(json, "sleephq_files_skipped",
-                    sleephq_status.files_skipped);
-    fixedJsonAddInt(json, "sleephq_import_id",
-                    sleephq_status.import_id);
-    fixedJsonAddString(json, "sleephq_import_status",
-                       sleephq_status.import_status);
-    fixedJsonAddString(json, "sleephq_error",
-                       sleephq_status.last_error);
-#else
-    fixedJsonAddString(json, "edf", "unsupported");
-    fixedJsonAddString(json, "smb_sync", "unsupported");
-    fixedJsonAddString(json, "sleephq_sync", "unsupported");
-#endif
+    appendStatusFields(json, STATUS_IDENTITY, false, true);
+    appendStatusFields(json, STATUS_ALL & ~STATUS_IDENTITY, false, true);
     fixedJsonPut(json, '}');
-
     return json.overflow ? 0 : json.len;
 }
 
@@ -2191,7 +2223,8 @@ static void handleCmd(AsyncWebServerRequest *request) {
 
 static void handleFlashStatus(AsyncWebServerRequest *request) {
     if (!checkAuth(request)) return;
-    const auto status = DeviceStatus::snapshot();
+    DeviceStatus::Firmware status;
+    DeviceStatus::read(status);
     String json = "{";
     appendResmedOperation(json, status.resmed);
     json += '}';
@@ -3148,45 +3181,20 @@ void WebUI::init(uint16_t port) {
     Log::logf(CAT_WEB, LOG_INFO, "HTTP server on port %d\n", port);
 }
 
-static uint16_t statusChanges(const DeviceStatus::Snapshot &a,
-                             const DeviceStatus::Snapshot &b) {
-    uint16_t fields = 0;
-    if (a.rop != b.rop || a.sys != b.sys || a.mhr != b.mhr || a.mop != b.mop)
-        fields |= STATUS_THERAPY;
-    if (a.ip != b.ip || a.ap_ip != b.ap_ip) fields |= STATUS_HEALTH;
-    if (strcmp(a.ui_language, b.ui_language) || strcmp(a.ui_theme, b.ui_theme))
-        fields |= STATUS_CONFIG;
-    if (a.oxi != b.oxi || a.feeding != b.feeding ||
-        strcmp(a.oxi_source, b.oxi_source) || strcmp(a.oxi_name, b.oxi_name) ||
-        a.reading.valid != b.reading.valid ||
-        (a.reading.valid && (a.reading.spo2 != b.reading.spo2 ||
-                            a.reading.pulse_bpm != b.reading.pulse_bpm)))
-        fields |= STATUS_OXI;
-    if (a.report_source != b.report_source || a.report_revision != b.report_revision ||
-        a.report_data_revision != b.report_data_revision ||
-        a.report_artifact_revision != b.report_artifact_revision ||
-        a.report_oximetry_revision != b.report_oximetry_revision ||
-        a.report_state != b.report_state || strcmp(a.report_error, b.report_error) ||
-#if AB_STORAGE_HAS_SDCARD
-        a.report_archive_id != b.report_archive_id ||
-        memcmp(&a.report_jobs, &b.report_jobs, sizeof(a.report_jobs)) ||
-#endif
-        a.report_available != b.report_available)
-        fields |= STATUS_REPORT;
-    if (a.clinical_revision != b.clinical_revision) fields |= STATUS_CLINICAL;
-#if AB_WIREGUARD_ENABLED
-    if (a.vpn.mode != b.vpn.mode || a.vpn.state != b.vpn.state ||
-        a.vpn.default_route != b.vpn.default_route ||
-        a.vpn.handshake_age_s != b.vpn.handshake_age_s ||
-        a.vpn.connects != b.vpn.connects || strcmp(a.vpn.error, b.vpn.error))
-        fields |= STATUS_VPN;
-#endif
-    if (a.firmware_repository.revision != b.firmware_repository.revision ||
-        a.file_upload.revision != b.file_upload.revision ||
-        a.resmed.revision != b.resmed.revision)
-        fields |= STATUS_FIRMWARE;
-    // AirCANnect first-error semantics: the owner retains one immutable fault
-    // until reboot, so only its publication transition can change.
+static uint16_t statusChanges(const DeviceStatus::Therapy &a,
+                             const DeviceStatus::Therapy &b) {
+    if (a.rop != b.rop || a.sys != b.sys || a.mhr != b.mhr || a.mop != b.mop || strcmp(a.mode, b.mode)) return STATUS_THERAPY;
+    return 0;
+}
+
+static uint16_t statusChanges(const DeviceStatus::Health &a,
+                             const DeviceStatus::Health &b) {
+    if (a.ip != b.ip || a.ap_ip != b.ap_ip) return STATUS_HEALTH;
+    return 0;
+}
+
+static uint16_t statusChanges(const DeviceStatus::Storage &a,
+                             const DeviceStatus::Storage &b) {
     if (a.storage.mode != b.storage.mode || a.storage.mounted != b.storage.mounted ||
         a.storage.supported != b.storage.supported ||
         a.storage.bus != b.storage.bus ||
@@ -3203,39 +3211,113 @@ static uint16_t statusChanges(const DeviceStatus::Snapshot &a,
 #endif
         strcmp(a.storage.error, b.storage.error) ||
         a.storage.format_result != b.storage.format_result ||
-        strcmp(a.storage.format_error, b.storage.format_error))
-        fields |= STATUS_STORAGE;
+        strcmp(a.storage.format_error, b.storage.format_error)) return STATUS_STORAGE;
+    return 0;
+}
+
+static uint16_t statusChanges(const DeviceStatus::Oximetry &a,
+                             const DeviceStatus::Oximetry &b) {
+    if (a.ble_revision != b.ble_revision || a.oxi != b.oxi || a.feeding != b.feeding ||
+        strcmp(a.oxi_source, b.oxi_source) || strcmp(a.oxi_name, b.oxi_name) ||
+        a.reading.valid != b.reading.valid ||
+        (a.reading.valid && (a.reading.spo2 != b.reading.spo2 ||
+                            a.reading.pulse_bpm != b.reading.pulse_bpm))) return STATUS_OXI;
+    return 0;
+}
+
+static uint16_t statusChanges(const DeviceStatus::Configuration &a,
+                             const DeviceStatus::Configuration &b) {
+    if (a.config_revision != b.config_revision || strcmp(a.ui_language, b.ui_language) || strcmp(a.ui_theme, b.ui_theme)) return STATUS_CONFIG;
+    return 0;
+}
+
+static uint16_t statusChanges(const DeviceStatus::Report &a,
+                             const DeviceStatus::Report &b) {
+    if (a.report_source != b.report_source || a.report_revision != b.report_revision ||
+        a.report_data_revision != b.report_data_revision ||
+        a.report_artifact_revision != b.report_artifact_revision ||
+        a.report_oximetry_revision != b.report_oximetry_revision ||
+        a.report_state != b.report_state || strcmp(a.report_error, b.report_error) ||
+#if AB_STORAGE_HAS_SDCARD
+        a.report_archive_id != b.report_archive_id ||
+        memcmp(&a.report_jobs, &b.report_jobs, sizeof(a.report_jobs)) ||
+#endif
+        a.report_available != b.report_available) return STATUS_REPORT;
+    return 0;
+}
+
+static uint16_t statusChanges(const DeviceStatus::Clinical &a,
+                             const DeviceStatus::Clinical &b) {
+    if (a.clinical_revision != b.clinical_revision) return STATUS_CLINICAL;
+    return 0;
+}
+
+static uint16_t statusChanges(const DeviceStatus::Firmware &a,
+                             const DeviceStatus::Firmware &b) {
+    if (a.firmware_repository.revision != b.firmware_repository.revision ||
+        a.file_upload.revision != b.file_upload.revision ||
+        a.resmed.revision != b.resmed.revision) return STATUS_FIRMWARE;
+    return 0;
+}
+
+static uint16_t statusChanges(const DeviceStatus::Identity &a,
+                             const DeviceStatus::Identity &b) {
+    if (a.identity_revision != b.identity_revision) return STATUS_IDENTITY;
+    return 0;
+}
+
+#if AB_WIREGUARD_ENABLED
+static uint16_t statusChanges(const DeviceStatus::Vpn &a,
+                             const DeviceStatus::Vpn &b) {
+    if (a.vpn.mode != b.vpn.mode || a.vpn.state != b.vpn.state ||
+        a.vpn.default_route != b.vpn.default_route ||
+        a.vpn.handshake_age_s != b.vpn.handshake_age_s ||
+        a.vpn.connects != b.vpn.connects || strcmp(a.vpn.error, b.vpn.error)) return STATUS_VPN;
+    return 0;
+}
+
+#endif
+template<class Group>
+static uint16_t __attribute__((noinline)) updatePublishedStatus() {
+    Group current;
+    DeviceStatus::read(current);
+    auto &previous = publishedStatus<Group>();
+    const uint16_t fields = statusChanges(current, previous);
+    previous = current;
     return fields;
 }
 
-static String build_status_payload(const DeviceStatus::Snapshot &status,
-                                   uint16_t fields = STATUS_ALL) {
+static String build_status_payload(uint16_t fields, uint32_t sample_ms) {
     String sj = "{";
-    jsonAddUInt32(sj, "sample_ms", millis(), false);
-    appendStatusFields(sj, status, fields);
+    jsonAddUInt32(sj, "sample_ms", sample_ms, false);
+    appendStatusFields(sj, fields, true);
     sj += '}';
     return sj;
 }
 
-static DeviceStatus::Snapshot last_published = {
-    SYS_IDLE, OXI_DISABLED, {}, INT_MIN, INT_MIN, INT_MIN, false
-};
-
 static bool status_requested = true;
 
-void WebUI::push_status_event() {
-    status_requested = true;
-}
+void WebUI::push_status_event() { status_requested = true; }
 
 static void publishStatus() {
     static uint32_t revision = 1, health_at = 0, oxi_at = 0;
-    static uint32_t ble_revision = 0, config_revision = 0, device_revision = 0;
     static uint16_t pending_fields = STATUS_ALL;
-    const auto status = DeviceStatus::snapshot();
     const uint32_t now = millis();
-    uint16_t fields = statusChanges(status, last_published);
+    uint16_t fields = 0;
+    fields |= updatePublishedStatus<DeviceStatus::Therapy>();
+    fields |= updatePublishedStatus<DeviceStatus::Health>();
+    fields |= updatePublishedStatus<DeviceStatus::Storage>();
+    fields |= updatePublishedStatus<DeviceStatus::Oximetry>();
+    fields |= updatePublishedStatus<DeviceStatus::Configuration>();
+    fields |= updatePublishedStatus<DeviceStatus::Report>();
+    fields |= updatePublishedStatus<DeviceStatus::Clinical>();
+    fields |= updatePublishedStatus<DeviceStatus::Firmware>();
+    fields |= updatePublishedStatus<DeviceStatus::Identity>();
+#if AB_WIREGUARD_ENABLED
+    fields |= updatePublishedStatus<DeviceStatus::Vpn>();
+#endif
     if (status_requested) fields |= STATUS_THERAPY;
-    if ((fields & STATUS_OXI) || OxiBle::revision() != ble_revision ||
+    if ((fields & STATUS_OXI) ||
         (now - oxi_at >= 2000 && live_events && live_events->count())) {
         fields |= STATUS_OXI;
         oxi_at = now;
@@ -3244,19 +3326,13 @@ static void publishStatus() {
         fields |= STATUS_HEALTH;
         health_at = now;
     }
-    if (Config::revision() != config_revision) fields |= STATUS_CONFIG;
-    if (AirSenseState::identity_revision() != device_revision) fields |= STATUS_IDENTITY;
     status_requested = false;
     if (fields) {
-        last_published = status;
-        ble_revision = OxiBle::revision();
-        config_revision = Config::revision();
-        device_revision = AirSenseState::identity_revision();
         pending_fields = fields;
         if (!++revision) ++revision;
     }
     publishState(EventTopic::Status, revision, "status", [&](bool full) {
-        return build_status_payload(status, full ? STATUS_ALL : pending_fields);
+        return build_status_payload(full ? STATUS_ALL : pending_fields, now);
     });
 }
 

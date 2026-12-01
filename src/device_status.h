@@ -17,25 +17,43 @@
 
 namespace DeviceStatus {
 
-struct Snapshot {
-    system_state_t sys;
-    oxi_state_t oxi;
-    oxi_reading_t reading;
-    int rop;
-    int mhr;
-    int mop;
-    bool feeding;
-    char oxi_source[32];
-    char oxi_name[32];
-    uint32_t ip = 0;
-    uint32_t ap_ip = 0;
-    char ui_language[16] = "auto";
-    char ui_theme[32] = "auto";
+struct Therapy {
+    system_state_t sys = SYS_IDLE;
+    int rop = 0, mhr = 0, mop = -1;
+    char mode[24] = {};
+};
+
+struct Health {
+    uint32_t ip = 0, ap_ip = 0, sample_ms = 0;
+    uint32_t heap = 0, heap_largest = 0;
+    bool psram_available = false;
+    uint32_t psram_free = 0, psram_total = 0, psram_largest = 0;
+    char esp_time[20] = {}, resmed_time[20] = {}, ssid[33] = {};
+    int rssi = 0;
+    uint32_t uart_baud = 0, uart_tx = 0, uart_rx = 0, uart_l_rx = 0;
+    uint32_t uart_timeout = 0, uart_error = 0;
+    const char *log_level = "";
+    bool live_tce = false;
+};
+
+struct Configuration {
+    char ui_language[16] = "auto", ui_theme[32] = "auto";
+    uint32_t config_revision = 0;
+    bool onboarding_complete = false;
+};
+
+struct Oximetry {
+    oxi_state_t oxi = OXI_DISABLED;
+    oxi_reading_t reading = {};
+    bool feeding = false;
+    char oxi_source[32] = {}, oxi_name[32] = {};
+    uint32_t ble_revision = 0, sample_ms = 0;
+};
+
+struct Report {
     SleepReport::Source report_source = SleepReport::Source::Device;
-    uint32_t report_revision = 0;
-    uint32_t report_data_revision = 0;
-    uint32_t report_artifact_revision = 0;
-    uint32_t report_oximetry_revision = 0;
+    uint32_t report_revision = 0, report_data_revision = 0;
+    uint32_t report_artifact_revision = 0, report_oximetry_revision = 0;
 #if AB_STORAGE_HAS_SDCARD
     EdfReport::JobList report_jobs;
     uint64_t report_archive_id = 0;
@@ -43,53 +61,84 @@ struct Snapshot {
     EdfReport::State report_state = EdfReport::State::Blocked;
     char report_error[48] = {};
     bool report_available = false;
-    uint32_t clinical_revision = 0;
-    SdStorage::Status storage = {};
+};
+
+struct Clinical { uint32_t clinical_revision = 0; };
+
+struct Firmware {
     ResmedFirmwareRepository::Status firmware_repository = {};
     FileUpload::Status file_upload = {};
     ResmedOta::Status resmed = {};
+};
+
+struct Storage {
+    SdStorage::Status storage = {};
+#if AB_STORAGE_HAS_SDCARD
+    const char *edf = "unsupported", *smb_sync = "unsupported", *sleephq_sync = "unsupported";
+    char edf_prefix[16] = {}, smb_error[64] = {}, sleephq_error[96] = {};
+    char sleephq_import_status[32] = {};
+    uint32_t edf_dropped = 0, edf_errors = 0, edf_post_errors = 0;
+    uint32_t edf_str_records = 0, edf_pending_str = 0;
+    bool edf_identification = false;
+    uint32_t edf_catalog_entries = 0, edf_catalog_generation = 0;
+    uint32_t smb_files_uploaded = 0, smb_files_skipped = 0;
+    uint32_t sleephq_files_uploaded = 0, sleephq_files_skipped = 0, sleephq_import_id = 0;
+#endif
+};
+
+struct Identity {
+    bool valid = false;
+    uint32_t identity_revision = 0;
+    char pna[64] = {}, srn[24] = {};
+    const char *version = "", *built = "", *target = "";
+};
+
 #if AB_WIREGUARD_ENABLED
-    aircannect::WireguardStatus vpn = {};
+struct Vpn { aircannect::WireguardStatus vpn = {}; };
+#endif
+
+struct Snapshot {
+    Therapy therapy;
+    Health health;
+    Configuration config;
+    Oximetry oxi;
+    Report report;
+    Clinical clinical;
+    Firmware firmware;
+    Storage storage;
+    Identity identity;
+#if AB_WIREGUARD_ENABLED
+    Vpn vpn;
 #endif
 };
 
 // Copy published owner state only; presentation must not query the device.
+void read(Therapy &out);
+void read(Health &out);
+void read(Configuration &out);
+void read(Oximetry &out);
+void read(Report &out);
+void read(Clinical &out);
+void read(Firmware &out);
+void read(Storage &out);
+void read(Identity &out);
+#if AB_WIREGUARD_ENABLED
+void read(Vpn &out);
+#endif
+
 inline Snapshot snapshot() {
     Snapshot out;
-    out.sys = Arbiter::get_state();
-    out.oxi = OxiBle::get_state();
-    OxiArbiter::snapshot(out.reading);
-    out.rop = AirSenseState::rop();
-    out.mhr = AirSenseState::mhr();
-    out.mop = out.sys == SYS_IDLE || out.sys == SYS_THERAPY
-        ? AirSenseState::mop() : -1;
-    out.feeding = OxiArbiter::is_feeding();
-    OxiArbiter::get_source(out.oxi_source, sizeof(out.oxi_source),
-                           out.oxi_name, sizeof(out.oxi_name));
-    WiFiSetup::addresses(out.ip, out.ap_ip);
-    strncpy(out.ui_language, Config::ui_language(), sizeof(out.ui_language) - 1);
-    strncpy(out.ui_theme, Config::ui_theme(), sizeof(out.ui_theme) - 1);
-    SleepReport::Publication report;
-    SleepReport::get_publication(report);
-    out.report_source = report.source;
-    out.report_revision = report.local.revision;
-    out.report_data_revision = report.local.data_revision;
-    out.report_artifact_revision = report.local.artifact_revision;
-    out.report_oximetry_revision = report.local.oximetry_revision;
-#if AB_STORAGE_HAS_SDCARD
-    out.report_jobs = report.local.jobs;
-    out.report_archive_id = report.local.archive_id;
-#endif
-    out.report_state = report.local.state;
-    memcpy(out.report_error, report.local.error, sizeof(out.report_error));
-    out.report_available = report.local.available;
-    out.clinical_revision = ClinicalJobs::revision();
-    SdStorage::get_status(out.storage);
-    ResmedFirmwareRepository::get_status(out.firmware_repository);
-    FileUpload::get_status(out.file_upload);
-    ResmedOta::get_status(out.resmed);
+    read(out.therapy);
+    read(out.health);
+    read(out.config);
+    read(out.oxi);
+    read(out.report);
+    read(out.clinical);
+    read(out.firmware);
+    read(out.storage);
+    read(out.identity);
 #if AB_WIREGUARD_ENABLED
-    out.vpn = aircannect::wireguard_service().status();
+    read(out.vpn);
 #endif
     return out;
 }
