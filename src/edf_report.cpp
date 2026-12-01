@@ -1217,6 +1217,14 @@ struct Input {
         aircannect::Memory::free(header);
         aircannect::Memory::free(buffer);
     }
+    bool artifact_stopped(const ReportArtifact::Producer *producer, const char *at) const {
+        // The SD waiter can leave before the report worker ends this turn.
+        if (producer && producer->interrupted()) {
+            job->storage_yielded = true;
+            return false;
+        }
+        return note_issue(*job, producer ? producer->error() : "artifact_alloc", at);
+    }
     size_t read_source(uint64_t offset, uint8_t *out, size_t bytes) {
         const uint32_t started = job->diagnostics ? micros() : 0;
         const size_t count = file.read_at(offset, out, bytes) ? bytes : 0;
@@ -1335,10 +1343,8 @@ struct Input {
             if (!load_record(n)) return false;
             if (artifact) {
                 const uint32_t started = job->diagnostics ? micros() : 0;
-                if (!artifact->record(*header, record, header->record_bytes)) {
-                    note_issue(*job, artifact->error(), path);
-                    return false;
-                }
+                if (!artifact->record(*header, record, header->record_bytes))
+                    return artifact_stopped(artifact, path);
                 if (job->diagnostics) job->tiles_us += uint32_t(micros() - started);
             }
             for (size_t c = 0; c < count; ++c) {
@@ -1384,7 +1390,7 @@ struct ArtifactBuild {
         if (!enabled) return;
         if (producer) {
             if (producer->resume(input.session)) input.artifact = producer.get();
-            else { failed = true; note_issue(*input.job, producer->error(), input.path); }
+            else { failed = true; input.artifact_stopped(producer.get(), input.path); }
             return;
         }
         char prefix[96];
@@ -1417,7 +1423,7 @@ struct ArtifactBuild {
         }, &input));
         if (!producer || !producer->begin(prefix, key, *input.header, selection, count)) {
             failed = true;
-            note_issue(*input.job, producer ? producer->error() : "artifact_alloc", prefix);
+            input.artifact_stopped(producer.get(), prefix);
             producer.reset();
             return;
         }
@@ -1431,7 +1437,7 @@ struct ArtifactBuild {
         const uint32_t started = input.job->diagnostics ? micros() : 0;
         const bool complete = !producer || producer->finish(publication);
         if (!complete && !aborted(input.job, input.session))
-            note_issue(*input.job, producer->error(), input.path);
+            input.artifact_stopped(producer.get(), input.path);
         if (input.job->diagnostics) input.job->tiles_us += uint32_t(micros() - started);
         if (complete) {
             Log::ScopedMicros measured(input.job->cleanup_us, input.job->diagnostics);

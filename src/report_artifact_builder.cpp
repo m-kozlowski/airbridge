@@ -1141,6 +1141,9 @@ Producer::~Producer() {
     if (work_) work_->~Work();
     aircannect::Memory::free(work_);
 }
+bool Producer::interrupted() const {
+    return work_ && !work_->failure && work_->interrupted;
+}
 const char *Producer::error() const {
     return !work_ ? "artifact_alloc" : work_->failure ? work_->failure : work_->interrupted ? "interrupted" : nullptr;
 }

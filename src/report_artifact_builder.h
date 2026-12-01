@@ -161,6 +161,7 @@ public:
     bool record(const ReportEdf::Header &header, const uint8_t *data, size_t bytes);
     // Verify the closed package before the day table exposes its reference.
     bool finish(Publication &out);
+    bool interrupted() const;
     const char *error() const;
 
 private:
