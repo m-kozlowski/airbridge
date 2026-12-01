@@ -299,6 +299,17 @@ private:
     friend class Writer;
 };
 
+// RAM-only positions for the recorder's /DATALOG namespace. No FatFs object
+// survives a lease. An invalid position requires restarting the owner's scan.
+void invalidate_directory_cursor(const char *path = nullptr);
+struct DirectoryCursor {
+    uint64_t epoch = 0;
+    uint32_t mount = 0, revision = 0;
+    uint32_t cluster = 0, parent = 0, offset = 0;
+    void reset();
+    bool valid() const;
+};
+
 class Reader {
 public:
     struct Entry {
@@ -307,6 +318,7 @@ public:
         int64_t modified;
         bool directory;
         uint16_t fdate, ftime;
+        uint32_t cluster = 0;
     };
     Reader() = default;
     ~Reader() { close(); }
@@ -314,11 +326,11 @@ public:
     Reader &operator=(const Reader &) = delete;
     // Timestamps are opt-in; report/cache readers only need bytes and length.
     bool open(const Session &session, const char *path, bool directory = false,
-              bool read_modified = false);
+              bool read_modified = false, DirectoryCursor *cursor = nullptr);
     bool missing() const { return missing_; }
     // Only a missing FAT path, not a failed admission, allocation or read.
     bool directory_missing() const { return missing_directory_; }
-    bool next(Entry &entry, bool &end);
+    bool next(Entry &entry, bool &end, DirectoryCursor *cursor = nullptr);
     // Absolute file offset through UINT32_MAX, including EOF; failure keeps offset.
     bool seek(uint64_t offset);
     // One exact offset read, at most READ_CHUNK_BYTES, in one executor step.

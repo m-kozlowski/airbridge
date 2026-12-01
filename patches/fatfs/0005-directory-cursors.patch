@@ -1,0 +1,97 @@
+--- a/ff.c
++++ b/ff.c
+@@ -4732,9 +4732,10 @@
+ /* Read Directory Entries in Sequence                                    */
+ /*-----------------------------------------------------------------------*/
+ 
+-FRESULT f_readdir (
++FRESULT f_readdir_cluster (
+ 	FF_DIR* dp,			/* Pointer to the open directory object */
+-	FILINFO* fno		/* Pointer to file information to return */
++	FILINFO* fno,		/* Pointer to file information to return */
++	DWORD* cluster		/* Optional start cluster, before advancing */
+ )
+ {
+ 	FRESULT res;
+@@ -4742,6 +4743,7 @@
+ 	DEF_NAMBUF
+ 
+ 
++	if (cluster) *cluster = 0;
+ 	res = validate(&dp->obj, &fs);	/* Check validity of the directory object */
+ 	if (res == FR_OK) {
+ 		if (!fno) {
+@@ -4751,7 +4753,8 @@
+ 			res = DIR_READ_FILE(dp);		/* Read an item */
+ 			if (res == FR_NO_FILE) res = FR_OK;	/* Ignore end of directory */
+ 			if (res == FR_OK) {				/* A valid entry is found */
+-				get_fileinfo(dp, fno);		/* Get the object information */
++				get_fileinfo(dp, fno);
++				if (cluster && fno->fname[0]) *cluster = ld_clust(fs, dp->dir);		/* Get the object information */
+ 				res = dir_next(dp, 0);		/* Increment index for next */
+ 				if (res == FR_NO_FILE) res = FR_OK;	/* Ignore end of directory now */
+ 			}
+@@ -4759,6 +4762,63 @@
+ 		}
+ 	}
+ 	LEAVE_FF(fs, res);
++}
++
++FRESULT f_readdir (FF_DIR* dp, FILINFO* fno)
++{
++    return f_readdir_cluster(dp, fno, 0);
++}
++
++/* The caller binds this token to an unchanged mounted namespace. Never use
++ * cluster/offset as an identity across writes or a volume remount. */
++FRESULT f_opendir_cursor (FF_DIR* dp, const TCHAR* volume,
++                         DWORD cluster, DWORD parent, DWORD offset)
++{
++    FATFS* fs;
++    FRESULT res;
++    if (!dp || !volume || (strcmp(volume, "/") &&
++        !(volume[0] >= '0' && volume[0] <= '9' && !strcmp(volume + 1, ":/"))) ||
++        cluster < 2 || (offset != 0xFFFFFFFF && offset % SZDIRE))
++        return FR_INVALID_PARAMETER;
++    res = f_opendir(dp, volume);
++    if (res != FR_OK) return res;
++    res = validate(&dp->obj, &fs);
++    if (res == FR_OK) {
++        if (dp->obj.sclust || cluster >= fs->n_fatent || parent >= fs->n_fatent)
++            res = FR_INVALID_PARAMETER;
++#if FF_FS_EXFAT
++        if (fs->fs_type == FS_EXFAT) res = FR_INVALID_PARAMETER;
++#endif
++        if (res == FR_OK) {
++            dp->obj.sclust = cluster;
++            res = dir_sdi(dp, 0);
++            if (res == FR_OK) res = move_window(fs, dp->sect);
++            if (res == FR_OK && (memcmp(dp->dir, ".          ", 11) ||
++                !(dp->dir[DIR_Attr] & AM_DIR) || ld_clust(fs, dp->dir) != cluster))
++                res = FR_INVALID_OBJECT;
++            if (res == FR_OK) res = dir_sdi(dp, SZDIRE);
++            if (res == FR_OK) res = move_window(fs, dp->sect);
++            if (res == FR_OK && (memcmp(dp->dir, "..         ", 11) ||
++                !(dp->dir[DIR_Attr] & AM_DIR) || ld_clust(fs, dp->dir) != parent))
++                res = FR_INVALID_OBJECT;
++            if (res == FR_OK) res = dir_sdi(dp, 0);
++#if FF_FS_LOCK
++            if (res == FR_OK) {
++                dp->obj.lockid = inc_share(dp, 0);
++                if (!dp->obj.lockid) res = FR_TOO_MANY_OPEN_FILES;
++            }
++#endif
++            if (res == FR_OK) res = dir_sdi(dp, offset == 0xFFFFFFFF ? 0 : offset);
++            if (res == FR_OK && offset == 0xFFFFFFFF) dp->sect = 0;
++        }
++        if (res != FR_OK) {
++#if FF_FS_LOCK
++            if (dp->obj.lockid) dec_share(dp->obj.lockid);
++#endif
++            dp->obj.fs = 0;
++        }
++    }
++    LEAVE_FF(fs, res);
+ }
+ 
+ 

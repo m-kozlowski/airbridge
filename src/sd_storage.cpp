@@ -1,5 +1,8 @@
 #include "sd_storage.h"
 #include "oxi_export_path.h"
+#if AB_STORAGE_HAS_SDCARD
+#include "fatfs_cursor.h"
+#endif
 
 #include <Arduino.h>
 #include <algorithm>
@@ -59,6 +62,7 @@ static Status status = {
 static portMUX_TYPE status_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t file_mutation_revision[size_t(FileScope::Count)] = {};
 static uint32_t mount_generation = 0;
+static uint32_t directory_generation = 0;
 
 namespace {
 bool paths_overlap(const char *left, const char *right) {
@@ -1668,7 +1672,26 @@ OximetryChange oximetry_folder(const char *path) {
     return folder;
 }
 
+void invalidate_directory_cursor(const char *path) {
+    if (!path || paths_overlap(path, "/DATALOG") || strchr(path, '~'))
+        __atomic_add_fetch(&directory_generation, 1u, __ATOMIC_ACQ_REL);
+}
+
+void DirectoryCursor::reset() {
+    *this = {};
+    epoch = card_epoch();
+    mount = mount_revision();
+    revision = __atomic_load_n(&directory_generation, __ATOMIC_ACQUIRE);
+}
+
+bool DirectoryCursor::valid() const {
+    return epoch && epoch == card_epoch() && mount == mount_revision() &&
+        revision == __atomic_load_n(&directory_generation, __ATOMIC_ACQUIRE);
+}
+
 void notify_files_changed(const char *path, const char *destination) {
+    invalidate_directory_cursor(path);
+    if (destination) invalidate_directory_cursor(destination);
     const uint32_t mask = file_scope_mask(path) |
         (destination ? file_scope_mask(destination) : 0);
     portENTER_CRITICAL(&status_mux);
@@ -1911,6 +1934,8 @@ bool Session::mutate(const char *path, const char *destination,
 #if AB_STORAGE_HAS_SDCARD
     if (!path || !*path || access_ == Access::ReadOnly || !operation || !valid() ||
         xTaskGetCurrentTaskHandle() == worker) return false;
+    invalidate_directory_cursor(path);
+    if (destination) invalidate_directory_cursor(destination);
     if (io_observer_) {
         io_observer_(io_context_, IoEvent::BeforeWrite, path);
         if (destination) io_observer_(io_context_, IoEvent::BeforeWrite, destination);
@@ -2047,6 +2072,7 @@ extern "C" FRESULT f_unlink_known(const TCHAR *path, const TCHAR *const *peers, 
 
 bool remove_file(const char *path, const char *const *peers, size_t count) {
 #if AB_STORAGE_HAS_SDCARD
+    invalidate_directory_cursor(path);
     char native[258];
     if (!fat_path(path, native) || count > 16 || (count && !peers)) return false;
     const auto result = f_unlink_known(native, peers, static_cast<UINT>(count));
@@ -2223,11 +2249,13 @@ bool Session::ensure_parent(const char *path, bool notify) const {
 #endif
 }
 
-bool Reader::open(const Session &session, const char *path, bool directory, bool read_modified) {
+bool Reader::open(const Session &session, const char *path, bool directory, bool read_modified,
+                  DirectoryCursor *position) {
     close();
     missing_directory_ = missing_ = false;
 #if AB_STORAGE_HAS_SDCARD
-    if (!path) return false;
+    if (!path || (position && (!directory || !position->valid() ||
+        (strcmp(path, "/DATALOG") && strncmp(path, "/DATALOG/", 9))))) return false;
 #ifdef AB_OXI_RESTART_PROBE
     auto *probe = OxiRestartProbe::current();
     if (probe) probe->opening(path, directory);
@@ -2249,11 +2277,25 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
 #ifdef AB_OXI_RESTART_PROBE
             const uint32_t start = probe ? micros() : 0;
 #endif
-            const auto result = f_opendir(cursor, native);
+            if (position && !position->valid()) { delete cursor; return false; }
+            FRESULT result;
+            if (position && position->cluster) {
+                char volume[4];
+                snprintf(volume, sizeof(volume), "%u:/", unsigned(local_fat_drive));
+                result = f_opendir_cursor(cursor, volume, position->cluster,
+                                          position->parent, position->offset);
+            } else {
+                // The first cursor must be the root of the audited namespace.
+                if (position && strcmp(path, "/DATALOG")) { delete cursor; return false; }
+                result = f_opendir(cursor, native);
+                if (result == FR_OK && position) position->cluster = cursor->obj.sclust;
+            }
 #ifdef AB_OXI_RESTART_PROBE
             if (probe) probe->dir_us += uint32_t(micros() - start);
 #endif
             if (result != FR_OK) {
+                if (position && (result == FR_INVALID_OBJECT || result == FR_INVALID_PARAMETER))
+                    position->epoch = 0;
                 missing_directory_ = missing_ = result == FR_NO_FILE || result == FR_NO_PATH;
                 delete cursor;
                 return false;
@@ -2296,15 +2338,23 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
 #endif
 }
 
-bool Reader::next(Entry &entry, bool &end) {
+bool Reader::next(Entry &entry, bool &end, DirectoryCursor *position) {
     end = false;
 #if AB_STORAGE_HAS_SDCARD
     if (!handle_) return false;
     return session_.run([&](fs::FS &) {
         OpenFile *reader = find_file(handle_);
-        if (!reader || !reader->directory) return false;
+        if (!reader || !reader->directory || (position && !position->valid())) return false;
+        if (position && (position->cluster != reader->directory->obj.sclust ||
+            position->offset != (reader->directory->sect ? reader->directory->dptr : UINT32_MAX))) {
+            position->epoch = 0;
+            return false;
+        }
         FILINFO info;
-        if (f_readdir(reader->directory, &info) != FR_OK) return false;
+        DWORD cluster = 0;
+        if (f_readdir_cluster(reader->directory, &info, &cluster) != FR_OK) return false;
+        entry.cluster = cluster;
+        if (position) position->offset = reader->directory->sect ? reader->directory->dptr : UINT32_MAX;
         if (!info.fname[0]) { end = true; return true; }
         if (strlen(info.fname) >= sizeof(entry.name)) return false;
         strcpy(entry.name, info.fname);

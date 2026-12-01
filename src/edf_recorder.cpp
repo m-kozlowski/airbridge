@@ -1635,6 +1635,7 @@ struct LegacyCopy {
 
 static bool recover_partial_output(const char *partial_path, LegacyCopy &copy) {
     if (!partial_path || !has_suffix(partial_path, ".edf.part")) return false;
+    SdStorage::invalidate_directory_cursor(partial_path);
 
     char final_path[128];
     char crc_path[128];
@@ -1890,7 +1891,7 @@ static bool retry_catalog_entries(bool journals_recovered) {
 
 struct AuditItem {
     AuditItem *next;
-    uint32_t modified;
+    union { uint32_t modified; uint32_t cluster; };
     char name[32];
 };
 
@@ -1919,7 +1920,7 @@ struct CatalogAudit {
     uint32_t progress = 0;
     AuditItem *days = nullptr, *partials = nullptr, *sessions = nullptr;
     char dir[40] = "/DATALOG";
-    size_t index = 0, processed = 0;
+    SdStorage::DirectoryCursor cursor;
     bool root_done = false, listed = false;
     uint32_t retry_at = 0, revision = 0, mount = 0;
     uint64_t epoch = 0;
@@ -1932,7 +1933,6 @@ static void end_audit_read(bool abandon = true) {
     // A refused begin owns a FIFO ticket, not a lease. Retain its place
     // between turns; cancellation and invalidation still abandon it.
     if (abandon || audit.lease.valid()) audit.lease.end();
-    audit.index = 0;
 }
 
 static void pop_item(AuditItem *&head) {
@@ -1955,18 +1955,20 @@ static void reset_audit() {
         while (*list) pop_item(*list);
     strcpy(audit.dir, "/DATALOG");
     audit.root_done = audit.listed = false;
-    audit.processed = audit.retry_at = 0;
+    audit.cursor.reset();
+    audit.retry_at = 0;
     audit.revision = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
     audit.mount = SdStorage::mount_revision();
     audit.epoch = SdStorage::card_epoch();
 }
 
-static bool push_item(AuditItem *&list, const char *name, uint32_t modified) {
+static bool push_item(AuditItem *&list, const char *name, uint32_t value, bool directory = false) {
     auto *item = static_cast<AuditItem *>(aircannect::Memory::alloc_large(sizeof(AuditItem)));
     if (!item) return false;
     item->next = list;
     strcpy(item->name, name);
-    item->modified = modified;
+    if (directory) item->cluster = value;
+    else item->modified = value;
     list = item;
     return true;
 }
@@ -2039,7 +2041,7 @@ static bool audit_item(const SdStorage::Reader::Entry &entry) {
     if (!audit.root_done) {
         uint16_t day;
         return !entry.directory || !parse_therapy_day(entry.name, day) ||
-            push_item(audit.days, entry.name, 0);
+            push_item(audit.days, entry.name, entry.cluster, true);
     }
     if (entry.directory) return true;
     if (!observe_source(entry)) return false;
@@ -2087,8 +2089,9 @@ static bool audit_slice() {
             if (audit.reader) end_audit_read();
             if (!audit.acquire()) return true;
         }
-        if (!audit.reader && !audit.reader.open(audit.lease, audit.dir, true)) {
+        if (!audit.reader && !audit.reader.open(audit.lease, audit.dir, true, false, &audit.cursor)) {
             end_audit_read();
+            if (!audit.cursor.valid()) { reset_audit(); return true; }
             if (!audit.acquire(true)) return true;
             errno = 0;
             bool absent = !storage->exists(audit.dir) && errno == ENOENT;
@@ -2096,18 +2099,21 @@ static bool audit_slice() {
             if (!absent) return false;
             audit.listed = true;
         }
-        // Reopening replays the accepted prefix. Count only new names so a
-        // cooperative turn always advances; each next still checks the lease
-        // and can be revoked immediately for therapy, USB or card loss.
+        // A position is credited only after the owner accepts the entry.
+        // Every resumed open checks the namespace stamp and . / .. identity.
         for (int i = 0; !audit.listed && i < 8;) {
             if (!audit_can_continue()) { end_audit_read(); return true; }
             SdStorage::Reader::Entry entry{};
             bool end = false;
-            if (!audit.reader.next(entry, end)) { end_audit_read(); return false; }
+            auto next = audit.cursor;
+            if (!audit.reader.next(entry, end, &next)) {
+                end_audit_read();
+                if (!next.valid()) { reset_audit(); return true; }
+                return false;
+            }
             if (end) { end_audit_read(); audit.listed = true; ++audit.progress; break; }
-            if (++audit.index <= audit.processed) continue;
             if (!audit_item(entry)) return false;
-            audit.processed = audit.index;
+            audit.cursor = next;
             ++audit.progress;
             ++i;
         }
@@ -2166,7 +2172,7 @@ static bool audit_slice() {
                     strcpy(audit.source_after, audit.observations[i].prefix);
             audit.source_at = audit.observation_count = 0;
             audit.source_more = false;
-            audit.processed = 0;
+            audit.cursor.offset = 0;
             audit.listed = false;
             ++audit.progress;
             return true;
@@ -2178,6 +2184,7 @@ static bool audit_slice() {
         pop_item(audit.days);
         ++audit.progress;
     }
+    if (!audit.root_done) audit.cursor.parent = audit.cursor.cluster;
     audit.root_done = true;
     if (!audit.days) {
         if (!audit.sources_finished) {
@@ -2198,7 +2205,8 @@ static bool audit_slice() {
         return ok;
     }
     snprintf(audit.dir, sizeof(audit.dir), "/DATALOG/%.8s", audit.days->name);
-    audit.processed = 0;
+    audit.cursor.cluster = audit.days->cluster;
+    audit.cursor.offset = 0;
     audit.listed = false;
     ++audit.progress;
     return true;
@@ -2272,6 +2280,7 @@ static void output_path(const OutputFile &output, const char *extension,
 }
 
 static int open_segment_file(const char *path, int flags) {
+    if (flags & (O_WRONLY | O_RDWR | O_CREAT)) SdStorage::invalidate_directory_cursor(path);
     char native[192];
     const char *mount = storage->mountpoint();
     if (!mount || !*mount || snprintf(native, sizeof(native), "%s%s", mount, path)
@@ -3058,7 +3067,10 @@ static bool acquire_streams() {
 
 static void clear_session_memory(bool remove_partial) {
     // Even failed unlink can leave new names before the saved directory cursor.
-    if (remove_partial) EdfCatalog::Sources::invalidate();
+    if (remove_partial) {
+        EdfCatalog::Sources::invalidate();
+        SdStorage::invalidate_directory_cursor("/DATALOG");
+    }
     release_accumulator(brp, remove_partial);
     release_accumulator(pld, remove_partial);
     release_accumulator(sad, remove_partial);
@@ -3147,6 +3159,7 @@ static bool make_paths_and_metadata(const ControlEvent &event,
              start_tm.tm_year + 1900, start_tm.tm_mon + 1, start_tm.tm_mday,
              start_tm.tm_hour, start_tm.tm_min, start_tm.tm_sec);
 
+    SdStorage::invalidate_directory_cursor("/DATALOG");
     if (!storage->exists("/DATALOG") && !storage->mkdir("/DATALOG")) {
         status_error("cannot create DATALOG");
         return false;
