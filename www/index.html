@@ -2573,6 +2573,7 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
     const controller = new AbortController();
     const read = {job:null, busy:false, seen:false, observe, cancel:() => controller.abort()};
     let done = false, cancelSent = false;
+    let waitingForSlot = null;
     const abort = () => {
       cancelJob(read.job);
       finish(combined.reason || new DOMException('Report request cancelled', 'AbortError'));
@@ -2605,7 +2606,14 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
     }
 
     function observe() {
-      if (!read.job || !reportJobs || done) return;
+      if (!reportJobs || done) return;
+      if (!read.job) {
+        if (!read.busy && waitingForSlot?.some(id => !reportJobs.pending.includes(id))) {
+          waitingForSlot = null;
+          attempt();
+        }
+        return;
+      }
       const id = Number(read.job.slice(4));
       if (reportJobs.stale.includes(id)) { inputsChanged(); return; }
       if (read.busy) return;
@@ -2620,6 +2628,7 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
       if (read.busy || combined.aborted || generation !== reportGeneration) return;
       read.busy = true;
       try {
+        const pending = reportJobs?.pending;
         const requestSignal = AbortSignal.any([combined, AbortSignal.timeout(15000)]);
         const r = await api('/api/report?source=edf&' + (read.job ? 'job=' + encodeURIComponent(read.job) : query) + scope, {signal:requestSignal});
         if (!r) throw new Error('request_cancelled');
@@ -2629,13 +2638,16 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
           return;
         }
         if (r.status === 409 && (data.error === 'report_inputs_changed' || (scope && data.error === 'stale_revision'))) { inputsChanged(); return; }
-        if (r.status !== 202) {
+        if (!read.job && r.status === 503 && data.error === 'busy' && (pending?.length || reportJobs?.pending.length)) {
+          waitingForSlot = pending?.length ? pending : reportJobs.pending;
+        } else if (r.status === 202) {
+          if (read.job || !data.job) throw new Error('edf_invalid_job');
+          read.job = data.job;
+        } else {
           if (!r.ok) throw new Error(data.error || 'edf_request_failed');
           finish(null, data);
           return;
         }
-        if (read.job || !data.job) throw new Error('edf_invalid_job');
-        read.job = data.job;
       } catch(e) { finish(e); return; }
       finally { read.busy = false; }
       // Completion can be pushed before the HTTP 202/body reaches the browser.

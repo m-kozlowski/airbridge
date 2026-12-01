@@ -884,10 +884,10 @@ bool selected_night(const Job &job) {
         job.request.view == View::Day && job.request.day;
 }
 
-bool early_calendar_request(const Job &job) {
-    return !job.background && ((job.request.action == Action::Days && job.request.selected_publications) ||
-        (job.request.view == View::Day && job.request.day &&
-         (job.request.action == Action::Prepare || job.request.action == Action::Window)));
+bool early_calendar_request(const Request &request, bool background = false) {
+    return !background && ((request.action == Action::Days && request.selected_publications) ||
+        (request.view == View::Day && request.day &&
+         (request.action == Action::Prepare || request.action == Action::Window)));
 }
 
 // Caller holds mutex; publish only fully admitted slots, before returning IDs.
@@ -5337,7 +5337,7 @@ bool work_once() {
         Job *&oldest = candidate.background ? backfill :
             short_read(candidate.request.action) ? days : foreground;
         if (!oldest || int32_t(candidate.id - oldest->id) < 0) oldest = &candidate;
-        if (!scanned && early_calendar_request(candidate) &&
+        if (!scanned && early_calendar_request(candidate.request, candidate.background) &&
             (!early_job || int32_t(candidate.id - early_job->id) < 0)) early_job = &candidate;
     }
     // Serve foreground promptly, but reserve a useful bounded backfill turn
@@ -5363,7 +5363,7 @@ bool work_once() {
     if (serve_night) days->selected_before_listing = foreground->id;
     Job *job = space_cleanup.pending || discover_backfill ? nullptr : protected_backfill ? backfill : (serve_night || protected_foreground) ? foreground :
         days ? days : foreground ? foreground : backfill;
-    if (early_job && (!job || !early_calendar_request(*job)) &&
+    if (early_job && (!job || !early_calendar_request(job->request, job->background)) &&
         (!space_cleanup.pending || early_job->request.action == Action::Days)) job = early_job;
     if (job) {
         job->state = JobState::Running;
@@ -5422,7 +5422,7 @@ bool work_once() {
     // Waiting for the shared recorder scan is not useful foreground work.
     // In particular, REINDEX must not exhaust its turns before committing the
     // new rebuild generation and let old-generation backfill run in between.
-    const bool early = !scanned && !EdfCatalog::Sources::failed() && job && early_calendar_request(*job);
+    const bool early = !scanned && !EdfCatalog::Sources::failed() && job && early_calendar_request(job->request, job->background);
     if (!scanned && !early && !EdfCatalog::Sources::failed()) {
         session.end();
         maintenance_wait("catalog_not_ready");
@@ -5964,6 +5964,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     Job *slot = nullptr, *delivered = nullptr;
     size_t active = 0;
     bool background_active = false, days_active = false;
+    bool early_active = false, focused_days_active = false;
     for (auto &job : jobs) {
         if (request.action != Action::Reindex && current_index &&
             !job.recovered_index && !job.cancelled && !job.issue && job.state == JobState::Complete && job.code == 200 &&
@@ -5989,6 +5990,10 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
             ++active;
             portENTER_CRITICAL(&status_mux);
             background_active |= job.background;
+            if (!job.cancelled && early_calendar_request(job.request, job.background)) {
+                early_active = true;
+                focused_days_active |= job.request.action == Action::Days;
+            }
             portEXIT_CRITICAL(&status_mux);
             days_active |= short_read(job.request.action);
         }
@@ -6005,7 +6010,15 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     // Only one extra Days selector is admitted; normal work keeps its bound.
     const bool calendar_slot = short_read(request.action) && active == SLOT_COUNT &&
         background_active && !days_active;
-    if (!slot || (active >= SLOT_COUNT && !calendar_slot)) { xSemaphoreGive(mutex); return reject("busy"); }
+    // A remount can leave both normal slots waiting for the full inventory.
+    // The existing extra slot can serve the picker, then its selected night.
+    const bool before_audit = active == SLOT_COUNT && early_calendar_request(request) &&
+        (request.action == Action::Days ? !focused_days_active : !early_active) &&
+        !EdfCatalog::Sources::ready() && !EdfCatalog::Sources::failed();
+    if (!slot || (active >= SLOT_COUNT && !calendar_slot && !before_audit)) {
+        xSemaphoreGive(mutex);
+        return reject("busy");
+    }
     if (!reset_job(*slot)) { xSemaphoreGive(mutex); return reject("busy"); }
     slot->request = request;
     slot->id = next_id++;
