@@ -1,4 +1,5 @@
 #include "edf_report.h"
+#include "work_progress.h"
 #include "report_paths.h"
 #include "board.h"
 #include "sd_storage.h"
@@ -141,11 +142,12 @@ constexpr size_t CHANNEL_COUNT = sizeof(CHANNELS) / sizeof(CHANNELS[0]);
 using SourceKey = EdfCatalog::Sources::Key;
 struct IndexedSession {
     EdfCatalog::Entry entry = {};
-    SourceKey key;
+    // Fill the gap after Entry so the day-order vector fits in the former padding.
     uint16_t day = 0;
+    bool bounds_known = false;
+    SourceKey key;
     int64_t start_ms = 0, end_ms = 0;
     int64_t event_from_ms = 0, event_to_ms = 0;
-    bool bounds_known = false;
 };
 struct Event {
     int64_t time_ms = 0, duration_ms = 0;
@@ -650,6 +652,15 @@ uint32_t background_retry = 0;
 bool backfill_enabled = true;
 IndexedSession *index = nullptr;
 size_t index_count = 0;
+static_assert(sizeof(IndexedSession) + sizeof(uint16_t) <= 200, "keep the indexed session memory budget");
+uint16_t *day_order = nullptr;
+size_t ordered_sessions = 0;
+uint32_t ordered_days = 0;
+WorkProgress backfill_log;
+uint32_t backfill_checked = 0;
+bool session_day_before(uint16_t a, uint16_t b) {
+    return index[a].day != index[b].day ? index[a].day < index[b].day : a < b;
+}
 uint32_t catalog_generation = 0, file_revision = 0, source_revision = 0, scanning_sources = 0;
 uint32_t observed_files = 0;  // Protected by status_mux.
 uint32_t invalidation_generation = 0, indexed_invalidation = 0;
@@ -661,6 +672,7 @@ struct IndexScan {
     uint32_t started_ms = 0, resumes = 0;
     size_t next = 0;
     bool new_dataset = false;
+    WorkProgress log{};
 } index_scan;
 bool cache_usage_known = false;
 uint64_t cache_bytes = 0;
@@ -862,8 +874,7 @@ bool reclaim_result() {
     xSemaphoreGive(mutex);
     return reclaimed;
 }
-bool aborted(const Job *job, const SdStorage::Session &session, bool cooperative = true,
-             SdStorage::Session::YieldReason *yield = nullptr) {
+void yield_report_cpu(const Job *job = nullptr) {
     // Owner-only work batches: SD operations remain individually bounded, and
     // CPU codec/histogram loops also yield without a delay per sample or tile.
     static uint32_t batch_us = 0;
@@ -873,6 +884,11 @@ bool aborted(const Job *job, const SdStorage::Session &session, bool cooperative
         batch_us = micros();
         if (job && job->diagnostics) job->sleep_us += uint32_t(batch_us - now);
     }
+}
+
+bool aborted(const Job *job, const SdStorage::Session &session, bool cooperative = true,
+             SdStorage::Session::YieldReason *yield = nullptr) {
+    yield_report_cpu(job);
     const uint32_t observed = job && job->diagnostics ? micros() : 0;
     observe_report_jobs();
     if (job && job->diagnostics) job->observe_us += uint32_t(micros() - observed);
@@ -989,7 +1005,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
         index_error = "session_limit";
         if (changes.catalog.entries > MAX_SESSION_COUNT) return false;
         if (changes.catalog.entries != index_count) {
-            const size_t bytes = changes.catalog.entries * sizeof(IndexedSession);
+            const size_t bytes = changes.catalog.entries * (sizeof(IndexedSession) + sizeof(uint16_t));
             if (!bytes) {
                 aircannect::Memory::free(index);
                 index = nullptr;
@@ -1002,6 +1018,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
                 for (size_t i = index_count; i < changes.catalog.entries; ++i)
                     new (&index[i]) IndexedSession;
             index_count = changes.catalog.entries;
+            day_order = index ? reinterpret_cast<uint16_t *>(index + index_count) : nullptr;
         }
         index_scan = {true, full, !index_ready || changes.catalog.entries < old_count, false,
                       changes.catalog.generation, files, invalidation, millis(), 0, 0};
@@ -1011,6 +1028,10 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
     } else ++index_scan.resumes;
     const size_t count = index_scan.full ? index_count : changes.count;
     for (; index_scan.next < count; ++index_scan.next) {
+        uint32_t rate;
+        if (index_scan.log.sample(millis(), index_scan.next, rate))
+            Log::logf(CAT_REPORT, LOG_INFO, "source index sessions=%u/%u rate=%u sessions/h\n",
+                      unsigned(index_scan.next), unsigned(count), rate);
         if (aborted(job, session)) {
             index_failure = IndexFailure::Preempted;
             return false;
@@ -1073,6 +1094,13 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
     catalog_generation = changes.catalog.generation;
     file_revision = files;
     indexed_invalidation = invalidation;
+    ordered_sessions = 0;
+    for (size_t i = 0; i < index_count; ++i)
+        if (index[i].entry.flags & EdfCatalog::ENTRY_LIVE_COMPLETE) day_order[ordered_sessions++] = uint16_t(i);
+    if (ordered_sessions) std::sort(day_order, day_order + ordered_sessions, session_day_before);
+    ordered_days = 0;
+    for (size_t i = 0; i < ordered_sessions; ++i)
+        if (!i || index[day_order[i]].day != index[day_order[i - 1]].day) ++ordered_days;
     index_ready = true;
     if ((detail_changed || summary_changed) && !invalidated) __atomic_add_fetch(&data_revision, 1, __ATOMIC_RELEASE);
     portENTER_CRITICAL(&status_mux);
@@ -2025,16 +2053,31 @@ bool session_data(const SdStorage::Session &session, const Job &job,
 
 uint16_t last_day(const Request &request) {
     if (request.day) return request.day;
-    uint16_t day = 0;
-    for (size_t i = 0; i < index_count; ++i)
-        if (index[i].entry.flags & EdfCatalog::ENTRY_LIVE_COMPLETE)
-            day = std::max(day, index[i].day);
-    return day;
+    return ordered_sessions ? index[day_order[ordered_sessions - 1]].day : 0;
 }
 uint16_t first_day(const Request &request, uint16_t last) {
     const uint16_t days = request.view == View::Day ? 1 : request.period;
     return last >= days ? last - days + 1 : 0;
 }
+struct SessionRange {
+    uint16_t *first, *last;
+    uint16_t *begin() const { return first; }
+    uint16_t *end() const { return last; }
+    size_t size() const { return first ? size_t(last - first) : 0; }
+};
+
+SessionRange sessions_between(uint16_t first, uint16_t last) {
+    auto *begin = day_order;
+    auto *end = day_order;
+    if (ordered_sessions) {
+        begin = std::lower_bound(day_order, day_order + ordered_sessions, first,
+            [](uint16_t ordinal, uint16_t day) { return index[ordinal].day < day; });
+        end = std::upper_bound(begin, day_order + ordered_sessions, last,
+            [](uint16_t day, uint16_t ordinal) { return day < index[ordinal].day; });
+    }
+    return {begin, end};
+}
+
 bool selected(const IndexedSession &entry, uint16_t first, uint16_t last) {
     return entry.day >= first && entry.day <= last &&
         (entry.entry.flags & EdfCatalog::ENTRY_LIVE_COMPLETE);
@@ -2122,9 +2165,15 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
     const uint16_t first = request.view == View::Day ? (last > 13 ? last - 13 : 0) : first_day(request, last);
     identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 4u : 3u, dataset_id, first, last, request.period,
                    static_cast<unsigned long>(rebuild_generation));
-    for (size_t i = 0; i < index_count; ++i) {
+    auto [begin, end] = sessions_between(first, last);
+    // Only the report worker reads this vector. Hash the selected range in
+    // original catalog order even when an older session was imported later.
+    const bool reorder = begin != end && !std::is_sorted(begin, end);
+    if (reorder) std::sort(begin, end);
+    for (auto *it = begin; it != end; ++it) {
+        const size_t i = *it;
         const auto &entry = index[i];
-        if (!selected(entry, first, last)) continue;
+        if (((it - begin) & 15u) == 15u) yield_report_cpu();
         identity.print("/%u:%s:%s:%u:%u:%u:%u", unsigned(i), entry.entry.therapy_day,
             entry.entry.file_prefix, entry.entry.flags, entry.entry.str_digest,
             entry.key.present, entry.key.checksums);
@@ -2134,6 +2183,7 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
             identity.append(reinterpret_cast<const char *>(entry.key.sidecars[k]), 8);
         }
     }
+    if (reorder) std::sort(begin, end, session_day_before);
     return identity.good() && ReportArtifact::fingerprint(
         reinterpret_cast<const uint8_t *>(identity.c_str()), identity.length(), key);
 }
@@ -2333,7 +2383,7 @@ bool artifact_headroom(const SdStorage::Session &session, uint16_t day, const Jo
     if (!session.run([](fs::FS &) { SdStorage::refresh_usage(); return true; })) return false;
     SdStorage::get_status(storage);
     uint64_t needed = 128 * 1024;
-    for (size_t i = 0; i < index_count; ++i) if (selected(index[i], day, day))
+    for (uint16_t i : sessions_between(day, day))
         for (size_t kind = 0; kind < 3; ++kind) needed += index[i].key.sizes[kind] * 3;
     // Preserve room for another complete 24h numeric recording in the largest
     // supported schema, plus STR. Artifacts are optional, source EDF is not.
@@ -2641,34 +2691,28 @@ void append_event(Payload &body, const Event &event, bool &comma, const char *ty
 bool days_json(const SdStorage::Session &session, Job &job, bool include_archive = false,
                bool durable = false) {
     if (!dataset(session)) return note_issue(job, "dataset_identity");
-    const size_t bytes = index_count * sizeof(uint16_t);
-    auto *days = bytes ? static_cast<uint16_t *>(aircannect::Memory::alloc_large(bytes,
-                                                       bytes <= INTERNAL_WORK)) : nullptr;
-    if (bytes && !days) return false;
-    size_t count = 0;
     bool partial = false;
-    for (size_t i = 0; i < index_count; ++i) {
-        if (!(index[i].entry.flags & EdfCatalog::ENTRY_LIVE_COMPLETE)) continue;
-        days[count++] = index[i].day;
-        if (index[i].key.present != 31 || index[i].key.checksums != 31) partial = true;
+    for (size_t i = 0; i < ordered_sessions; ++i) {
+        const auto &key = index[day_order[i]].key;
+        if (key.present != 31 || key.checksums != 31) { partial = true; break; }
     }
-    if (count) std::sort(days, days + count, std::greater<uint16_t>());
     // Runtime counters belong to the HTTP snapshot, not content-addressed SD data.
     if (durable) job.body.print("{\"source\":\"edf\",");
     else start_json(job.body, revision() + 1, job.data_revision);
     job.body.print("\"dataset\":\"%s\",\"partial\":%s,\"days\":[", dataset_id, partial ? "true" : "false");
-    for (size_t n = 0; n < count;) {
-        const uint16_t day = days[n];
-        size_t end = n + 1;
-        while (end < count && days[end] == day) ++end;
-        job.body.print("%s{\"day\":%u,\"session_count\":%u", n ? "," : "", day,
-                       static_cast<unsigned>(end - n));
+    for (size_t end = ordered_sessions; end;) {
+        if (end != ordered_sessions && aborted(&job, session, false)) return false;
+        const uint16_t day = index[day_order[end - 1]].day;
+        size_t begin = end - 1;
+        while (begin && index[day_order[begin - 1]].day == day) --begin;
+        job.body.print("%s{\"day\":%u,\"session_count\":%u", end == ordered_sessions ? "" : ",",
+                       static_cast<unsigned>(day), static_cast<unsigned>(end - begin));
         char prefix[96]; uint8_t key[32];
         publication_prefix(day, prefix);
         Request request; request.day = day;
         ReportArtifact::Document document;
-        if (publication_key(request, key) &&
-            lookup_publication(session, day, 0, prefix, document) == ReportArtifact::Lookup::Ready) {
+        if (lookup_publication(session, day, 0, prefix, document) == ReportArtifact::Lookup::Ready &&
+            publication_key(request, key)) {
             char digest[65], identity[65];
             aircannect::hex_encode(document.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
             aircannect::hex_encode(document.key, 32, identity, sizeof(identity), aircannect::HexCase::Lower);
@@ -2676,20 +2720,20 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
                 Paths::day_from_path(prefix), digest, document.bytes, identity, memcmp(key, document.key, 32) ? "true" : "false");
         }
         job.body.print("}");
-        n = end;
-        job.listed_days = n;
+        end = begin;
+        job.listed_days = ordered_sessions - end;
         observe_report_jobs();
     }
     job.body.print("],\"periods\":[");
     bool period_comma = false;
     for (uint16_t period : PERIODS) {
-        Request request; request.view = View::Period; request.period = period;
-        if (!count) break;
+        if (!ordered_sessions) break;
+        Request request; request.view = View::Period; request.period = period; request.day = last_day(request);
         char prefix[96]; uint8_t key[32];
         period_prefix(request, prefix);
         ReportArtifact::Document document;
-        if (!publication_key(request, key) ||
-            lookup_publication(session, last_day(request), period, prefix, document) != ReportArtifact::Lookup::Ready) continue;
+        if (lookup_publication(session, request.day, period, prefix, document) != ReportArtifact::Lookup::Ready ||
+            !publication_key(request, key)) continue;
         char digest[65];
         aircannect::hex_encode(document.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
         job.body.print("%s{\"period\":%u,\"day\":\"%.8s\",\"digest\":\"%s\",\"bytes\":%u,\"stale\":%s}",
@@ -2698,7 +2742,6 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         period_comma = true;
     }
     job.body.print("]");
-    aircannect::Memory::free(days);
     if (include_archive && !ReportOximetry::days(session, job.body, job.archive)) return false;
     return job.body.print("}") && job.body.good();
 }
@@ -3828,8 +3871,8 @@ struct DayCleanup {
     const IndexedSession *source(const char *name, uint16_t source_day = 0) const {
         if (strlen(name) < 15 || (name[15] && name[15] != '.' && name[15] != '_')) return nullptr;
         if (!source_day) source_day = day;
-        for (size_t i = 0; i < index_count; ++i)
-            if (selected(index[i], source_day, source_day) && !strncmp(index[i].entry.file_prefix, name, 15)) return index + i;
+        for (uint16_t i : sessions_between(source_day, source_day))
+            if (!strncmp(index[i].entry.file_prefix, name, 15)) return index + i;
         return nullptr;
     }
     // Recognize only filenames produced by the known cache/producer versions.
@@ -3937,7 +3980,7 @@ struct DayCleanup {
                     ((entry->key.present & (1u << kind)) && memcmp(row.key, key, sizeof(key)));
                 if (!discard && !(row.flags & Row::Retired) && (entry->key.present & (1u << kind))) {
                     size_t rank = 0;
-                    for (size_t i = 0; i < index_count; ++i) if (selected(index[i], day, day)) {
+                    for (uint16_t i : sessions_between(day, day)) {
                         if (index + i == entry) break;
                         ++rank;
                     }
@@ -4018,8 +4061,7 @@ struct DayCleanup {
             advance(Initialize);
         }
         if (phase == Initialize) {
-            source_count = 0;
-            for (size_t i = 0; i < index_count; ++i) source_count += selected(index[i], day, day);
+            source_count = sessions_between(day, day).size();
             if (source_count > MAX_SESSION_COUNT) return Lookup::Invalid;
             if (source_count) {
                 const size_t bytes = (source_count * 3 + 7) / 8;
@@ -4699,12 +4741,18 @@ void defer_job(Job *job, const char *reason) {
 bool enqueue_backfill(const SdStorage::Session &session) {
     if (!backfill_enabled) return false;
     if (background_retry && int32_t(millis() - background_retry) < 0) return false;
-    if (background_retry) { background_retry = 0; backfill_before = UINT16_MAX; backfill_period = 0; }
     const uint32_t current = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
-    if (backfill_revision != current) { backfill_revision = current; backfill_before = UINT16_MAX; backfill_period = 0; }
+    if (background_retry || backfill_revision != current) {
+        background_retry = 0; backfill_revision = current;
+        backfill_before = UINT16_MAX; backfill_period = 0;
+        backfill_checked = 0; backfill_log = {};
+    }
     uint16_t day = 0;
-    for (size_t i = 0; i < index_count; ++i)
-        if (selected(index[i], 1, backfill_before - (backfill_before != 0))) day = std::max(day, index[i].day);
+    if (ordered_sessions && backfill_before) {
+        const auto *end = std::lower_bound(day_order, day_order + ordered_sessions, backfill_before,
+            [](uint16_t ordinal, uint16_t limit) { return index[ordinal].day < limit; });
+        if (end != day_order) day = index[end[-1]].day;
+    }
     if (!day) {
         backfill_before = 0;
         if (!last_day(Request{})) backfill_period = sizeof(PERIODS) / sizeof(PERIODS[0]);
@@ -4728,7 +4776,7 @@ bool enqueue_backfill(const SdStorage::Session &session) {
         refused = ReportArtifact::document_lookup(session, prefix, key, document) == ReportArtifact::Lookup::Ready;
     }
     if (ready || refused) {
-        if (day) backfill_before = day; else ++backfill_period;
+        if (day) { backfill_before = day; ++backfill_checked; } else ++backfill_period;
         return true;
     }
     xSemaphoreTake(mutex, portMAX_DELAY);
@@ -4812,6 +4860,13 @@ bool work_once() {
     session.set_admission_notify([](void *) { if (wake) xSemaphoreGive(wake); });
     maintenance_io = nullptr;
     finish_maintenance_progress();
+    if (index_ready && backfill_enabled && ordered_days &&
+        (backfill_before || backfill_period < sizeof(PERIODS) / sizeof(PERIODS[0]))) {
+        uint32_t rate;
+        if (backfill_log.sample(millis(), backfill_checked, rate))
+            Log::logf(CAT_REPORT, LOG_INFO, "report build days_checked=%u/%u rate=%u days/h periods_checked=%u/%u\n",
+                unsigned(backfill_checked), unsigned(ordered_days), rate, backfill_period, unsigned(sizeof(PERIODS) / sizeof(PERIODS[0])));
+    }
     observe_report_jobs(true);
     Job *foreground = nullptr, *days = nullptr, *backfill = nullptr;
     xSemaphoreTake(mutex, portMAX_DELAY);
@@ -5160,7 +5215,7 @@ bool work_once() {
     if (job->background && !interrupted && !changed && !yielded) {
         foreground_turns = 0;
         if (job->request.view == View::Period) ++backfill_period;
-        else backfill_before = job->request.day;
+        else { backfill_before = job->request.day; ++backfill_checked; }
         if (!success && job->issue && (!strcmp(job->issue, "partial_source") ||
             !strcmp(job->issue, "source_header") || !strcmp(job->issue, "artifact_lookup") ||
             !strcmp(job->issue, "numeric_files_missing"))) {

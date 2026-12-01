@@ -1,4 +1,5 @@
 #include "edf_recorder.h"
+#include "work_progress.h"
 #include "oxi_live.h"
 #include "air10_stream.h"
 #include "hex_util.h"
@@ -1905,7 +1906,8 @@ struct CatalogAudit {
     bool import_checked = false;
     struct Summary {
         uint32_t started_ms = 0, days = 0, sessions = 0, turns = 0;
-        uint32_t denied_begin = 0, denied_idle = 0;
+        uint32_t denied_begin = 0, denied_idle = 0, found_days = 0;
+        WorkProgress log;
     } summary;
     bool acquire(bool idle = false) {
         const bool ok = idle ? SdStorage::try_acquire_idle() : lease.begin();
@@ -2046,8 +2048,10 @@ static bool observe_source(const SdStorage::Reader::Entry &entry) {
 static bool audit_item(const SdStorage::Reader::Entry &entry) {
     if (!audit.root_done) {
         uint16_t day;
-        return !entry.directory || !parse_therapy_day(entry.name, day) ||
-            push_item(audit.days, entry.name, entry.cluster, true);
+        if (!entry.directory || !parse_therapy_day(entry.name, day)) return true;
+        if (!push_item(audit.days, entry.name, entry.cluster, true)) return false;
+        ++audit.summary.found_days;
+        return true;
     }
     if (entry.directory) return true;
     if (!observe_source(entry)) return false;
@@ -2266,6 +2270,14 @@ static void reconcile_in_standby() {
     if (!audit.summary.turns) audit.summary.started_ms = millis();
     ++audit.summary.turns;
     const uint32_t started = millis();
+    uint32_t rate;
+    auto &s = audit.summary;
+    if (s.log.sample(started, audit.root_done ? s.days : 0, rate)) {
+        if (audit.root_done)
+            Log::logf(CAT_EDF, LOG_INFO, "card scan days=%u/%u rate=%u days/h sessions=%u\n",
+                      s.days, s.found_days, rate, s.sessions);
+        else Log::logf(CAT_EDF, LOG_INFO, "card scan listing DATALOG found=%u total=unknown\n", s.found_days);
+    }
     // Useful work gets one bounded turn, then STR and frame/control handling
     // run in the existing recorder loop. Denial ends the turn immediately.
     for (unsigned steps = 0; steps < 32 && uint32_t(millis() - started) < 100; ++steps) {
