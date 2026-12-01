@@ -2859,11 +2859,16 @@ void append_event(Payload &body, const Event &event, bool &comma, const char *ty
 bool days_json(const SdStorage::Session &session, Job &job, bool include_archive = false,
                bool durable = false) {
     if (!dataset(session)) return note_issue(job, "dataset_identity");
+    bool checked_long_listing = false;
     const auto checkpoint_preempted = [&]() {
         const uint32_t epoch = __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE);
         if (durable) return session.yield_requested() || job.foreground_epoch != epoch;
-        if (job.request.selected_publications || job.selected_before_listing || job.foreground_epoch == epoch)
-            return false;
+        if (job.request.selected_publications || job.selected_before_listing) return false;
+        if (job.foreground_epoch == epoch) {
+            if (checked_long_listing || uint32_t(millis() - job.turn_started_ms) < DAYS_PROTECTED_TURN_MS)
+                return false;
+            checked_long_listing = true;
+        }
         job.foreground_epoch = epoch;
         portENTER_CRITICAL(&status_mux);
         for (size_t i = 0; i < jobs.count; ++i) {
@@ -5181,7 +5186,8 @@ bool work_once() {
     // cannot displace the same listing again.
     const bool serve_night = days && days->request.action == Action::Days &&
         !days->request.selected_publications && foreground && selected_night(*foreground) &&
-        (!days->selected_before_listing || days->selected_before_listing == foreground->id);
+        (days->selected_before_listing == foreground->id ||
+         (!days->selected_before_listing && int32_t(foreground->id - days->id) > 0));
     if (serve_night) days->selected_before_listing = foreground->id;
     Job *job = space_cleanup.pending || discover_backfill ? nullptr : protected_backfill ? backfill : (serve_night || protected_foreground) ? foreground :
         days ? days : foreground ? foreground : backfill;
