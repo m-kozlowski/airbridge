@@ -1,4 +1,7 @@
 #include <Arduino.h>
+#include <memory>
+#include <new>
+#include <type_traits>
 #include "uart_arbiter.h"
 #include "oxi_ble.h"
 #include "oxi_arbiter.h"
@@ -51,53 +54,9 @@ static String parse_quoted_token(const String &s, int *pos) {
 }
 
 
-void dispatch_command(const char *line, String &response) {
-    String cmd = String(line);
-    cmd.trim();
-    String upper = cmd;
-    upper.toUpperCase();
-
-    if (upper == "STATUS") {
-        const auto status = DeviceStatus::snapshot();
-        const auto &r = status.reading;
-        AirSenseState::Identity identity;
-        AirSenseState::identity(identity);
-
-        response.reserve(512);
-        response = "system: " + String(system_state_name(status.sys)) + "\n";
-        if (identity.valid)
-            response += "device: " + String(identity.pna) + " (" + identity.srn + ")\n";
-        response += "oxi: " + String(oxi_state_name(status.oxi)) + "\n";
-        if (r.valid) {
-            response += "spo2: " + String(r.spo2) + "%\n";
-            response += "pulse: " + String(r.pulse_bpm) + " bpm\n";
-            response += "age: " + String((millis() - r.timestamp_ms) / 1000) + "s\n";
-        }
-        response += "feeding: " + String(status.feeding ? "yes" : "no") + "\n";
-        response += "log_level: " + String(Log::level_name(Log::get_level())) + "\n";
-        response += "uart_baud: " + String(Arbiter::get_baud()) + "\n";
-        response += "uart_tx: " + String(Arbiter::get_tx_count()) + "\n";
-        response += "uart_rx: " + String(Arbiter::get_rx_count()) + "\n";
-        response += "uart_l_rx: " + String(Arbiter::get_l_rx_count()) + "\n";
-        response += "uart_timeout: " + String(Arbiter::get_timeout_count()) + "\n";
-        response += "uart_error: " + String(Arbiter::get_error_count()) + "\n";
-        response += "live_tce: " +
-                    String(LiveStream::is_stream_active(LiveTce::TAG) ? "subscribed" : "idle") +
-                    "\n";
-
-        const auto memory = aircannect::Memory::status();
-        response += "heap: " + String(memory.heap_free) + "\n";
-        response += "heap_largest: " + String(memory.heap_max_alloc) + "\n";
-        if (memory.psram_available) {
-            response += "psram: " + String(memory.psram_free) + " bytes free / " +
-                        String(memory.psram_total) + " bytes total\n";
-            response += "psram_largest: " + String(memory.psram_max_alloc) + " bytes\n";
-        } else {
-            response += "psram: unavailable\n";
-        }
-        return;
-    }
-
+// Keep large STORAGE/FLASH request frames off the frequent STATUS path.
+static void __attribute__((noinline)) dispatch_other_command(
+        const char *line, const String &cmd, const String &upper, String &response) {
     if (upper == "STORAGE" || upper.startsWith("STORAGE ")) {
         bool quoted = false;
         for (unsigned i = 0; i < cmd.length(); i++) if (cmd[i] == '"') quoted = !quoted;
@@ -680,7 +639,11 @@ void dispatch_command(const char *line, String &response) {
         sub.trim();
 
         if (sub == "STATUS") {
-            const auto status = DeviceStatus::snapshot();
+            std::unique_ptr<void, decltype(&aircannect::Memory::free)> storage(
+                aircannect::Memory::alloc_large(sizeof(DeviceStatus::Snapshot)),
+                aircannect::Memory::free);
+            if (!storage) { response = "ERR: out of memory\n"; return; }
+            const auto &status = *new (storage.get()) DeviceStatus::Snapshot(DeviceStatus::snapshot());
             const auto &flash = status.resmed;
             response = "operation: " + String(flash.id) + "\n";
             response += "active: " + String(flash.active ? "yes" : "no") + "\n";
@@ -851,4 +814,66 @@ void dispatch_command(const char *line, String &response) {
     }
 
     response = "ERR: unknown command '" + String(line) + "' (try $HELP)\n";
+}
+
+static void __attribute__((noinline)) format_command_status(String &response) {
+    // The full publication is larger than 2 KiB; do not put it on tcp_srv.
+    static_assert(std::is_trivially_destructible<DeviceStatus::Snapshot>::value);
+    static_assert(sizeof(DeviceStatus::Snapshot) <= 4096);
+    std::unique_ptr<void, decltype(&aircannect::Memory::free)> storage(
+        aircannect::Memory::alloc_large(sizeof(DeviceStatus::Snapshot)),
+        aircannect::Memory::free);
+    if (!storage) { response = "ERR: out of memory\n"; return; }
+    const auto &status = *new (storage.get()) DeviceStatus::Snapshot(DeviceStatus::snapshot());
+    const auto &r = status.reading;
+    AirSenseState::Identity identity;
+    AirSenseState::identity(identity);
+
+    response.reserve(512);
+    response = "system: " + String(system_state_name(status.sys)) + "\n";
+    if (identity.valid)
+        response += "device: " + String(identity.pna) + " (" + identity.srn + ")\n";
+    response += "oxi: " + String(oxi_state_name(status.oxi)) + "\n";
+    if (r.valid) {
+        response += "spo2: " + String(r.spo2) + "%\n";
+        response += "pulse: " + String(r.pulse_bpm) + " bpm\n";
+        response += "age: " + String((millis() - r.timestamp_ms) / 1000) + "s\n";
+    }
+    response += "feeding: " + String(status.feeding ? "yes" : "no") + "\n";
+    response += "log_level: " + String(Log::level_name(Log::get_level())) + "\n";
+    response += "uart_baud: " + String(Arbiter::get_baud()) + "\n";
+    response += "uart_tx: " + String(Arbiter::get_tx_count()) + "\n";
+    response += "uart_rx: " + String(Arbiter::get_rx_count()) + "\n";
+    response += "uart_l_rx: " + String(Arbiter::get_l_rx_count()) + "\n";
+    response += "uart_timeout: " + String(Arbiter::get_timeout_count()) + "\n";
+    response += "uart_error: " + String(Arbiter::get_error_count()) + "\n";
+    response += "live_tce: " +
+                String(LiveStream::is_stream_active(LiveTce::TAG) ? "subscribed" : "idle") +
+                "\n";
+
+    const auto memory = aircannect::Memory::status();
+    response += "heap: " + String(memory.heap_free) + "\n";
+    response += "heap_largest: " + String(memory.heap_max_alloc) + "\n";
+    if (memory.psram_available) {
+        response += "psram: " + String(memory.psram_free) + " bytes free / " +
+                    String(memory.psram_total) + " bytes total\n";
+        response += "psram_largest: " + String(memory.psram_max_alloc) + " bytes\n";
+    } else {
+        response += "psram: unavailable\n";
+    }
+    return;
+}
+
+void dispatch_command(const char *line, String &response) {
+    String cmd = String(line);
+    cmd.trim();
+    String upper = cmd;
+    upper.toUpperCase();
+
+    if (upper == "STATUS") {
+        format_command_status(response);
+        return;
+    }
+
+    dispatch_other_command(line, cmd, upper, response);
 }
