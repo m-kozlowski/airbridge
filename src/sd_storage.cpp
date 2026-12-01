@@ -2282,7 +2282,7 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
             if (position && position->cluster) {
                 char volume[4];
                 snprintf(volume, sizeof(volume), "%u:/", unsigned(local_fat_drive));
-                result = f_opendir_cursor(cursor, volume, position->cluster,
+                result = f_opendir_cursor(cursor, volume, native, position->cluster,
                                           position->parent, position->offset);
             } else {
                 // The first cursor must be the root of the audited namespace.
@@ -2294,8 +2294,6 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
             if (probe) probe->dir_us += uint32_t(micros() - start);
 #endif
             if (result != FR_OK) {
-                if (position && (result == FR_INVALID_OBJECT || result == FR_INVALID_PARAMETER))
-                    position->epoch = 0;
                 missing_directory_ = missing_ = result == FR_NO_FILE || result == FR_NO_PATH;
                 delete cursor;
                 return false;

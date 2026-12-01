@@ -7,8 +7,9 @@ extern "C" {
  * cluster before advancing to the next physical directory offset. */
 FRESULT f_readdir_cluster(FF_DIR *directory, FILINFO *entry, DWORD *cluster);
 /* volume must name the FAT root (e.g. "0:/"). The namespace must be unchanged.
- * Validates . and .. before seeking; UINT32_MAX means end of directory. */
-FRESULT f_opendir_cursor(FF_DIR *directory, const TCHAR *volume,
+ * Validates . and .. or reopens path and checks its cluster before seeking.
+ * parent=0 always uses path. UINT32_MAX means end of directory. */
+FRESULT f_opendir_cursor(FF_DIR *directory, const TCHAR *volume, const TCHAR *path,
                          DWORD cluster, DWORD parent, DWORD offset);
 #ifdef __cplusplus
 }

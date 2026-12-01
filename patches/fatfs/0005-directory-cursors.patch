@@ -31,11 +31,10 @@
  				res = dir_next(dp, 0);		/* Increment index for next */
  				if (res == FR_NO_FILE) res = FR_OK;	/* Ignore end of directory now */
  			}
-@@ -4759,6 +4762,63 @@
- 		}
+@@ -4760,6 +4763,89 @@
  	}
  	LEAVE_FF(fs, res);
-+}
+ }
 +
 +FRESULT f_readdir (FF_DIR* dp, FILINFO* fno)
 +{
@@ -44,14 +43,14 @@
 +
 +/* The caller binds this token to an unchanged mounted namespace. Never use
 + * cluster/offset as an identity across writes or a volume remount. */
-+FRESULT f_opendir_cursor (FF_DIR* dp, const TCHAR* volume,
-+                         DWORD cluster, DWORD parent, DWORD offset)
++static FRESULT open_directory_cluster (FF_DIR* dp, const TCHAR* volume,
++                                       DWORD cluster, DWORD parent)
 +{
 +    FATFS* fs;
 +    FRESULT res;
 +    if (!dp || !volume || (strcmp(volume, "/") &&
 +        !(volume[0] >= '0' && volume[0] <= '9' && !strcmp(volume + 1, ":/"))) ||
-+        cluster < 2 || (offset != 0xFFFFFFFF && offset % SZDIRE))
++        cluster < 2)
 +        return FR_INVALID_PARAMETER;
 +    res = f_opendir(dp, volume);
 +    if (res != FR_OK) return res;
@@ -81,8 +80,6 @@
 +                if (!dp->obj.lockid) res = FR_TOO_MANY_OPEN_FILES;
 +            }
 +#endif
-+            if (res == FR_OK) res = dir_sdi(dp, offset == 0xFFFFFFFF ? 0 : offset);
-+            if (res == FR_OK && offset == 0xFFFFFFFF) dp->sect = 0;
 +        }
 +        if (res != FR_OK) {
 +#if FF_FS_LOCK
@@ -92,6 +89,35 @@
 +        }
 +    }
 +    LEAVE_FF(fs, res);
- }
++}
++/* Root-child directories use their path, independent of nonstandard '..'.
++ * A day with nonstandard dot entries gets the same path-based identity check.
++ * I/O errors do not fall back, and a different cluster is never accepted. */
++FRESULT f_opendir_cursor (FF_DIR* dp, const TCHAR* volume, const TCHAR* path,
++                         DWORD cluster, DWORD parent, DWORD offset)
++{
++    FATFS* fs;
++    FRESULT res;
++    if (!dp || !path || !*path || cluster < 2 ||
++        (offset != 0xFFFFFFFF && offset % SZDIRE)) return FR_INVALID_PARAMETER;
++    res = parent ? open_directory_cluster(dp, volume, cluster, parent) : FR_INVALID_OBJECT;
++    if (res == FR_INVALID_OBJECT) res = f_opendir(dp, path);
++    if (res != FR_OK) return res;
++    res = validate(&dp->obj, &fs);
++    if (res == FR_OK) {
++        if (dp->obj.sclust != cluster) res = FR_INVALID_OBJECT;
++        if (res == FR_OK) res = dir_sdi(dp, offset == 0xFFFFFFFF ? 0 : offset);
++        if (res == FR_OK && offset == 0xFFFFFFFF) dp->sect = 0;
++        if (res != FR_OK) {
++#if FF_FS_LOCK
++            if (dp->obj.lockid) dec_share(dp->obj.lockid);
++#endif
++            dp->obj.fs = 0;
++        }
++    }
++    LEAVE_FF(fs, res);
++}
++
+ 
  
  
