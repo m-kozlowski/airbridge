@@ -5,10 +5,91 @@ namespace StorageBanks { struct FileIo; }
 #include <stdio.h>
 #include <type_traits>
 #include "memory_manager.h"
+#include <Arduino.h>
 
 // Fixed-name monthly banks. Logical keys and payload codecs belong to callers;
 // tombstones prevent interrupted legacy imports from resurrecting removed work.
 namespace StorageMonths {
+// RAM certificates contain a 128-bit SHA-256 prefix, as cleanup proofs do.
+// Header/size checks still run on every open. Only full body verification
+// can insert a certificate; external changes discard the entire set.
+struct VerificationCache {
+    static constexpr unsigned CAPACITY = 256;
+    uint8_t (*keys)[16] = nullptr;
+    uint64_t epoch = 0;
+    uint32_t mount = 0, revision = 0;
+    unsigned count = 0, next = 0;
+    bool allocating = false;
+    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    void clear() {
+        portENTER_CRITICAL(&mux);
+        count = next = 0;
+        portEXIT_CRITICAL(&mux);
+    }
+    void bind(uint64_t e, uint32_t m, uint32_t r) {
+        if (e != epoch || m != mount || r != revision) {
+            count = next = 0;
+            epoch = e; mount = m; revision = r;
+        }
+    }
+    template<class Bank>
+    bool key(const char *prefix, const Bank &bank, uint8_t (&out)[32]) {
+        StorageBanks::Digest digest;
+        return digest.add(reinterpret_cast<const uint8_t *>(prefix), strlen(prefix) + 1) &&
+            digest.add(reinterpret_cast<const uint8_t *>(&bank.generation), sizeof(bank.generation)) &&
+            digest.add(reinterpret_cast<const uint8_t *>(&bank.count), sizeof(bank.count)) &&
+            digest.add(bank.digest, sizeof(bank.digest)) && digest.finish(out);
+    }
+    template<class Bank>
+    bool contains(const char *prefix, const Bank &bank) {
+        uint8_t hash[32];
+        if (!key(prefix, bank, hash)) return false;
+        const auto e = SdStorage::card_epoch();
+        const auto m = SdStorage::mount_revision();
+        const auto r = SdStorage::files_revision();
+        bool found = false;
+        portENTER_CRITICAL(&mux);
+        bind(e, m, r);
+        for (unsigned i = 0; i < count; ++i) {
+            if (!memcmp(keys[i], hash, 16)) { found = true; break; }
+        }
+        portEXIT_CRITICAL(&mux);
+        return found;
+    }
+    template<class Bank>
+    void remember(const char *prefix, const Bank &bank) {
+        uint8_t hash[32];
+        if (!key(prefix, bank, hash)) return;
+        portENTER_CRITICAL(&mux);
+        const bool allocate = !keys && !allocating;
+        if (allocate) allocating = true;
+        portEXIT_CRITICAL(&mux);
+        auto *fresh = allocate ? static_cast<uint8_t (*)[16]>(
+            aircannect::Memory::alloc_large(CAPACITY * 16, false)) : nullptr;
+        const auto e = SdStorage::card_epoch();
+        const auto m = SdStorage::mount_revision();
+        const auto r = SdStorage::files_revision();
+        portENTER_CRITICAL(&mux);
+        bind(e, m, r);
+        if (allocate) allocating = false;
+        if (!keys) { keys = fresh; fresh = nullptr; }
+        if (keys) {
+            bool found = false;
+            for (unsigned i = 0; i < count; ++i) {
+                if (!memcmp(keys[i], hash, 16)) { found = true; break; }
+            }
+            if (!found) {
+                memcpy(keys[next], hash, 16);
+                next = (next + 1) % CAPACITY;
+                count = std::min<unsigned>(count + 1, CAPACITY);
+            }
+        }
+        portEXIT_CRITICAL(&mux);
+        aircannect::Memory::free(fresh);
+    }
+};
+inline VerificationCache verification;
+
 enum class State { Missing, Ready, Invalid, Failed };
 
 template<class Table>
@@ -63,11 +144,19 @@ struct Table {
         }
         static bool retain(const Row &old, const Row &next) { return strcmp(old.key, next.key); }
         static void retire(Row &) {}
+        template<class Bank>
+        static bool verified(const char *prefix, const Bank &bank) {
+            return verification.contains(prefix, bank);
+        }
+        template<class Bank>
+        static void remember(const char *prefix, const Bank &bank) {
+            verification.remember(prefix, bank);
+        }
     };
     // Only the newest valid bank is authoritative here. A failed candidate
     // may be replaced from that bank; I/O errors and foreign formats still
     // abort. Reports retain their stricter two-generation protection policy.
-    using Engine = StorageBanks::Rewrite<Traits, Io, true, true>;
+    using Engine = StorageBanks::Rewrite<Traits, Io, true, true, true>;
     using Read = StorageBanks::Read<Traits, Io>;
     using Visitor = typename Engine::Visitor;
     using Checkpoint = bool (*)(void *);
@@ -110,6 +199,7 @@ struct Table {
                          Visitor visit, void *context, Checkpoint checkpoint = nullptr, void *owner = nullptr,
                            const typename Engine::Bank *verified = nullptr) {
         work.engine.reset();
+        work.engine.reuse_verified = true;
         if (verified) {
             work.engine.banks[0]=verified[0]; work.engine.banks[1]=verified[1];
             work.engine.walk_phase=2;
@@ -275,16 +365,27 @@ struct Table {
         auto &e = work.engine;
         e.append = append; e.append_count = count;
         for (;;) {
-            if (checkpoint && !checkpoint(owner)) return false;
+            if (checkpoint && !checkpoint(owner)) {
+                verification.clear();
+                return false;
+            }
             const auto phase = e.phase;
             const auto walk = e.walk_phase;
             const auto offset = e.offset;
             const auto pending = e.pending_input;
             if (e.template step<std::is_same<Io, StorageBanks::SessionIo>::value>(
                        access, prefix, keep, context, work.bytes, work.reader,
-                       sizeof(work.bytes), nullptr, added)) return access.valid();
+                       sizeof(work.bytes), nullptr, added)) {
+                const bool valid = access.valid();
+                if (!valid) verification.clear();
+                return valid;
+            }
             if (phase == e.phase && walk == e.walk_phase && offset == e.offset &&
-                pending == e.pending_input) { work.reader.reader.close(); return false; }
+                pending == e.pending_input) {
+                work.reader.reader.close();
+                verification.clear();
+                return false;
+            }
         }
     }
 };

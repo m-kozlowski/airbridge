@@ -65,7 +65,7 @@ struct Buffer {
     Buffer &operator=(const Buffer &) = delete;
 };
 
-template<class Traits, class Io = SessionIo>
+template<class Traits, class Io = SessionIo, bool Cached = false>
 struct Walk {
     using Lookup = typename Traits::State;
     using Row = typename Traits::Row;
@@ -79,10 +79,11 @@ struct Walk {
     uint32_t offset = 0;
     unsigned walk_phase = 0; // validate 0/1, enumerate 0/1, complete
     bool validated_header = false;
+    bool reuse_verified = false;
     int newest = -1;
     void reset_walk() {
         banks[0] = {}; banks[1] = {}; rows.reset(); whole.reset();
-        offset = walk_phase = 0; validated_header = false; newest = -1;
+        offset = walk_phase = 0; validated_header = reuse_verified = false; newest = -1;
     }
     bool bound(const uint8_t *bytes, const Bank &bank) const {
         return SdStorage::get_le32(bytes + 12) == bank.generation &&
@@ -117,6 +118,9 @@ struct Walk {
             if (reader.read_at(0, block, HEADER_BYTES) != true) return Lookup::Failed;
             if (validated_header || walk_phase >= 2) {
                 if (!bound(block, bank)) return Lookup::Invalid;
+                if constexpr (Cached) {
+                    if (reuse_verified) validated_header = true;
+                }
             } else {
                 bank.foreign = memcmp(block, Traits::MAGIC, 8) || SdStorage::get_le16(block + 8) != Traits::VERSION ||
                     SdStorage::get_le16(block + 10) != ROW_BYTES || SdStorage::get_le32(block + 20) != Traits::identity(prefix);
@@ -128,6 +132,11 @@ struct Walk {
                 if (!bank.generation || (bank.generation & 1) != slot || bank.count > MAX_ROWS) { next(); return Lookup::Missing; }
                 const uint64_t expected = HEADER_BYTES + uint64_t(bank.count) * ROW_BYTES + FOOTER_BYTES;
                 if (reader.size() != expected) { bank.torn = reader.size() < expected; next(); return Lookup::Missing; }
+                if constexpr (Cached) {
+                    if (reuse_verified && !visitor && Traits::verified(prefix, bank)) {
+                        bank.state = Lookup::Ready; next(); return Lookup::Missing;
+                    }
+                }
                 if (!whole.add(block, HEADER_BYTES)) return Lookup::Failed;
                 validated_header = true;
             }
@@ -165,6 +174,9 @@ struct Walk {
             bank.state = memcmp(hash, bank.digest, 32) ? Lookup::Invalid : Lookup::Ready;
             if (!whole.snapshot(hash)) return Lookup::Failed;
             if (memcmp(hash, block, FOOTER_BYTES)) bank.state = Lookup::Invalid;
+            if constexpr (Cached) {
+                if (bank.state == Lookup::Ready) Traits::remember(prefix, bank);
+            }
         }
         next();
         return walk_phase == 4 ? Lookup::Ready : Lookup::Missing;
@@ -210,9 +222,9 @@ struct AppendRows<Row, true> {
     bool appending() const { return append != nullptr; }
 };
 
-template<class Traits, class Io = SessionIo, bool Bulk = false, bool RepairInvalid = false>
-struct Rewrite : Walk<Traits, Io>, AppendRows<typename Traits::Row, Bulk> {
-    using Base = Walk<Traits, Io>;
+template<class Traits, class Io = SessionIo, bool Bulk = false, bool RepairInvalid = false, bool Cached = false>
+struct Rewrite : Walk<Traits, Io, Cached>, AppendRows<typename Traits::Row, Bulk> {
+    using Base = Walk<Traits, Io, Cached>;
     using typename Base::Lookup;
     using typename Base::Row;
     using typename Base::Visitor;
