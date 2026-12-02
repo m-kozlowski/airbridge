@@ -440,7 +440,7 @@ static bool read_numeric_variable(const char *name, int16_t &value,
         uint32_t parsed = 0;
         queries++;
         const uint16_t remaining_ms = PLD_SAMPLE_WINDOW_MS - offset;
-        const auto result = Arbiter::read_var_hex(name, CMD_SRC_PLD, CMD_PRIO_LOW,
+        const auto result = Arbiter::read_var_hex(name, CMD_SRC_INTERNAL, CMD_PRIO_LOW,
                                                   parsed, POLL_TIMEOUT_MS, &trace, remaining_ms);
         if (result == Arbiter::VarResult::Ok) {
             const int32_t tx = int32_t(trace.sent_ms - target_ms);
@@ -450,21 +450,16 @@ static bool read_numeric_variable(const char *name, int16_t &value,
                 trace.outcome = "outside_window";
             else {
                 value = static_cast<int16_t>(parsed);
-                Log::logf(CAT_EDF, LOG_DEBUG, "PLD #%s slot=%lu raw=%d tx=%lu rx=%lu\n",
-                          name, (unsigned long)slot, int(value),
-                          (unsigned long)trace.sent_ms, (unsigned long)trace.received_ms);
                 return true;
             }
         }
     }
 
-    // Temporary attribution until the overnight PLD capture.
-    const auto other = Arbiter::AcquisitionWindow::longest_other(target_ms + PLD_SAMPLE_WINDOW_MS);
     Log::logf(CAT_EDF, LOG_WARN,
-              "PLD #%s result=%s queue=%lums sent=%u wait=%lums t=%lu slot=%lu left=%ldms other=%s other_ms=%lu\n",
+              "PLD #%s result=%s queue=%lums sent=%u wait=%lums t=%lu slot=%lu left=%ldms\n",
               name, trace.outcome, (unsigned long)trace.queue_ms, unsigned(trace.sent),
               (unsigned long)trace.wait_ms, millis(), (unsigned long)slot,
-              (long)PLD_SAMPLE_WINDOW_MS - offset, other.command, (unsigned long)other.ms);
+              (long)PLD_SAMPLE_WINDOW_MS - offset);
     return false;
 }
 

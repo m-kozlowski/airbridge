@@ -9,7 +9,6 @@ typedef enum {
     CMD_SRC_TCP,
     CMD_SRC_INTERNAL,
     CMD_SRC_OTA,
-    CMD_SRC_PLD,
 } cmd_source_t;
 
 typedef enum {
@@ -94,16 +93,9 @@ namespace Arbiter {
     // capped at one second. Already dispatched UART work is not cut off.
     class AcquisitionWindow {
     public:
-        struct Occupant {
-            char command[9] = "none";
-            uint32_t ms = 0;
-        };
-
         // Wire time of an OXH already entering TX, its guard and tick rounding.
         static uint32_t lead_ms();
         static bool active();
-        // Longest overlapping non-PLD transaction, including one still on the wire.
-        static Occupant longest_other(uint32_t until_ms);
         explicit AcquisitionWindow(uint32_t until_ms, uint32_t oxh_from_ms = 0);
         ~AcquisitionWindow();
         AcquisitionWindow(const AcquisitionWindow &) = delete;
