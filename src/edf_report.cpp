@@ -3170,44 +3170,87 @@ bool retire_index(const SdStorage::Session &session) {
     return true;
 }
 
-ReportArtifact::Lookup index_shape(const aircannect::LargeTextBuffer &body) {
-    // Old root documents have no kind tag. Recognize only the exact compact
-    // schema emitted by days_json; unknown/future documents are not garbage.
+// ArduinoJson interns strings inside each document. Keep distinct publication
+// hashes from thousands of nights out of a single string pool.
+struct IndexRowInput {
+    const char *at;
+    const char *end;
+    int read() { return at == end ? -1 : uint8_t(*at++); }
+    size_t readBytes(char *out, size_t count) {
+        count = std::min(count, size_t(end - at));
+        memcpy(out, at, count); at += count;
+        return count;
+    }
+};
+
+ReportArtifact::Lookup index_shape(const aircannect::LargeTextBuffer &body,
+        bool (*reference)(JsonObjectConst) = nullptr, bool retained = false, Payload *stale = nullptr) {
+    using ReportArtifact::Lookup;
+    const char *text = body.c_str(), *end = text + body.length();
+    const char *days = strstr(text, ",\"days\":[");
+    if (!days || days - text > 256) return Lookup::Invalid;
+    // The durable producer writes both arrays consecutively. Reconstitute
+    // just the envelope for the same strict field and compact-length checks.
+    const char *at = days + strlen(",\"days\":[");
     aircannect::JsonAllocator allocator(false);
     JsonDocument parsed(&allocator);
-    const auto error = deserializeJson(parsed, body.c_str(), body.length());
-    if (error == DeserializationError::NoMemory) return ReportArtifact::Lookup::Failed;
+    for (bool periods : {false, true}) {
+        unsigned count = 0;
+        while (at < end && *at != ']') {
+            if (count++ && *at++ != ',') return Lookup::Invalid;
+            if (at >= end || *at != '{' || (periods && count > sizeof(PERIODS)/sizeof(PERIODS[0]))) return Lookup::Invalid;
+            IndexRowInput input{at, at + std::min<size_t>(end - at, 512)};
+            const auto error = deserializeJson(parsed, input);
+            if (error == DeserializationError::NoMemory) return Lookup::Failed;
+            if (error || measureJson(parsed) != size_t(input.at - at)) return Lookup::Invalid;
+            at = input.at;
+            const auto row = parsed.as<JsonObjectConst>();
+            const auto ref = periods ? row : row["publication"].as<JsonObjectConst>();
+            if (periods) {
+                const uint16_t span = row["period"];
+                if (row.size() != 5 || std::find(std::begin(PERIODS), std::end(PERIODS), span) == std::end(PERIODS))
+                    return Lookup::Invalid;
+            } else if (!row["day"].is<uint16_t>() || !row["session_count"].is<uint32_t>() ||
+                       (row.size() != 2 && (row.size() != 5 || ref.size() != 3 ||
+                        !aircannect::sha256_text_valid(row["identity"].as<const char *>())))) return Lookup::Invalid;
+            if (!ref.isNull()) {
+                const char *day = ref["day"];
+                if (!row["stale"].is<bool>() || !day || strlen(day) != 8 || strspn(day, "0123456789") != 8 ||
+                    !aircannect::sha256_text_valid(ref["digest"].as<const char *>()) ||
+                    !ref["bytes"].is<uint32_t>() || !ref["bytes"].as<uint32_t>()) return Lookup::Invalid;
+                if (reference && !reference(ref)) return Lookup::Failed;
+            }
+            if ((count & 15) == 0) yield_report_cpu();
+        }
+        if (at >= end || *at++ != ']') return Lookup::Invalid;
+        if (!periods) {
+            constexpr char next[] = ",\"periods\":[";
+            if (size_t(end - at) < sizeof(next)-1 || memcmp(at, next, sizeof(next)-1)) return Lookup::Invalid;
+            at += sizeof(next)-1;
+        }
+    }
+    // Completed HTTP jobs can also carry oximetry and selection fields.
+    // Their day/period arrays come from this same owner.
+    if (retained) return Lookup::Ready;
+    aircannect::LargeTextBuffer envelope(512, 0);
+    if (end - at > 240) return Lookup::Invalid;
+    if (!envelope.append(text, days - text) || !envelope.append(",\"days\":[],\"periods\":[]") ||
+        !envelope.append(at, end - at)) return Lookup::Failed;
+    const auto error = deserializeJson(parsed, envelope.c_str(), envelope.length());
+    if (error == DeserializationError::NoMemory) return Lookup::Failed;
     const auto root = parsed.as<JsonObjectConst>();
-    // Recognize previously written counters as well, so GC can retire old roots.
-    const bool counters = root.size() == 7 && root["revision"].is<uint32_t>() &&
-        root["data_revision"].is<uint32_t>();
+    const bool counters = root.size() == 7 && root["revision"].is<uint32_t>() && root["data_revision"].is<uint32_t>();
     if (error || (root.size() != 5 && !counters) || root["source"] != "edf" ||
-        !aircannect::sha256_text_valid(root["dataset"].as<const char *>()) ||
-        !root["partial"].is<bool>() || !root["days"].is<JsonArrayConst>() ||
-        !root["periods"].is<JsonArrayConst>() || measureJson(parsed) != body.length())
-        return ReportArtifact::Lookup::Invalid;
-    const auto publication = [](JsonObjectConst value) {
-        const char *day = value["day"];
-        return day && strlen(day) == 8 && strspn(day, "0123456789") == 8 &&
-            aircannect::sha256_text_valid(value["digest"].as<const char *>()) &&
-            value["bytes"].is<uint32_t>() && value["bytes"].as<uint32_t>() > 0;
-    };
-    for (JsonObjectConst day : root["days"].as<JsonArrayConst>()) {
-        if (!day["day"].is<uint16_t>() || !day["session_count"].is<uint32_t>() ||
-            (day.size() != 2 && day.size() != 5)) return ReportArtifact::Lookup::Invalid;
-        if (day.size() == 5 && (day["publication"].as<JsonObjectConst>().size() != 3 ||
-            !publication(day["publication"]) || !day["stale"].is<bool>() ||
-            !aircannect::sha256_text_valid(day["identity"].as<const char *>())))
-            return ReportArtifact::Lookup::Invalid;
+        !aircannect::sha256_text_valid(root["dataset"].as<const char *>()) || !root["partial"].is<bool>() ||
+        !root["days"].is<JsonArrayConst>() || !root["periods"].is<JsonArrayConst>() ||
+        measureJson(parsed) != envelope.length()) return Lookup::Invalid;
+    if (stale) {
+        start_json(*stale, revision() + 1, __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE));
+        if (!stale->print("\"dataset\":\"%s\",\"partial\":%s,\"stale\":true", root["dataset"].as<const char *>(),
+                          root["partial"].as<bool>() ? "true" : "false") || !stale->append(days, at - days))
+            return Lookup::Failed;
     }
-    if (root["periods"].size() > sizeof(PERIODS) / sizeof(PERIODS[0])) return ReportArtifact::Lookup::Invalid;
-    for (JsonObjectConst period : root["periods"].as<JsonArrayConst>()) {
-        const uint16_t length = period["period"];
-        if (period.size() != 5 || !publication(period) || !period["stale"].is<bool>() ||
-            std::find(std::begin(PERIODS), std::end(PERIODS), length) == std::end(PERIODS))
-            return ReportArtifact::Lookup::Invalid;
-    }
-    return ReportArtifact::Lookup::Ready;
+    return Lookup::Ready;
 }
 
 bool index_cleanup_pending() {
@@ -4137,21 +4180,14 @@ void clear_assembly(Job &job) {
 
 // A collection proof lives for one unchanged set of publications. Only small documents
 // are traversed; numeric payloads are never rehashed to decide reachability.
-bool retain_index_refs(const JsonDocument &json) {
-    for (const char *name : {"days", "periods"}) for (JsonObjectConst item : json[name].as<JsonArrayConst>()) {
-        const auto ref = !strcmp(name, "days") ? item["publication"].as<JsonObjectConst>() : item;
-        if (ref.isNull()) continue;
-        // Older empty-card backfill published the zero-day sentinel.
-        // That directory is outside GC's valid date range and remains
-        // untouched; its references must not block other days forever.
-        if (ref["day"] == "19700101") continue;
-        CleanupAnchor anchor; size_t decoded;
-        if (!catalog_day(ref["day"], anchor.day) ||
-            !aircannect::hex_decode(ref["digest"], 64, anchor.digest, 32, decoded)) return false;
-        anchor.bytes = ref["bytes"];
-        if (!artifact_cleanup.anchors.append(reinterpret_cast<const char *>(&anchor), sizeof(anchor))) return false;
-    }
-    return true;
+bool retain_index_ref(JsonObjectConst ref) {
+    // Older empty-card backfills referenced the zero-day sentinel.
+    if (ref["day"] == "19700101") return true;
+    CleanupAnchor anchor; size_t decoded;
+    if (!catalog_day(ref["day"], anchor.day) ||
+        !aircannect::hex_decode(ref["digest"], 64, anchor.digest, 32, decoded)) return false;
+    anchor.bytes = ref["bytes"];
+    return artifact_cleanup.anchors.append(reinterpret_cast<const char *>(&anchor), sizeof(anchor));
 }
 
 struct DayCleanup {
@@ -4450,11 +4486,9 @@ struct DayCleanup {
             if (use) ++job.readers;
             xSemaphoreGive(mutex);
             if (!use) continue;
-            aircannect::JsonAllocator allocator(false);
-            JsonDocument json(&allocator);
-            const auto error = deserializeJson(json, job.body.c_str(), job.body.length());
+            const bool ok = visit(job.body);
             --job.readers;
-            if (error || !visit(json)) return false;
+            if (!ok) return false;
         }
         return true;
     }
@@ -4518,7 +4552,10 @@ struct DayCleanup {
                 CleanupAnchor anchor; memcpy(&anchor, artifact_cleanup.anchors.c_str() + at, sizeof(anchor));
                 if (anchor.day == day && !content(anchor.digest, anchor.bytes, true, true)) return Lookup::Invalid;
             }
-            if (!retained(Action::Prepare, day, [&](const JsonDocument &json) {
+            if (!retained(Action::Prepare, day, [&](const Payload &payload) {
+                aircannect::JsonAllocator allocator(false);
+                JsonDocument json(&allocator);
+                if (deserializeJson(json, payload.c_str(), payload.length())) return false;
                 for (JsonObjectConst item : json["artifacts"].as<JsonArrayConst>())
                     if (!reference(item, false, true)) return false;
                 for (JsonObjectConst item : json["event_groups"].as<JsonArrayConst>())
@@ -4941,11 +4978,9 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
             const bool read = ReportArtifact::document_read(session, Paths::index, document,
                 body, nullptr, false, cleanup_cancelled, context, true);
             if (body.length() > before) ++artifact_cleanup.grants_with_progress;
-            if (!read || index_shape(body) != ReportArtifact::Lookup::Ready) return false;
-            aircannect::JsonAllocator allocator(false); JsonDocument json(&allocator);
-            if (deserializeJson(json, body.c_str(), body.length())) return false;
+            if (!read) return false;
             const size_t accepted = artifact_cleanup.anchors.length();
-            if (!retain_index_refs(json)) {
+            if (index_shape(body, retain_index_ref) != ReportArtifact::Lookup::Ready) {
                 artifact_cleanup.anchors.truncate(accepted);
                 return false;
             }
@@ -4954,7 +4989,9 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
         }
         if (artifact_cleanup.discovery_slot == 2) {
             const size_t accepted = artifact_cleanup.anchors.length();
-            if (!DayCleanup::retained(Action::Days, 0, retain_index_refs)) {
+            if (!DayCleanup::retained(Action::Days, 0, [](const Payload &body) {
+                return index_shape(body, retain_index_ref, true) == ReportArtifact::Lookup::Ready;
+            })) {
                 artifact_cleanup.anchors.truncate(accepted);
                 return false;
             }
@@ -5464,19 +5501,8 @@ bool work_once() {
         if (ReportArtifact::document_lookup(session, Paths::index, nullptr, document) == ReportArtifact::Lookup::Ready &&
             ReportArtifact::document_read(session, Paths::index, document, saved, nullptr) &&
             saved.length()) {
-            aircannect::JsonAllocator allocator(false);
-            JsonDocument parsed(&allocator);
-            if (!deserializeJson(parsed, saved.c_str(), saved.length()) && parsed["source"] == "edf" &&
-                parsed["days"].is<JsonArrayConst>() && parsed["periods"].is<JsonArrayConst>() &&
-                aircannect::sha256_text_valid(parsed["dataset"].as<const char *>())) {
-                parsed["stale"] = true;
-                parsed["revision"] = revision() + 1;
-                parsed["data_revision"] = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
-                const size_t written = serializeJson(parsed, job->body);
-                recovered_index = job->body.good() && written == measureJson(parsed) &&
-                    job->body.remove_suffix('}') && ReportOximetry::days(session, job->body, job->archive) &&
-                    job->body.append("}");
-            }
+            recovered_index = index_shape(saved, nullptr, false, &job->body) == ReportArtifact::Lookup::Ready &&
+                ReportOximetry::days(session, job->body, job->archive) && job->body.append("}");
             if (!recovered_index) job->body.clear();
         }
     }
