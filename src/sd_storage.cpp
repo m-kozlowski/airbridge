@@ -2289,6 +2289,35 @@ bool Session::ensure_parent(const char *path, bool notify) const {
 #endif
 }
 
+#if AB_STORAGE_HAS_SDCARD
+static FRESULT open_input(FIL *input, const char *path, const char *native, uint32_t lease) {
+    // All reads run on sd_io. Only canonical children of one DATALOG day can
+    // reuse its lookup, until a new grant, mount or DATALOG mutation.
+    if (strncmp(path, "/DATALOG/", 9) || strspn(path + 9, "0123456789") != 8 ||
+        path[17] != '/' || !path[18] || strpbrk(path + 18, "/\\:") || path[18] == '.')
+        return f_open(input, native, FA_READ);
+
+    static struct {
+        uint32_t lease, mount, revision;
+        char day[8];
+        DWORD cluster;
+    } last{};
+    const auto revision = __atomic_load_n(&directory_generation, __ATOMIC_ACQUIRE);
+    const auto mount = mount_revision();
+    if (last.lease != lease || last.revision != revision || last.mount != mount ||
+        memcmp(last.day, path + 9, sizeof(last.day))) {
+        last.lease = lease;
+        last.revision = revision;
+        last.mount = mount;
+        memcpy(last.day, path + 9, sizeof(last.day));
+        last.cluster = 0;
+    }
+    const auto result = f_open_sibling(input, native, path + 18, &last.cluster);
+    if (result != FR_OK) last.cluster = 0;
+    return result;
+}
+#endif
+
 bool Reader::open(const Session &session, const char *path, bool directory, bool read_modified,
                   DirectoryCursor *position) {
     close();
@@ -2351,7 +2380,7 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
         if (!fat_path(path, native)) return false;
         auto *input = new (std::nothrow) FIL{};
         if (!input) return false;
-        const auto result = f_open(input, native, FA_READ);
+        const auto result = open_input(input, path, native, session.generation_);
         if (result != FR_OK) {
             missing_ = result == FR_NO_FILE || result == FR_NO_PATH;
             delete input;

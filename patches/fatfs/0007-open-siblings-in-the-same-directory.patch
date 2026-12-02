@@ -1,0 +1,101 @@
+--- a/ff.c
++++ b/ff.c
+@@ -3726,14 +3726,14 @@
+ /*-----------------------------------------------------------------------*/
+ /* Open or Create a File                                                 */
+ /*-----------------------------------------------------------------------*/
+-
++
+-FRESULT f_open (
++static FRESULT open_file (
+-	FIL* fp,			/* Pointer to the blank file object */
++	FIL* fp,			/* Pointer to the blank file object */
+-	const TCHAR* path,	/* Pointer to the file name */
++	const TCHAR* path,	/* Pointer to the file name */
+-	BYTE mode			/* Access mode and open mode flags */
++	BYTE mode, const TCHAR* leaf, DWORD* parent
+ )
+ {
+-	FRESULT res;
++	FRESULT res;
+-	FF_DIR dj;
++	FF_DIR dj;
+-	FATFS *fs;
++	FATFS *fs;
+ #if !FF_FS_READONLY
+@@ -3743,19 +3743,28 @@
+ #endif
+-	DEF_NAMBUF
++	DEF_NAMBUF
+-
++
+-
++
+-	if (!fp) return FR_INVALID_OBJECT;
++	if (!fp) return FR_INVALID_OBJECT;
+-
++
+-	/* Get logical drive number */
++	/* Get logical drive number */
+-	mode &= FF_FS_READONLY ? FA_READ : FA_READ | FA_WRITE | FA_CREATE_ALWAYS | FA_CREATE_NEW | FA_OPEN_ALWAYS | FA_OPEN_APPEND;
++	mode &= FF_FS_READONLY ? FA_READ : FA_READ | FA_WRITE | FA_CREATE_ALWAYS | FA_CREATE_NEW | FA_OPEN_ALWAYS | FA_OPEN_APPEND;
+-	res = mount_volume(&path, &fs, mode);
++	res = mount_volume(&path, &fs, mode);
+-	if (res == FR_OK) {
++	if (res == FR_OK) {
+-		dj.obj.fs = fs;
++		dj.obj.fs = fs;
+-		INIT_NAMBUF(fs);
++		INIT_NAMBUF(fs);
+-		res = follow_path(&dj, path);	/* Follow the file path */
++		if (parent && *parent && fs->fs_type <= FS_FAT32) {
++			dj.obj.sclust = *parent;
++			res = create_name(&dj, &leaf);
++			if (res == FR_OK && (!(dj.fn[NSFLAG] & NS_LAST) || (dj.fn[NSFLAG] & NS_DOT)))
++				res = FR_INVALID_NAME;
++			if (res == FR_OK) res = dir_find(&dj);
++		} else {
++			res = follow_path(&dj, path);
++		}
++		if (parent && res == FR_OK) *parent = fs->fs_type <= FS_FAT32 ? dj.obj.sclust : 0;
+ #if !FF_FS_READONLY	/* Read/Write configuration */
+-		if (res == FR_OK) {
++		if (res == FR_OK) {
+-			if (dj.fn[NSFLAG] & NS_NONAME) {	/* Origin directory itself? */
++			if (dj.fn[NSFLAG] & NS_NONAME) {	/* Origin directory itself? */
+-				res = FR_INVALID_NAME;
++				res = FR_INVALID_NAME;
+-			}
++			}
+ #if FF_FS_LOCK
+@@ -3937,12 +3946,24 @@
+ #if FF_USE_DYN_BUFFER
+ fail:
+ #endif
+-
++
+-	LEAVE_FF(fs, res);
++	LEAVE_FF(fs, res);
+ }
+-
++
++FRESULT f_open (FIL* fp, const TCHAR* path, BYTE mode)
++{
++	return open_file(fp, path, mode, 0, 0);
++}
++
++/* Read one sibling under a caller-verified, unchanged FAT directory. */
++FRESULT f_open_sibling (FIL* fp, const TCHAR* path, const TCHAR* leaf, DWORD* parent)
++{
++	if (!leaf || !parent) return FR_INVALID_PARAMETER;
++	return open_file(fp, path, FA_READ, leaf, parent);
++}
++
+-
++
+-
++
+-
++
+ /*-----------------------------------------------------------------------*/
+ /* Read File                                                             */
