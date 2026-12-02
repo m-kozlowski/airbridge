@@ -217,17 +217,6 @@ bool same_layout(const V6::BlockRow &old, const Recording &r, const Extent &b) {
 }
 }
 
-bool stage_recording_row(V6::Page &leaf, unsigned slot, const ReportOximetry::Parts &parts,
-                         V6::Ref refs, uint32_t identity_key) {
-    const auto h = leaf.header();
-    V6::RecordingRow row;
-    if (h.kind != V6::Kind::Recordings || slot >= h.count || h.count > V6::RecordingsPerLeaf ||
-        !refs.generation || refs.generation > h.self.generation || !describe_recording(parts, identity_key, row))
-        return false;
-    row.refs = refs;
-    return leaf.put(slot * sizeof(row), &row, sizeof(row));
-}
-
 bool stage_recording_index(V6::RecordingIndex &index, int fd, const V6::Root &published, uint32_t generation,
                            V6::Root &staging, Parts &parts, uint32_t identity_key, bool samples_changed,
                            V6::Page &links_page, PriorBlock load, void *context, V6::RecordingRow *replaced,
@@ -338,16 +327,6 @@ bool stage_recording_index(V6::RecordingIndex &index, int fd, const V6::Root &pu
     staging.high_id = high;
     if (stored) *stored = row;
     return true;
-}
-
-bool recording_original(const V6::RecordingRow &row, const DeviceBinding *binding, Original &out) {
-    const bool live = row.type == V6::RecordingType::Live;
-    if (row.source[sizeof(row.source) - 1] || row.filename[sizeof(row.filename) - 1] ||
-        !*row.source || !row.count || (live && (row.bin_revision || !OximetryCsv::live_file(row.filename))))
-        return false;
-    if (!live && (row.type != V6::RecordingType::Bin || !binding_for(binding, row.source))) return false;
-    return original(out, live, row.source, row.filename, live ? row.source : binding->device,
-                    live ? "" : binding->serial, row.utc_start_ms, row.utc_end_ms);
 }
 
 namespace {

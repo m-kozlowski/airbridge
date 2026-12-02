@@ -74,10 +74,6 @@ struct DeviceBinding {
     }
 };
 
-// A complete original as emitted by ring_csv. refs addresses its list of
-// (block ID, EDF day) pairs, not a second copy of the chart descriptors.
-bool stage_recording_row(V6::Page &leaf, unsigned slot, const ReportOximetry::Parts &parts,
-                         V6::Ref refs, uint32_t identity_key);
 // Read the prior descriptor from a canonical day, never by scan ordinal.
 using PriorBlock = bool (*)(void *, V6::RecordingRef, V6::BlockRow &);
 bool stage_recording_index(V6::RecordingIndex &index, int fd, const V6::Root &published, uint32_t generation,
@@ -88,10 +84,6 @@ bool stage_recording_index(V6::RecordingIndex &index, int fd, const V6::Root &pu
                            bool reconstruct = false);
 bool stage_block(V6::BlockLeaf &leaf, unsigned slot, const ReportOximetry::Part &part, uint32_t identity_key);
 bool restore_block(const V6::BlockRow &row, const DeviceBinding *binding, ReportOximetry::Part &out);
-// The binding is resolved in the same generation as the row; live sources
-// use their directory name and do not need a binding.
-bool recording_original(const V6::RecordingRow &row, const DeviceBinding *binding,
-                        ReportOximetry::Original &out);
 
 struct PageDamage {
     V6::Kind kind{};
