@@ -276,8 +276,10 @@ static void publish_inventory(uint32_t date) {
     portEXIT_CRITICAL(&publication_mux);
 }
 bool finish_day(const char *day) {
+    const uint32_t date = strtoul(day, nullptr, 10);
+    if (date != wanted_day()) return true;
     if (!current()) return false;
-    publish_inventory(strtoul(day, nullptr, 10));
+    publish_inventory(date);
     return true;
 }
 bool finish(const SdStorage::Session &session) {

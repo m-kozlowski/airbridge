@@ -5364,7 +5364,7 @@ bool work_once() {
     finish_maintenance_progress();
     observe_report_jobs(true);
     bool scanned = EdfCatalog::Sources::ready();
-    Job *foreground = nullptr, *days = nullptr, *backfill = nullptr, *early_job = nullptr;
+    Job *foreground = nullptr, *days = nullptr, *backfill = nullptr, *early_job = nullptr, *early_history = nullptr;
     xSemaphoreTake(mutex, portMAX_DELAY);
     for (auto &candidate : jobs) {
         if (candidate.state != JobState::Free && reusable(candidate)) reset_job(candidate);
@@ -5384,9 +5384,13 @@ bool work_once() {
         Job *&oldest = candidate.background ? backfill :
             short_read(candidate.request.action) ? days : foreground;
         if (!oldest || int32_t(candidate.id - oldest->id) < 0) oldest = &candidate;
-        if (!scanned && early_calendar_request(candidate.request, candidate.background) &&
-            (!early_job || int32_t(candidate.id - early_job->id) < 0)) early_job = &candidate;
+        if (!scanned && early_calendar_request(candidate.request, candidate.background)) {
+            Job *&first = candidate.request.action == Action::History ? early_history : early_job;
+            if (!first || int32_t(candidate.id - first->id) < 0) first = &candidate;
+        }
     }
+    // The trend follows the picker and its selected night, including after USB.
+    if (!early_job) early_job = early_history;
     // Serve foreground promptly, but reserve a useful bounded backfill turn
     // after a burst. SD ownership and peer turns remain SdStorage's decision.
     const bool downloading = StorageBrowser::downloading();
@@ -5410,7 +5414,7 @@ bool work_once() {
     if (serve_night) days->selected_before_listing = foreground->id;
     Job *job = space_cleanup.pending || discover_backfill ? nullptr : protected_backfill ? backfill : (serve_night || protected_foreground) ? foreground :
         days ? days : foreground ? foreground : backfill;
-    if (early_job && (!job || !early_calendar_request(job->request, job->background)) &&
+    if (early_job && (!job || job->request.action == Action::History || !early_calendar_request(job->request, job->background)) &&
         (!space_cleanup.pending || early_job->request.action == Action::Days)) job = early_job;
     if (job) {
         job->state = JobState::Running;
@@ -6006,7 +6010,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     Job *slot = nullptr, *delivered = nullptr;
     size_t active = 0;
     bool background_active = false, days_active = false;
-    bool early_active = false, focused_days_active = false;
+    bool early_active = false, early_history_active = false, focused_days_active = false;
     for (auto &job : jobs) {
         if (request.action != Action::Reindex && current_index &&
             !job.recovered_index && !job.cancelled && !job.issue && job.state == JobState::Complete && job.code == 200 &&
@@ -6033,7 +6037,8 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
             portENTER_CRITICAL(&status_mux);
             background_active |= job.background;
             if (!job.cancelled && early_calendar_request(job.request, job.background)) {
-                early_active = true;
+                if (job.request.action == Action::History) early_history_active = true;
+                else early_active = true;
                 focused_days_active |= job.request.action == Action::Days;
             }
             portEXIT_CRITICAL(&status_mux);
@@ -6056,6 +6061,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     // The existing extra slot can serve the picker, then its selected night.
     const bool before_audit = active == SLOT_COUNT && early_calendar_request(request) &&
         (request.action == Action::Days ? !focused_days_active : !early_active) &&
+        (request.action != Action::History || !early_history_active) &&
         !EdfCatalog::Sources::ready() && !EdfCatalog::Sources::failed();
     if (!slot || (active >= SLOT_COUNT && !calendar_slot && !before_audit)) {
         xSemaphoreGive(mutex);
