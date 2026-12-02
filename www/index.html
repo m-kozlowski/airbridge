@@ -2499,15 +2499,22 @@ function applyReportStatus(d) {
   const newArchive = d.report_archive_id !== undefined && d.report_archive_id !== reportArchiveId;
   if (newArchive || (d.report_oximetry_revision !== undefined && d.report_oximetry_revision !== reportArchiveRevision)) {
     const previous = reportPlot.summary?.archiveIndex;
+    // Learning the initial oximetry identity cannot change the CPAP sessions
+    // of a night already being prepared from the live catalog.
+    const picker = reportCalendar.cache;
+    const openingCpapNight = newArchive && (!reportArchiveId || reportArchiveId === '0') &&
+      reportLoading && document.getElementById('reportView').value === 'day' &&
+      picker?.source_audit_pending && picker.days.length && !previous &&
+      (!picker.archive_id || picker.archive_id === d.report_archive_id) && !reportCalendar.days.some(d => d.oximetry);
     reportArchiveRevision = d.report_oximetry_revision ?? reportArchiveRevision;
     if (newArchive) {
       reportArchiveId = d.report_archive_id;
-      invalidateReportDays();
+      if (!openingCpapNight) invalidateReportDays();
       if (previous && !currentReportArchive(previous)) reportPlot.summary.archiveIndex = null;
       if (reportPlot.oxi && !currentReportArchive(reportPlot.oxi)) configureReportOximetry(null);
     }
-    reportCalendar.cache = null;
-    if (source === 'edf' && document.getElementById('p-report').classList.contains('active')) {
+    if (!openingCpapNight) reportCalendar.cache = null;
+    if (!openingCpapNight && source === 'edf' && document.getElementById('p-report').classList.contains('active')) {
       if (reportLoading) { reportDataEpoch++; reportDirty = true; }
       else if ((newArchive && previous && !currentReportArchive(previous)) || reportPlot.summary?.view === 'period') queueReportRefresh();
       else if (reportPlot.summary?.view === 'day') refreshReportOximetry().catch(reportOxiError);
@@ -3020,7 +3027,7 @@ async function loadReport(latest = false, refresh = false) {
     if (focus && day && priorDay === data.day && priorDataset === data.artifact_manifest?.dataset)
       reportPlot.restoreFocus = focus;
     if (source === 'edf' && day && lastStatus.report_available === true && reportArchiveRevision &&
-        reportCalendar.cache && (reportCalendar.cache.archive || 0) !== reportArchiveRevision)
+        reportCalendar.cache && !currentReportArchive(reportCalendar.cache))
       refreshReportOximetry().catch(reportOxiError);
     else if (data.archiveIndex && !reportPlot.oxi) attachReportOximetry(data,data.archiveIndex);
   } catch(e) {
