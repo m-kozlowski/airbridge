@@ -102,7 +102,8 @@ struct Walk {
         auto &path = io.path;
         auto &reader = io.reader;
         if (!Traits::path(prefix, slot, path)) return Lookup::Failed;
-        if (!reader && !reader.open(session, path)) {
+        const bool reopening = !reader;
+        if (reopening && !reader.open(session, path)) {
             if (walk_phase >= 2 || !reader.missing()) return Lookup::Failed;
             bank.state = Lookup::Missing; next(); return Lookup::Missing;
         }
@@ -114,7 +115,7 @@ struct Walk {
             bank.torn = true; bank.foreign = bytes && memcmp(block, Traits::MAGIC, bytes);
             bank.state = Lookup::Invalid; next(); return Lookup::Missing;
         }
-        if (!retained || !validated_header) {
+        if (reopening || !retained || !validated_header) {
             if (reader.read_at(0, block, HEADER_BYTES) != true) return Lookup::Failed;
             if (validated_header || walk_phase >= 2) {
                 if (!bound(block, bank)) return Lookup::Invalid;
@@ -244,20 +245,39 @@ struct Rewrite : Walk<Traits, Io, Cached>, AppendRows<typename Traits::Row, Bulk
         memset(header, 0, sizeof(header)); count = written = 0; pending_rows = pending_input = 0;
         source = -1; phase = Begin;
     }
+    // A caller can retain this writer for one uninterrupted bank update.
+    // On resumption the exact credited prefix is reopened before appending.
+    struct Output {
+        typename Io::Writer writer;
+        uint64_t next = UINT64_MAX;
+        ~Output() { writer.close(); }
+        bool put(const typename Io::Session &session, const char *path, uint64_t at,
+                 const uint8_t *data, size_t size, bool (*cancelled)(void *),
+                 void *context, bool finish = false) {
+            if (at != next) {
+                if (!writer.open(session, path, at, at != 0,
+                        Io::Writer::Mode::Sequential, cancelled, context)) return false;
+            } else if (cancelled && cancelled(context)) return false;
+            next = UINT64_MAX;
+            if (!writer.write(data, size)) return false;
+            if (finish) return writer.finish(at + size);
+            next = at + size;
+            return true;
+        }
+    };
     template<bool Retained = false>
     bool chunk(const typename Io::Session &session, const char *prefix, Visitor keep,
-               void *context, uint8_t *block, BankRead &io, size_t capacity, bool copying, bool (*cancelled)(void *), const Row *added) {
+               void *context, uint8_t *block, BankRead &io, size_t capacity, bool copying,
+               bool (*cancelled)(void *), const Row *added, Output &output) {
         const auto &bank = banks[source];
         if (offset >= bank.count) return true;
         auto &path = io.path;
         if (copying && added && pending_input) {
             if (pending_rows) {
-                typename Io::Writer writer;
                 const size_t bytes = size_t(pending_rows) * ROW_BYTES;
                 if (!Traits::path(prefix, unsigned(source ^ 1), path) ||
-                    !writer.open(session, path, HEADER_BYTES + uint64_t(written) * ROW_BYTES, true,
-                        Io::Writer::Mode::Sequential, cancelled, context) || !writer.write(block, bytes)) return false;
-                writer.close();
+                    !output.put(session, path, HEADER_BYTES + uint64_t(written) * ROW_BYTES,
+                                block, bytes, cancelled, context)) return false;
                 if (!whole.add(block, bytes)) return false;
                 written += pending_rows;
             }
@@ -288,12 +308,9 @@ struct Rewrite : Walk<Traits, Io, Cached>, AppendRows<typename Traits::Row, Bulk
             return true;
         }
         if (copying && used) {
-            typename Io::Writer writer;
             if (!Traits::path(prefix, unsigned(source ^ 1), path) ||
-                !writer.open(session, path, HEADER_BYTES + uint64_t(written) * ROW_BYTES, true,
-                    Io::Writer::Mode::Sequential, cancelled, context) ||
-                !writer.write(block, used)) return false;
-            writer.close();
+                !output.put(session, path, HEADER_BYTES + uint64_t(written) * ROW_BYTES,
+                            block, used, cancelled, context)) return false;
             if (!whole.add(block, used)) return false;
             written += used / ROW_BYTES;
         } else if (!copying) {
@@ -316,6 +333,14 @@ struct Rewrite : Walk<Traits, Io, Cached>, AppendRows<typename Traits::Row, Bulk
     bool step(const typename Io::Session &session, const char *prefix, Visitor keep,
               void *context, uint8_t *block, BankRead &io, size_t capacity,
               bool (*cancelled)(void *), const Row *added = nullptr) {
+        Output output;
+        return step<Retained>(session, prefix, keep, context, block, io, capacity,
+                              cancelled, added, output);
+    }
+    template<bool Retained>
+    bool step(const typename Io::Session &session, const char *prefix, Visitor keep,
+              void *context, uint8_t *block, BankRead &io, size_t capacity,
+              bool (*cancelled)(void *), const Row *added, Output &output) {
         const bool adding = added || this->appending();
         if constexpr (Bulk) if (this->append_count > MAX_ROWS) return false;
         if (phase == Done) return true;
@@ -342,7 +367,7 @@ struct Rewrite : Walk<Traits, Io, Cached>, AppendRows<typename Traits::Row, Bulk
         }
         const auto &bank = banks[source];
         if (phase == Hash) {
-            if (offset < bank.count) { chunk<Retained>(session, prefix, keep, context, block, io, capacity, false, cancelled, added); return false; }
+            if (offset < bank.count) { chunk<Retained>(session, prefix, keep, context, block, io, capacity, false, cancelled, added, output); return false; }
             phase = HashAdded; return false;
         }
         if (phase == HashAdded) {
@@ -370,36 +395,29 @@ struct Rewrite : Walk<Traits, Io, Cached>, AppendRows<typename Traits::Row, Bulk
         auto &path = io.path;
         if (!Traits::path(prefix, unsigned(source ^ 1), path)) return false;
         if (phase == Header) {
-            typename Io::Writer writer;
-            if (!writer.open(session, path, 0, false, Io::Writer::Mode::Sequential, cancelled, context) ||
-                !writer.write(header, sizeof(header))) return false;
-            writer.close(); whole.reset();
+            if (!output.put(session, path, 0, header, sizeof(header), cancelled, context)) return false;
+            whole.reset();
             if (!whole.add(header, sizeof(header))) return false;
             offset = written = pending_input = 0; phase = Copy; return false;
         }
         if (phase == Copy) {
-            if (offset < bank.count) { chunk<Retained>(session, prefix, keep, context, block, io, capacity, true, cancelled, added); return false; }
+            if (offset < bank.count) { chunk<Retained>(session, prefix, keep, context, block, io, capacity, true, cancelled, added, output); return false; }
             phase = CopyAdded; return false;
         }
         if (phase == CopyAdded) {
             if constexpr (Bulk) if (this->append && pending_input < this->append_count) {
                 if (!this->append(pending_input, io.row, context)) return false;
                 Traits::encode(io.row, block);
-                typename Io::Writer writer;
                 const uint64_t bytes = HEADER_BYTES + uint64_t(written) * ROW_BYTES;
-                if (!writer.open(session, path, bytes, true, Io::Writer::Mode::Sequential, cancelled, context) ||
-                    !writer.write(block, ROW_BYTES)) return false;
-                writer.close();
+                if (!output.put(session, path, bytes, block, ROW_BYTES, cancelled, context)) return false;
                 if (!whole.add(block, ROW_BYTES)) return false;
                 ++pending_input; ++written;
                 return false;
             }
             if (added) {
-                Traits::encode(*added, block); typename Io::Writer writer;
+                Traits::encode(*added, block);
                 const uint64_t bytes = HEADER_BYTES + uint64_t(written) * ROW_BYTES;
-                if (!writer.open(session, path, bytes, true, Io::Writer::Mode::Sequential, cancelled, context) ||
-                    !writer.write(block, ROW_BYTES)) return false;
-                writer.close();
+                if (!output.put(session, path, bytes, block, ROW_BYTES, cancelled, context)) return false;
                 if (!whole.add(block, ROW_BYTES)) return false;
                 ++written;
             }
@@ -409,10 +427,8 @@ struct Rewrite : Walk<Traits, Io, Cached>, AppendRows<typename Traits::Row, Bulk
         if (phase == Footer) {
             uint8_t hash[32];
             if (!whole.snapshot(hash)) return false;
-            typename Io::Writer writer;
             const uint64_t bytes = HEADER_BYTES + uint64_t(written) * ROW_BYTES;
-            if (!writer.open(session, path, bytes, true, Io::Writer::Mode::Sequential, cancelled, context) || !writer.write(hash, sizeof(hash)) ||
-                !writer.finish(bytes + sizeof(hash))) return false;
+            if (!output.put(session, path, bytes, hash, sizeof(hash), cancelled, context, true)) return false;
             rows.reset(); whole.reset(); offset = 0; validated_header = false;
             walk_phase = unsigned(source ^ 1); banks[source ^ 1] = {};
             phase = Check; return false;

@@ -2798,10 +2798,11 @@ __attribute__((noinline)) bool prepare_numeric(const SdStorage::Session &session
             }
             work.loaded = true;
         }
-        if (work.numeric_missing) {
+        if (work.numeric_missing && !work.data) {
             std::unique_ptr<SessionData> data(new (std::nothrow) SessionData);
             if (!data) return note_issue(job, "artifact_alloc");
             if (!session_data(session, job, entry, *data, true)) return false;
+            if (sessions.size() == 1) work.data = std::move(data);
         }
         Payload references;
         bool reference_comma = comma;
@@ -2823,7 +2824,7 @@ __attribute__((noinline)) bool prepare_numeric(const SdStorage::Session &session
     }
     job.body.print("],\"event_groups\":[");
     comma = false;
-    work.loaded = false;
+    work.loaded = bool(work.data);
     work.next = 0;
     work.phase = PrepareWork::Events;
     return true;

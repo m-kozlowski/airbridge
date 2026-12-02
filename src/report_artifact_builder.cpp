@@ -627,13 +627,12 @@ struct DayCommit : DayPrune::Work {
         reserved = mapped = false; stage = Select;
     }
     bool step_commit(const SdStorage::Session &session, const char *prefix, const uint8_t *body,
-                     uint8_t *block, bool (*cancelled)(void *), void *context) {
-        BankBuffer scratch(block);
+                     uint8_t *block, BankRead &io, Output &output, bool (*cancelled)(void *), void *context) {
         cancel_callback = cancelled; cancel_context = context;
         if (stage == Complete) return true;
         if (probe >= 4096) return false;
         if (stage == Validate) {
-            if (walk_phase < 2) { walk(session, prefix, nullptr, context, block, nullptr, *scratch.io, BankBuffer::capacity); return false; }
+            if (walk_phase < 2) { walk(session, prefix, nullptr, context, block, nullptr, io, BankBuffer::capacity, true); return false; }
             newest = chosen_bank(banks);
             if (banks[0].foreign || banks[1].foreign || banks[0].state == Lookup::Failed || banks[1].state == Lookup::Failed) return false;
             source = newest < 0 ? 0 : newest;
@@ -644,7 +643,7 @@ struct DayCommit : DayPrune::Work {
             select(); return false;
         }
         if (stage == Select) {
-            if (walk_phase < 4) { walk(session, prefix, observe, this, block, nullptr, *scratch.io, BankBuffer::capacity); return false; }
+            if (walk_phase < 4) { walk(session, prefix, observe, this, block, nullptr, io, BankBuffer::capacity, true); return false; }
             if (mode == Reference) {
                 if (selected) { stage = Complete; return true; }
                 offset = count = written = 0; rows.reset(); whole.reset(); phase = Hash; stage = Table;
@@ -654,14 +653,14 @@ struct DayCommit : DayPrune::Work {
             row.generation = mode == Checkpoint || mode == DocumentCommit ? previous + 1 : 1;
             stage = Candidate; return false;
         }
-        auto &path = scratch.io->path;
+        auto &path = io.path;
         if (!alias_path(prefix, row.alias, row.kind == DayRecord::DocumentRow, path)) return false;
         if (stage == Candidate) {
             if ((reserved && !mapped) || (missing_mapping && row.alias == missing_alias)) {
                 if (++probe >= 4096) return false;
                 ++row.alias; select(); return false;
             }
-            auto &reader = scratch.io->reader;
+            auto &reader = io.reader;
             if (!reader.open(session, path)) {
                 if (!reader.missing()) return false;
                 // A reclaimed tile retains its immutable digest in the day bank.
@@ -680,6 +679,7 @@ struct DayCommit : DayPrune::Work {
                 stage = Body; return false;
             }
             if (reader.size() != row.bytes) {
+                reader.close();
                 if (mapped) return false;
                 ++row.alias; if (++probe >= 4096) return false; select(); return false;
             }
@@ -689,12 +689,13 @@ struct DayCommit : DayPrune::Work {
         }
         if (stage == Verify) {
             if (body_offset < row.bytes) {
-                auto &reader = scratch.io->reader;
-                if (!reader.open(session, path) || !reader.seek(body_offset)) return false;
+                auto &reader = io.reader;
+                if (!reader && (!reader.open(session, path) || !reader.seek(body_offset))) return false;
                 const size_t bytes = std::min<size_t>(BankBuffer::capacity, row.bytes - body_offset);
                 if (reader.read(block, bytes) != bytes || !whole.add(block, bytes)) return false;
                 body_offset += bytes; return false;
             }
+            io.reader.close();
             uint8_t hash[32]; if (!whole.snapshot(hash)) return false;
             if (memcmp(hash, row.digest, 32)) {
                 if (mapped) return false;
@@ -713,7 +714,7 @@ struct DayCommit : DayPrune::Work {
             body_offset = 0; whole.reset(); stage = Verify; return false;
         }
         if (stage == Table) {
-            if (DayPrune::Work::step(session, prefix, nullptr, context, block, *scratch.io, BankBuffer::capacity, cancelled, &row)) {
+            if (DayPrune::Work::step<true>(session, prefix, nullptr, context, block, io, BankBuffer::capacity, cancelled, &row, output)) {
                 stage = Complete; return true;
             }
         }
@@ -721,6 +722,8 @@ struct DayCommit : DayPrune::Work {
     }
     bool run(const SdStorage::Session &session, const char *prefix, const uint8_t *body,
              uint8_t *block, bool (*cancelled)(void *), void *context) {
+        BankBuffer scratch(block);
+        Output output;
         while (!cancelled || !cancelled(context)) {
             const auto old_stage = stage;
             const auto old_phase = phase;
@@ -729,7 +732,7 @@ struct DayCommit : DayPrune::Work {
             const uint32_t old_body = body_offset, old_probe = probe;
             const auto old_pending = pending_input;
             const bool old_header = validated_header;
-            if (step_commit(session, prefix, body, block, cancelled, context)) return true;
+            if (step_commit(session, prefix, body, block, *scratch.io, output, cancelled, context)) return true;
             if (stage == old_stage && phase == old_phase && walk_phase == old_walk &&
                 offset == old_offset && written == old_written && count == old_count &&
                 body_offset == old_body && probe == old_probe && validated_header == old_header &&
