@@ -57,6 +57,8 @@ public:
     }
 
     Event check(uint32_t now, bool paused = false) { return observe(now, point_, paused); }
+    // A changed input starts a new cursor domain. Only advancing it clears a stall.
+    void rebase() { point_ = {}; }
     void attempt() { attempts_ = add(attempts_, 1); }
     uint32_t attempts() const { return attempts_; }
     uint32_t idle_ms() const { return idle_ms_; }

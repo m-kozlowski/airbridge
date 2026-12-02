@@ -634,7 +634,7 @@ struct ArtifactCleanup {
     uint32_t files = UINT32_MAX, data = 0, artifacts = UINT32_MAX;
     size_t next = 0, durable_anchors = 0;
     uint32_t grants_with_progress = 0;
-    bool discovered = false, complete = false;
+    bool discovered = false, complete = false, rescan = false;
     aircannect::LargeTextBuffer days{MAX_SESSION_COUNT * sizeof(uint16_t), 0};
     aircannect::LargeTextBuffer anchors{2 * MAX_BODY, 0};
 } artifact_cleanup;
@@ -2602,7 +2602,7 @@ bool artifact_headroom(const SdStorage::Session &session, uint16_t day, const Jo
         clear_cleanup_proofs();
         cleanup_snapshot.phase = CleanupSnapshot::Loaded;
         index_cleanup.files = UINT32_MAX;
-        artifact_cleanup.files = UINT32_MAX;
+        artifact_cleanup.rescan = true;
         Log::logf(CAT_REPORT, LOG_INFO, "Report reclaim before preparation: free=%llu required=%llu\n",
             static_cast<unsigned long long>(free),
             static_cast<unsigned long long>(needed + reserve));
@@ -3395,7 +3395,7 @@ bool publish_index(const SdStorage::Session &session) {
         index_cleanup.files = UINT32_MAX; // A body may have committed without its head.
         return false;
     }
-    if (refresh_index_backup) artifact_cleanup.files = UINT32_MAX; // Re-read both committed roots.
+    if (refresh_index_backup) artifact_cleanup.rescan = true; // Re-read both committed roots.
     refresh_index_backup = false;
     published_index_data = data;
     published_index_artifacts = artifacts;
@@ -3871,7 +3871,7 @@ void observe_maintenance_progress(MaintenanceProgress &work, bool retained = fal
     const bool readers = io_event ? *io_event == SdStorage::IoEvent::WaitingForReader :
         SdStorage::waiting_for_readers() || maintenance_suspended(work.phase);
     const bool paused = !AirSenseState::local_background_allowed() || !SdStorage::local_access_allowed() ||
-        readers;
+        readers || (work.phase == MaintenancePhase::ArtifactGc && !strcmp(work.wait_reason, "catalog_not_ready"));
     const uint64_t cursor = maintenance_cursor(work.phase);
     if (!retained && cursor != work.cursor) { work.cursor = cursor; work.steps = 0; }
     using Event = aircannect::JobProgressWatch::Event;
@@ -4519,7 +4519,7 @@ struct DayCleanup {
 
             const bool use = job.state == JobState::Complete && job.code == 200 &&
                 job.request.action == action && (!day || job.request.day == day) && job.data_revision == artifact_cleanup.data &&
-                job.files_revision == artifact_cleanup.files;
+                !artifact_cleanup.rescan && job.files_revision == artifact_cleanup.files;
             if (use) ++job.readers;
             xSemaphoreGive(mutex);
             if (!use) continue;
@@ -4783,7 +4783,7 @@ struct DayCleanup {
                 bool reader = false;
                 const bool ok = session.mutate(CACHE_DIR, [&](fs::FS &) {
                     reader = __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) != 0;
-                    if (reader || artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports)) return false;
+                    if (reader || artifact_cleanup.rescan || artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports)) return false;
                     if (orphan && !deletion_inventory_current()) return false;
                     return SdStorage::remove_file(path);
                 });
@@ -4796,7 +4796,7 @@ struct DayCleanup {
             advance(bodies ? Done : RemoveBodies);
         }
         if (orphan && !foreign_entries && !session.mutate(CACHE_DIR, [&](fs::FS &) {
-            return artifact_cleanup.files == SdStorage::files_revision(SdStorage::FileScope::Reports) &&
+            return !artifact_cleanup.rescan && artifact_cleanup.files == SdStorage::files_revision(SdStorage::FileScope::Reports) &&
                 deletion_inventory_current() && !__atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) &&
                 SdStorage::remove_file(directory);
         })) return Lookup::Failed;
@@ -4963,13 +4963,17 @@ __attribute__((noinline)) bool cleanup_legacy_reports(const SdStorage::Session &
     return true;
 }
 
-bool artifact_cleanup_pending() {
-    return !artifact_cleanup.complete || artifact_cleanup.epoch != SdStorage::card_epoch() ||
+bool artifact_cleanup_inputs_changed() {
+    return artifact_cleanup.epoch != SdStorage::card_epoch() ||
         artifact_cleanup.mount != SdStorage::mount_revision() ||
         artifact_cleanup.writes != cleanup_write_revision ||
         artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) ||
         artifact_cleanup.data != __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE) ||
         artifact_cleanup.artifacts != status.artifact_revision;
+}
+
+bool artifact_cleanup_pending() {
+    return !artifact_cleanup.complete || artifact_cleanup.rescan || artifact_cleanup_inputs_changed();
 }
 
 bool cleanup_artifacts(const SdStorage::Session &session) {
@@ -4992,11 +4996,15 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
     xSemaphoreGive(mutex);
     if (busy) return !CleanupTrace::stopped("retained_job");
     const uint32_t data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
-    if (artifact_cleanup.epoch != SdStorage::card_epoch() ||
-        artifact_cleanup.mount != SdStorage::mount_revision() ||
-        artifact_cleanup.writes != cleanup_write_revision ||
-        artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports) || artifact_cleanup.data != data ||
-        artifact_cleanup.artifacts != status.artifact_revision) {
+    const bool changed = artifact_cleanup_inputs_changed();
+    if (changed || artifact_cleanup.rescan) {
+        // A cursor in the old inventory cannot bound progress in the new one.
+        // Rechecking pins on the same inventory still retains the high-water mark.
+        if (changed) {
+            auto &progress = maintenance_progress[size_t(MaintenancePhase::ArtifactGc)];
+            progress.watch.rebase();
+            progress.cursor = progress.steps = 0;
+        }
         if (cleanup_snapshot.phase >= CleanupSnapshot::Comparing)
             cleanup_snapshot.phase = CleanupSnapshot::Loaded;
         artifact_cleanup.~ArtifactCleanup();
@@ -5139,7 +5147,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
             // First replace the superseded root with the current verified
             // index. Its head remains readable across a power cut.
             if (durable_reference) refresh_index_backup = index_commit_pending = true;
-            else if (!space_cleanup.pending) artifact_cleanup.files = UINT32_MAX; // Recheck released HTTP results.
+            else if (!space_cleanup.pending) artifact_cleanup.rescan = true; // Recheck released HTTP results.
             if (!space_cleanup.pending) return false;
             artifact_cleanup.next += sizeof(day); // Pinned data cannot satisfy this space request.
             return true;
