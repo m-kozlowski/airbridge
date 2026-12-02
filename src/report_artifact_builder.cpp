@@ -231,7 +231,15 @@ Lookup find_day(const SdStorage::Session &session, const char *prefix, DaySearch
             search = candidate; selected = bank.generation;
         }
     }
-    if (chosen_bank(walk.banks) < 0) return bank_failure(walk.banks);
+    if (chosen_bank(walk.banks) < 0) {
+        const auto &first = walk.banks[1];
+        // An interrupted very first commit has no previously published rows.
+        // Its checked header identifies the day and generation, even without
+        // the footer. The normal writer verifies any already installed alias.
+        if (walk.banks[0].state == Lookup::Missing && first.state == Lookup::Invalid &&
+            first.torn && !first.foreign && first.generation == 1) return Lookup::Missing;
+        return bank_failure(walk.banks);
+    }
     return search.matched[0] || search.matched[1] ? Lookup::Ready : Lookup::Missing;
 }
 
