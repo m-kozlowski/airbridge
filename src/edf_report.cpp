@@ -938,6 +938,9 @@ bool aborted(const Job *job, const SdStorage::Session &session, bool cooperative
     const uint32_t observed = job && job->diagnostics ? micros() : 0;
     observe_report_jobs();
     if (job && job->diagnostics) job->observe_us += uint32_t(micros() - observed);
+    // A one-shot SD request can disappear before an outer decoder checks
+    // why its nested read stopped. Resume the same record on the next grant.
+    if (cooperative && job && job->storage_yielded) return true;
     if (cooperative && session.yield_requested(yield)) {
         if (job) job->storage_yielded = true;
         return true;
