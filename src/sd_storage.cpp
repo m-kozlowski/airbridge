@@ -230,7 +230,6 @@ QueueHandle_t background_requests = nullptr;
 unsigned interactive_streak = 0;
 uint32_t generation = 1;
 struct Lease {
-    Grant grant;
     uint32_t generation = 0;
     Access access = Access::Background;
     char read_root[256] = {};
@@ -271,7 +270,6 @@ TaskHandle_t worker = nullptr;
 TaskHandle_t executing_for = nullptr; // Only accessed by sd_io.
 #endif
 TaskHandle_t direct_owner = nullptr;
-Grant direct_grant;
 TaskHandle_t recording_owner = nullptr;
 #if AB_USB_MSC_ENABLED
 #if AB_STORAGE_SPI_SD_ENABLED
@@ -381,25 +379,10 @@ void close_files(uint32_t owner = 0) {
     if (!owner || writer.owner == owner) writer.close();
 }
 
-// Copy the name at admission: a finished HTTP reader can delete its task.
-void publish_grant(Grant &grant, TaskHandle_t owner) {
-    Grant next;
-    if (owner) {
-        snprintf(next.client, sizeof(next.client), "%s", pcTaskGetName(owner));
-        next.started_ms = millis();
-    }
-    portENTER_CRITICAL(&status_mux);
-    if (&grant != &direct_grant || __atomic_load_n(&direct_owner, __ATOMIC_ACQUIRE) == owner)
-        grant = next;
-    portEXIT_CRITICAL(&status_mux);
-}
-
 void revoke_sessions(bool preserve_waiters = false) {
     close_files();
-    for (Lease &session : sessions) {
+    for (Lease &session : sessions)
         __atomic_store_n(&session.generation, 0, __ATOMIC_RELEASE);
-        publish_grant(session.grant, nullptr);
-    }
     __atomic_store_n(&active_sessions, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&exclusive_waiter, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&protected_background, 0, __ATOMIC_RELEASE);
@@ -636,7 +619,6 @@ void process_request(Request &value) {
         }
         snprintf(slot->read_root, sizeof(slot->read_root), "%s", request->path ? request->path : "");
         slot->access = request->access;
-        publish_grant(slot->grant, request->caller);
         __atomic_store_n(&slot->generation, request->generation, __ATOMIC_RELEASE);
         __atomic_add_fetch(&active_sessions, 1, __ATOMIC_RELEASE);
         if (background) {
@@ -655,7 +637,6 @@ void process_request(Request &value) {
             if (&session == &sessions[0] && request->generation != exclusive_waiter && exclusive_waiter)
                 background_resume_pending = true;
             close_files(request->generation);
-            publish_grant(session.grant, nullptr);
             __atomic_store_n(&session.generation, 0, __ATOMIC_RELEASE);
             __atomic_sub_fetch(&active_sessions, 1, __ATOMIC_RELEASE);
         }
@@ -675,7 +656,6 @@ void process_request(Request &value) {
             // Therapy acquisition, USB and card loss still revoke their demand.
             if (!idle) revoke_sessions(request->kind == Request::TryAcquire && background_allowed());
             __atomic_store_n(&direct_owner, request->caller, __ATOMIC_RELEASE);
-            publish_grant(direct_grant, request->caller);
             request->success = true;
         }
     } else if (request->kind == Request::Close) {
@@ -685,7 +665,6 @@ void process_request(Request &value) {
     } else if (request->kind == Request::Release) {
         if (direct_owner == request->caller) {
             __atomic_store_n(&direct_owner, nullptr, __ATOMIC_RELEASE);
-            publish_grant(direct_grant, nullptr);
             request->success = true;
         }
     } else if (!direct_owner && background_allowed(request->generation) && mounted()) {
@@ -791,19 +770,14 @@ bool direct_request(Request &request) {
         if (!local_access_allowed() || !mounted()) return false;
         if (request.kind == Request::TryAcquire && request.idle_only && !idle_acquire_allowed()) return false;
         TaskHandle_t expected = nullptr;
-        const bool taken = __atomic_compare_exchange_n(&direct_owner, &expected, request.caller,
+        return __atomic_compare_exchange_n(&direct_owner, &expected, request.caller,
             false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        if (taken) publish_grant(direct_grant, request.caller);
-        return taken;
     }
     if (request.kind == Request::Release) {
         TaskHandle_t expected = request.caller;
         const bool released = __atomic_compare_exchange_n(&direct_owner, &expected, nullptr,
             false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        if (released) {
-            publish_grant(direct_grant, nullptr);
-            release_lost_card();
-        }
+        if (released) release_lost_card();
         return released;
     }
     return false;
@@ -1825,24 +1799,6 @@ bool maintenance_pending() {
 #else
     return false;
 #endif
-}
-
-Grant current_grant() {
-    Grant result;
-#if AB_STORAGE_HAS_SDCARD
-    portENTER_CRITICAL(&status_mux);
-    const uint32_t now = millis();
-    result = direct_grant.client[0] ? direct_grant : sessions[0].grant;
-    if (!result.client[0]) {
-        for (size_t i = 1; i < 3; ++i) {
-            const auto &reader = sessions[i].grant;
-            if (reader.client[0] && (!result.client[0] || now - reader.started_ms > now - result.started_ms))
-                result = reader;
-        }
-    }
-    portEXIT_CRITICAL(&status_mux);
-#endif
-    return result;
 }
 
 bool waiting_for_readers() {

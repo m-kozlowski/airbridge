@@ -1935,23 +1935,12 @@ struct CatalogAudit {
     struct Summary {
         uint32_t started_ms = 0, days = 0, sessions = 0, turns = 0;
         uint32_t denied_begin = 0, denied_idle = 0, found_days = 0;
-        uint8_t consecutive_denials = 0;
         WorkProgress log;
     } summary;
-    bool admitted(bool ok) {
-        if (ok) summary.consecutive_denials = 0;
-        else if (summary.consecutive_denials < 2 && ++summary.consecutive_denials == 2) {
-            const auto grant = SdStorage::current_grant();
-            Log::logf(CAT_EDF, LOG_INFO, "card scan waiting holder=%s held_ms=%lu\n",
-                grant.client[0] ? grant.client : "none",
-                (unsigned long)(grant.client[0] ? millis() - grant.started_ms : 0));
-        }
-        return ok;
-    }
     bool acquire(bool idle = false) {
         const bool ok = idle ? SdStorage::try_acquire_idle() : lease.begin();
         if (!ok) ++(idle ? summary.denied_idle : summary.denied_begin);
-        return admitted(ok);
+        return ok;
     }
 
     SdStorage::Session lease;
@@ -2145,7 +2134,7 @@ static bool audit_slice() {
     if (audit.maintenance != CatalogAudit::Maintenance::None) {
         // Retry this exact recorder-owned write, without reacquiring a
         // background lease or letting STR consume its reservation.
-        if (!audit.admitted(SdStorage::maintenance_ready() && SdStorage::try_acquire(true))) return true;
+        if (!SdStorage::maintenance_ready() || !SdStorage::try_acquire(true)) return true;
         bool ok;
         if (audit.maintenance == CatalogAudit::Maintenance::Import) {
             const auto &observed = audit.observations[audit.source_at];
