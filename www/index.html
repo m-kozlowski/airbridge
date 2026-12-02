@@ -2503,9 +2503,9 @@ function applyReportStatus(d) {
     // of a night already being prepared from the live catalog.
     const picker = reportCalendar.cache;
     const openingCpapNight = newArchive && (!reportArchiveId || reportArchiveId === '0') &&
-      reportLoading && document.getElementById('reportView').value === 'day' &&
-      picker?.source_audit_pending && picker.days.length && !previous &&
-      (!picker.archive_id || picker.archive_id === d.report_archive_id) && !reportCalendar.days.some(d => d.oximetry);
+      reportLoading && document.getElementById('reportView').value === 'day' && !previous &&
+      (!picker ? !!reportReads.days && !reportPlot.summary : picker.source_audit_pending && picker.days.length &&
+        (!picker.archive_id || picker.archive_id === d.report_archive_id) && !reportCalendar.days.some(d => d.oximetry));
     reportArchiveRevision = d.report_oximetry_revision ?? reportArchiveRevision;
     if (newArchive) {
       reportArchiveId = d.report_archive_id;

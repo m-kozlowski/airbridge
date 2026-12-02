@@ -5415,6 +5415,12 @@ bool work_once() {
     xSemaphoreGive(mutex);
     const char *blocked = !AirSenseState::local_background_allowed() ? "not_idle" :
         !SdStorage::local_access_allowed() ? "usb_storage" : !SdStorage::mounted() ? "no_sd" : nullptr;
+    // A cold picker needs only the loaded catalog. Let the recorder release
+    // routine SD work while the picker waits for its first grant.
+    const bool opening_calendar = !blocked && !scanned && job && !job->background &&
+        job->request.action == Action::Days && job->request.selected_publications &&
+        !EdfCatalog::Sources::failed();
+    EdfCatalog::Sources::pause_remainder(opening_calendar);
     if (blocked) {
         session.end();
         maintenance_wait(blocked);
@@ -5438,6 +5444,10 @@ bool work_once() {
         publish(State::WaitingStorage, "storage_busy");
         return false;
     }
+    struct ForegroundAuditTurn {
+        bool paused = false;
+        ~ForegroundAuditTurn() { if (paused) EdfCatalog::Sources::pause_remainder(false); }
+    } audit_turn{opening_calendar};
     maintenance_wait("working");
     bool legacy_progressed = false;
     if (!job && legacy_cleanup_pending()) {
@@ -5506,10 +5516,6 @@ bool work_once() {
             if (!recovered_index) job->body.clear();
         }
     }
-    struct ForegroundAuditTurn {
-        bool paused = false;
-        ~ForegroundAuditTurn() { if (paused) EdfCatalog::Sources::pause_remainder(false); }
-    } audit_turn;
     const bool observe_index = !job && (dirty() || maintenance_progress[size_t(MaintenancePhase::Index)].active);
     const bool epoch_failed = job && job->request.action == Action::Reindex && !job->card_invalidated;
     if (epoch_failed) { index_failure = IndexFailure::Error; index_error = "card_epoch"; index_error_entry = SIZE_MAX; }
