@@ -132,6 +132,44 @@ struct alignas(std::max_align_t) uart_transaction_t {
 
 static std::atomic<uart_transaction_t *> current_ticket{nullptr};
 
+// Temporary PLD trace. The worker owns the ticket through reply/timeout drain.
+// Only a command name crosses to the recorder; never copy arguments or samples.
+static portMUX_TYPE acquisition_trace_mux = portMUX_INITIALIZER_UNLOCKED;
+static struct {
+    const uart_transaction_t *wire = nullptr;
+    uint32_t wire_start = 0;
+    uint32_t from = 0, until = 0;
+    Arbiter::AcquisitionWindow::Occupant longest;
+} acquisition_trace;
+
+static void account_other(uint32_t now) {
+    auto &trace = acquisition_trace;
+    if (!trace.wire) return;
+    const int32_t start = max(int32_t(0), int32_t(trace.wire_start - trace.from));
+    const int32_t end = min(int32_t(now - trace.from), int32_t(trace.until - trace.from));
+    if (end <= start || uint32_t(end - start) <= trace.longest.ms) return;
+    trace.longest.ms = uint32_t(end - start);
+
+    const uint8_t *frame = trace.wire->frame;
+    const size_t size = trace.wire->frame_len;
+    char *command = trace.longest.command;
+    if (size >= 17 && frame[1] == QFRAME_TYPE_Q &&
+        (frame[9] == '#' || frame[9] == '&')) {
+        size_t pos = 5, n = 0;
+        while (n < 8 && pos < size - 4) {
+            const uint8_t c = frame[pos++];
+            command[n++] = c >= 32 && c <= 126 ? char(c) : '?';
+            if (c == QFRAME_SYNC) ++pos;
+        }
+        command[n] = 0;
+    } else if (size >= 12 && frame[1] == QFRAME_TYPE_L && !memcmp(frame + 5, "OXH", 3)) {
+        strcpy(command, "OXH");
+    } else {
+        command[0] = size >= 2 && frame[1] >= 32 && frame[1] <= 126 ? char(frame[1]) : '?';
+        command[1] = 0;
+    }
+}
+
 
 typedef struct {
     uart_transaction_t *tickets[ARBITER_QUEUE_DEPTH];
@@ -902,6 +940,12 @@ static void arbiter_task(void *param) {
         const uint32_t started_ms = millis();
         if (__atomic_load_n(&t->sent_after_ms, __ATOMIC_ACQUIRE) == UINT32_MAX)
             __atomic_store_n(&t->sent_after_ms, started_ms - t->queued_ms, __ATOMIC_RELEASE);
+        if (t->source != CMD_SRC_PLD) {
+            portENTER_CRITICAL(&acquisition_trace_mux);
+            acquisition_trace.wire = t;
+            acquisition_trace.wire_start = started_ms;
+            portEXIT_CRITICAL(&acquisition_trace_mux);
+        }
         uart->write(t->frame, t->frame_len);
         uart->flush();
         stat_tx++;
@@ -1009,6 +1053,12 @@ static void arbiter_task(void *param) {
                    (uint32_t)(millis() - started) < 1000) {
                 if (Arbiter::wait_frame(&discarded, 20)) quiet = millis();
             }
+        }
+        if (t->source != CMD_SRC_PLD) {
+            portENTER_CRITICAL(&acquisition_trace_mux);
+            account_other(millis());
+            acquisition_trace.wire = nullptr;
+            portEXIT_CRITICAL(&acquisition_trace_mux);
         }
         current_ticket = nullptr;
         if (lcd_advance(t)) continue;
@@ -1530,9 +1580,30 @@ Arbiter::AcquisitionWindow::AcquisitionWindow(uint32_t until_ms, uint32_t oxh_fr
     if (previous && int32_t(previous - now) > 0) return;
     // Only the recorder creates windows; publish the OXH start before the gate.
     acquisition_oxh_from.store(oxh_from_ms ? oxh_from_ms : now, std::memory_order_relaxed);
+    portENTER_CRITICAL(&acquisition_trace_mux);
     if (acquisition_until.compare_exchange_strong(previous, until,
-                                                   std::memory_order_acq_rel))
+                                                   std::memory_order_acq_rel)) {
         until_ms_ = until;
+        if (acquisition_trace.until != until_ms || acquisition_trace.from == acquisition_trace.until) {
+            acquisition_trace.from = now;
+            acquisition_trace.until = until_ms;
+            acquisition_trace.longest = {};
+        }
+    }
+    portEXIT_CRITICAL(&acquisition_trace_mux);
+}
+
+Arbiter::AcquisitionWindow::Occupant Arbiter::AcquisitionWindow::longest_other(uint32_t until_ms) {
+    Occupant result;
+    portENTER_CRITICAL(&acquisition_trace_mux);
+    if (acquisition_trace.until == until_ms) {
+        account_other(millis());
+        result = acquisition_trace.longest;
+    } else {
+        strcpy(result.command, "unseen");
+    }
+    portEXIT_CRITICAL(&acquisition_trace_mux);
+    return result;
 }
 
 Arbiter::AcquisitionWindow::~AcquisitionWindow() {

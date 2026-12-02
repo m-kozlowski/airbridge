@@ -401,42 +401,38 @@ static bool read_numeric_variable(const char *name, int16_t &value,
                                   uint32_t slot, uint32_t target_ms,
                                   uint8_t &queries) {
     const int32_t offset = static_cast<int32_t>(millis() - target_ms);
-    if (offset >= PLD_SAMPLE_WINDOW_MS) {
-        Log::logf(CAT_EDF, LOG_DEBUG,
-                  "PLD #%s slot=%lu skipped offset=%ldms\n",
-                  name, (unsigned long)slot, (long)offset);
-        return false;
-    }
-    uint32_t parsed = 0;
     Arbiter::VarReadTrace trace;
-    queries++;
-    const uint16_t remaining_ms = PLD_SAMPLE_WINDOW_MS - offset;
-    const auto result = Arbiter::read_var_hex(name, CMD_SRC_INTERNAL, CMD_PRIO_LOW,
-                                             parsed, POLL_TIMEOUT_MS, &trace, remaining_ms);
-    if (result != Arbiter::VarResult::Ok || parsed > INT16_MAX) {
-        // Temporary capture of PLD failures, without logging live UART frames.
-        Log::logf(CAT_EDF, LOG_WARN,
-                  "PLD #%s result=%s queue=%lums sent=%u wait=%lums t=%lu\n",
-                  name, result == Arbiter::VarResult::Ok ? "out_of_range" : trace.outcome,
-                  static_cast<unsigned long>(trace.queue_ms), unsigned(trace.sent),
-                  static_cast<unsigned long>(trace.wait_ms), millis());
-        return false;
+    trace.outcome = "skipped";
+    if (offset < PLD_SAMPLE_WINDOW_MS) {
+        uint32_t parsed = 0;
+        queries++;
+        const uint16_t remaining_ms = PLD_SAMPLE_WINDOW_MS - offset;
+        const auto result = Arbiter::read_var_hex(name, CMD_SRC_PLD, CMD_PRIO_LOW,
+                                                  parsed, POLL_TIMEOUT_MS, &trace, remaining_ms);
+        if (result == Arbiter::VarResult::Ok) {
+            const int32_t tx = int32_t(trace.sent_ms - target_ms);
+            const int32_t rx = int32_t(trace.received_ms - target_ms);
+            if (parsed > INT16_MAX) trace.outcome = "out_of_range";
+            else if (tx < -int32_t(PLD_SAMPLE_WINDOW_MS) || rx > PLD_SAMPLE_WINDOW_MS)
+                trace.outcome = "outside_window";
+            else {
+                value = static_cast<int16_t>(parsed);
+                Log::logf(CAT_EDF, LOG_DEBUG, "PLD #%s slot=%lu raw=%d tx=%lu rx=%lu\n",
+                          name, (unsigned long)slot, int(value),
+                          (unsigned long)trace.sent_ms, (unsigned long)trace.received_ms);
+                return true;
+            }
+        }
     }
-    const int32_t sent_offset = static_cast<int32_t>(trace.sent_ms - target_ms);
-    const int32_t received_offset = static_cast<int32_t>(trace.received_ms - target_ms);
-    if (sent_offset < -int32_t(PLD_SAMPLE_WINDOW_MS) ||
-        received_offset > PLD_SAMPLE_WINDOW_MS) {
-        Log::logf(CAT_EDF, LOG_DEBUG,
-                  "PLD #%s slot=%lu discarded tx_offset=%ldms rx_offset=%ldms\n",
-                  name, (unsigned long)slot, (long)sent_offset, (long)received_offset);
-        return false;
-    }
-    value = static_cast<int16_t>(parsed);
-    Log::logf(CAT_EDF, LOG_DEBUG,
-              "PLD #%s slot=%lu raw=%d tx=%lu rx=%lu\n", name,
-              (unsigned long)slot, int(value),
-              (unsigned long)trace.sent_ms, (unsigned long)trace.received_ms);
-    return true;
+
+    // Temporary attribution until the overnight PLD capture.
+    const auto other = Arbiter::AcquisitionWindow::longest_other(target_ms + PLD_SAMPLE_WINDOW_MS);
+    Log::logf(CAT_EDF, LOG_WARN,
+              "PLD #%s result=%s queue=%lums sent=%u wait=%lums t=%lu slot=%lu left=%ldms other=%s other_ms=%lu\n",
+              name, trace.outcome, (unsigned long)trace.queue_ms, unsigned(trace.sent),
+              (unsigned long)trace.wait_ms, millis(), (unsigned long)slot,
+              (long)PLD_SAMPLE_WINDOW_MS - offset, other.command, (unsigned long)other.ms);
+    return false;
 }
 
 static bool read_u32_variable(const char *name, uint32_t &value) {
