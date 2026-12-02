@@ -1,7 +1,9 @@
 #include "edf_source_observations.h"
 #include "board.h"
 
+#include <algorithm>
 #include <cstring>
+#include <iterator>
 
 namespace EdfCatalog::Sources {
 bool Key::operator==(const Key &other) const {
@@ -28,13 +30,18 @@ struct Scan {
     uint64_t epoch = 0;
     uint32_t mount = 0, files = 0, catalog_files = 0, force = 0, request = 0, count = 0;
     uint32_t write_attempts = 0, written_bytes = 0;
-    uint8_t cid[16] = {};
-    bool active = false, old_valid = false;
+    uint16_t preserved[8] = {};
+    uint8_t preserved_count = 0;
+    bool preserve_overflow = false, active = false, old_valid = false;
+
+    bool protects(uint32_t ordinal) const {
+        const auto *end = preserved + preserved_count;
+        return std::find(preserved, end, ordinal) != end;
+    }
 };
 Scan scan;
 SdStorage::Reader table_reader;
 uint8_t *seen = nullptr;
-uint8_t *preserved = nullptr;
 uint32_t retired = 0, proof_generation = 0, remaining = 0;
 uint32_t forced = 0, completed = 0, requested = 0;
 uint64_t verified_epoch = 0;
@@ -91,13 +98,11 @@ bool store(const SdStorage::Session &session, uint64_t at,
 }
 
 void close_reader() { table_reader.close(); }
-size_t scratch_bytes() { return ((seen != nullptr) + (preserved != nullptr)) * ((LIMIT + 7) / 8); }
+size_t scratch_bytes() { return seen ? (LIMIT + 7) / 8 : 0; }
 void reset() {
     close_reader();
     scan = {};
     retired = proof_generation = remaining = 0;
-    aircannect::Memory::free(preserved);
-    preserved = nullptr;
     portENTER_CRITICAL(&publication_mux);
     full_eof = verified = false;
     checked_dates = 0;
@@ -174,21 +179,22 @@ Step begin(const SdStorage::Session &session) {
     scan.force = __atomic_load_n(&forced, __ATOMIC_ACQUIRE);
     scan.count = catalog.entries;
     scan.request = __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
-    const bool cid = session.run([&](fs::FS &) { return SdStorage::card_identity(scan.cid); });
+    uint8_t card_id[16] = {};
+    const bool cid = session.run([&](fs::FS &) { return SdStorage::card_identity(card_id); });
     uint8_t header[HEADER] = {};
     bool missing = false;
     if (!load(session, 0, header, sizeof(header), missing, table_reader)) return Step::Error;
     const bool valid = cid && !missing && intact(header, HEADER) &&
         !memcmp(header, "ABSO", 4) && SdStorage::get_le16(header + 4) == 2 &&
         SdStorage::get_le16(header + 6) == ROW &&
-        !memcmp(header + 8, scan.cid, sizeof(scan.cid));
+        !memcmp(header + 8, card_id, sizeof(card_id));
     scan.old_valid = valid && scan.force == last_full_force;
     if (!valid) {
         memset(header, 0, sizeof(header));
         memcpy(header, "ABSO", 4);
         SdStorage::put_le16(header + 4, 2);
         SdStorage::put_le16(header + 6, ROW);
-        memcpy(header + 8, scan.cid, sizeof(scan.cid));
+        memcpy(header + 8, card_id, sizeof(card_id));
         seal(header, HEADER);
         if (!session.ensure_parent(PATH, false) || !store(session, 0, header, HEADER, true)) return Step::Error;
     }
@@ -212,6 +218,8 @@ bool resume_append(const Entry &entry) {
     verified = false;
     checked_dates = 0;
     portEXIT_CRITICAL(&publication_mux);
+    scan.preserved_count = 0;
+    scan.preserve_overflow = false;
     scan.written_bytes = scan.write_attempts = 0;
     return true;
 }
@@ -310,7 +318,7 @@ bool finish_day(const char *day) {
 }
 static bool missing(uint32_t ordinal) {
     const auto bit = uint8_t(1u << (ordinal % 8));
-    return !(seen[ordinal / 8] & bit) && !(preserved && (preserved[ordinal / 8] & bit));
+    return !(seen[ordinal / 8] & bit) && !scan.protects(ordinal);
 }
 bool finish(const SdStorage::Session &session, bool full_listing) {
     if (!current()) return false;
@@ -321,14 +329,12 @@ bool finish(const SdStorage::Session &session, bool full_listing) {
     close_reader();
     // Rows are hints even after a successful write. Only this RAM bitmap and
     // completed inventory authorize their use during the current mount.
-    remaining = full_listing ? scan.count : 0;
+    remaining = full_listing && !scan.preserve_overflow ? scan.count : 0;
     while (remaining && !missing(remaining - 1)) --remaining;
     proof_generation = catalog.generation;
     if (!remaining) {
-        aircannect::Memory::free(preserved);
-        preserved = nullptr;
         portENTER_CRITICAL(&publication_mux);
-        full_eof |= full_listing;
+        full_eof = !scan.preserve_overflow && (full_listing || full_eof);
         portEXIT_CRITICAL(&publication_mux);
         publish_inventory(0);
     }
@@ -345,12 +351,14 @@ bool finish(const SdStorage::Session &session, bool full_listing) {
 
 bool preserve(uint32_t ordinal) {
     if (!current() || ordinal >= LIMIT) return false;
-    if (!preserved) {
-        preserved = static_cast<uint8_t *>(aircannect::Memory::alloc_large((LIMIT + 7) / 8, true));
-        if (!preserved) return false;
-        memset(preserved, 0, (LIMIT + 7) / 8);
+    if (!scan.preserve_overflow && !scan.protects(ordinal)) {
+        if (scan.preserved_count < std::size(scan.preserved)) {
+            scan.preserved[scan.preserved_count++] = static_cast<uint16_t>(ordinal);
+        } else {
+            scan.preserve_overflow = true;
+            Log::logf(CAT_EDF, LOG_INFO, "card scan: too many misplaced or unfinished sessions; keeping all catalog entries\n");
+        }
     }
-    preserved[ordinal / 8] |= uint8_t(1u << (ordinal % 8));
     return true;
 }
 
