@@ -887,7 +887,7 @@ bool selected_night(const Job &job) {
 bool early_calendar_request(const Request &request, bool background = false) {
     return !background && ((request.action == Action::Days && request.selected_publications) ||
         (request.view == View::Day && request.day &&
-         (request.action == Action::Prepare || request.action == Action::Window)));
+         (request.action == Action::Prepare || request.action == Action::Window || request.action == Action::History)));
 }
 
 // Caller holds mutex; publish only fully admitted slots, before returning IDs.
@@ -2242,6 +2242,12 @@ void format_day(uint16_t day, char (&directory)[9]) {
     strftime(directory, sizeof(directory), "%Y%m%d", &date);
 }
 
+constexpr size_t HISTORY_DAYS = 14;
+static_assert(HISTORY_DAYS <= EdfCatalog::Sources::MAX_FOCUS_DAYS);
+uint16_t history_first(uint16_t last) {
+    return last >= HISTORY_DAYS ? last - HISTORY_DAYS + 1 : 0;
+}
+
 // The persisted session list supplies dates immediately. Only the recorder's
 // completed directory visit can authorize use of the corresponding keys.
 bool refresh_calendar(const SdStorage::Session &session, const Job &job) {
@@ -2281,17 +2287,21 @@ bool refresh_calendar(const SdStorage::Session &session, const Job &job) {
         return false;
     }
     if (job.request.action == Action::Days) return true;
-    char date[9];
-    format_day(job.request.day, date);
-    const auto scope = uint32_t(strtoul(date, nullptr, 10));
-    if (!EdfCatalog::Sources::ready(scope)) {
-        EdfCatalog::Sources::request_day(scope);
-        return false;
+    const uint16_t last = job.request.day;
+    const uint16_t first = job.request.action == Action::History ? history_first(last) : last;
+    uint32_t dates[EdfCatalog::Sources::MAX_FOCUS_DAYS];
+    const size_t count = last - first + 1;
+    for (size_t i = 0; i < count; ++i) {
+        char date[9];
+        format_day(first + i, date);
+        dates[i] = uint32_t(strtoul(date, nullptr, 10));
     }
+    if (!EdfCatalog::Sources::focus(dates, count)) return false;
     SdStorage::Reader reader;
     bool membership_changed = false;
-    for (auto i : sessions_between(job.request.day, job.request.day)) {
+    for (auto i : sessions_between(first, last)) {
         auto &entry = index[i];
+        const auto scope = dates[entry.day - first];
         bool absent = false;
         if (!EdfCatalog::Sources::read(session, i, entry.entry, entry.key, &reader, scope, &absent)) {
             if (EdfCatalog::Sources::ready(scope)) {
@@ -3742,7 +3752,7 @@ bool build_summary_header(const SdStorage::Session &session, const Job &job,
 }
 
 struct HistoryWork : ReportWork {
-    static constexpr size_t DAYS = 14;
+    static constexpr size_t DAYS = HISTORY_DAYS;
     DailyValues days[DAYS];
     bool cached[DAYS] = {}, complete = true;
     size_t next = 0;
@@ -3949,7 +3959,7 @@ void observe_report_io(void *context, SdStorage::IoEvent event, const char *path
 
 bool history_json(const SdStorage::Session &session, Job &job) {
     constexpr size_t DAYS = HistoryWork::DAYS, METRICS = DailyValues::metric_count;
-    const uint16_t last = last_day(job.request), first = last > DAYS - 1 ? last - DAYS + 1 : 0;
+    const uint16_t last = last_day(job.request), first = history_first(last);
     if (!job.history) {
         job.history.reset(new (std::nothrow) HistoryWork);
         if (!job.history) return false;
@@ -3962,7 +3972,7 @@ bool history_json(const SdStorage::Session &session, Job &job) {
     auto &complete = work->complete;
     for (size_t &i = work->next; i < index_count; ++i) {
         const auto &entry = index[i];
-        if (!selected(entry, first, last) || entry.day - first >= DAYS) continue;
+        if (entry.absent || !selected(entry, first, last) || entry.day - first >= DAYS) continue;
         if (work->cached[entry.day - first]) continue;
         if (aborted(&job, session)) return false;
         auto &day = work->days[entry.day - first];

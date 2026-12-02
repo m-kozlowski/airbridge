@@ -38,7 +38,10 @@ uint32_t forced = 0, completed = 0, requested = 0;
 uint64_t verified_epoch = 0;
 uint32_t verified_mount = 0, verified_files = 0, verified_catalog_files = 0, verified_force = 0, verified_request = 0;
 uint32_t verified_count = 0;
-uint32_t priority_date = 0, verified_date = 0, last_full_force = 0;
+uint32_t last_full_force = 0;
+uint32_t focus_dates[MAX_FOCUS_DAYS] = {};
+uint16_t focus_count = 0, checked_dates = 0;
+static_assert(MAX_FOCUS_DAYS <= 16);
 bool verified = false, scan_failed = false, pause_scan = false;
 portMUX_TYPE publication_mux = portMUX_INITIALIZER_UNLOCKED;
 
@@ -92,7 +95,7 @@ void reset() {
     scan = {};
     portENTER_CRITICAL(&publication_mux);
     verified = false;
-    verified_date = 0;
+    checked_dates = 0;
     auto *previous = seen;
     seen = nullptr;
     portEXIT_CRITICAL(&publication_mux);
@@ -109,7 +112,13 @@ void fail() {
     __atomic_store_n(&scan_failed, true, __ATOMIC_RELEASE);
     __atomic_add_fetch(&completed, 1u, __ATOMIC_ACQ_REL);
 }
-bool ready(uint32_t date) {
+// Called with publication_mux held. Each bit certifies EOF for one directory.
+static uint16_t date_bit(uint32_t date) {
+    for (size_t i = 0; i < focus_count; ++i)
+        if (focus_dates[i] == date) return uint16_t(1u << i);
+    return 0;
+}
+static bool inventory_ready(const uint32_t *dates, size_t count, bool prioritize) {
     Status catalog;
     get_status(catalog);
     const uint64_t epoch = SdStorage::card_epoch();
@@ -117,12 +126,29 @@ bool ready(uint32_t date) {
     const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
     const uint32_t catalog_files = SdStorage::files_revision(SdStorage::FileScope::Catalog);
     portENTER_CRITICAL(&publication_mux);
-    const bool result = (verified || (catalog.ready && date && date == verified_date)) && catalog.entries == verified_count &&
-        verified_epoch == epoch && verified_mount == mount &&
+    const bool same = catalog.entries == verified_count && verified_epoch == epoch && verified_mount == mount &&
         verified_files == files && verified_catalog_files == catalog_files && verified_force == __atomic_load_n(&forced, __ATOMIC_ACQUIRE) &&
         verified_request == __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
+    bool result = same && verified;
+    if (count && !result) {
+        uint16_t retained = 0;
+        if (same && catalog.ready) {
+            for (size_t i = 0; i < count; ++i)
+                if (checked_dates & date_bit(dates[i])) retained |= uint16_t(1u << i);
+        }
+        result = retained == uint16_t((1u << count) - 1);
+        if (!result && prioritize) {
+            memcpy(focus_dates, dates, count * sizeof(*dates));
+            focus_count = count;
+            checked_dates = retained;
+        }
+    }
     portEXIT_CRITICAL(&publication_mux);
     return result;
+}
+bool ready(uint32_t date) { return inventory_ready(&date, date ? 1 : 0, false); }
+bool focus(const uint32_t *dates, size_t count) {
+    return count && count <= MAX_FOCUS_DAYS && inventory_ready(dates, count, true);
 }
 uint32_t revision() { return __atomic_load_n(&completed, __ATOMIC_ACQUIRE) + __atomic_load_n(&requested, __ATOMIC_ACQUIRE); }
 
@@ -218,14 +244,25 @@ bool record(const SdStorage::Session &session, const Entry &entry,
 
 void pause_remainder(bool paused) { __atomic_store_n(&pause_scan, paused, __ATOMIC_RELEASE); }
 bool remainder_paused() { return __atomic_load_n(&pause_scan, __ATOMIC_ACQUIRE); }
-void request_day(uint32_t date) {
-    __atomic_store_n(&priority_date, date, __ATOMIC_RELEASE);
-}
 uint32_t wanted_day() {
-    return __atomic_load_n(&priority_date, __ATOMIC_ACQUIRE);
+    portENTER_CRITICAL(&publication_mux);
+    uint32_t wanted = 0;
+    for (size_t i = 0; i < focus_count; ++i) {
+        if (checked_dates & (1u << i)) continue;
+        wanted = focus_dates[i];
+        break;
+    }
+    portEXIT_CRITICAL(&publication_mux);
+    return wanted;
 }
 static void publish_inventory(uint32_t date) {
     portENTER_CRITICAL(&publication_mux);
+    const auto bit = date_bit(date);
+    if (date && !bit) {
+        portEXIT_CRITICAL(&publication_mux);
+        return;
+    }
+    if (verified_count != scan.count) checked_dates = 0;
     verified_epoch = scan.epoch;
     verified_mount = scan.mount;
     verified_files = scan.files;
@@ -233,16 +270,14 @@ static void publish_inventory(uint32_t date) {
     verified_force = scan.force;
     verified_request = scan.request;
     verified_count = scan.count;
-    verified_date = date;
+    checked_dates |= bit;
+    if (!date) focus_count = checked_dates = 0;
     verified = date == 0;
     portEXIT_CRITICAL(&publication_mux);
 }
 bool finish_day(const char *day) {
-    uint32_t date = strtoul(day, nullptr, 10);
-    if (date != wanted_day()) return true;
     if (!current()) return false;
-    publish_inventory(date);
-    __atomic_compare_exchange_n(&priority_date, &date, 0u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    publish_inventory(strtoul(day, nullptr, 10));
     return true;
 }
 bool finish(const SdStorage::Session &session) {
@@ -256,7 +291,6 @@ bool finish(const SdStorage::Session &session) {
     // completed inventory authorize their use during the current mount.
     publish_inventory(0);
     last_full_force = scan.force;
-    request_day(0);
     __atomic_add_fetch(&completed, 1u, __ATOMIC_ACQ_REL);
     scan.active = false;
     __atomic_store_n(&scan_failed, false, __ATOMIC_RELEASE);
@@ -272,7 +306,7 @@ bool read(const SdStorage::Session &session, uint32_t index,
     const uint32_t version = revision();
     if ((date && date != strtoul(entry.therapy_day, nullptr, 10)) || !ready(date)) return false;
     portENTER_CRITICAL(&publication_mux);
-    const bool valid = (verified || (date && verified_date == date)) && seen && index < verified_count;
+    const bool valid = (verified || (checked_dates & date_bit(date))) && seen && index < verified_count;
     const bool observed = valid && (seen[index / 8] & (1u << (index % 8)));
     portEXIT_CRITICAL(&publication_mux);
     if (!valid) return false;
@@ -308,7 +342,7 @@ bool finish(const SdStorage::Session &) { return false; }
 bool ready(uint32_t) { return false; }
 void pause_remainder(bool) {}
 bool remainder_paused() { return false; }
-void request_day(uint32_t) {}
+bool focus(const uint32_t *, size_t) { return false; }
 uint32_t wanted_day() { return 0; }
 bool finish_day(const char *) { return false; }
 bool stale() { return false; }

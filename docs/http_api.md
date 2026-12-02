@@ -352,7 +352,9 @@ save, read the active settings again. The flat POST format remains supported.
 
 Report defaults: `action=summary`, `view=day`; default source is `edf` on SD
 builds, otherwise `device`. EDF actions: `days`, `summary`, `history`,
-`prepare`, `window`, `oximetry`, `reindex`. `prepare` returns a day manifest with `tile_format=2`. Request the 14-day trend separately with `action=history`. Device reports
+`prepare`, `window`, `oximetry`, `reindex`. `prepare` returns a day manifest with `tile_format=2`. Request the 14-day trend separately with `action=history`. After restart or USB,
+an explicit `day` can return its trend as soon as the 14 dates have been checked.
+Device reports
 support only `summary`. Query `period=0..5` selects 1, 7, 30, 90, 180 or 365
 days and requires `view=period`. `day` is a day number; use values returned
 by the report API. With `day=0`, EDF selects the latest date with a

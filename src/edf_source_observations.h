@@ -32,11 +32,12 @@ bool record(const SdStorage::Session &session, const Entry &entry,
 bool finish(const SdStorage::Session &session);
 // These publications contain no I/O. A forced REINDEX also forbids CRC reuse.
 bool ready(uint32_t date = 0);
-// A report can prioritize one YYYYMMDD inside the recorder's current scan.
-void request_day(uint32_t date);
+// Enqueue the missing YYYYMMDD directories in the recorder's current scan.
+constexpr size_t MAX_FOCUS_DAYS = 14;
+bool focus(const uint32_t *dates, size_t count);
 uint32_t wanted_day();
 bool finish_day(const char *day);
-// Only while a foreground report uses its already-audited night.
+// Only while a foreground report uses its already-audited dates.
 void pause_remainder(bool paused);
 bool remainder_paused();
 bool stale();
