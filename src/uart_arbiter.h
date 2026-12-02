@@ -101,6 +101,7 @@ namespace Arbiter {
 
         // Wire time of an OXH already entering TX, its guard and tick rounding.
         static uint32_t lead_ms();
+        static bool active();
         // Longest overlapping non-PLD transaction, including one still on the wire.
         static Occupant longest_other(uint32_t until_ms);
         explicit AcquisitionWindow(uint32_t until_ms, uint32_t oxh_from_ms = 0);

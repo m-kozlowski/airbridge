@@ -1562,6 +1562,8 @@ bool Arbiter::oximetry_deferred() {
         int32_t(millis() - acquisition_oxh_from.load(std::memory_order_acquire)) >= 0;
 }
 
+bool Arbiter::AcquisitionWindow::active() { return acquisition_remaining_ms() != 0; }
+
 uint32_t Arbiter::AcquisitionWindow::lead_ms() {
     const uint32_t baud = current_baud ? current_baud : 57600;
     constexpr uint32_t oxh_max_wire_bytes = 9 + 2 * 16;

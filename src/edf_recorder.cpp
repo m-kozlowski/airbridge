@@ -14,6 +14,7 @@
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
+#include <freertos/semphr.h>
 #include <freertos/task.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -215,6 +216,38 @@ static uint8_t brh_sample_count = 0;
 static uint8_t brh_next_sample = 0;
 static PressureSample *mkp_history = nullptr;
 static uint16_t mkp_count = 0, mkp_next = 0;
+static constexpr struct {
+    const char *label;
+    const char *tag;
+    bool pbt = false;
+} pld_sources[] = {
+    {"Press.2s", "MKI"},
+    {"EprPress.2s", "MKE"},  {"Leak.2s", "LKF", true},
+    {"RespRate.2s", "RRR", true}, {"TidVol.2s", "TDD"},
+    {"IERatio.2s", "IER"},  {"B5ITime.2s", "IN5"},
+    {"B5ETime.2s", "EX5"},  {"MinVent.2s", "MV5", true},
+    {"TgtVent.2s", "TGT", true},
+    {"AlvMinVent.2s", "AAV", true},
+    {"Snore.2s", "SNI"},    {"FlowLim.2s", "FFL"},
+    {"CLRatio.2s", "RCR"},
+    {"TRRatio.2s", "RTR"},
+};
+
+struct PldRow {
+    int16_t values[sizeof(pld_sources) / sizeof(pld_sources[0])];
+};
+static_assert(sizeof(PldRow) <= RAW_PAYLOAD_MAX, "PLD result fits the recorder queue");
+
+// The recorder publishes this axis before starting acquisition. Only the
+// sampler advances it across noon, even if closing the old files takes time.
+static uint32_t pld_origin, pld_duration;
+static bool pld_running, pld_has_pbt;
+static TaskHandle_t pld_task_handle;
+static StaticSemaphore_t pld_done_storage;
+static SemaphoreHandle_t pld_done;
+static portMUX_TYPE pbt_mux = portMUX_INITIALIZER_UNLOCKED;
+static RawFrame pbt_input[PBT_SAMPLE_COUNT];
+static uint32_t pbt_written, pbt_consumed;
 static uint32_t last_pld_slot = UINT32_MAX;
 static uint32_t last_oxi_slot = UINT32_MAX;
 
@@ -2562,9 +2595,20 @@ static bool open_output(OutputFile &output, const Air10Edf::Schema &schema) {
     return true;
 }
 
+// A missed UART deadline alone cannot identify work that preceded the read.
+static void trace_recorder_step(uint32_t &started, const char *operation) {
+    const uint32_t now = millis();
+    if (__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) &&
+        now - started >= PLD_SAMPLE_WINDOW_MS)
+        Log::logf(CAT_EDF, LOG_WARN, "EDF recorder slow op=%s from=%lu elapsed=%lums\n",
+                  operation, (unsigned long)started, (unsigned long)(now - started));
+    started = now;
+}
+
 static bool append_output_record(OutputFile &output,
                                  const uint8_t *data, size_t len) {
     if (output.failed || !output.open) return false;
+    uint32_t started = millis();
     const off_t offset = Air10Edf::header_size(*output.schema) + output.records * len;
     if (::lseek(output.fd, offset, SEEK_SET) != offset ||
         !write_synced(output.fd, data, len) ||
@@ -2580,6 +2624,7 @@ static bool append_output_record(OutputFile &output,
     }
     output.rest_crc = crc32_ieee_update(output.rest_crc, data, len);
     output.records++;
+    trace_recorder_step(started, output.schema->suffix);
     return true;
 }
 
@@ -2701,8 +2746,6 @@ static uint32_t relative_ms(uint32_t captured_ms) {
 }
 
 static bool advance_segment(uint32_t captured_ms);
-static void drain_raw_frames(TickType_t wait);
-static void sample_oximetry();
 
 static bool mean_mkp(uint32_t target_ms, int16_t &value) {
     if (!mkp_history) return false;
@@ -2834,53 +2877,103 @@ static bool brh_inspiration(uint32_t target_ms, int16_t &value) {
     return true;
 }
 
-static void sample_pld() {
-    if (!status.active) return;
-    static const struct {
-        const char *label;
-        const char *tag;
-        bool pbt = false;
-    } sources[] = {
-        {"Press.2s", "MKI"},
-        {"EprPress.2s", "MKE"},  {"Leak.2s", "LKF", true},
-        {"RespRate.2s", "RRR", true}, {"TidVol.2s", "TDD"},
-        {"IERatio.2s", "IER"},  {"B5ITime.2s", "IN5"},
-        {"B5ETime.2s", "EX5"},  {"MinVent.2s", "MV5", true},
-        {"TgtVent.2s", "TGT", true},
-        {"AlvMinVent.2s", "AAV", true},
-        {"Snore.2s", "SNI"},    {"FlowLim.2s", "FFL"},
-        {"CLRatio.2s", "RCR"},
-        {"TRRatio.2s", "RTR"},
-    };
+static bool decode_recording_frame(const RawFrame &raw, const char *tag,
+                                   const StreamSchema *schema, DecodedFrame &decoded) {
+    if (!schema || !Air10Stream::decode_frame(raw.payload, raw.len, *schema, decoded)) {
+        portENTER_CRITICAL(&status_mux);
+        const bool first = status.decode_errors++ == 0;
+        portEXIT_CRITICAL(&status_mux);
+        if (first) Log::logf(CAT_EDF, LOG_WARN,
+            "Stream rejected tag=%s bytes=%u reason=%s\n",
+            tag, unsigned(raw.len), schema ? "decode_failed" : "schema_missing");
+        return false;
+    }
+    return true;
+}
 
+// RX only copies PBT. A slow card cannot delay the burst's choice of frame.
+static void receive_pld_frames(TickType_t wait) {
+    if (wait) vTaskDelay(wait);
+    const auto *schema = find_schema("PBT");
+    if (!schema) return;
+    for (unsigned i = 0; i < PBT_SAMPLE_COUNT; ++i) {
+        RawFrame raw;
+        portENTER_CRITICAL(&pbt_mux);
+        const uint32_t available = pbt_written - pbt_consumed;
+        if (available) {
+            if (available > PBT_SAMPLE_COUNT) pbt_consumed = pbt_written - PBT_SAMPLE_COUNT;
+            raw = pbt_input[pbt_consumed % PBT_SAMPLE_COUNT];
+            ++pbt_consumed;
+        }
+        portEXIT_CRITICAL(&pbt_mux);
+        if (!available) break;
+        DecodedFrame decoded;
+        if (int32_t(raw.captured_ms - pld_origin) >= 0 &&
+            decode_recording_frame(raw, "PBT", schema, decoded)) {
+            pbt_samples[pbt_next_sample] = {raw.captured_ms, decoded};
+            pbt_next_sample = (pbt_next_sample + 1) % PBT_SAMPLE_COUNT;
+            if (pbt_sample_count < PBT_SAMPLE_COUNT) ++pbt_sample_count;
+        }
+    }
+}
+
+static void queue_pld_row(uint32_t target_ms, const PldRow &row) {
+    // UART frames have at least a three-byte tag. Length zero is an internal
+    // sample, ordered with BRP/BRH frames already received for this target.
+    RawFrame raw{};
+    raw.captured_ms = target_ms;
+    memcpy(raw.payload, &row, sizeof(row));
+    if (xQueueSend(raw_queue, &raw, 0) != pdTRUE) {
+        portENTER_CRITICAL(&status_mux);
+        ++status.raw_dropped;
+        portEXIT_CRITICAL(&status_mux);
+        Log::logf(CAT_EDF, LOG_WARN, "PLD row queue full target=%lu\n", (unsigned long)target_ms);
+    }
+}
+
+static void sample_pld() {
+    if (!__atomic_load_n(&pld_running, __ATOMIC_ACQUIRE) ||
+        !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)) return;
     const uint32_t started_ms = millis();
-    const uint32_t elapsed = relative_ms(started_ms);
+    if (started_ms - pld_origin >= pld_duration) {
+        pld_origin += pld_duration;
+        pld_duration = 86400000;
+        pbt_sample_count = pbt_next_sample = 0;
+        last_pld_slot = UINT32_MAX;
+    }
+    const uint32_t elapsed = started_ms - pld_origin;
     // A short previous burst does not predict the next 40/80 ms response mix.
     // Use the full acquisition window without moving the EDF target.
     const uint32_t lead_ms = PLD_SAMPLE_WINDOW_MS;
     if (elapsed + lead_ms < 2000) return;
     const uint32_t absolute_slot = (elapsed + lead_ms) / 2000;
     if (last_pld_slot != UINT32_MAX && absolute_slot <= last_pld_slot) return;
-    const uint32_t record = absolute_slot / 30;
-    if (absolute_slot * 2000 >= segment_duration_ms) return;
+    if (absolute_slot * 2000 >= pld_duration) return;
+    const uint32_t next = last_pld_slot == UINT32_MAX ? 1 : last_pld_slot + 1;
+    if (absolute_slot > next)
+        Log::logf(CAT_EDF, LOG_WARN, "PLD missed slots=%lu..%lu before slot=%lu elapsed=%lums\n",
+                  (unsigned long)next, (unsigned long)(absolute_slot - 1),
+                  (unsigned long)absolute_slot, (unsigned long)elapsed);
     last_pld_slot = absolute_slot;
-    const uint16_t slot = absolute_slot % 30;
-    const uint32_t segment_start = session_clock.captured_ms;
-    const uint32_t target_ms = segment_start + absolute_slot * 2000;
-    const StreamSchema *pbt_schema = stream_leases[3] >= 0 ? find_schema("PBT") : nullptr;
+    const uint32_t target_ms = pld_origin + absolute_slot * 2000;
+    const StreamSchema *pbt_schema = __atomic_load_n(&pld_has_pbt, __ATOMIC_ACQUIRE)
+        ? find_schema("PBT") : nullptr;
     TimedFrame selected_pbt = {};
     const TimedFrame *pbt = nullptr;
     bool pbt_after_target = false;
     auto collect_frames = [&](TickType_t wait = 0) {
-        drain_raw_frames(wait);
-        if (!status.active || segment_start != session_clock.captured_ms ||
-            !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) ||
-            int32_t(millis() - target_ms) >= 2000) {
+        receive_pld_frames(wait);
+        if (!__atomic_load_n(&pld_running, __ATOMIC_ACQUIRE) ||
+            !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)) {
             Log::logf(CAT_EDF, LOG_DEBUG, "PLD series slot=%lu interrupted\n",
                       (unsigned long)absolute_slot);
             return false;
         }
-        sample_oximetry();
+        if (int32_t(millis() - target_ms) >= 2000) {
+            Log::logf(CAT_EDF, LOG_WARN, "PLD missed slot=%lu stalled_ms=%lu\n",
+                      (unsigned long)absolute_slot, (unsigned long)(millis() - started_ms));
+            return false;
+        }
         for (uint8_t i = 0; pbt_schema && i < pbt_sample_count; i++) {
             const int32_t offset = int32_t(pbt_samples[i].received_ms - target_ms);
             if (offset >= 0 && offset <= PBT_SAMPLE_WINDOW_MS)
@@ -2895,16 +2988,17 @@ static void sample_pld() {
         return true;
     };
 
-    constexpr size_t count = sizeof(sources) / sizeof(sources[0]);
-    int16_t values[count];
+    constexpr size_t count = sizeof(pld_sources) / sizeof(pld_sources[0]);
+    PldRow row;
+    auto &values = row.values;
     uint32_t deferred = 0, polled = 0;
     uint8_t poll_count = 0;
     uint8_t queries = 0, streamed = 0;
     if (!collect_frames()) return;
     for (size_t i = 0; i < count; i++) {
         values[i] = EDF_MISSING;
-        const auto &source = sources[i];
-        if (signal_index(*pld.output.schema, source.label) < 0) continue;
+        const auto &source = pld_sources[i];
+        if (signal_index(pld_layout, source.label) < 0) continue;
         if (source.pbt && pbt_schema && schema_has_field(*pbt_schema, source.tag)) {
             deferred |= uint32_t(1) << i;
             continue;
@@ -2931,7 +3025,7 @@ static void sample_pld() {
                 if (!collect_frames(pdMS_TO_TICKS(10))) return;
             }
             not_before += spacing_ms;
-            const auto &source = sources[i];
+            const auto &source = pld_sources[i];
             (void)read_numeric_variable(source.tag, values[i], absolute_slot, target_ms, queries);
             if (!collect_frames()) return;
         }
@@ -2948,7 +3042,7 @@ static void sample_pld() {
     // Freeze one frame for all covered fields; only failed fields need late G S.
     for (size_t i = 0; i < count; i++) {
         if (!(deferred & (uint32_t(1) << i))) continue;
-        const auto &source = sources[i];
+        const auto &source = pld_sources[i];
         if (pbt && decoded_value(*pbt_schema, pbt->frame, source.tag, values[i]) &&
             values[i] >= 0) {
             streamed++;
@@ -2956,8 +3050,8 @@ static void sample_pld() {
             values[i] = EDF_MISSING;
             Arbiter::AcquisitionWindow acquisition(target_ms + PLD_SAMPLE_WINDOW_MS);
             (void)read_numeric_variable(source.tag, values[i], absolute_slot, target_ms, queries);
-            drain_raw_frames(0);
-            if (!status.active || segment_start != session_clock.captured_ms ||
+            receive_pld_frames(0);
+            if (!__atomic_load_n(&pld_running, __ATOMIC_ACQUIRE) ||
                 !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)) return;
         }
     }
@@ -2969,9 +3063,24 @@ static void sample_pld() {
               unsigned(queries), unsigned(streamed),
               (unsigned long)(streamed ? pbt->received_ms : 0));
     // Do not publish an obsolete burst into a previous slot after a long stall.
-    if (int32_t(finished_ms - target_ms) >= 2000) return;
-    for (size_t i = 0; i < count; i++)
-        store_sample(pld, sources[i].label, record, slot, values[i]);
+    if (int32_t(finished_ms - target_ms) >= 2000) {
+        Log::logf(CAT_EDF, LOG_WARN, "PLD missed slot=%lu before queue\n", (unsigned long)absolute_slot);
+        return;
+    }
+    if (__atomic_load_n(&pld_running, __ATOMIC_ACQUIRE) &&
+        __atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)) queue_pld_row(target_ms, row);
+}
+
+static void store_pld_row(const RawFrame &raw) {
+    const uint32_t target_ms = raw.captured_ms;
+    const uint32_t elapsed = relative_ms(target_ms);
+    if (!elapsed || elapsed >= segment_duration_ms || elapsed % 2000) return;
+    const uint32_t record = elapsed / 60000;
+    const uint16_t slot = elapsed % 60000 / 2000;
+    PldRow row;
+    memcpy(&row, raw.payload, sizeof(row));
+    for (size_t i = 0; i < sizeof(pld_sources) / sizeof(pld_sources[0]); i++)
+        store_sample(pld, pld_sources[i].label, record, slot, row.values[i]);
     int16_t mask_pressure = EDF_MISSING;
     (void)mean_mkp(target_ms, mask_pressure);
     store_sample(pld, "MaskPress.2s", record, slot, mask_pressure);
@@ -3043,7 +3152,12 @@ static void process_csr(const RawFrame &raw, const StreamSchema &schema,
 }
 
 static void process_raw_frame(const RawFrame &raw) {
-    if (raw.len < 3 || !status.active || !advance_segment(raw.captured_ms)) return;
+    if (!status.active || !advance_segment(raw.captured_ms)) return;
+    if (!raw.len) {
+        store_pld_row(raw);
+        return;
+    }
+    if (raw.len < 3) return;
     if (int32_t(raw.captured_ms - session_clock.captured_ms) < 0) {
         portENTER_CRITICAL(&status_mux);
         status.raw_dropped++;
@@ -3058,24 +3172,12 @@ static void process_raw_frame(const RawFrame &raw) {
     };
     StreamSchema *schema = find_schema(tag);
     DecodedFrame decoded = {};
-    if (!schema || !Air10Stream::decode_frame(raw.payload, raw.len, *schema, decoded)) {
-        portENTER_CRITICAL(&status_mux);
-        const bool first = status.decode_errors++ == 0;
-        portEXIT_CRITICAL(&status_mux);
-        if (first) Log::logf(CAT_EDF, LOG_WARN,
-            "Stream rejected tag=%s bytes=%u reason=%s\n",
-            tag, unsigned(raw.len), schema ? "decode_failed" : "schema_missing");
-        return;
-    }
+    if (!decode_recording_frame(raw, tag, schema, decoded)) return;
 
     if (strcmp(tag, wave_tag) == 0) process_wave(raw, *schema, decoded);
     else if (strcmp(tag, "APN") == 0) process_apnea(raw, *schema, decoded);
     else if (strcmp(tag, "CSN") == 0) process_csr(raw, *schema, decoded);
-    else if (strcmp(tag, "PBT") == 0) {
-        pbt_samples[pbt_next_sample] = {raw.captured_ms, decoded};
-        pbt_next_sample = (pbt_next_sample + 1) % PBT_SAMPLE_COUNT;
-        if (pbt_sample_count < PBT_SAMPLE_COUNT) pbt_sample_count++;
-    } else if (strcmp(tag, "BRH") == 0) {
+    else if (strcmp(tag, "BRH") == 0) {
         brh_samples[brh_next_sample] = {raw.captured_ms, decoded};
         brh_next_sample = (brh_next_sample + 1) % BRH_SAMPLE_COUNT;
         if (brh_sample_count < BRH_SAMPLE_COUNT) brh_sample_count++;
@@ -3119,15 +3221,27 @@ static void sample_oximetry() {
 }
 
 static bool frame_sink(const qframe_t *frame, void *) {
-    if (!capture_active || !frame || frame->type != QFRAME_TYPE_L ||
+    if (!frame || frame->type != QFRAME_TYPE_L ||
         frame->payload_len < 3 || frame->payload_len > RAW_PAYLOAD_MAX) {
         return true;
     }
 
+    if (!memcmp("PBT", frame->payload, 3)) {
+        portENTER_CRITICAL(&pbt_mux);
+        if (__atomic_load_n(&pld_has_pbt, __ATOMIC_ACQUIRE) &&
+            __atomic_load_n(&pld_running, __ATOMIC_ACQUIRE)) {
+            auto &raw = pbt_input[pbt_written++ % PBT_SAMPLE_COUNT];
+            raw.captured_ms = millis();
+            raw.len = frame->payload_len;
+            memcpy(raw.payload, frame->payload, raw.len);
+        }
+        portEXIT_CRITICAL(&pbt_mux);
+        return true;
+    }
+    if (!capture_active) return true;
     const bool wanted = memcmp(wave_tag, frame->payload, 3) == 0 ||
                         (stream_leases[1] >= 0 && memcmp("APN", frame->payload, 3) == 0) ||
                         (stream_leases[2] >= 0 && memcmp("CSN", frame->payload, 3) == 0) ||
-                        (stream_leases[3] >= 0 && memcmp("PBT", frame->payload, 3) == 0) ||
                         (stream_leases[4] >= 0 && memcmp("BRH", frame->payload, 3) == 0);
     if (!wanted) return true;
 
@@ -3143,7 +3257,63 @@ static bool frame_sink(const qframe_t *frame, void *) {
     return true;
 }
 
-static void release_streams() {
+static void pld_task(void *) {
+    for (;;) {
+        sample_pld();
+        const uint32_t next = last_pld_slot == UINT32_MAX ? 1 : last_pld_slot + 1;
+        const uint32_t target = next * 2000;
+        const uint32_t due = pld_origin + (target >= pld_duration
+            ? pld_duration : target - PLD_SAMPLE_WINDOW_MS);
+        const int32_t wait = int32_t(due - millis());
+        const TickType_t ticks = wait > 0 ? pdMS_TO_TICKS(wait) : 1;
+        const TickType_t delay = __atomic_load_n(&pld_running, __ATOMIC_ACQUIRE)
+            ? std::max<TickType_t>(1, ticks) : portMAX_DELAY;
+        if (ulTaskNotifyTake(pdTRUE, delay)) break;
+    }
+    xSemaphoreGive(pld_done);
+    vTaskSuspend(nullptr);
+}
+
+static void start_pld() {
+    pld_origin = session_clock.captured_ms;
+    pld_duration = Air10Clock::milliseconds_to_noon(session_clock.native_start);
+    last_pld_slot = UINT32_MAX;
+    pbt_sample_count = pbt_next_sample = 0;
+    portENTER_CRITICAL(&pbt_mux);
+    pbt_consumed = pbt_written;
+    portEXIT_CRITICAL(&pbt_mux);
+    __atomic_store_n(&pld_has_pbt, false, __ATOMIC_RELEASE);
+    if (!pld_done) pld_done = xSemaphoreCreateBinaryStatic(&pld_done_storage);
+    for (const auto cap : {MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL}) {
+        if (xTaskCreatePinnedToCoreWithCaps(pld_task, "edf_pld", 4096, nullptr, 3,
+                &pld_task_handle, 1, cap | MALLOC_CAP_8BIT) == pdPASS) return;
+    }
+    pld_task_handle = nullptr;
+    Log::logf(CAT_EDF, LOG_WARN, "PLD task unavailable; sampling on EDF writer\n");
+}
+
+static void stop_pld() {
+    __atomic_store_n(&pld_running, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&pld_has_pbt, false, __ATOMIC_RELEASE);
+    if (!pld_task_handle) return;
+    xTaskNotifyGive(pld_task_handle);
+    xSemaphoreTake(pld_done, portMAX_DELAY);
+    Log::logf(CAT_EDF, LOG_DEBUG, "PLD sampler stack free=%u/4096\n",
+              unsigned(uxTaskGetStackHighWaterMark(pld_task_handle)));
+    vTaskDeleteWithCaps(pld_task_handle);
+    pld_task_handle = nullptr;
+}
+
+static void release_streams(const ControlEvent *stop = nullptr) {
+    stop_pld();
+    if (stop) {
+        // Finish queued rows with the segment's BRH lease and original stop boundary.
+        RawFrame raw;
+        while (xQueueReceive(raw_queue, &raw, 0) == pdTRUE) {
+            if (int32_t(raw.captured_ms - stop->captured_ms) < 0)
+                process_raw_frame(raw);
+        }
+    }
     for (LiveStream::internal_handle_t &lease : stream_leases) {
         if (lease >= 0) LiveStream::release_internal(lease);
         lease = -1;
@@ -3165,6 +3335,7 @@ static bool acquire_streams() {
     acquire_stream(1, "APN");
     acquire_stream(2, "CSN");
     acquire_stream(3, "PBT");
+    __atomic_store_n(&pld_has_pbt, stream_leases[3] >= 0, __ATOMIC_RELEASE);
     acquire_stream(4, "BRH");
     return true;
 }
@@ -3263,18 +3434,8 @@ static bool make_paths_and_metadata(const ControlEvent &event,
              start_tm.tm_year + 1900, start_tm.tm_mon + 1, start_tm.tm_mday,
              start_tm.tm_hour, start_tm.tm_min, start_tm.tm_sec);
 
-    SdStorage::invalidate_directory_cursor("/DATALOG");
-    if (!storage->exists("/DATALOG") && !storage->mkdir("/DATALOG")) {
-        status_error("cannot create DATALOG");
-        return false;
-    }
     snprintf(session_directory, sizeof(session_directory),
              "/DATALOG/%s", therapy_day);
-    if (!storage->exists(session_directory) &&
-        !storage->mkdir(session_directory)) {
-        status_error("cannot create therapy-day directory");
-        return false;
-    }
 
     portENTER_CRITICAL(&status_mux);
     strncpy(status.therapy_day, therapy_day, sizeof(status.therapy_day));
@@ -3325,6 +3486,17 @@ static void discard_pending() {
 
 static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
                                  const Air10Edf::Schema &pld_schema) {
+    SdStorage::invalidate_directory_cursor("/DATALOG");
+    if (!storage->exists("/DATALOG") && !storage->mkdir("/DATALOG")) {
+        status_error("cannot create DATALOG");
+        return false;
+    }
+    if (!storage->exists(session_directory) &&
+        !storage->mkdir(session_directory)) {
+        status_error("cannot create therapy-day directory");
+        return false;
+    }
+
     char path[80], part[88], backup[88];
     pending_path(status.file_prefix, path, sizeof(path));
     snprintf(part, sizeof(part), "%s.part", path);
@@ -3363,12 +3535,9 @@ static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
 static void reset_session_state(bool rollover = false) {
     segment_duration_ms = Air10Clock::milliseconds_to_noon(session_clock.native_start);
     wave_clock = {};
-    pbt_sample_count = 0;
-    pbt_next_sample = 0;
     brh_sample_count = 0;
     brh_next_sample = 0;
     mkp_count = mkp_next = 0;
-    last_pld_slot = UINT32_MAX;
     last_oxi_slot = UINT32_MAX;
     if (!rollover) xQueueReset(raw_queue);
 }
@@ -3419,21 +3588,14 @@ static void start_session(const ControlEvent &event) {
     const uint32_t mask_on_ms = therapy_on_capture_ms;
     portEXIT_CRITICAL(&status_mux);
     if (int32_t(event.captured_ms - mask_on_ms) < 0) return;
-    if (!SdStorage::acquire()) {
-        if (SdStorage::local_access_allowed()) status_error("storage busy at recording start");
-        return;
-    }
-    recording_storage_owned = true;
     uint16_t mid = 0;
     uint16_t vid = 0;
     portENTER_CRITICAL(&status_mux);
     status.last_error[0] = 0;
     portEXIT_CRITICAL(&status_mux);
-    if (!make_paths_and_metadata(event, mid, vid)) {
-        recording_storage_owned = false;
-        SdStorage::release();
-        return;
-    }
+    uint32_t started = millis();
+    if (!make_paths_and_metadata(event, mid, vid)) return;
+    trace_recorder_step(started, "session_clock");
     const StreamSchema *tce_schema = find_schema("TCE");
     const bool tcv = tce_schema && schema_has_field(*tce_schema, "TCV");
     const Air10Edf::Schema &brp_layout = Air10Edf::brp_schema(tcv);
@@ -3443,6 +3605,20 @@ static void start_session(const ControlEvent &event) {
         brh_schema && schema_has_field(*brh_schema, "EXT"), pld_signals);
 
     reset_session_state();
+    portENTER_CRITICAL(&status_mux);
+    const bool start_current = mask_on_ms == therapy_on_capture_ms &&
+        __atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE);
+    __atomic_store_n(&pld_running, start_current, __ATOMIC_RELEASE);
+    if (start_current) status.raw_dropped = status.decode_errors = 0;
+    portEXIT_CRITICAL(&status_mux);
+    if (!start_current) return;
+    start_pld();
+    if (!SdStorage::acquire()) {
+        stop_pld();
+        if (SdStorage::local_access_allowed()) status_error("storage busy at recording start");
+        return;
+    }
+    recording_storage_owned = true;
     if (!acquire_streams()) {
         release_streams();
         status_error("TCE subscription failed");
@@ -3450,6 +3626,7 @@ static void start_session(const ControlEvent &event) {
         SdStorage::release();
         return;
     }
+    trace_recorder_step(started, "card_and_streams");
     if (!begin_segment_files(brp_layout, pld_layout)) {
         status_error("session buffer or file initialization failed");
         release_streams();
@@ -3459,6 +3636,7 @@ static void start_session(const ControlEvent &event) {
         return;
     }
 
+    trace_recorder_step(started, "segment_files");
     portENTER_CRITICAL(&status_mux);
     const bool same_therapy = mask_on_ms == therapy_on_capture_ms;
     portEXIT_CRITICAL(&status_mux);
@@ -3477,8 +3655,6 @@ static void start_session(const ControlEvent &event) {
     recording_therapy_on_ms = mask_on_ms;
     status.active = true;
     status.post_processing = false;
-    status.raw_dropped = 0;
-    status.decode_errors = 0;
     status.sequence_gaps = 0;
     status.write_errors = 0;
     status.post_errors = 0;
@@ -3594,13 +3770,7 @@ static bool advance_segment(uint32_t captured_ms) {
 static void stop_session(const ControlEvent &event) {
     if (!status.active) return;
     capture_active = false;
-    release_streams();
-    RawFrame raw;
-    while (xQueueReceive(raw_queue, &raw, 0) == pdTRUE) {
-        // Frames arriving after Stop must not extend or roll over the segment.
-        if (int32_t(raw.captured_ms - event.captured_ms) < 0)
-            process_raw_frame(raw);
-    }
+    release_streams(&event);
     if (status.active) {
         // Do not create an empty next-day segment for a stop exactly at noon.
         if (relative_ms(event.captured_ms) > segment_duration_ms)
@@ -4329,6 +4499,8 @@ static void poll_recording_state() {
     }
     if (next_recording_state_ms && int32_t(millis() - next_recording_state_ms) < 0)
         return;
+    // With independent sampling, an ordinary ZLE poll can now fall inside a burst.
+    if (wanted && Arbiter::AcquisitionWindow::active()) return;
     next_recording_state_ms = millis() + RECORDING_STATE_POLL_MS;
     if (status.active && session_phase.generation &&
         !Air10Clock::phase_unchanged(session_phase)) {
@@ -4373,8 +4545,11 @@ static void recorder_task(void *) {
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
+        uint32_t step_started = millis();
         const bool have_storage = prepare_storage();
+        trace_recorder_step(step_started, "prepare_storage");
         if (have_storage) poll_recording_state();
+        trace_recorder_step(step_started, "poll_recording_state");
         ControlEvent control;
         while (xQueueReceive(control_queue, &control, 0) == pdTRUE) {
             if (control.kind == ControlKind::Start) {
@@ -4400,16 +4575,20 @@ static void recorder_task(void *) {
         if (!SdStorage::local_access_allowed()) continue;
         if (have_storage) retry_recording();
 
+        trace_recorder_step(step_started, "session_control");
         drain_raw_frames(pdMS_TO_TICKS(20));
+        trace_recorder_step(step_started, "process_frames");
         if (uxQueueMessagesWaiting(raw_queue) == 0) {
             if (status.active) (void)advance_segment(millis());
-            sample_pld();
+            if (status.active && !pld_task_handle) sample_pld();
             sample_oximetry();
+            trace_recorder_step(step_started, "advance_and_sample");
         }
         if (status.active) {
             update_record_status();
             if (recording_storage_owned && !uxQueueMessagesWaiting(raw_queue) &&
                 !uxQueueMessagesWaiting(control_queue)) OxiLive::drain(*storage);
+            trace_recorder_step(step_started, "status_and_oximetry");
         } else if (have_storage) {
             reconcile_in_standby();
             if (audit.maintenance == CatalogAudit::Maintenance::None) {
@@ -4515,6 +4694,7 @@ void request_stop() {
         return;
     }
     latest_stop = event;
+    __atomic_store_n(&pld_running, false, __ATOMIC_RELEASE);
     __atomic_store_n(&therapy_start_pending, false, __ATOMIC_RELEASE);
     __atomic_store_n(&therapy_wanted, false, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
