@@ -2917,11 +2917,15 @@ static void sample_pld() {
         poll_count++;
     }
 
-    // One nominal UART turn per planned read; slower replies consume the slack.
-    // Missing stream fields share the same fixed window; late reads never extend it.
+    // Center fast reads where possible. Leave room before the deadline for
+    // 80 ms replies, one interleaved health read and the 10 ms frame wait.
     const uint32_t spacing_ms = poll_count
         ? min(uint32_t(40), uint32_t(2 * PLD_SAMPLE_WINDOW_MS) / poll_count) : 0;
-    uint32_t not_before = target_ms - poll_count * spacing_ms / 2;
+    constexpr int32_t slow_reply_ms = 80;
+    const int32_t needed_lead = (poll_count + 1) * slow_reply_ms + 10 - PLD_SAMPLE_WINDOW_MS;
+    const int32_t lead = min(int32_t(PLD_SAMPLE_WINDOW_MS),
+                             std::max(int32_t(poll_count * spacing_ms / 2), needed_lead));
+    uint32_t not_before = target_ms - lead;
     if (poll_count) {
         const uint32_t defer_at = not_before - Arbiter::AcquisitionWindow::lead_ms();
         Arbiter::AcquisitionWindow acquisition(target_ms + PLD_SAMPLE_WINDOW_MS, defer_at);
