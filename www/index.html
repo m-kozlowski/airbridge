@@ -2529,7 +2529,7 @@ function applyReportStatus(d) {
     if (reportCalendar.cache && reportCalendar.cache.data_revision !== reportDataRevision) invalidateReportDays(true);
   }
   if (Array.isArray(d.report_ready_jobs) && Array.isArray(d.report_pending_jobs)) {
-    reportJobs = {last:d.report_last_job, ready:d.report_ready_jobs, pending:d.report_pending_jobs,
+    reportJobs = {revision:d.report_revision ?? reportJobs?.revision, last:d.report_last_job, ready:d.report_ready_jobs, pending:d.report_pending_jobs,
                   stale:d.report_stale_jobs || []};
     Object.values(reportReads).forEach(read => read.observe());
   }
@@ -2578,7 +2578,7 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
     const controller = new AbortController();
     const read = {job:null, busy:false, seen:false, observe, cancel:() => controller.abort()};
     let done = false, cancelSent = false;
-    let waitingForSlot = null;
+    let waitingForSlot = null, refusedRevision;
     const abort = () => {
       cancelJob(read.job);
       finish(combined.reason || new DOMException('Report request cancelled', 'AbortError'));
@@ -2613,7 +2613,8 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
     function observe() {
       if (!reportJobs || done) return;
       if (!read.job) {
-        if (!read.busy && waitingForSlot?.some(id => !reportJobs.pending.includes(id))) {
+        if (!read.busy && waitingForSlot && (waitingForSlot.length ?
+            waitingForSlot.some(id => !reportJobs.pending.includes(id)) : reportJobs.revision !== refusedRevision)) {
           waitingForSlot = null;
           attempt();
         }
@@ -2633,7 +2634,7 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
       if (read.busy || combined.aborted || generation !== reportGeneration) return;
       read.busy = true;
       try {
-        const pending = reportJobs?.pending;
+        const snapshot = reportJobs;
         const requestSignal = AbortSignal.any([combined, AbortSignal.timeout(15000)]);
         const r = await api('/api/report?source=edf&' + (read.job ? 'job=' + encodeURIComponent(read.job) : query) + scope, {signal:requestSignal});
         if (!r) throw new Error('request_cancelled');
@@ -2643,8 +2644,9 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
           return;
         }
         if (r.status === 409 && (data.error === 'report_inputs_changed' || (scope && data.error === 'stale_revision'))) { inputsChanged(); return; }
-        if (!read.job && r.status === 503 && data.error === 'busy' && (pending?.length || reportJobs?.pending.length)) {
-          waitingForSlot = pending?.length ? pending : reportJobs.pending;
+        if (!read.job && r.status === 503 && data.error === 'busy') {
+          waitingForSlot = snapshot?.pending.length ? snapshot.pending : reportJobs?.pending || [];
+          refusedRevision = snapshot ? snapshot.revision : null;
         } else if (r.status === 202) {
           if (read.job || !data.job) throw new Error('edf_invalid_job');
           read.job = data.job;
