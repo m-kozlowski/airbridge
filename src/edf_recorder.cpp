@@ -1940,12 +1940,23 @@ struct CatalogAudit {
     struct Summary {
         uint32_t started_ms = 0, days = 0, sessions = 0, turns = 0;
         uint32_t denied_begin = 0, denied_idle = 0, found_days = 0;
+        uint8_t consecutive_denials = 0;
         WorkProgress log;
     } summary;
+    bool admitted(bool ok) {
+        if (ok) summary.consecutive_denials = 0;
+        else if (summary.consecutive_denials < 2 && ++summary.consecutive_denials == 2) {
+            const auto grant = SdStorage::current_grant();
+            Log::logf(CAT_EDF, LOG_INFO, "card scan waiting holder=%s held_ms=%lu\n",
+                grant.client[0] ? grant.client : "none",
+                (unsigned long)(grant.client[0] ? millis() - grant.started_ms : 0));
+        }
+        return ok;
+    }
     bool acquire(bool idle = false) {
         const bool ok = idle ? SdStorage::try_acquire_idle() : lease.begin();
         if (!ok) ++(idle ? summary.denied_idle : summary.denied_begin);
-        return ok;
+        return admitted(ok);
     }
 
     SdStorage::Session lease;
@@ -2139,7 +2150,7 @@ static bool audit_slice() {
     if (audit.maintenance != CatalogAudit::Maintenance::None) {
         // Retry this exact recorder-owned write, without reacquiring a
         // background lease or letting STR consume its reservation.
-        if (!SdStorage::maintenance_ready() || !SdStorage::try_acquire(true)) return true;
+        if (!audit.admitted(SdStorage::maintenance_ready() && SdStorage::try_acquire(true))) return true;
         bool ok;
         if (audit.maintenance == CatalogAudit::Maintenance::Import) {
             const auto &observed = audit.observations[audit.source_at];
@@ -3298,7 +3309,7 @@ static void stop_pld() {
     if (!pld_task_handle) return;
     xTaskNotifyGive(pld_task_handle);
     xSemaphoreTake(pld_done, portMAX_DELAY);
-    Log::logf(CAT_EDF, LOG_DEBUG, "PLD sampler stack free=%u/4096\n",
+    Log::logf(CAT_EDF, LOG_INFO, "PLD sampler stack free=%u/4096\n",
               unsigned(uxTaskGetStackHighWaterMark(pld_task_handle)));
     vTaskDeleteWithCaps(pld_task_handle);
     pld_task_handle = nullptr;

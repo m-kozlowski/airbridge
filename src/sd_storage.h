@@ -201,6 +201,13 @@ bool waiting_for_readers();
 // Nonblocking admission hint for the reserving owner's existing work loop.
 // A true result still requires try_acquire; it does not take the card.
 bool maintenance_ready();
+// Diagnostic snapshot of the direct owner, background owner or oldest reader.
+struct Grant {
+    char client[16] = {};
+    uint32_t started_ms = 0;
+};
+Grant current_grant();
+
 void release();
 
 class Session {
