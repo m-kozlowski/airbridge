@@ -30,6 +30,7 @@
 #include "air10_str_timeline.h"
 #include "air10_clock.h"
 #include "edf_pending.h"
+#include "edf_report.h"
 #include "edf_pending_store.h"
 #include "crc.h"
 #include "debug_log.h"
@@ -1602,6 +1603,8 @@ static bool session_files_complete() {
     return session_files_complete_at(session_directory, status.file_prefix, true);
 }
 
+static void check_closed_session(const EdfCatalog::Entry &entry);
+
 static bool commit_session_catalog(bool identification_ready,
                                    bool str_ready,
                                    EdfCatalog::Entry &entry) {
@@ -1621,11 +1624,12 @@ static bool commit_session_catalog(bool identification_ready,
         entry.flags |= EdfCatalog::ENTRY_STR_READY;
     entry.finalized_epoch = static_cast<uint32_t>(time(nullptr));
     entry.esp_start = session_esp_start;
-    EdfCatalog::Sources::invalidate();
     if (!EdfCatalog::commit(entry)) {
+        EdfCatalog::Sources::invalidate();
         post_error("session catalog commit failed");
         return false;
     }
+    check_closed_session(entry);
     return true;
 }
 
@@ -2001,6 +2005,23 @@ static bool audit_catalog_entry(const char *day, const char *directory,
     if (!journal_retry_ms) journal_retry_ms = 5000;
     journal_retry_at = millis() + journal_retry_ms;
     return true;
+}
+
+static void check_closed_session(const EdfCatalog::Entry &entry) {
+    const auto parent = audit.cursor.parent;
+    if (!segment_state.audit && parent && !audit.days && EdfCatalog::Sources::resume_append(entry) &&
+        push_item(audit.days, entry.therapy_day, 0, true)) {
+        audit.sources_started = audit.root_done = true;
+        audit.listed = audit.sources_finished = false;
+        audit.summary = {};
+        audit.summary.found_days = 1;
+        audit.cursor.reset();
+        audit.cursor.parent = parent;
+        snprintf(audit.dir, sizeof(audit.dir), "/DATALOG/%.8s", entry.therapy_day);
+        segment_state.audit = true;
+    } else {
+        EdfCatalog::Sources::invalidate();
+    }
 }
 
 static bool observe_source(const SdStorage::Reader::Entry &entry) {
@@ -3498,7 +3519,8 @@ static void close_segment(uint32_t captured_ms) {
     published.closed = complete;
     if (!complete) published.end_seconds = 0;
     EdfCatalog::publish_session(published);
-    if (!complete) storage_ready = false;
+    if (complete) EdfReport::session_closed(session_native_day);
+    else storage_ready = false;
     const bool gaps = finished.raw_dropped || finished.decode_errors || finished.sequence_gaps;
     Log::logf(CAT_EDF, !complete ? LOG_ERROR : gaps ? LOG_WARN : LOG_INFO,
               "%s %s drops=%u decode=%u seq_gaps=%u\n",

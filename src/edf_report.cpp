@@ -578,6 +578,8 @@ uint32_t foreground_epoch = 0;
 uint32_t days_epoch = 0;
 uint8_t foreground_turns = 0;
 uint8_t days_turns = 0;
+uint16_t closed_day = 0;
+uint32_t closed_mount = 0;
 bool backfill_due = false;
 uint32_t backfill_work_ms = 0;
 enum class MaintenancePhase : uint8_t { Index, Publish, IndexGc, ArtifactGc, Count };
@@ -5366,6 +5368,22 @@ bool work_once() {
     maintenance_io = nullptr;
     finish_maintenance_progress();
     observe_report_jobs(true);
+    const auto mount_at_start = SdStorage::mount_revision();
+    portENTER_CRITICAL(&status_mux);
+    if (closed_mount != mount_at_start) closed_day = 0;
+    const auto fresh = closed_day;
+    portEXIT_CRITICAL(&status_mux);
+    if (fresh && AirSenseState::local_background_allowed() && SdStorage::local_access_allowed()) {
+        Request request;
+        request.action = Action::Prepare;
+        request.day = fresh;
+        uint32_t id;
+        if (submit(request, id)) {
+            portENTER_CRITICAL(&status_mux);
+            if (closed_mount == mount_at_start && closed_day == fresh) closed_day = 0;
+            portEXIT_CRITICAL(&status_mux);
+        }
+    }
     bool scanned = EdfCatalog::Sources::ready();
     Job *foreground = nullptr, *days = nullptr, *backfill = nullptr, *early_job = nullptr, *early_history = nullptr;
     xSemaphoreTake(mutex, portMAX_DELAY);
@@ -6088,6 +6106,15 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     return true;
 }
 
+void session_closed(uint16_t day) {
+    const auto mount = SdStorage::mount_revision();
+    portENTER_CRITICAL(&status_mux);
+    closed_day = day;
+    closed_mount = mount;
+    portEXIT_CRITICAL(&status_mux);
+    if (wake) xSemaphoreGive(wake);
+}
+
 uint32_t prepare_before_export(const char *therapy_day) {
     Request request; request.action = Action::Prepare;
     if (!therapy_day || !catalog_day(therapy_day, request.day)) return 0;
@@ -6240,6 +6267,7 @@ bool submit(const Request &, uint32_t &, const char **error) {
     return false;
 }
 void cancel(uint32_t) {}
+void session_closed(uint16_t) {}
 uint32_t prepare_before_export(const char *) { return 0; }
 bool preparation_pending(uint32_t) { return false; }
 StorageBrowser::StartResult open_artifact(const char *, const char *, bool, StorageBrowser::Request &,

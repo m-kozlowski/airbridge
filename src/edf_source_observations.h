@@ -46,6 +46,8 @@ void fail();
 uint32_t revision();
 void force_recheck();
 void invalidate();
+// Recorder holds SD ownership after appending one new catalog ordinal.
+bool resume_append(const Entry &entry);
 bool read(const SdStorage::Session &session, uint32_t index,
           const Entry &entry, Key &key, SdStorage::Reader *shared = nullptr, uint32_t date = 0,
           bool *absent = nullptr);

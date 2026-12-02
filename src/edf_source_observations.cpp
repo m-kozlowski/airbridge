@@ -190,6 +190,26 @@ Step begin(const SdStorage::Session &session) {
     return Step::Ready;
 }
 
+bool resume_append(const Entry &entry) {
+    // All older ordinals still have the recorder's EOF proof on this mount.
+    // An intervening close, recovery, REINDEX or external edit needs a full scan.
+    if (scan.active || !verified || !seen || scan.count >= LIMIT) return false;
+    Status catalog;
+    get_status(catalog);
+    uint32_t ordinal;
+    if (!catalog.ready || catalog.entries != scan.count + 1 ||
+        lookup(entry.file_prefix, nullptr, &ordinal) != Lookup::Found || ordinal != scan.count)
+        return false;
+    scan.active = true;
+    if (!current()) { scan.active = false; return false; }
+    portENTER_CRITICAL(&publication_mux);
+    verified = false;
+    checked_dates = 0;
+    portEXIT_CRITICAL(&publication_mux);
+    scan.written_bytes = scan.write_attempts = 0;
+    return true;
+}
+
 bool record(const SdStorage::Session &session, const Entry &entry,
             const Observation *observed) {
     if (!current()) return false;
@@ -353,6 +373,7 @@ void fail() {}
 uint32_t revision() { return 0; }
 void force_recheck() {}
 void invalidate() {}
+bool resume_append(const Entry &) { return false; }
 bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &, SdStorage::Reader *, uint32_t, bool *) { return false; }
 }
 #endif
