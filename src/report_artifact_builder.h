@@ -121,7 +121,7 @@ bool document_publish(const SdStorage::Session &session, const char *prefix,
 // Root index only. Return the displaced head after a successful commit; the
 // report owner retires it separately, excluding active byte-read admissions.
 bool index_publish(const SdStorage::Session &session, const uint8_t key[32],
-                   const uint8_t *data, size_t length, Document &out, Document &retired);
+                   const uint8_t *data, size_t length, Document &out, Document &retired, bool refresh_backup = false);
 // Never removes content referenced by either index, dataset or rebuild head.
 // Caller proves the candidate is an index. Its optional cancellation predicate
 // rechecks owner pins inside the serialized mutation, without I/O or waits.

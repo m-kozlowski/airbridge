@@ -81,12 +81,12 @@ static bool valid_digits(const char *text, size_t size) {
     return digits_only(text, size) && text[size] == 0;
 }
 
+static bool valid_prefix(const char *prefix) {
+    return strlen(prefix) == 15 && digits_only(prefix, 8) &&
+        prefix[8] == '_' && valid_digits(prefix + 9, 6);
+}
 static bool valid_entry(const Entry &entry) {
-    return valid_digits(entry.therapy_day, 8) &&
-           strlen(entry.file_prefix) == 15 &&
-           digits_only(entry.file_prefix, 8) &&
-           entry.file_prefix[8] == '_' &&
-           valid_digits(entry.file_prefix + 9, 6);
+    return valid_digits(entry.therapy_day, 8) && valid_prefix(entry.file_prefix);
 }
 
 static void encode_header(const Header &header, uint8_t *out) {
@@ -227,13 +227,81 @@ constexpr const char *IMPORT_PREFIX = "/airbridge/catalog/import";
 
 using MonthWork = StorageMonths::Owned<Months>;
 
-static bool import_catalog(Months::Work &work, uint32_t &import_generation, uint32_t &import_count) {
+// A deletion can touch two different months. Keep the two identities and
+// their old positions in the manifest until both bank updates are durable.
+constexpr size_t RETIRE_INTENT = 44, RETIRE_COMPLETE = 12;
+static bool complete_manifest(Months::Work &work, uint32_t count, uint32_t generation,
+                              bool retirement = false) {
+    uint8_t proof[RETIRE_COMPLETE];
+    SdStorage::put_le32(proof, count);
+    SdStorage::put_le32(proof + 4, generation);
+    memcpy(proof + 8, "DEL1", 4);
+    return Months::put(*storage, IMPORT_PREFIX, "complete", proof,
+                       retirement ? RETIRE_COMPLETE : 8, true, work);
+}
+
+static bool finish_retirement(Months::Work &work, const uint8_t *intent) {
+    const uint32_t count = SdStorage::get_le32(intent), gen = SdStorage::get_le32(intent + 4);
+    const uint32_t ordinal = SdStorage::get_le32(intent + 8);
+    const char *victim = reinterpret_cast<const char *>(intent + 12);
+    const char *tail = victim + 16;
+    if (!count || count > MAX_ENTRIES || ordinal >= count || !gen || gen == UINT32_MAX ||
+        victim[15] || tail[15] || !valid_prefix(victim) || !valid_prefix(tail) ||
+        (ordinal == count - 1) != !strcmp(victim, tail)) return false;
+    char path[160], tail_path[160];
+    if (!Months::path(MONTHS_ROOT, victim, path) || !Months::path(MONTHS_ROOT, tail, tail_path))
+        return false;
+    Months::Row removed{}, moved{};
+    auto load = [&](const char *where, const char *key, Months::Row &row) {
+        const auto result = Months::get(*storage, where, key, work, row);
+        Entry entry;
+        if (result == StorageMonths::State::Ready && (!row.present || row.size != ENTRY_SIZE + 8 ||
+            !decode_entry(row.data, ENTRY_SIZE, entry) || strcmp(entry.file_prefix, key)))
+            return StorageMonths::State::Invalid;
+        return result;
+    };
+    const auto found = load(path, victim, removed);
+    if (found != StorageMonths::State::Missing && (found != StorageMonths::State::Ready ||
+        SdStorage::get_le32(removed.data + ENTRY_SIZE) != ordinal ||
+        SdStorage::get_le32(removed.data + ENTRY_SIZE + 4) > gen)) return false;
+    const bool relocate = ordinal != count - 1;
+    bool already_moved = false;
+    if (relocate) {
+        if (load(tail_path, tail, moved) != StorageMonths::State::Ready) return false;
+        const auto at = SdStorage::get_le32(moved.data + ENTRY_SIZE);
+        const auto version = SdStorage::get_le32(moved.data + ENTRY_SIZE + 4);
+        already_moved = at == ordinal && version == gen + 1;
+        if (!already_moved && (at != count - 1 || version > gen)) return false;
+        SdStorage::put_le32(moved.data + ENTRY_SIZE, ordinal);
+        SdStorage::put_le32(moved.data + ENTRY_SIZE + 4, gen + 1);
+    }
+    const bool together = relocate && !strcmp(path, tail_path);
+    struct Keys { const char *victim, *tail; } keys{victim, together ? tail : nullptr};
+    if (found == StorageMonths::State::Ready && !Months::rewrite(*storage, path, work,
+        [](const Months::Row &row, void *ctx) {
+            const auto &k = *static_cast<Keys *>(ctx);
+            return strcmp(k.victim, row.key) && (!k.tail || strcmp(k.tail, row.key));
+        }, &keys, together ? &moved : nullptr)) return false;
+    if (relocate && !already_moved && (!together || found == StorageMonths::State::Missing) &&
+        !Months::put(*storage, tail_path, tail, moved.data, moved.size, true, work)) return false;
+    return complete_manifest(work, count - 1, gen + 1, true);
+}
+
+static bool import_catalog(Months::Work &work, uint32_t &import_generation, uint32_t &import_count, bool &retired, bool recover) {
     Months::Row marker;
     const auto found = Months::get(*storage, IMPORT_PREFIX, "complete", work, marker);
     if (found == StorageMonths::State::Ready) {
         import_count = SdStorage::get_le32(marker.data);
         import_generation = SdStorage::get_le32(marker.data + 4);
-        return marker.present && marker.size == 8 && import_generation &&
+        if (marker.present && marker.size == RETIRE_INTENT) {
+            if (!recover || !finish_retirement(work, marker.data)) return false;
+            --import_count;
+            ++import_generation;
+            retired = true;
+            return true;
+        }
+        retired = marker.size == RETIRE_COMPLETE && !memcmp(marker.data + 8, "DEL1", 4);
+        return marker.present && (retired || marker.size == 8) && import_generation &&
             SdStorage::get_le32(marker.data) <= MAX_ENTRIES;
     }
     if (found != StorageMonths::State::Missing) return false;
@@ -307,12 +375,10 @@ static bool import_catalog(Months::Work &work, uint32_t &import_generation, uint
                 return true;
             }, month.count)) return false;
     }
-    uint8_t proof[8];
-    SdStorage::put_le32(proof, count); SdStorage::put_le32(proof + 4, generation);
-    return Months::put(*storage, IMPORT_PREFIX, "complete", proof, sizeof(proof), true, work);
+    return complete_manifest(work, count, generation);
 }
 
-static bool load_catalog() {
+static bool load_catalog(bool recover = false) {
     const uint32_t revision = SdStorage::files_revision(SdStorage::FileScope::Catalog);
     if (status.ready && validated_files_revision == revision) return true;
     storage = SdStorage::filesystem();
@@ -321,7 +387,8 @@ static bool load_catalog() {
     if (!owned.value) { set_error("catalog allocation failed"); return false; }
     auto &work = *owned.value;
     uint32_t import_generation = 0, import_count = 0;
-    if (!import_catalog(work, import_generation, import_count)) { set_error("catalog import failed"); return false; }
+    bool retired = false;
+    if (!import_catalog(work, import_generation, import_count, retired, recover)) { set_error("catalog import failed"); return false; }
     struct Scan {
         uint32_t count = 0, generation = 1, seen = 0, capacity = 0;
         uint8_t *bytes = nullptr;
@@ -353,7 +420,8 @@ static bool load_catalog() {
         return true;
     };
     if (!Months::each(*storage, MONTHS_ROOT, work, visit, &scan) || scan.seen != scan.count ||
-        scan.count < import_count || (scan.count && scan.generation < import_generation) ||
+        scan.count < import_count || (scan.count && scan.generation < import_generation &&
+        !(retired && scan.count == import_count)) ||
         revision != SdStorage::files_revision(SdStorage::FileScope::Catalog)) {
         aircannect::Memory::free(scan.bytes);
         set_error("catalog validation failed"); return false;
@@ -367,7 +435,7 @@ static bool load_catalog() {
         }
         scan.bytes = trimmed;
     }
-    if (!scan.count) scan.generation = import_generation;
+    scan.generation = std::max(scan.generation, import_generation);
     aircannect::Memory::free(entries);
     entries = scan.bytes; entry_stride = ENTRY_SIZE;
     initialized = true; validated_files_revision = revision; change_count = 0;
@@ -403,7 +471,7 @@ void init() {
         xSemaphoreGive(mutex);
         return;
     }
-    if (!load_catalog()) {
+    if (!load_catalog(true)) {
         xSemaphoreGive(mutex);
         return;
     }
@@ -445,9 +513,7 @@ bool commit(const Entry &entry) {
     // Even a failed control read can follow a durable new generation.
     if (!success) set_error("catalog month write failed");
     if (success) {
-        uint8_t proof[8];
-        SdStorage::put_le32(proof, count); SdStorage::put_le32(proof + 4, status.generation + 1);
-        success = Months::put(*storage, IMPORT_PREFIX, "complete", proof, sizeof(proof), true, *work.value);
+        success = complete_manifest(*work.value, count, status.generation + 1);
         // A committed month may be newer than its manifest after a cut. Reload
         // that version before another commit, instead of reusing its generation.
         if (!success) set_error("catalog manifest write failed");
@@ -468,6 +534,45 @@ bool commit(const Entry &entry) {
     }
     xSemaphoreGive(mutex);
     return success;
+}
+
+bool retire_absent(uint32_t ordinal, uint32_t generation) {
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(2000)) != pdTRUE) return false;
+    bool ok = status.ready && validated_files_revision == SdStorage::files_revision(SdStorage::FileScope::Catalog) &&
+        generation == status.generation && generation != UINT32_MAX && ordinal < status.entries;
+    if (ok) {
+        MonthWork work;
+        const auto last = status.entries - 1;
+        uint8_t intent[RETIRE_INTENT] = {};
+        SdStorage::put_le32(intent, status.entries);
+        SdStorage::put_le32(intent + 4, generation);
+        SdStorage::put_le32(intent + 8, ordinal);
+        memcpy(intent + 12, entries + ordinal * entry_stride + 8, 15);
+        memcpy(intent + 28, entries + last * entry_stride + 8, 15);
+        ok = work.value && Months::put(*storage, IMPORT_PREFIX, "complete", intent,
+                                       sizeof(intent), true, *work.value) &&
+             finish_retirement(*work.value, intent);
+        if (!ok) set_error("catalog retirement interrupted");
+        else {
+            if (ordinal != last)
+                memcpy(entries + ordinal * entry_stride, entries + last * entry_stride, entry_stride);
+            portENTER_CRITICAL(&status_mux);
+            status.ready = false;
+            status.entries = last;
+            ++status.generation;
+            change_count = 0;
+            portEXIT_CRITICAL(&status_mux);
+            Metadata::catalog_reloaded(last, status.generation, metadata_entry);
+            portENTER_CRITICAL(&status_mux);
+            status.ready = true;
+            __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
+            portEXIT_CRITICAL(&status_mux);
+            Log::logf(CAT_EDF, LOG_INFO, "retired missing session %.15s entries=%u\n",
+                      reinterpret_cast<const char *>(intent + 12), last);
+        }
+    }
+    xSemaphoreGive(mutex);
+    return ok;
 }
 
 bool visit_loaded(uint32_t generation, EntryVisitor visit) {
@@ -653,6 +758,7 @@ namespace EdfCatalog {
 void init() {}
 uint32_t revision() { return 0; }
 bool commit(const Entry &) { return false; }
+bool retire_absent(uint32_t, uint32_t) { return false; }
 bool changes_since(uint32_t, Changes &out) { out = {}; return false; }
 bool visit_loaded(uint32_t, EntryVisitor) { return false; }
 bool read(uint32_t, Entry &) { return false; }

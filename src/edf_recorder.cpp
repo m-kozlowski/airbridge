@@ -1907,7 +1907,7 @@ static_assert(AUDIT_SOURCE_BATCH * sizeof(EdfCatalog::Sources::Observation) <= 1
 struct CatalogAudit {
     enum class Maintenance : uint8_t { None, Import, Finish };
     Maintenance maintenance = Maintenance::None;
-    bool import_checked = false;
+    bool import_checked = false, full_listing = false;
     struct Summary {
         uint32_t started_ms = 0, days = 0, sessions = 0, turns = 0;
         uint32_t denied_begin = 0, denied_idle = 0, found_days = 0;
@@ -1953,7 +1953,7 @@ static void pop_item(AuditItem *&head) {
 static void reset_audit() {
     if (audit.maintenance != CatalogAudit::Maintenance::None) SdStorage::cancel_acquire();
     audit.maintenance = CatalogAudit::Maintenance::None;
-    audit.import_checked = false;
+    audit.import_checked = audit.full_listing = false;
     end_audit_read();
     audit.copy = {};
     audit.summary = {};
@@ -2011,6 +2011,7 @@ static void check_closed_session(const EdfCatalog::Entry &entry) {
     const auto parent = audit.cursor.parent;
     if (!segment_state.audit && parent && !audit.days && EdfCatalog::Sources::resume_append(entry) &&
         push_item(audit.days, entry.therapy_day, 0, true)) {
+        audit.full_listing = false;
         audit.sources_started = audit.root_done = true;
         audit.listed = audit.sources_finished = false;
         audit.summary = {};
@@ -2025,9 +2026,11 @@ static void check_closed_session(const EdfCatalog::Entry &entry) {
 }
 
 static bool observe_source(const SdStorage::Reader::Entry &entry) {
-    if (entry.directory || strlen(entry.name) != 23 || entry.name[15] != '_') return true;
-    const bool crc = !strcasecmp(entry.name + 19, ".crc");
-    if (!crc && strcasecmp(entry.name + 19, ".edf")) return true;
+    if (entry.directory || strlen(entry.name) < 23 || entry.name[15] != '_') return true;
+    const bool crc = !strncasecmp(entry.name + 19, ".crc", 4);
+    if (!crc && strncasecmp(entry.name + 19, ".edf", 4)) return true;
+    const char *tail = entry.name + 23;
+    if (*tail && strcasecmp(tail, ".part") && strcasecmp(tail, ".recover")) return true;
     size_t file = 0;
     for (; file < EdfCatalog::SESSION_FILE_COUNT; ++file)
         if (!strncasecmp(entry.name + 16, EdfCatalog::SESSION_SUFFIXES[file], 3)) break;
@@ -2058,6 +2061,7 @@ static bool observe_source(const SdStorage::Reader::Entry &entry) {
         strcpy(item[slot].prefix, prefix);
     }
     item += slot;
+    if (*tail) return true; // Keep this prefix; only finalized files describe sources.
     if (!crc && file == 0) item->brp_modified = entry.modified;
     if (crc) file += EdfCatalog::SESSION_FILE_COUNT;
     item->present |= 1u << file;
@@ -2114,6 +2118,15 @@ static bool audit_slice() {
                                      observed.prefix, observed.brp_modified);
             audit.import_checked = ok;
         } else {
+            using Result = EdfCatalog::Sources::Retirement;
+            const auto retirement = !audit.cursor.valid() ? Result::Rescan : EdfCatalog::Sources::retire_missing();
+            if (retirement != Result::Done) {
+                SdStorage::release();
+                SdStorage::finish_maintenance();
+                if (retirement == Result::Rescan) reset_audit();
+                else if (retirement == Result::More) ++audit.progress;
+                return retirement != Result::Failed;
+            }
             ok = save_segment_state("", "", false);
             if (ok) {
                 aircannect::Memory::free(audit.observations);
@@ -2144,6 +2157,7 @@ static bool audit_slice() {
             if (!audit.acquire()) return true;
         }
         if (!audit.reader && !audit.reader.open(audit.lease, audit.dir, true, false, &audit.cursor)) {
+            const bool missing = audit.reader.directory_missing();
             end_audit_read();
             if (!audit.cursor.valid()) { reset_audit(); return true; }
             if (audit.cursor.replaced) {
@@ -2152,11 +2166,13 @@ static bool audit_slice() {
                 audit.identity_restarted = true;
                 return true;
             }
+            if (!missing) return false;
             if (!audit.acquire(true)) return true;
             errno = 0;
             bool absent = !storage->exists(audit.dir) && errno == ENOENT;
             SdStorage::release();
             if (!absent) return false;
+            if (audit.days && audit.root_done && audit.days->cluster) { reset_audit(); return true; }
             audit.listed = true;
         }
         // A position is credited only after the owner accepts the entry.
@@ -2171,7 +2187,10 @@ static bool audit_slice() {
                 if (!next.valid()) { reset_audit(); return true; }
                 return false;
             }
-            if (end) { end_audit_read(); audit.listed = true; ++audit.progress; break; }
+            if (end) {
+                if (!audit.root_done) audit.full_listing = true;
+                end_audit_read(); audit.listed = true; ++audit.progress; break;
+            }
             if (!audit_item(entry)) return false;
             audit.cursor = next;
             ++audit.progress;
@@ -2203,8 +2222,9 @@ static bool audit_slice() {
             if (!audit.lease.valid() && !audit.acquire()) return true;
             EdfCatalog::Entry entry;
             auto found = EdfCatalog::Lookup::Unavailable;
+            uint32_t ordinal = 0;
             if (!audit.lease.run([&](fs::FS &) {
-                found = EdfCatalog::lookup(observed.prefix, &entry);
+                found = EdfCatalog::lookup(observed.prefix, &entry, &ordinal);
                 return found != EdfCatalog::Lookup::Unavailable;
             })) return false;
             if (found == EdfCatalog::Lookup::Missing && (observed.present & 1) && !audit.import_checked) {
@@ -2222,9 +2242,11 @@ static bool audit_slice() {
                 }
             }
             // Copies in another day cannot describe the catalogued sources.
-            if (found == EdfCatalog::Lookup::Found &&
-                !strcmp(entry.therapy_day, audit.days->name) &&
-                !EdfCatalog::Sources::record(audit.lease, entry, &observed)) return false;
+            if (found == EdfCatalog::Lookup::Found) {
+                if (observed.present && !strcmp(entry.therapy_day, audit.days->name)) {
+                    if (!EdfCatalog::Sources::record(audit.lease, entry, &observed)) return false;
+                } else if (!EdfCatalog::Sources::preserve(ordinal)) return false;
+            }
             audit.import_checked = false;
             ++audit.summary.sessions;
             ++audit.source_at;
@@ -2268,7 +2290,7 @@ static bool audit_slice() {
     if (!audit.days) {
         if (!audit.sources_finished) {
             if (!audit.lease.valid() && !audit.acquire()) return true;
-            audit.sources_finished = EdfCatalog::Sources::finish(audit.lease);
+            audit.sources_finished = EdfCatalog::Sources::finish(audit.lease, audit.full_listing);
             end_audit_read();
             if (!audit.sources_finished) return false;
         }

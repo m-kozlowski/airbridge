@@ -29,7 +29,13 @@ size_t scratch_bytes();
 Step begin(const SdStorage::Session &session);
 bool record(const SdStorage::Session &session, const Entry &entry,
             const Observation *observed);
-bool finish(const SdStorage::Session &session);
+bool finish(const SdStorage::Session &session, bool full_listing);
+bool fully_audited();
+// Recorder only. A copy in another day or an unfinished recovery file
+// protects the catalog entry without supplying a report source.
+bool preserve(uint32_t ordinal);
+enum class Retirement { Done, More, Rescan, Failed };
+Retirement retire_missing();
 // These publications contain no I/O. A forced REINDEX also forbids CRC reuse.
 bool ready(uint32_t date = 0);
 // Enqueue the missing YYYYMMDD directories in the recorder's current scan.

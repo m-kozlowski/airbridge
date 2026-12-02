@@ -599,7 +599,7 @@ uint16_t backfill_before = UINT16_MAX;
 uint8_t backfill_period = 0;
 constexpr uint16_t PERIODS[] = {1, 7, 30, 90, 180, 365};
 uint32_t published_index_data = 0, published_index_artifacts = UINT32_MAX;
-bool index_commit_pending = false;
+bool index_commit_pending = false, refresh_index_backup = false;
 ReportArtifact::Document retired_index;
 uint32_t retired_index_files = 0;
 uint32_t cleanup_write_revision = 0;
@@ -632,7 +632,7 @@ struct ArtifactCleanup {
     aircannect::LargeTextBuffer discovery_body{MAX_BODY, 0};
     std::unique_ptr<DayCleanup> day;
     uint32_t files = UINT32_MAX, data = 0, artifacts = UINT32_MAX;
-    size_t next = 0;
+    size_t next = 0, durable_anchors = 0;
     uint32_t grants_with_progress = 0;
     bool discovered = false, complete = false;
     aircannect::LargeTextBuffer days{MAX_SESSION_COUNT * sizeof(uint16_t), 0};
@@ -2899,8 +2899,10 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
     publication_prefix(day, manifest);
     if (!publication_key(job.request, manifest_key)) return note_issue(job, "publication_key");
     ReportArtifact::Document saved;
+    const bool has_sessions = sessions_between(day, day).size() != 0;
     if (!job.preparation) {
-        const auto known = ReportArtifact::document_lookup(session, manifest, manifest_key, saved);
+        const auto known = has_sessions ? ReportArtifact::document_lookup(session, manifest, manifest_key, saved)
+                                        : ReportArtifact::Lookup::Missing;
         if (known == ReportArtifact::Lookup::Ready) {
             bool missing_tile = false;
             // Revalidate references only after a source/storage change or eviction.
@@ -2934,7 +2936,7 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
         }
         if (known == ReportArtifact::Lookup::Failed || known == ReportArtifact::Lookup::Invalid)
             return note_issue(job, "publication_read", manifest);
-        if (!artifact_headroom(session, day, job)) return note_issue(job, "recording_headroom");
+        if (has_sessions && !artifact_headroom(session, day, job)) return note_issue(job, "recording_headroom");
         job.preparation.reset(new (std::nothrow) PrepareWork);
         if (!job.preparation) return note_issue(job, "artifact_alloc");
         job.body.clear();
@@ -2964,6 +2966,7 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
     if (current.generation != catalog_generation || SdStorage::files_revision(SdStorage::FileScope::Reports) != file_revision) return false;
+    if (!has_sessions) return true; // An empty CPAP response has no durable graph.
     if (!ReportArtifact::document_publish(session, manifest, manifest_key,
         reinterpret_cast<const uint8_t *>(job.body.c_str()), job.body.length(), saved))
         return note_issue(job, "publication_write", manifest);
@@ -3375,7 +3378,7 @@ bool publish_index(const SdStorage::Session &session) {
     } else if (!retire_index(session)) return false;
     const uint32_t artifacts = status.artifact_revision;
     const uint32_t data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
-    if (published_index_data == data && published_index_artifacts == artifacts) {
+    if (!refresh_index_backup && published_index_data == data && published_index_artifacts == artifacts) {
         index_commit_pending = false;
         return true;
     }
@@ -3388,10 +3391,12 @@ bool publish_index(const SdStorage::Session &session) {
     uint8_t key[32];
     if (!ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(snapshot.body.c_str()), snapshot.body.length(), key) ||
         !ReportArtifact::index_publish(session, key,
-            reinterpret_cast<const uint8_t *>(snapshot.body.c_str()), snapshot.body.length(), document, retired_index)) {
+            reinterpret_cast<const uint8_t *>(snapshot.body.c_str()), snapshot.body.length(), document, retired_index, refresh_index_backup)) {
         index_cleanup.files = UINT32_MAX; // A body may have committed without its head.
         return false;
     }
+    if (refresh_index_backup) artifact_cleanup.files = UINT32_MAX; // Re-read both committed roots.
+    refresh_index_backup = false;
     published_index_data = data;
     published_index_artifacts = artifacts;
     retired_index_files = SdStorage::files_revision(SdStorage::FileScope::Reports);
@@ -4206,6 +4211,13 @@ bool retain_index_ref(JsonObjectConst ref) {
     return artifact_cleanup.anchors.append(reinterpret_cast<const char *>(&anchor), sizeof(anchor));
 }
 
+bool deletion_inventory_current() {
+    EdfCatalog::Status catalog;
+    EdfCatalog::get_status(catalog);
+    return index_ready && !calendar_only && catalog.ready && catalog.generation == catalog_generation &&
+        source_revision == EdfCatalog::Sources::revision() && EdfCatalog::Sources::fully_audited();
+}
+
 struct DayCleanup {
     struct File {
         char name[64] = {};
@@ -4223,7 +4235,7 @@ struct DayCleanup {
     uint8_t *coverage = nullptr;
     aircannect::LargeTextBuffer partial_document{MAX_BODY, 0};
     int source_kind = -1;
-    bool current_checked = false;
+    bool current_checked = false, foreign_entries = false, orphan = false;
     ReportArtifact::Document current;
     ReportArtifact::DayPrune table_prune;
     ReportArtifact::DayRead table_read;
@@ -4279,7 +4291,9 @@ struct DayCleanup {
             const char *name = strrchr(entry.name, '/');
             name = name ? name + 1 : entry.name;
             // Old development shards and foreign directories are not this format.
-            if (entry.directory || entry.size > UINT32_MAX || strlen(name) >= sizeof(File::name)) continue;
+            if (entry.directory || entry.size > UINT32_MAX || strlen(name) >= sizeof(File::name)) {
+                foreign_entries = true; continue;
+            }
             auto *added = append();
             if (!added) { --entry_offset; return !CleanupTrace::stopped("out_of_memory"); }
             auto &file = *added;
@@ -4336,14 +4350,20 @@ struct DayCleanup {
     }
     // Recognize only filenames produced by the known cache/producer versions.
     // An unknown session or future suffix is preserved, not guessed away.
-    bool obsolete(const File &file) const {
-        const auto *entry = source(file.name);
-        if (!entry) return false;
+    bool obsolete(const File &file, bool whole_day = false) const {
+        const auto *entry = whole_day ? nullptr : source(file.name);
+        if (whole_day) {
+            if (!strcmp(file.name, "daytab0.bin") || !strcmp(file.name, "daytab1.bin")) return true;
+            if (strlen(file.name) == 12 && strspn(file.name, "0123456789abcdef") == 8)
+                return !strcmp(file.name + 8, ".abt") || !strcmp(file.name + 8, ".abp");
+            if (strspn(file.name, "0123456789") != 8 || file.name[8] != '_' ||
+                strspn(file.name + 9, "0123456789") != 6) return false;
+        } else if (!entry) return false;
         const char *tail = file.name + 15;
         int kind = -1;
         if (*tail == '_') {
             for (int k = 0; k < 3; ++k) if (!strncmp(tail + 1, SUFFIXES[k], 3) && tail[4] == '.') kind = k;
-            if (kind < 0 || !(entry->key.present & (1u << kind))) return false;
+            if (kind < 0 || (!whole_day && !(entry->key.present & (1u << kind)))) return false;
             tail += 4;
         }
         uint32_t generation = 0;
@@ -4359,7 +4379,7 @@ struct DayCleanup {
         if (kind < 0) {
             if (!strcmp(tail, ".series") || !strcmp(tail, ".series.part") || !strcmp(tail, ".stats.part")) return true;
             if (!strcmp(tail, ".stats") || !strcmp(tail, ".events.head0") || !strcmp(tail, ".events.head1") ||
-                !strcmp(tail, ".histograms.head0") || !strcmp(tail, ".histograms.head1")) return generation != rebuild_generation;
+                !strcmp(tail, ".histograms.head0") || !strcmp(tail, ".histograms.head1")) return whole_day || generation != rebuild_generation;
             return !strcmp(tail, ".events.document.part") || !strcmp(tail, ".histograms.document.part");
         }
         if (!strcmp(tail, ".checkpoint.head0") || !strcmp(tail, ".checkpoint.head1") ||
@@ -4367,6 +4387,7 @@ struct DayCleanup {
             !strcmp(tail, ".tiles.part") || !strcmp(tail, ".resume.part")) return true;
         if (strlen(tail) != 69 || tail[0] != '.' || strcmp(tail + 65, ".ref") ||
             strspn(tail + 1, "0123456789abcdef") != 64) return false;
+        if (whole_day) return true;
         char prefix[96], text[65]; uint8_t key[32];
         if (!artifact_identity(*entry, kind, prefix, key)) return false;
         aircannect::hex_encode(key, 32, text, sizeof(text), aircannect::HexCase::Lower);
@@ -4516,6 +4537,14 @@ struct DayCleanup {
             if (!inventory()) return Lookup::Failed;
             std::sort(files, files + count, [](const File &a, const File &b) { return strcmp(a.name, b.name) < 0; });
             advance(Initialize);
+        }
+        if (orphan && phase == Initialize) {
+            if (!retained(Action::Prepare, day, [](const Payload &) { return false; })) return Lookup::Failed;
+            for (size_t i = 0; i < count; ++i) {
+                files[i].discard = obsolete(files[i], true);
+                foreign_entries |= !files[i].discard;
+            }
+            advance(RemoveHeads);
         }
         if (phase == Initialize) {
             source_count = sessions_between(day, day).size();
@@ -4752,10 +4781,11 @@ struct DayCleanup {
                 // A downloaded manifest can refer to a different leaf. Collection
                 // protects the graph, unlike unrelated per-file build mutations.
                 bool reader = false;
-                const bool ok = session.mutate(CACHE_DIR, [&](fs::FS &fs) {
+                const bool ok = session.mutate(CACHE_DIR, [&](fs::FS &) {
                     reader = __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) != 0;
                     if (reader || artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports)) return false;
-                    return !fs.exists(path) || SdStorage::remove_file(path);
+                    if (orphan && !deletion_inventory_current()) return false;
+                    return SdStorage::remove_file(path);
                 });
                 if (!ok) {
                     if (reader) CleanupTrace::stopped("artifact_reader");
@@ -4765,6 +4795,11 @@ struct DayCleanup {
             }
             advance(bodies ? Done : RemoveBodies);
         }
+        if (orphan && !foreign_entries && !session.mutate(CACHE_DIR, [&](fs::FS &) {
+            return artifact_cleanup.files == SdStorage::files_revision(SdStorage::FileScope::Reports) &&
+                deletion_inventory_current() && !__atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) &&
+                SdStorage::remove_file(directory);
+        })) return Lookup::Failed;
         return Lookup::Ready;
     }
 };
@@ -5005,6 +5040,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
         }
         if (artifact_cleanup.discovery_slot == 2) {
             const size_t accepted = artifact_cleanup.anchors.length();
+            artifact_cleanup.durable_anchors = accepted;
             if (!DayCleanup::retained(Action::Days, 0, [](const Payload &body) {
                 return index_shape(body, retain_index_ref, true) == ReportArtifact::Lookup::Ready;
             })) {
@@ -5085,13 +5121,28 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
         uint8_t key[32];
         aircannect::LargeTextBuffer identity(MAX_BODY, INTERNAL_WORK);
         if (!publication_key(request, key) || !identity.append(reinterpret_cast<const char *>(key), sizeof(key))) return false;
+        bool durable_reference = false;
         for (size_t at = 0; at < artifact_cleanup.anchors.length(); at += sizeof(CleanupAnchor)) {
             CleanupAnchor anchor; memcpy(&anchor, artifact_cleanup.anchors.c_str() + at, sizeof(anchor));
             if (anchor.day != day) continue;
+            durable_reference |= at < artifact_cleanup.durable_anchors;
             bool duplicate = false;
             for (size_t n = sizeof(key); n < identity.length(); n += sizeof(anchor.digest))
                 duplicate |= !memcmp(identity.c_str() + n, anchor.digest, sizeof(anchor.digest));
             if (!duplicate && !identity.append(reinterpret_cast<const char *>(anchor.digest), sizeof(anchor.digest))) return false;
+        }
+        bool orphan = !sessions_between(day, day).size() && deletion_inventory_current();
+        // day_order contains finalized sessions only. An incomplete catalog
+        // entry for the same night also keeps its report directory.
+        for (size_t i = 0; orphan && i < index_count; ++i) orphan = index[i].day != day;
+        if (orphan && identity.length() > sizeof(key)) {
+            // First replace the superseded root with the current verified
+            // index. Its head remains readable across a power cut.
+            if (durable_reference) refresh_index_backup = index_commit_pending = true;
+            else if (!space_cleanup.pending) artifact_cleanup.files = UINT32_MAX; // Recheck released HTTP results.
+            if (!space_cleanup.pending) return false;
+            artifact_cleanup.next += sizeof(day); // Pinned data cannot satisfy this space request.
+            return true;
         }
         if (!ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(identity.c_str()), identity.length(), key)) return false;
         bool checked = !space_cleanup.pending && cleanup_proof(day, key);
@@ -5107,10 +5158,11 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
             checked = !space_cleanup.pending && cleanup_proof(day, invalid_key);
         }
         auto &pending = artifact_cleanup.day;
-        if (!pending || pending->epoch != __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE))
+        if (!pending || pending->orphan != orphan || pending->epoch != __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE))
             pending.reset(new (std::nothrow) DayCleanup(session, day));
         if (!pending) return false;
         auto &cleanup = *pending;
+        cleanup.orphan = orphan;
         cleanup.session = session;
         cleanup.removed = 0;
         cleanup.removed_bytes = 0;
@@ -5120,7 +5172,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
         const auto position = [&] { return std::make_tuple(cleanup.phase, cleanup.cursor,
             cleanup.entry_offset, cleanup.source_kind, cleanup.partial_document.length()); };
         const auto before = position();
-        const auto result = checked ? ReportArtifact::Lookup::Ready : cleanup.collect();
+        const auto result = checked && !orphan ? ReportArtifact::Lookup::Ready : cleanup.collect();
         if (position() != before) ++artifact_cleanup.grants_with_progress;
         if (cleanup.removed) {
             cache_usage_known = false;
@@ -5134,7 +5186,12 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
                 unsigned(foreground_wait() || __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE)));
             return false;
         }
-        if (!checked && (result == ReportArtifact::Lookup::Ready || result == ReportArtifact::Lookup::Invalid))
+        if (orphan && result == ReportArtifact::Lookup::Ready) {
+            invalidate_day(day);
+            if (auto *entry = publication_entry(day, 0, false)) entry->state = ReportArtifact::Lookup::Failed;
+            for (auto period : PERIODS)
+                if (auto *entry = publication_entry(day, period, false)) entry->state = ReportArtifact::Lookup::Failed;
+        } else if (!checked && (result == ReportArtifact::Lookup::Ready || result == ReportArtifact::Lookup::Invalid))
             cleanup_proof(day, result == ReportArtifact::Lookup::Ready ? key : invalid_key, true,
                 result == ReportArtifact::Lookup::Ready);
         if (result == ReportArtifact::Lookup::Invalid) {

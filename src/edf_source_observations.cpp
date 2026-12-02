@@ -34,6 +34,8 @@ struct Scan {
 Scan scan;
 SdStorage::Reader table_reader;
 uint8_t *seen = nullptr;
+uint8_t *preserved = nullptr;
+uint32_t retired = 0, proof_generation = 0, remaining = 0;
 uint32_t forced = 0, completed = 0, requested = 0;
 uint64_t verified_epoch = 0;
 uint32_t verified_mount = 0, verified_files = 0, verified_catalog_files = 0, verified_force = 0, verified_request = 0;
@@ -42,7 +44,7 @@ uint32_t last_full_force = 0;
 uint32_t focus_dates[MAX_FOCUS_DAYS] = {};
 uint16_t focus_count = 0, checked_dates = 0;
 static_assert(MAX_FOCUS_DAYS <= 16);
-bool verified = false, scan_failed = false, pause_scan = false;
+bool full_eof = false, verified = false, scan_failed = false, pause_scan = false;
 portMUX_TYPE publication_mux = portMUX_INITIALIZER_UNLOCKED;
 
 bool current() {
@@ -89,12 +91,15 @@ bool store(const SdStorage::Session &session, uint64_t at,
 }
 
 void close_reader() { table_reader.close(); }
-size_t scratch_bytes() { return seen ? (LIMIT + 7) / 8 : 0; }
+size_t scratch_bytes() { return ((seen != nullptr) + (preserved != nullptr)) * ((LIMIT + 7) / 8); }
 void reset() {
     close_reader();
     scan = {};
+    retired = proof_generation = remaining = 0;
+    aircannect::Memory::free(preserved);
+    preserved = nullptr;
     portENTER_CRITICAL(&publication_mux);
-    verified = false;
+    full_eof = verified = false;
     checked_dates = 0;
     auto *previous = seen;
     seen = nullptr;
@@ -118,7 +123,7 @@ static uint16_t date_bit(uint32_t date) {
         if (focus_dates[i] == date) return uint16_t(1u << i);
     return 0;
 }
-static bool inventory_ready(const uint32_t *dates, size_t count, bool prioritize) {
+static bool inventory_ready(const uint32_t *dates, size_t count, bool prioritize, bool require_eof = false) {
     Status catalog;
     get_status(catalog);
     const uint64_t epoch = SdStorage::card_epoch();
@@ -129,7 +134,7 @@ static bool inventory_ready(const uint32_t *dates, size_t count, bool prioritize
     const bool same = catalog.entries == verified_count && verified_epoch == epoch && verified_mount == mount &&
         verified_files == files && verified_catalog_files == catalog_files && verified_force == __atomic_load_n(&forced, __ATOMIC_ACQUIRE) &&
         verified_request == __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
-    bool result = same && verified;
+    bool result = same && verified && (!require_eof || (catalog.ready && full_eof));
     if (count && !result) {
         uint16_t retained = 0;
         if (same && catalog.ready) {
@@ -146,6 +151,7 @@ static bool inventory_ready(const uint32_t *dates, size_t count, bool prioritize
     portEXIT_CRITICAL(&publication_mux);
     return result;
 }
+bool fully_audited() { return inventory_ready(nullptr, 0, false, true); }
 bool ready(uint32_t date) { return inventory_ready(&date, date ? 1 : 0, false); }
 bool focus(const uint32_t *dates, size_t count) {
     return count && count <= MAX_FOCUS_DAYS && inventory_ready(dates, count, true);
@@ -302,7 +308,11 @@ bool finish_day(const char *day) {
     publish_inventory(date);
     return true;
 }
-bool finish(const SdStorage::Session &session) {
+static bool missing(uint32_t ordinal) {
+    const auto bit = uint8_t(1u << (ordinal % 8));
+    return !(seen[ordinal / 8] & bit) && !(preserved && (preserved[ordinal / 8] & bit));
+}
+bool finish(const SdStorage::Session &session, bool full_listing) {
     if (!current()) return false;
     Status catalog;
     get_status(catalog);
@@ -311,7 +321,17 @@ bool finish(const SdStorage::Session &session) {
     close_reader();
     // Rows are hints even after a successful write. Only this RAM bitmap and
     // completed inventory authorize their use during the current mount.
-    publish_inventory(0);
+    remaining = full_listing ? scan.count : 0;
+    while (remaining && !missing(remaining - 1)) --remaining;
+    proof_generation = catalog.generation;
+    if (!remaining) {
+        aircannect::Memory::free(preserved);
+        preserved = nullptr;
+        portENTER_CRITICAL(&publication_mux);
+        full_eof |= full_listing;
+        portEXIT_CRITICAL(&publication_mux);
+        publish_inventory(0);
+    }
     last_full_force = scan.force;
     __atomic_add_fetch(&completed, 1u, __ATOMIC_ACQ_REL);
     scan.active = false;
@@ -321,6 +341,49 @@ bool finish(const SdStorage::Session &session) {
         (unsigned long)catalog.entries, (unsigned long)scan.write_attempts,
         (unsigned long)scan.written_bytes);
     return true;
+}
+
+bool preserve(uint32_t ordinal) {
+    if (!current() || ordinal >= LIMIT) return false;
+    if (!preserved) {
+        preserved = static_cast<uint8_t *>(aircannect::Memory::alloc_large((LIMIT + 7) / 8, true));
+        if (!preserved) return false;
+        memset(preserved, 0, (LIMIT + 7) / 8);
+    }
+    preserved[ordinal / 8] |= uint8_t(1u << (ordinal % 8));
+    return true;
+}
+
+Retirement retire_missing() {
+    if (!remaining && !retired) return Retirement::Done;
+    Status catalog;
+    get_status(catalog);
+    if (!catalog.ready || !seen || catalog.generation != proof_generation ||
+        catalog.entries != scan.count || scan.epoch != SdStorage::card_epoch() ||
+        scan.mount != SdStorage::mount_revision() ||
+        scan.files != SdStorage::files_revision(SdStorage::FileScope::SessionFiles) ||
+        scan.catalog_files != SdStorage::files_revision(SdStorage::FileScope::Catalog) ||
+        scan.request != __atomic_load_n(&requested, __ATOMIC_ACQUIRE) ||
+        scan.force != __atomic_load_n(&forced, __ATOMIC_ACQUIRE)) return Retirement::Rescan;
+    while (remaining) {
+        const auto i = remaining - 1;
+        if (missing(i)) {
+            // Higher ordinals were already examined. A surviving tail moved
+            // here needs no further decision, but source rows must be rebound.
+            portENTER_CRITICAL(&publication_mux);
+            verified = false;
+            checked_dates = 0;
+            portEXIT_CRITICAL(&publication_mux);
+            if (!retire_absent(i, proof_generation)) return Retirement::Failed;
+            ++proof_generation;
+            --scan.count;
+            --remaining;
+            ++retired;
+            return Retirement::More;
+        }
+        --remaining;
+    }
+    return retired ? Retirement::Rescan : Retirement::Done;
 }
 
 bool read(const SdStorage::Session &session, uint32_t index,
@@ -360,7 +423,10 @@ void close_reader() {}
 size_t scratch_bytes() { return 0; }
 Step begin(const SdStorage::Session &) { return Step::Error; }
 bool record(const SdStorage::Session &, const Entry &, const Observation *) { return false; }
-bool finish(const SdStorage::Session &) { return false; }
+bool finish(const SdStorage::Session &, bool) { return false; }
+bool fully_audited() { return false; }
+bool preserve(uint32_t) { return false; }
+Retirement retire_missing() { return Retirement::Failed; }
 bool ready(uint32_t) { return false; }
 void pause_remainder(bool) {}
 bool remainder_paused() { return false; }

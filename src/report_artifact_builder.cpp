@@ -783,7 +783,7 @@ bool clear_document_part(const SdStorage::Session &session, const char *part,
 }
 
 static bool publish_document(const SdStorage::Session &session, const char *prefix,
-    const uint8_t key[32], const uint8_t *data, size_t length, Document &out, Document *retired) {
+    const uint8_t key[32], const uint8_t *data, size_t length, Document &out, Document *retired, bool refresh_backup = false) {
     if (retired) *retired = {};
     if (!length || length > UINT32_MAX) return false;
     void *memory = aircannect::Memory::alloc_large(sizeof(DocumentScratch));
@@ -835,7 +835,8 @@ static bool publish_document(const SdStorage::Session &session, const char *pref
     }
     reader.close();
     if (!exists && !session.mutate(part, path, [&](fs::FS &fs) { return fs.rename(part, path); })) return false;
-    if (old == Lookup::Ready && previous.alias == out.alias && !memcmp(previous.digest, out.digest, 32) &&
+    if ((!refresh_backup || !replaced.bytes || !memcmp(replaced.digest, out.digest, 32)) &&
+        old == Lookup::Ready && previous.alias == out.alias && !memcmp(previous.digest, out.digest, 32) &&
         !memcmp(previous.key, key, 32)) { out = previous; return true; }
     uint8_t head[84] = {};
     memcpy(head, "ABDOC001", 8);
@@ -863,8 +864,8 @@ bool document_publish(const SdStorage::Session &session, const char *prefix,
 }
 
 bool index_publish(const SdStorage::Session &session, const uint8_t key[32],
-                   const uint8_t *data, size_t length, Document &out, Document &retired) {
-    return publish_document(session, Paths::index, key, data, length, out, &retired);
+                   const uint8_t *data, size_t length, Document &out, Document &retired, bool refresh_backup) {
+    return publish_document(session, Paths::index, key, data, length, out, &retired, refresh_backup);
 }
 
 static Lookup root_reference(const SdStorage::Session &session, const uint8_t digest[32]) {
