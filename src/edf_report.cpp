@@ -579,7 +579,7 @@ uint32_t days_epoch = 0;
 uint8_t foreground_turns = 0;
 uint8_t days_turns = 0;
 uint16_t closed_day = 0;
-uint32_t closed_mount = 0;
+uint32_t closed_mount = 0, closed_job = 0;
 bool backfill_due = false;
 uint32_t backfill_work_ms = 0;
 enum class MaintenancePhase : uint8_t { Index, Publish, IndexGc, ArtifactGc, Count };
@@ -694,7 +694,7 @@ struct IndexScan {
     uint32_t catalog = 0, files = 0, invalidation = 0;
     uint32_t started_ms = 0, resumes = 0;
     size_t next = 0;
-    bool new_dataset = false;
+    bool new_dataset = false, reuse_catalog = false;
     WorkProgress log{};
 } index_scan;
 bool cache_usage_known = false;
@@ -1092,8 +1092,10 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
     if (!resume) {
         // A changed source invalidates the partially updated in-memory index.
         // Mere SD/therapy preemption retains both the cursor and change flags.
-        const bool full = index_scan.active || !index_ready || invalidated || (sources_changed && changes.catalog.generation == catalog_generation) || !incremental ||
-            files != file_revision || changes.catalog.entries < index_count;
+        const bool intact_catalog = !index_scan.active && index_ready && !invalidated && incremental &&
+            files == file_revision && changes.catalog.entries >= index_count;
+        const bool full = !intact_catalog ||
+            (sources_changed && !EdfCatalog::Sources::retains_prefix(source_revision, index_count));
         if (full && (!index_ready || invalidated || files != file_revision || !incremental)) {
             invalidate_day(); invalidate_str(); dataset_id[0] = 0;
         }
@@ -1108,6 +1110,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
                       changes.catalog.generation, files, invalidation, millis(), 0, 0};
         scanning_sources = sources;
         index_scan.new_dataset = old_generation != rebuild_generation;
+        index_scan.reuse_catalog = full && intact_catalog && changes.count && !index_scan.new_dataset;
         index_ready = false;
     } else ++index_scan.resumes;
     const size_t count = index_scan.full ? index_count : changes.count;
@@ -1120,13 +1123,19 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
             index_failure = IndexFailure::Preempted;
             return false;
         }
-        const size_t i = index_scan.full ? index_scan.next : changes.indexes[index_scan.next];
+        // Even a full source recheck can reuse unchanged catalog metadata. Start
+        // at the first changed ordinal, then wrap to the previous sessions.
+        const size_t i = index_scan.reuse_catalog ? (changes.indexes[0] + index_scan.next) % count :
+            index_scan.full ? index_scan.next : changes.indexes[index_scan.next];
         index_error_entry = i;
         index_error = "catalog_index";
         if (i >= index_count) return false;
         IndexedSession next;
         index_error = "catalog_read";
-        if (!session.run([&](fs::FS &) { return EdfCatalog::read(i, next.entry); })) return false;
+        auto *end = changes.indexes + changes.count;
+        if (index_scan.reuse_catalog && std::find(changes.indexes, end, i) == end)
+            next.entry = index[i].entry;
+        else if (!session.run([&](fs::FS &) { return EdfCatalog::read(i, next.entry); })) return false;
         index_error = "catalog_day";
         if (!catalog_day(next.entry.therapy_day, next.day)) return false;
         // STR/Identification readiness is not a detail-data revision.
@@ -1169,6 +1178,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
     if (aborted(job, session) || !current.ready || current.generation != index_scan.catalog ||
+        !EdfCatalog::Sources::ready() || sources != EdfCatalog::Sources::revision() ||
         SdStorage::files_revision(SdStorage::FileScope::Reports) != index_scan.files ||
         __atomic_load_n(&invalidation_generation, __ATOMIC_ACQUIRE) != index_scan.invalidation) {
         index_failure = IndexFailure::Preempted;
@@ -5446,11 +5456,18 @@ bool work_once() {
         uint32_t id;
         if (submit(request, id)) {
             portENTER_CRITICAL(&status_mux);
-            if (closed_mount == mount_at_start && closed_day == fresh) closed_day = 0;
+            if (closed_mount == mount_at_start && closed_day == fresh) {
+                closed_job = id;
+                closed_day = 0;
+            }
             portEXIT_CRITICAL(&status_mux);
         }
     }
     bool scanned = EdfCatalog::Sources::ready();
+    // An early calendar would replace the complete index with catalog-only
+    // entries. Let the one-day append finish while the worker keeps its keys.
+    const bool wait_for_append = !scanned && index_ready &&
+        EdfCatalog::Sources::retains_prefix(source_revision, index_count);
     Job *foreground = nullptr, *days = nullptr, *backfill = nullptr, *early_job = nullptr, *early_history = nullptr;
     xSemaphoreTake(mutex, portMAX_DELAY);
     for (auto &candidate : jobs) {
@@ -5518,16 +5535,18 @@ bool work_once() {
         !SdStorage::local_access_allowed() ? "usb_storage" : !SdStorage::mounted() ? "no_sd" : nullptr;
     // A cold picker needs only the loaded catalog. Let the recorder release
     // routine SD work while the picker waits for its first grant.
-    const bool opening_calendar = !blocked && !scanned && job && !job->background &&
+    const bool opening_calendar = !blocked && !scanned && !wait_for_append && job && !job->background &&
         job->request.action == Action::Days && job->request.selected_publications &&
         !EdfCatalog::Sources::failed();
     EdfCatalog::Sources::pause_remainder(opening_calendar);
-    if (blocked) {
+    if (blocked || (wait_for_append && !EdfCatalog::Sources::failed() &&
+                    (!job || job->request.action != Action::Reindex))) {
+        const char *reason = blocked ? blocked : "catalog_not_ready";
         session.end();
-        maintenance_wait(blocked);
+        maintenance_wait(reason);
         observe_report_jobs(true);
-        defer_job(job, blocked);
-        publish(State::Blocked, blocked);
+        defer_job(job, reason);
+        publish(blocked ? State::Blocked : State::WaitingStorage, reason);
         return false;
     }
     if (!job && downloading && !space_cleanup.pending && !dirty()) {
@@ -5570,7 +5589,7 @@ bool work_once() {
     // Waiting for the shared recorder scan is not useful foreground work.
     // In particular, REINDEX must not exhaust its turns before committing the
     // new rebuild generation and let old-generation backfill run in between.
-    const bool early = !scanned && !EdfCatalog::Sources::failed() && job && early_calendar_request(job->request, job->background);
+    const bool early = !scanned && !wait_for_append && !EdfCatalog::Sources::failed() && job && early_calendar_request(job->request, job->background);
     if (!scanned && !early && !EdfCatalog::Sources::failed()) {
         session.end();
         maintenance_wait("catalog_not_ready");
@@ -6176,9 +6195,27 @@ void session_closed(uint16_t day) {
     const auto mount = SdStorage::mount_revision();
     portENTER_CRITICAL(&status_mux);
     closed_day = day;
+    closed_job = 0;
     closed_mount = mount;
     portEXIT_CRITICAL(&status_mux);
     if (wake) xSemaphoreGive(wake);
+}
+
+bool closed_session_pending() {
+    const auto mount = SdStorage::mount_revision();
+    portENTER_CRITICAL(&status_mux);
+    bool pending = false;
+    if (worker_task && status.available && closed_mount == mount) {
+        pending = closed_day != 0;
+        for (size_t i = 0; closed_job && i < jobs.count; ++i) {
+            if (status.jobs.ids[i] != closed_job) continue;
+            pending = status.jobs.pending() & (uint32_t(1) << i);
+            break;
+        }
+        if (!pending) closed_job = 0;
+    }
+    portEXIT_CRITICAL(&status_mux);
+    return pending;
 }
 
 uint32_t prepare_before_export(const char *therapy_day) {
@@ -6334,6 +6371,7 @@ bool submit(const Request &, uint32_t &, const char **error) {
 }
 void cancel(uint32_t) {}
 void session_closed(uint16_t) {}
+bool closed_session_pending() { return false; }
 uint32_t prepare_before_export(const char *) { return 0; }
 bool preparation_pending(uint32_t) { return false; }
 StorageBrowser::StartResult open_artifact(const char *, const char *, bool, StorageBrowser::Request &,

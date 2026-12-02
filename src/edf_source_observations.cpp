@@ -47,6 +47,8 @@ uint32_t forced = 0, completed = 0, requested = 0;
 uint64_t verified_epoch = 0;
 uint32_t verified_mount = 0, verified_files = 0, verified_catalog_files = 0, verified_force = 0, verified_request = 0;
 uint32_t verified_count = 0;
+// Only resume_append carries evidence for earlier ordinals across an audit.
+uint32_t append_base = 0, unchanged_prefix = 0;
 uint32_t last_full_force = 0;
 uint32_t focus_dates[MAX_FOCUS_DAYS] = {};
 uint16_t focus_count = 0, checked_dates = 0;
@@ -104,6 +106,7 @@ void reset() {
     scan = {};
     retired = proof_generation = remaining = 0;
     portENTER_CRITICAL(&publication_mux);
+    unchanged_prefix = 0;
     full_eof = verified = false;
     checked_dates = 0;
     auto *previous = seen;
@@ -202,6 +205,13 @@ Step begin(const SdStorage::Session &session) {
     return Step::Ready;
 }
 
+bool retains_prefix(uint32_t version, size_t count) {
+    portENTER_CRITICAL(&publication_mux);
+    const bool retained = count && count <= unchanged_prefix && version == append_base;
+    portEXIT_CRITICAL(&publication_mux);
+    return retained;
+}
+
 bool resume_append(const Entry &entry) {
     // All older ordinals still have the recorder's EOF proof on this mount.
     // An intervening close, recovery, REINDEX or external edit needs a full scan.
@@ -215,6 +225,8 @@ bool resume_append(const Entry &entry) {
     scan.active = true;
     if (!current()) { scan.active = false; return false; }
     portENTER_CRITICAL(&publication_mux);
+    append_base = revision();
+    unchanged_prefix = ordinal;
     verified = false;
     checked_dates = 0;
     portEXIT_CRITICAL(&publication_mux);
@@ -239,7 +251,11 @@ bool record(const SdStorage::Session &session, const Entry &entry,
     bool missing = true;
     if (!load(session, HEADER + uint64_t(index) * ROW,
               old, sizeof(old), missing, table_reader)) return false;
-    const bool reuse = scan.old_valid && !missing && matches(old, entry);
+    // A bit retained by a one-day append also proves that this row was
+    // validated on this mount, even if the table was originally created here.
+    const auto bit = uint8_t(1u << (index % 8));
+    const bool reuse = (scan.old_valid || (index < unchanged_prefix && (seen[index / 8] & bit))) &&
+        !missing && matches(old, entry);
     memcpy(row, entry.therapy_day, 8);
     memcpy(row + 8, entry.file_prefix, 15);
     const uint16_t present = observed ? observed->present : 0;
@@ -267,10 +283,14 @@ bool record(const SdStorage::Session &session, const Entry &entry,
         row[26] |= 1u << i;
     }
     seal(row, ROW);
-    if ((missing || memcmp(row, old, ROW)) &&
-        !store(session, HEADER + uint64_t(index) * ROW, row, ROW)) return false;
+    const bool changed = missing || memcmp(row, old, ROW);
     portENTER_CRITICAL(&publication_mux);
-    seen[index / 8] |= uint8_t(1u << (index % 8));
+    if ((changed || !(seen[index / 8] & bit)) && index < unchanged_prefix)
+        unchanged_prefix = index;
+    portEXIT_CRITICAL(&publication_mux);
+    if (changed && !store(session, HEADER + uint64_t(index) * ROW, row, ROW)) return false;
+    portENTER_CRITICAL(&publication_mux);
+    seen[index / 8] |= bit;
     portEXIT_CRITICAL(&publication_mux);
     if (index == scan.count) ++scan.count;
     return current();
@@ -448,6 +468,7 @@ uint32_t revision() { return 0; }
 void force_recheck() {}
 void invalidate() {}
 bool resume_append(const Entry &) { return false; }
+bool retains_prefix(uint32_t, size_t) { return false; }
 bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &, SdStorage::Reader *, uint32_t, bool *) { return false; }
 }
 #endif

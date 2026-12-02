@@ -74,6 +74,7 @@ StorageBrowser::StartResult open_artifact(const char *day, const char *digest,
 // invalidation also changes status.data_revision. JSON carries both revisions.
 bool submit(const Request &request, uint32_t &id, const char **error = nullptr);
 void session_closed(uint16_t day);
+bool closed_session_pending();
 uint32_t prepare_before_export(const char *therapy_day);
 bool preparation_pending(uint32_t id);
 void cancel(uint32_t id);

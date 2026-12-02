@@ -54,6 +54,9 @@ void force_recheck();
 void invalidate();
 // Recorder holds SD ownership after appending one new catalog ordinal.
 bool resume_append(const Entry &entry);
+// The one-day append retained both rows and presence for [0, count) from version.
+// Readiness and card revisions still gate consumption of the completed inventory.
+bool retains_prefix(uint32_t version, size_t count);
 bool read(const SdStorage::Session &session, uint32_t index,
           const Entry &entry, Key &key, SdStorage::Reader *shared = nullptr, uint32_t date = 0,
           bool *absent = nullptr);

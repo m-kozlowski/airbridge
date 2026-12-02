@@ -4241,6 +4241,14 @@ static PendingResult sync_pending() {
         const bool known = str_collected.day != 0;
         if (known) generation = str_collected.generation;
         if (known || read_u32_variable("ZEN", generation)) {
+            // Bind before the journal publishes its verified bytes. A missing
+            // SSD disables reuse but must not prevent durable journal recovery.
+            if (!known) {
+                uint32_t ssd = 0;
+                if (read_u32_variable("SSD", ssd))
+                    str_results.bind(identity.generation, generation, min(ssd, uint32_t(UINT16_MAX)));
+                else str_results.clear();
+            }
             const bool complete = refresh_str_day(selected.native_day, generation, identity, true, "pending");
             if (complete) {
                 memcpy(pending_cursor, selected.prefix, sizeof(pending_cursor));
@@ -4255,6 +4263,11 @@ static PendingResult sync_pending() {
         const bool had_cursor = pending_cursor[0];
         pending_cursor[0] = 0;
         return had_cursor || !pending_scan_error ? PendingResult::More : PendingResult::Failed;
+    }
+    // Journals above can supply STR to the fresh report. Older days cannot.
+    if (EdfReport::closed_session_pending()) {
+        SdStorage::cancel_acquire();
+        return PendingResult::Deferred;
     }
     routine_processing = true;
     if (post_processing_cancelled()) {
