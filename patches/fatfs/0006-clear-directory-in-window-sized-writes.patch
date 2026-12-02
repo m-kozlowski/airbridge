@@ -1,0 +1,11 @@
+--- a/ff.c
++++ b/ff.c
+@@ -1688 +1688,7 @@
+-		ibuf = fs->win; szb = 1;	/* Use window buffer (many single-sector writes may take a time) */
++		ibuf = fs->win; szb = 1;
++#if !FF_USE_DYN_BUFFER
++		/* The static window can hold several physical sectors on a 512-byte card. */
++		szb = sizeof(fs->win) / SS(fs);
++		if (szb > fs->csize) szb = fs->csize;
++		memset(ibuf, 0, szb * SS(fs));
++#endif
