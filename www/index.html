@@ -2499,23 +2499,20 @@ function applyReportStatus(d) {
   const newArchive = d.report_archive_id !== undefined && d.report_archive_id !== reportArchiveId;
   if (newArchive || (d.report_oximetry_revision !== undefined && d.report_oximetry_revision !== reportArchiveRevision)) {
     const previous = reportPlot.summary?.archiveIndex;
-    // Learning the initial oximetry identity cannot change the CPAP sessions
-    // of a night already being prepared from the live catalog.
-    const picker = reportCalendar.cache;
-    const openingCpapNight = newArchive && (!reportArchiveId || reportArchiveId === '0') &&
-      reportLoading && document.getElementById('reportView').value === 'day' && !previous &&
-      (!picker ? !!reportReads.days && !reportPlot.summary : picker.source_audit_pending && picker.days.length &&
-        (!picker.archive_id || picker.archive_id === d.report_archive_id) && !reportCalendar.days.some(d => d.oximetry));
+    const discovered = newArchive && (!reportArchiveId || reportArchiveId === '0') && d.report_archive_id !== '0';
     reportArchiveRevision = d.report_oximetry_revision ?? reportArchiveRevision;
     if (newArchive) {
       reportArchiveId = d.report_archive_id;
-      if (!openingCpapNight) invalidateReportDays();
+      if (!discovered) invalidateReportDays();
       if (previous && !currentReportArchive(previous)) reportPlot.summary.archiveIndex = null;
       if (reportPlot.oxi && !currentReportArchive(reportPlot.oxi)) configureReportOximetry(null);
     }
-    if (!openingCpapNight) reportCalendar.cache = null;
-    if (!openingCpapNight && source === 'edf' && document.getElementById('p-report').classList.contains('active')) {
-      if (reportLoading) { reportDataEpoch++; reportDirty = true; }
+    if (!discovered) reportCalendar.cache = null;
+    if (source === 'edf' && document.getElementById('p-report').classList.contains('active')) {
+      if (discovered) {
+        // loadReport attaches the current overlay once an in-flight night finishes.
+        if (!reportLoading && reportPlot.summary?.view === 'day') refreshReportOximetry().catch(reportOxiError);
+      } else if (reportLoading) { reportDataEpoch++; reportDirty = true; }
       else if ((newArchive && previous && !currentReportArchive(previous)) || reportPlot.summary?.view === 'period') queueReportRefresh();
       else if (reportPlot.summary?.view === 'day') refreshReportOximetry().catch(reportOxiError);
       else if (!changed && !reportPlot.summary && document.getElementById('reportView').value === 'day') loadReport();
@@ -3111,7 +3108,7 @@ async function refreshReportOximetry() {
       !currentReportArchive(index) || index.archive !== reportArchiveRevision) return;
   reportCalendar.cache = index;
   reportCalendar.days = reportArchiveDates(index);
-  await reportStoreBinary(reportIndexCacheKey,index);
+  if (!index.source_audit_pending) await reportStoreBinary(reportIndexCacheKey,index);
   renderReportAvailability();
   if (!summary.day && index.oximetry_days?.length) { loadReport(true); return; }
   summary.archiveIndex = index.oximetry_days?.includes(summary.day) ? index : null;
