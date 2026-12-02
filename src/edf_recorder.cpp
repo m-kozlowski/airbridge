@@ -1935,11 +1935,24 @@ struct CatalogAudit {
     struct Summary {
         uint32_t started_ms = 0, days = 0, sessions = 0, turns = 0;
         uint32_t denied_begin = 0, denied_idle = 0, found_days = 0;
+        uint32_t admission_ms = 0, retry_gap_ms = 0, refused_at = 0;
+        bool awaiting_retry = false;
         WorkProgress log;
     } summary;
     bool acquire(bool idle = false) {
-        const bool ok = idle ? SdStorage::try_acquire_idle() : lease.begin();
-        if (!ok) ++(idle ? summary.denied_idle : summary.denied_begin);
+        const uint32_t start = millis();
+        if (summary.awaiting_retry) summary.retry_gap_ms += start - summary.refused_at;
+        bool ok;
+        if (maintenance != Maintenance::None) {
+            ok = SdStorage::maintenance_ready() && SdStorage::try_acquire(true);
+        } else {
+            ok = idle ? SdStorage::try_acquire_idle() : lease.begin();
+            if (!ok) ++(idle ? summary.denied_idle : summary.denied_begin);
+        }
+        const uint32_t end = millis();
+        summary.admission_ms += end - start;
+        summary.awaiting_retry = !ok;
+        summary.refused_at = end;
         return ok;
     }
 
@@ -1965,6 +1978,10 @@ static void end_audit_read(bool abandon = true) {
     audit.reader.close();
     // A refused begin owns a FIFO ticket, not a lease. Retain its place
     // between turns; cancellation and invalidation still abandon it.
+    if (abandon && audit.summary.awaiting_retry) {
+        audit.summary.retry_gap_ms += millis() - audit.summary.refused_at;
+        audit.summary.awaiting_retry = false;
+    }
     if (abandon || audit.lease.valid()) audit.lease.end();
 }
 
@@ -2134,7 +2151,7 @@ static bool audit_slice() {
     if (audit.maintenance != CatalogAudit::Maintenance::None) {
         // Retry this exact recorder-owned write, without reacquiring a
         // background lease or letting STR consume its reservation.
-        if (!SdStorage::maintenance_ready() || !SdStorage::try_acquire(true)) return true;
+        if (!audit.acquire()) return true;
         bool ok;
         if (audit.maintenance == CatalogAudit::Maintenance::Import) {
             const auto &observed = audit.observations[audit.source_at];
@@ -2382,9 +2399,12 @@ static void reconcile_in_standby() {
     if (!segment_state.audit) {
         const auto &s = audit.summary;
         Log::logf(CAT_EDF, LOG_INFO,
-                  "recorder card scan complete days=%u sessions=%u turns=%u denied_begin=%u idle=%u elapsed_ms=%u stack_free=%u\n",
-                  s.days, s.sessions, s.turns, s.denied_begin, s.denied_idle,
-                  uint32_t(millis() - s.started_ms),
+                  "recorder card scan complete days=%u sessions=%u turns=%u elapsed_ms=%u wait_ms=%u\n",
+                  s.days, s.sessions, s.turns, uint32_t(millis() - s.started_ms),
+                  s.admission_ms + s.retry_gap_ms);
+        Log::logf(CAT_EDF, LOG_INFO,
+                  "card scan admission denied_begin=%u idle=%u calls_ms=%u retry_gap_ms=%u stack_free=%u\n",
+                  s.denied_begin, s.denied_idle, s.admission_ms, s.retry_gap_ms,
                   unsigned(uxTaskGetStackHighWaterMark(nullptr)));
     }
 }
@@ -2590,11 +2610,10 @@ static bool open_output(OutputFile &output, const Air10Edf::Schema &schema) {
     return true;
 }
 
-// A missed UART deadline alone cannot identify work that preceded the read.
-static void trace_recorder_step(uint32_t &started, const char *operation) {
+static void trace_recorder_step(uint32_t &started, const char *operation, bool include_standby = false) {
     const uint32_t now = millis();
-    if (__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) &&
-        now - started >= PLD_SAMPLE_WINDOW_MS)
+    if (now - started >= PLD_SAMPLE_WINDOW_MS &&
+        (include_standby || __atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)))
         Log::logf(CAT_EDF, LOG_WARN, "EDF recorder slow op=%s from=%lu elapsed=%lums\n",
                   operation, (unsigned long)started, (unsigned long)(now - started));
     started = now;
@@ -3764,14 +3783,17 @@ static bool advance_segment(uint32_t captured_ms) {
 
 static void stop_session(const ControlEvent &event) {
     if (!status.active) return;
+    uint32_t started = millis();
     capture_active = false;
     release_streams(&event);
+    trace_recorder_step(started, "release_streams", true);
     if (status.active) {
         // Do not create an empty next-day segment for a stop exactly at noon.
         if (relative_ms(event.captured_ms) > segment_duration_ms)
             (void)advance_segment(event.captured_ms - 1);
         if (status.active) close_segment(event.captured_ms);
     }
+    trace_recorder_step(started, "close_segment", true);
 
     portENTER_CRITICAL(&status_mux);
     status.active = false;
@@ -3785,6 +3807,7 @@ static void stop_session(const ControlEvent &event) {
     next_pending_ms = 0;
     pending_retry_delay_ms = 0;
     next_start_ms = 0;
+    trace_recorder_step(started, "release_storage", true);
 }
 
 struct StrCollected {
@@ -3948,8 +3971,10 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         }
     }
     if (!str_collected.ready && !str_collected.metadata_pending) {
+        uint32_t started = millis();
         str_collected.ready = collect_str_summary(record, generation, trace,
             str_collected.cursor, compare_saved && !required && !str_collected.force_full_read);
+        trace_recorder_step(started, "str_read", true);
         if (!str_collected.ready && !post_processing_yielded) str_results.clear();
     }
     if (!str_collected.ready) {
@@ -4012,7 +4037,9 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
             }
             if (summary_ready && !unchanged) {
                 str_results.forget(day);
+                uint32_t started = millis();
                 summary_ready = update_str_file(record, latest, identity, &file_changed);
+                trace_recorder_step(started, "str_timeline", true);
                 if (summary_ready) str_results.remember(day, record,
                     Air10Edf::record_size(Air10Edf::str_schema()));
             }
@@ -4585,18 +4612,22 @@ static void recorder_task(void *) {
                 !uxQueueMessagesWaiting(control_queue)) OxiLive::drain(*storage);
             trace_recorder_step(step_started, "status_and_oximetry");
         } else if (have_storage) {
+            step_started = millis();
             reconcile_in_standby();
+            trace_recorder_step(step_started, "audit_turn", true);
             if (audit.maintenance == CatalogAudit::Maintenance::None) {
                 if (EdfCatalog::Sources::remainder_paused() && pending_scanned && !status.pending_str)
                     SdStorage::cancel_acquire();
                 else process_pending();
             }
+            trace_recorder_step(step_started, "str_refresh", true);
             cleanup_pending_import();
             if (AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
                 !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
                 !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) &&
                 !Air10Clock::background_work_pending() && !Air10Stream::requested_pending())
                 EdfCatalog::refresh_metadata();
+            trace_recorder_step(step_started, "pending_cleanup_and_metadata", true);
         }
     }
 }
