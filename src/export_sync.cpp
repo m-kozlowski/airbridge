@@ -1447,10 +1447,18 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         }
     };
     const bool supplement = sleephq_retry.supplement;
-    bool success = supplement || request.action == Action::Repair || step([&] {
+    char held_day[9]{};
+    auto continue_after_date = [&](bool ok) {
+        if (ok || strcmp(error, "remote_membership_unverified")) return ok;
+        if (!held_day[0]) copy_text(held_day, sizeof(held_day), progress.current_day);
+        Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Day %s pending: %s\n", progress.current_day, error);
+        error[0] = 0;
+        return true;
+    };
+    bool success = supplement || request.action == Action::Repair || continue_after_date(step([&] {
         return sync.resume(storage, run.operation, progress,
             publish_sleephq_progress, &run, error, sizeof(error), &changes);
-    });
+    }));
     bool backlog_changed = changes.other_entries;
     aircannect::LargeTextBuffer visited(65536, 4096);
     uint32_t selected_days = 0, waiting_sessions = 0;
@@ -1489,13 +1497,13 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         progress.checkpoint_units = 0;
         progress.phase = "day_inventory";
         advance_export(run, 0, "day_inventory");
-        success = step([&] {
+        success = continue_after_date(step([&] {
             const bool ok = sync.sync_day(
                 storage, entry.therapy_day, request.action == Action::Repair, run.operation, progress,
                 publish_sleephq_progress, &run, error, sizeof(error), &changes);
             backlog_changed |= changes.other_entries;
             return ok;
-        });
+        }));
         backlog_changed |= changes.other_entries;
     }
     if (success) success = step([&] {
@@ -1525,21 +1533,23 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     }
 
     // A range repair proves only its selected days, never the global queue.
-    const Backlog completed = supplement || request.from_day[0] ? Backlog{} :
+    const Backlog completed = held_day[0] || supplement || request.from_day[0] ? Backlog{} :
         completed_backlog(run, catalog, files_revision, waiting_sessions);
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(&sleephq_status_mux);
-    sleephq_status.last_sync_epoch = epoch;
+    if (!held_day[0]) sleephq_status.last_sync_epoch = epoch;
     sleephq_status.current_day[0] = 0;
-    if (!request.from_day[0]) sleephq_status.backlog = completed;
-    capture_run_outcome(sleephq_status.last_run, sleephq_status, true, epoch);
+    if (!request.from_day[0] && !held_day[0]) sleephq_status.backlog = completed;
+    if (held_day[0]) snprintf(sleephq_status.last_error, sizeof(sleephq_status.last_error),
+                             "remote_membership_unverified: %s", held_day);
+    else sleephq_status.last_error[0] = 0;
+    capture_run_outcome(sleephq_status.last_run, sleephq_status, !held_day[0], epoch);
     __atomic_store_n(&sleephq_status.state, State::Idle, __ATOMIC_RELEASE);
-    sleephq_status.last_error[0] = 0;
     portEXIT_CRITICAL(&sleephq_status_mux);
     publish_change();
     reset_sleephq_retry(config_revision);
     run.sleephq_progress = nullptr;
-    return true;
+    return !held_day[0];
 }
 
 static bool check_smb(RunContext &run, char *error, size_t error_size) {

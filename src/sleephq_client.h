@@ -90,17 +90,15 @@ public:
                          void *ctx,
                          size_t &count,
                          bool &has_more,
-                         const BackgroundOperationControl *operation = nullptr,
-                         const char *name = nullptr,
-                         const char *day_path = nullptr);
+                         const BackgroundOperationControl *operation,
+                         const char *day_path, bool processed_only);
     bool list_import_files(uint32_t import_id, uint32_t page,
                            SleepHqRemoteFileCallback callback, void *ctx,
                            size_t &count, bool &has_more,
                            const BackgroundOperationControl *operation = nullptr);
-    bool list_imports(uint32_t team_id, uint32_t page,
-                      SleepHqImportCallback callback, void *ctx,
-                      size_t &count, bool &has_more,
-                      const BackgroundOperationControl *operation = nullptr);
+    bool list_sessions(uint32_t date_id, uint32_t page, SleepHqSessionCallback callback,
+                       void *ctx, size_t &count, bool &has_more,
+                       const BackgroundOperationControl *operation);
     bool list_team_machines(uint32_t team_id,
                             uint32_t page,
                             uint32_t per_page,

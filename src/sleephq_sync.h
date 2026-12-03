@@ -80,12 +80,10 @@ public:
                   ProgressCallback callback, void *context, char *error, size_t error_size);
 
 private:
-    struct Inventory;
     struct DayWork;
     const Config config_;
     aircannect::SleepHqClient client_;
     uint32_t team_id_ = 0;
-    Inventory *inventory_ = nullptr;
     DayWork *day_ = nullptr;
     bool checkpointed_ = false;
     StorageYieldCallback yield_ = nullptr;

@@ -57,6 +57,12 @@ struct SleepHqMachineDate {
     char date[11] = {};
 };
 
+struct SleepHqSession {
+    uint32_t machine, date, native_start;
+    bool active;
+};
+using SleepHqSessionCallback = bool (*)(void *, const SleepHqSession &);
+
 using SleepHqRemoteFileCallback =
     bool (*)(void *ctx, const SleepHqRemoteFile &file);
 using SleepHqMachineCallback =
@@ -69,6 +75,7 @@ public:
     bool begin_imports(uint32_t per_page, SleepHqImportCallback callback,
                        void *ctx);
     bool begin_import(SleepHqImportInfo &result);
+    bool begin_sessions(uint32_t per_page, SleepHqSessionCallback callback, void *ctx);
     bool feed(const uint8_t *data, size_t size);
     bool finish(size_t &count, bool &has_more,
                 char *error, size_t error_size);
@@ -94,6 +101,7 @@ private:
     uint32_t per_page_ = 0;
     SleepHqRemoteFileCallback callback_ = nullptr;
     SleepHqImportCallback import_callback_ = nullptr;
+    SleepHqSessionCallback session_callback_ = nullptr;
     void *ctx_ = nullptr;
     size_t count_ = 0;
 

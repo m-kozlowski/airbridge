@@ -59,13 +59,14 @@ bool parse_remote_file_item(JsonVariantConst item, SleepHqRemoteFile &file) {
     json_variant_to_uint32(attr["id"], file.id);
     if (!strcmp(json_string_or_empty(attr["added_by_type"]), "Import"))
         json_variant_to_uint32(attr["added_by_id"], file.origin_import);
-    json_string_to_u64(attr["size"], file.size);
+    if (!json_string_to_u64(attr["size"], file.size)) file.size = UINT64_MAX;
     copy_cstr(file.name, sizeof(file.name),
               json_string_or_empty(attr["name"]));
     copy_cstr(file.path, sizeof(file.path),
               json_string_or_empty(attr["path"]));
-    copy_cstr(file.content_hash, sizeof(file.content_hash),
-              json_string_or_empty(attr["content_hash"]));
+    const char *hash = json_string_or_empty(attr["content_hash"]);
+    if (strlen(hash) == sizeof(file.content_hash) - 1)
+        memcpy(file.content_hash, hash, sizeof(file.content_hash));
     if (file.id == 0) json_variant_to_uint32(item["id"], file.id);
     return true;
 }
@@ -92,6 +93,7 @@ bool SleepHqRemoteFileListStreamParser::begin(
     per_page_ = per_page;
     callback_ = callback;
     import_callback_ = nullptr;
+    session_callback_ = nullptr;
     ctx_ = ctx;
     count_ = 0;
     single_import_ = false;
@@ -118,6 +120,14 @@ bool SleepHqRemoteFileListStreamParser::begin_imports(
         return false;
     import_callback_ = callback;
     return callback || fail("bad_import_list_request");
+}
+
+bool SleepHqRemoteFileListStreamParser::begin_sessions(
+    uint32_t per_page, SleepHqSessionCallback callback, void *ctx) {
+    if (!callback || !begin(per_page, [](void *, const SleepHqRemoteFile &) { return true; }, ctx))
+        return false;
+    session_callback_ = callback;
+    return true;
 }
 
 bool SleepHqRemoteFileListStreamParser::begin_import(SleepHqImportInfo &result) {
@@ -222,7 +232,19 @@ bool SleepHqRemoteFileListStreamParser::publish_item() {
     const DeserializationError err = deserializeJson(doc, item_.c_str());
     if (err) return fail("file_list_json_parse");
 
-    if (import_callback_) {
+    if (session_callback_) {
+        auto attr = doc["attributes"].as<JsonObjectConst>();
+        SleepHqSession session{};
+        if (!json_variant_to_uint32(attr["machine_id"], session.machine) ||
+            !json_variant_to_uint32(attr["machine_date_id"], session.date) ||
+            attr["archived_at"].isUnbound() || !attr["omitted"].is<bool>())
+            return fail("session_list_invalid");
+        session.active = attr["archived_at"].isNull() && !attr["omitted"].as<bool>();
+        // AirSense 10 uses the native EDF civil timestamp for this key, even
+        // when started_at is returned in a different timezone.
+        json_variant_to_uint32(attr["device_session_key"], session.native_start);
+        if (!session_callback_(ctx_, session)) return fail("session_list_invalid");
+    } else if (import_callback_) {
         SleepHqImportInfo import;
         if (!parse_import_item(doc.as<JsonVariantConst>(), import) ||
             !import_callback_(ctx_, import)) return fail("import_list_item_failed");
@@ -478,6 +500,12 @@ bool sleephq_parse_machine_date_json(const char *json,
         return false;
     }
 
+    // SleepHQ returns HTTP 200 with an explicit null data member for an
+    // absent machine date. A missing member or malformed envelope is an error.
+    if (!doc["data"].isUnbound() && doc["data"].isNull()) {
+        set_error(error, error_size, "");
+        return true;
+    }
     JsonObjectConst data = doc["data"].as<JsonObjectConst>();
     if (data.isNull()) {
         set_error(error, error_size, "machine_date_missing");

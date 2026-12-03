@@ -283,6 +283,9 @@ Common export fields include `state`, `activity` (`phase`, `wait`, `file`),
 `last_run`, `last_sync_epoch`, `check_state`, `check_error`,
 `backlog_state`, `backlog_files`, `backlog_sessions`, `sync_blocked` and
 `error`. Follow changes through the `exports` SSE event.
+When a SleepHQ date cannot be verified, the run continues with the remaining
+dates and oximetry. On completion, `sleephq.error` identifies the first
+pending date as `remote_membership_unverified: YYYYMMDD`.
 
 ```sh
 curl --anyauth -u "$AUTH" -X POST "$BASE/api/export/sleephq"

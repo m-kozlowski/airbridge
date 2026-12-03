@@ -978,10 +978,10 @@ bool SleepHqClient::list_team_files(uint32_t team_id,
                                     size_t &count,
                                     bool &has_more,
                                     const BackgroundOperationControl *operation,
-                                    const char *name, const char *day_path) {
+                                    const char *day_path, bool processed_only) {
     count = 0;
     has_more = false;
-    if (!team_id || !callback || per_page == 0 || per_page > 100) {
+    if (!day_path || !*day_path || !team_id || !callback || per_page == 0 || per_page > 100) {
         set_error("bad_file_list_request");
         return false;
     }
@@ -997,15 +997,13 @@ bool SleepHqClient::list_team_files(uint32_t team_id,
         return false;
     }
     LargeTextBuffer filtered;
-    if (day_path || name) {
-        if (!filtered.append(path) || !filtered.append(day_path ? "&path=" : "&name=") ||
-            !form_encode_append(filtered, day_path ? day_path : name)) {
-            set_error("request_alloc_failed");
-            return false;
-        }
+    if (!filtered.append(path) || !filtered.append("&path=") ||
+        !form_encode_append(filtered, day_path) ||
+        (processed_only && !filtered.append("&processed=true"))) {
+        set_error("request_alloc_failed");
+        return false;
     }
-    return read_list(filtered.length() ? filtered.c_str() : path,
-                     parser, count, has_more, operation);
+    return read_list(filtered.c_str(), parser, count, has_more, operation);
 }
 
 bool SleepHqClient::list_import_files(uint32_t import_id, uint32_t page,
@@ -1022,15 +1020,15 @@ bool SleepHqClient::list_import_files(uint32_t import_id, uint32_t page,
     return read_list(path, parser, count, has_more, operation);
 }
 
-bool SleepHqClient::list_imports(uint32_t team_id, uint32_t page,
-    SleepHqImportCallback callback, void *ctx, size_t &count,
-    bool &has_more, const BackgroundOperationControl *operation) {
+bool SleepHqClient::list_sessions(uint32_t date_id, uint32_t page,
+    SleepHqSessionCallback callback, void *ctx, size_t &count, bool &has_more,
+    const BackgroundOperationControl *operation) {
     char path[96];
-    snprintf(path, sizeof(path), "/api/v1/teams/%lu/imports?page=%lu&per_page=16",
-             (unsigned long)team_id, (unsigned long)page);
+    snprintf(path, sizeof(path), "/api/v1/machine_dates/%lu/sessions?page=%lu&per_page=100",
+             (unsigned long)date_id, (unsigned long)page);
     SleepHqRemoteFileListStreamParser parser;
-    if (!team_id || !parser.begin_imports(16, callback, ctx)) {
-        set_error("bad_import_list_request");
+    if (!date_id || !parser.begin_sessions(100, callback, ctx)) {
+        set_error("bad_session_list_request");
         return false;
     }
     return read_list(path, parser, count, has_more, operation);
