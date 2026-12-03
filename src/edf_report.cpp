@@ -945,11 +945,16 @@ void admit_job(Job &job) {
     portEXIT_CRITICAL(&status_mux);
 }
 
-// Caller holds mutex. Undelivered results get the existing delivery grace;
-// active HTTP leases are never candidates, even under memory pressure.
+// Caller holds mutex. Reading a result can satisfy delivery early, but its
+// body and referenced files stay pinned until the HTTP lease is released.
+uint32_t remaining_delivery_ms(const Job &job, uint32_t now) {
+    if (job.deliveries >= job.consumers) return 0;
+    const uint32_t age = now - job.completed_ms;
+    return age < DELIVERY_MS ? DELIVERY_MS - age : 0;
+}
+
 bool evictable(const Job &job) {
-    return job.state == JobState::Complete && !job.readers &&
-        (job.deliveries >= job.consumers || uint32_t(millis() - job.completed_ms) >= DELIVERY_MS);
+    return job.state == JobState::Complete && !job.readers && !remaining_delivery_ms(job, millis());
 }
 bool reclaim_result() {
     // Called by Memory in any allocating task, including error serialization
@@ -3200,7 +3205,7 @@ struct CleanupTrace {
     const char *stop = nullptr, *operation = "begin";
     SdStorage::Session::YieldReason yield;
     char path[224] = {};
-    bool completed = false;
+    bool succeeded = false, completed = false;
 
     CleanupTrace() {
         if (Log::get_cat_level(CAT_REPORT) >= LOG_DEBUG) {
@@ -3214,9 +3219,9 @@ struct CleanupTrace {
         artifact_cleanup.active_ms += millis() - start;
         Log::logf(CAT_REPORT, LOG_DEBUG,
             "Report artifact_gc turn=%lums result=%s client=%s op=%s\n",
-            (unsigned long)(millis() - start), stop ? stop : completed ? "done" : "failed",
+            (unsigned long)(millis() - start), stop ? stop : !succeeded ? "failed" : completed ? "done" : "progress",
             yield.client[0] ? yield.client : "-", operation);
-        if (!completed || stop) {
+        if (!succeeded || stop) {
             for (size_t pos = 0; pos < strlen(path); pos += 96)
                 Log::logf(CAT_REPORT, LOG_DEBUG, "artifact_gc path%s=%.96s\n", pos ? "+" : "", path + pos);
         }
@@ -5173,8 +5178,7 @@ bool artifact_cleanup_pending() {
     return !artifact_cleanup.complete || artifact_cleanup.rescan || artifact_cleanup_inputs_changed();
 }
 
-bool cleanup_artifacts(const SdStorage::Session &session) {
-    CleanupTrace trace;
+bool collect_artifacts(const SdStorage::Session &session, CleanupTrace &trace) {
     if (!load_cleanup_snapshot(session)) return session.valid() && AirSenseState::local_background_allowed();
     auto *context = const_cast<SdStorage::Session *>(&session);
     if (cleanup_cancelled(context)) return false;
@@ -5371,7 +5375,7 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
             // index. Its head remains readable across a power cut.
             if (durable_reference) refresh_index_backup = index_commit_pending = true;
             else if (!space_cleanup.pending) artifact_cleanup.rescan = true; // Recheck released HTTP results.
-            if (!space_cleanup.pending) return false;
+            if (!space_cleanup.pending) return !CleanupTrace::stopped(durable_reference ? "index_publication" : "retained_result");
             artifact_cleanup.next += sizeof(day); // Pinned data cannot satisfy this space request.
             return true;
         }
@@ -5445,10 +5449,16 @@ bool cleanup_artifacts(const SdStorage::Session &session) {
         cleanup_due = {};
         days.swap(artifact_cleanup.days); anchors.swap(artifact_cleanup.anchors);
         artifact_cleanup.complete = true;
+        trace.completed = true;
         if (session.valid()) session.run([](fs::FS &) { SdStorage::refresh_usage(); return true; });
     }
-    trace.completed = true;
     return true;
+}
+
+bool cleanup_artifacts(const SdStorage::Session &session) {
+    CleanupTrace trace;
+    trace.succeeded = collect_artifacts(session, trace);
+    return trace.succeeded;
 }
 
 bool dirty() {
@@ -6157,14 +6167,25 @@ void worker(void *) {
         get_status(publication);
         bool pending = false;
         xSemaphoreTake(mutex, portMAX_DELAY);
-        for (const auto &job : jobs) pending |= job.state == JobState::Queued;
+        const uint32_t now = millis();
+        const bool waiting_gc = maintenance_progress[size_t(MaintenancePhase::ArtifactGc)].active;
+        uint32_t delivery = 0;
+        for (const auto &job : jobs) {
+            pending |= job.state == JobState::Queued;
+            // All undelivered results must expire. Releasing a reader wakes
+            // this semaphore early, including when it delivers the last result.
+            if (waiting_gc && job.state == JobState::Complete && !job.readers)
+                delivery = std::max(delivery, remaining_delivery_ms(job, now));
+        }
         xSemaphoreGive(mutex);
         for (const auto &work : maintenance_progress)
             pending |= work.active && !maintenance_suspended(work.phase);
         const bool retry = background_retry || publication.state == State::WaitingStorage ||
             publication.state == State::Blocked || pending;
         const uint32_t quiet = publication.state == State::Ready ? foreground_wait() : 0;
-        xSemaphoreTake(wake, retry ? pdMS_TO_TICKS(1000) : quiet ? pdMS_TO_TICKS(quiet) : portMAX_DELAY);
+        uint32_t wait_ms = retry ? 1000 : quiet ? quiet : UINT32_MAX;
+        if (delivery) wait_ms = std::min(wait_ms, delivery);
+        xSemaphoreTake(wake, wait_ms == UINT32_MAX ? portMAX_DELAY : std::max<uint32_t>(1, pdMS_TO_TICKS(wait_ms)));
     }
 }
 
