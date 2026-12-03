@@ -493,9 +493,10 @@ void log_result(const Job &job) {
     const char *reason = expected ? job.error : job.issue ? job.issue : job.error;
     Log::logf(CAT_REPORT, expected ? LOG_DEBUG : job.code >= 500 ? LOG_ERROR :
         job.issue ? LOG_WARN : LOG_DEBUG,
-        "EDF job=%lu %s day=%u code=%d %s path=%s\n",
-        (unsigned long)job.id, action_name(job.request.action),
-        unsigned(job.request.day), job.code, reason ? reason : "complete",
+        "EDF job=%lu %s day=%u period=%u code=%d %s path=%s\n",
+        (unsigned long)job.id, action_name(job.request.action), unsigned(job.request.day),
+        unsigned(job.request.view == View::Period ? job.request.period : 0),
+        job.code, reason ? reason : "complete",
         expected || !job.issue_path[0] ? "-" : job.issue_path);
 }
 
