@@ -413,7 +413,7 @@ bool document_path(const char *prefix, const uint8_t hash[32], char (&out)[PATH_
 bool document_content(const SdStorage::Session &session, const char *prefix,
                       const Document &document, aircannect::LargeTextBuffer &out,
                       DocumentScratch &scratch, bool (*cancelled)(void *) = nullptr, void *context = nullptr,
-                      bool resume = false) {
+                      bool resume = false, size_t *read_bytes = nullptr) {
     auto &path = scratch.path;
     auto &bytes = scratch.block;
     SdStorage::Reader reader;
@@ -430,7 +430,9 @@ bool document_content(const SdStorage::Session &session, const char *prefix,
             return false;
         }
         const size_t count = std::min(sizeof(bytes), size_t(document.bytes - at));
-        if (reader.read(bytes, count) != count || (!resume && !digest.add(bytes, count)) ||
+        const size_t read = reader.read(bytes, count);
+        if (read_bytes) *read_bytes += read;
+        if (read != count || (!resume && !digest.add(bytes, count)) ||
             !out.append(reinterpret_cast<const char *>(bytes), count)) {
             out.clear();
             return false;
@@ -459,7 +461,7 @@ Lookup day_heads(const SdStorage::Session &session, const char *prefix, Document
 }
 
 Lookup document_head(const SdStorage::Session &session, const char *prefix, unsigned slot,
-                     Document &out, char (&path)[PATH_BYTES]) {
+                     Document &out, char (&path)[PATH_BYTES], size_t *read_bytes = nullptr) {
     if (day_prefix(prefix)) {
         auto *block = static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
         if (!block) return Lookup::Failed;
@@ -474,6 +476,7 @@ Lookup document_head(const SdStorage::Session &session, const char *prefix, unsi
     uint8_t bytes[84];
     if (!reader.open(session, path)) return reader.missing() ? Lookup::Missing : Lookup::Failed;
     if (!reader.read_at(0, bytes, sizeof(bytes))) return Lookup::Failed;
+    if (read_bytes) *read_bytes += sizeof(bytes);
     if (reader.size() != sizeof(bytes) || memcmp(bytes, "ABDOC001", 8) ||
         crc32_ieee(bytes, 80) != SdStorage::get_le32(bytes + 80)) return Lookup::Invalid;
     out.generation = SdStorage::get_le32(bytes + 8);
@@ -530,16 +533,16 @@ Lookup document_lookup(const SdStorage::Session &session, const char *prefix,
 }
 
 Lookup document_slot(const SdStorage::Session &session, const char *prefix,
-                     unsigned slot, Document &out) {
+                     unsigned slot, Document &out, size_t *read_bytes) {
     if (slot > 1) return Lookup::Invalid;
     char path[PATH_BYTES];
-    return document_head(session, prefix, slot, out, path);
+    return document_head(session, prefix, slot, out, path, read_bytes);
 }
 
 bool document_read(const SdStorage::Session &session, const char *prefix,
                    Document &document, aircannect::LargeTextBuffer &out,
                    const uint8_t *key, bool fallback, bool (*cancelled)(void *), void *context,
-                   bool resume) {
+                   bool resume, size_t *read_bytes) {
     if (resume && fallback) return false;
     if (!resume) out.clear();
     if (key && memcmp(key, document.key, 32)) return false;
@@ -547,13 +550,13 @@ bool document_read(const SdStorage::Session &session, const char *prefix,
     if (!memory) return false;
     std::unique_ptr<DocumentScratch, decltype(&aircannect::Memory::free)> scratch(
         new (memory) DocumentScratch, aircannect::Memory::free);
-    if (document_content(session, prefix, document, out, *scratch, cancelled, context, resume)) return true;
+    if (document_content(session, prefix, document, out, *scratch, cancelled, context, resume, read_bytes)) return true;
     if (!fallback || !session.valid() || out.overflowed() || (cancelled && cancelled(context))) return false;
     Document previous;
-    if (document_head(session, prefix, unsigned((document.generation & 1) ^ 1), previous, scratch->path) != Lookup::Ready ||
+    if (document_head(session, prefix, unsigned((document.generation & 1) ^ 1), previous, scratch->path, read_bytes) != Lookup::Ready ||
         int32_t(previous.generation - document.generation) >= 0 ||
         (key && memcmp(key, previous.key, 32)) || !memcmp(previous.digest, document.digest, 32) ||
-        !document_content(session, prefix, previous, out, *scratch, cancelled, context)) return false;
+        !document_content(session, prefix, previous, out, *scratch, cancelled, context, false, read_bytes)) return false;
     document = previous;
     return true;
 }
@@ -783,7 +786,8 @@ bool clear_document_part(const SdStorage::Session &session, const char *part,
 }
 
 static bool publish_document(const SdStorage::Session &session, const char *prefix,
-    const uint8_t key[32], const uint8_t *data, size_t length, Document &out, Document *retired, bool refresh_backup = false) {
+    const uint8_t key[32], const uint8_t *data, size_t length, Document &out, Document *retired, bool refresh_backup = false,
+    uint32_t *prior_generation = nullptr) {
     if (retired) *retired = {};
     if (!length || length > UINT32_MAX) return false;
     void *memory = aircannect::Memory::alloc_large(sizeof(DocumentScratch));
@@ -794,6 +798,7 @@ static bool publish_document(const SdStorage::Session &session, const char *pref
     Document previous, replaced;
     const Lookup old = lookup_document(session, prefix, nullptr, previous, scratch->path, &replaced, nullptr, scratch->block);
     if (old == Lookup::Failed || (old == Lookup::Invalid && !day_prefix(prefix))) return false;
+    if (prior_generation) *prior_generation = previous.generation;
     out = {};
     out.bytes = length;
     out.generation = old == Lookup::Ready ? previous.generation + 1 : 1;
@@ -864,8 +869,9 @@ bool document_publish(const SdStorage::Session &session, const char *prefix,
 }
 
 bool index_publish(const SdStorage::Session &session, const uint8_t key[32],
-                   const uint8_t *data, size_t length, Document &out, Document &retired, bool refresh_backup) {
-    return publish_document(session, Paths::index, key, data, length, out, &retired, refresh_backup);
+                   const uint8_t *data, size_t length, Document &out, Document &retired, bool refresh_backup,
+                   uint32_t *prior_generation) {
+    return publish_document(session, Paths::index, key, data, length, out, &retired, refresh_backup, prior_generation);
 }
 
 static Lookup root_reference(const SdStorage::Session &session, const uint8_t digest[32]) {

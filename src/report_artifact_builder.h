@@ -103,12 +103,12 @@ Lookup document_lookup(const SdStorage::Session &session, const char *prefix,
                        const uint8_t *key, Document &out, Document *heads = nullptr);
 // Retention traverses both committed generations, never just the newest one.
 Lookup document_slot(const SdStorage::Session &session, const char *prefix,
-                     unsigned slot, Document &out);
+                     unsigned slot, Document &out, size_t *read_bytes = nullptr);
 bool document_read(const SdStorage::Session &session, const char *prefix,
                    Document &document, aircannect::LargeTextBuffer &out,
                    const uint8_t *key, bool fallback = true,
                    bool (*cancelled)(void *) = nullptr, void *context = nullptr,
-                   bool resume = false); // Resume only the same immutable body, without fallback.
+                   bool resume = false, size_t *read_bytes = nullptr); // Resume only the same immutable body, without fallback.
 // Resolve a temporary document's cross-directory rename alias before removal.
 // Takes the exact temporary path (including an SFN left by interrupted rename)
 // and caller-owned read scratch. Missing temporary is already complete.
@@ -121,7 +121,8 @@ bool document_publish(const SdStorage::Session &session, const char *prefix,
 // Root index only. Return the displaced head after a successful commit; the
 // report owner retires it separately, excluding active byte-read admissions.
 bool index_publish(const SdStorage::Session &session, const uint8_t key[32],
-                   const uint8_t *data, size_t length, Document &out, Document &retired, bool refresh_backup = false);
+                   const uint8_t *data, size_t length, Document &out, Document &retired, bool refresh_backup = false,
+                   uint32_t *prior_generation = nullptr);
 // Never removes content referenced by either index, dataset or rebuild head.
 // Caller proves the candidate is an index. Its optional cancellation predicate
 // rechecks owner pins inside the serialized mutation, without I/O or waits.
