@@ -336,8 +336,7 @@ static const char *const segment_states[] = {
 };
 
 static int open_segment_file(const char *path, int flags);
-struct SegmentStartTiming;
-static bool write_synced(int fd, const uint8_t *bytes, size_t size, SegmentStartTiming *timing = nullptr);
+static bool write_synced(int fd, const uint8_t *bytes, size_t size);
 
 static bool segment_name_valid(const SegmentState &s) {
     if (!s.prefix[0]) return !s.day[0];
@@ -2437,51 +2436,8 @@ static int open_segment_file(const char *path, int flags) {
     return ::open(native, flags, 0666);
 }
 
-struct SegmentStartTiming {
-    enum Step {
-        Root, Day, Legacy, BankPrepare, BankRead, Catalog, Collisions, Marker, Intent,
-        Memory, Brp, Pld, Sad, Eve, Csl, Template, Header, Sync, EveStart, CslStart, Undo, Count
-    };
-
-    uint32_t ms[Count]{};
-    const uint32_t started = millis();
-    uint32_t previous = started;
-    Step active = Root;
-
-    void enter(Step next) {
-        const uint32_t now = millis();
-        ms[active] += now - previous;
-        previous = now;
-        active = next;
-    }
-
-    ~SegmentStartTiming() {
-        enter(Root);
-        // Only this task drains the queue, and never during begin_segment_files().
-        const unsigned peak = uxQueueMessagesWaiting(raw_queue);
-        char line[128];
-        unsigned unit = 1;
-        for (;;) {
-            const int len = snprintf(line, sizeof(line),
-                "segment_files %ums q=%u/%u x%u dir=%u/%u chk=%u/%u/%u/%u/%u j=%u/%u "
-                "ram=%u fd=%u/%u/%u/%u/%u t/h/s=%u/%u/%u ann=%u/%u undo=%u",
-                unsigned(previous - started), peak, unsigned(raw_queue_capacity), unit,
-                ms[Root], ms[Day], ms[Legacy], ms[BankPrepare], ms[BankRead], ms[Catalog],
-                ms[Collisions], ms[Marker], ms[Intent], ms[Memory], ms[Brp], ms[Pld],
-                ms[Sad], ms[Eve], ms[Csl], ms[Template], ms[Header], ms[Sync],
-                ms[EveStart], ms[CslStart], ms[Undo]);
-            if (len < int(sizeof(line) - 1)) break;  // Leave room for the syslog newline.
-            for (auto &value : ms) value /= 10;
-            unit *= 10;
-        }
-        Log::logf(CAT_EDF, LOG_INFO, "%s\n", line);
-    }
-};
-
-static bool write_synced(int fd, const uint8_t *bytes, size_t size, SegmentStartTiming *timing) {
-    if (::write(fd, bytes, size) != static_cast<ssize_t>(size)) return false;
-    if (timing) timing->enter(SegmentStartTiming::Sync);
-    return ::fsync(fd) == 0;
+static bool write_synced(int fd, const uint8_t *bytes, size_t size) {
+    return ::write(fd, bytes, size) == static_cast<ssize_t>(size) && ::fsync(fd) == 0;
 }
 
 static bool segment_template(size_t index, SegmentTemplate &t, bool save) {
@@ -2624,15 +2580,13 @@ static bool recover_open_segment() {
     return save_segment_state("", "", segment_state.audit);
 }
 
-static bool open_output(OutputFile &output, const Air10Edf::Schema &schema,
-                        SegmentStartTiming &timing) {
+static bool open_output(OutputFile &output, const Air10Edf::Schema &schema) {
     output = {};
     output.schema = &schema;
 
     char path[128];
     output.fixed = static_cast<uint8_t *>(aircannect::Memory::alloc_large(256));
     if (!output.fixed) return false;
-    timing.enter(SegmentStartTiming::Header);
     output_path(output, "edf", path);
     size_t header_len = 0;
     if (!render_output_header(output, 0, header_len) ||
@@ -2644,21 +2598,15 @@ static bool open_output(OutputFile &output, const Air10Edf::Schema &schema,
     t.header_size = header_len;
     t.record_size = Air10Edf::record_size(schema);
     memcpy(t.sector, header_buffer, sizeof(t.sector));
-    timing.enter(SegmentStartTiming::Template);
     if (!segment_template(index, t, true)) return false;
-    // segment_template validated index in SESSION_SUFFIXES (BRP, PLD, SAD, EVE, CSL).
-    timing.enter(static_cast<SegmentStartTiming::Step>(SegmentStartTiming::Brp + index));
     output.fd = open_segment_file(path, O_WRONLY | O_CREAT | O_EXCL);
     if (output.fd < 0) return false;
     output.created = true;
-    timing.enter(SegmentStartTiming::Header);
-    if (!write_synced(output.fd, header_buffer, header_len, &timing)) return false;
-    timing.enter(SegmentStartTiming::Header);
+    if (!write_synced(output.fd, header_buffer, header_len)) return false;
     memcpy(output.fixed, header_buffer, 256);
     output.rest_crc = crc32_ieee_update(
         crc32_ieee_initial(), header_buffer + 256, header_len - 256);
     output.open = true;
-    timing.enter(SegmentStartTiming::Memory);
     return true;
 }
 
@@ -2737,7 +2685,7 @@ static void close_output(OutputFile &output, bool remove_partial) {
 }
 
 static bool initialize_accumulator(Accumulator &accumulator,
-                                   const Air10Edf::Schema &schema, SegmentStartTiming &timing) {
+                                   const Air10Edf::Schema &schema) {
     accumulator = {};
     accumulator.sample_count = Air10Edf::numeric_sample_count(schema);
     accumulator.samples = static_cast<int16_t *>(
@@ -2746,7 +2694,7 @@ static bool initialize_accumulator(Accumulator &accumulator,
     memset(accumulator.samples, 0xFF,
            accumulator.sample_count * sizeof(int16_t));
     accumulator.initialized = true;
-    return open_output(accumulator.output, schema, timing);
+    return open_output(accumulator.output, schema);
 }
 
 static void release_accumulator(Accumulator &accumulator, bool remove_partial) {
@@ -3518,8 +3466,7 @@ static bool make_paths_and_metadata(const ControlEvent &event,
 }
 
 static bool allocate_session_buffers(const Air10Edf::Schema &brp_schema,
-                                     const Air10Edf::Schema &pld_schema,
-                                     SegmentStartTiming &timing) {
+                                     const Air10Edf::Schema &pld_schema) {
     header_capacity = Air10Edf::header_size(pld_schema);
     const size_t brp_header = Air10Edf::header_size(brp_schema);
     if (brp_header > header_capacity) header_capacity = brp_header;
@@ -3531,17 +3478,15 @@ static bool allocate_session_buffers(const Air10Edf::Schema &brp_schema,
         MKP_HISTORY_COUNT * sizeof(PressureSample)));
     if (!mkp_history) return false;
 
-    if (!initialize_accumulator(brp, brp_schema, timing) ||
-        !initialize_accumulator(pld, pld_schema, timing) ||
-        !initialize_accumulator(sad, Air10Edf::sad_schema(), timing) ||
-        !open_output(eve, Air10Edf::eve_schema(), timing) ||
-        !open_output(csl, Air10Edf::csl_schema(), timing)) {
+    if (!initialize_accumulator(brp, brp_schema) ||
+        !initialize_accumulator(pld, pld_schema) ||
+        !initialize_accumulator(sad, Air10Edf::sad_schema()) ||
+        !open_output(eve, Air10Edf::eve_schema()) ||
+        !open_output(csl, Air10Edf::csl_schema())) {
         return false;
     }
-    timing.enter(SegmentStartTiming::EveStart);
-    if (!append_annotation(eve, 0, 0, "Recording starts")) return false;
-    timing.enter(SegmentStartTiming::CslStart);
-    return append_annotation(csl, 0, 0, "Recording starts");
+    return append_annotation(eve, 0, 0, "Recording starts") &&
+           append_annotation(csl, 0, 0, "Recording starts");
 }
 
 static void discard_pending() {
@@ -3555,35 +3500,28 @@ static void discard_pending() {
 
 static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
                                  const Air10Edf::Schema &pld_schema) {
-    SegmentStartTiming timing;
     SdStorage::invalidate_directory_cursor("/DATALOG");
     if (!storage->exists("/DATALOG") && !storage->mkdir("/DATALOG")) {
         status_error("cannot create DATALOG");
         return false;
     }
-    timing.enter(SegmentStartTiming::Day);
     if (!storage->exists(session_directory) &&
         !storage->mkdir(session_directory)) {
         status_error("cannot create therapy-day directory");
         return false;
     }
 
-    timing.enter(SegmentStartTiming::Legacy);
     char path[80], part[88], backup[88];
     pending_path(status.file_prefix, path, sizeof(path));
     snprintf(part, sizeof(part), "%s.part", path);
     snprintf(backup, sizeof(backup), "%s.bak", path);
     if (storage->exists(path) || storage->exists(part) || storage->exists(backup)) return false;
-    timing.enter(SegmentStartTiming::BankPrepare);
     if (!EdfPending::Store::prepare_recording(*storage, status.file_prefix)) return false;
-    timing.enter(SegmentStartTiming::BankRead);
     EdfPending::Record previous;
     if (EdfPending::Store::read(*storage, status.file_prefix, previous) != StorageMonths::State::Missing)
         return false;
-    timing.enter(SegmentStartTiming::Catalog);
     if (segment_state.prefix[0] ||
         EdfCatalog::lookup(status.file_prefix) != EdfCatalog::Lookup::Missing) return false;
-    timing.enter(SegmentStartTiming::Collisions);
     // Check the entire group before claiming this prefix, not one file at a time.
     for (const char *suffix : EdfCatalog::SESSION_SUFFIXES) {
         for (const char *ext : {"edf", "crc", "edf.part", "crc.part"}) {
@@ -3593,20 +3531,15 @@ static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
             if (storage->exists(path) || (errno && errno != ENOENT)) return false;
         }
     }
-    timing.enter(SegmentStartTiming::Marker);
     if (!save_segment_state(status.therapy_day, status.file_prefix, segment_state.audit))
         return false;
-    timing.enter(SegmentStartTiming::Intent);
     // Persist intent before any EDF can be recovered and catalogued after reset.
     if (!save_pending(recording_identity)) {
-        timing.enter(SegmentStartTiming::Undo);
         discard_pending();
         (void)save_segment_state("", "", segment_state.audit);
         return false;
     }
-    timing.enter(SegmentStartTiming::Memory);
-    if (allocate_session_buffers(brp_schema, pld_schema, timing)) return true;
-    timing.enter(SegmentStartTiming::Undo);
+    if (allocate_session_buffers(brp_schema, pld_schema)) return true;
     clear_session_memory(true);
     discard_pending();
     (void)save_segment_state("", "", segment_state.audit);
