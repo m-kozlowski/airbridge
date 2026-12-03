@@ -67,6 +67,7 @@ public:
                void *ctx);
     bool begin_imports(uint32_t per_page, SleepHqImportCallback callback,
                        void *ctx);
+    bool begin_import(SleepHqImportInfo &result);
     bool feed(const uint8_t *data, size_t size);
     bool finish(size_t &count, bool &has_more,
                 char *error, size_t error_size);
@@ -77,6 +78,7 @@ private:
         SeekArray,
         SeekItem,
         CaptureItem,
+        EnvelopeEnd,
         Done,
         Failed,
     };
@@ -99,6 +101,8 @@ private:
     size_t item_depth_ = 0;
     bool in_string_ = false;
     bool escaped_ = false;
+    bool single_import_ = false;
+    size_t ignored_array_depth_ = 0;
     bool capture_key_ = false;
     bool data_key_candidate_ = false;
     char key_[8] = {};

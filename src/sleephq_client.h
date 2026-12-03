@@ -91,7 +91,8 @@ public:
                          size_t &count,
                          bool &has_more,
                          const BackgroundOperationControl *operation = nullptr,
-                         const char *name = nullptr);
+                         const char *name = nullptr,
+                         const char *day_path = nullptr);
     bool list_import_files(uint32_t import_id, uint32_t page,
                            SleepHqRemoteFileCallback callback, void *ctx,
                            size_t &count, bool &has_more,

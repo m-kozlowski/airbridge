@@ -978,7 +978,7 @@ bool SleepHqClient::list_team_files(uint32_t team_id,
                                     size_t &count,
                                     bool &has_more,
                                     const BackgroundOperationControl *operation,
-                                    const char *name) {
+                                    const char *name, const char *day_path) {
     count = 0;
     has_more = false;
     if (!team_id || !callback || per_page == 0 || per_page > 100) {
@@ -997,9 +997,9 @@ bool SleepHqClient::list_team_files(uint32_t team_id,
         return false;
     }
     LargeTextBuffer filtered;
-    if (name && name[0]) {
-        if (!filtered.append(path) || !filtered.append("&name=") ||
-            !form_encode_append(filtered, name)) {
+    if (day_path || name) {
+        if (!filtered.append(path) || !filtered.append(day_path ? "&path=" : "&name=") ||
+            !form_encode_append(filtered, day_path ? day_path : name)) {
             set_error("request_alloc_failed");
             return false;
         }
@@ -1139,12 +1139,10 @@ bool SleepHqClient::get_import(
     char path[48];
     snprintf(path, sizeof(path), "/api/v1/imports/%lu",
              static_cast<unsigned long>(import_id));
-    SleepHqHttpResponse response;
-    if (!request("GET", path, nullptr, nullptr, true, response,
-                 nullptr, nullptr, operation)) {
-        return false;
-    }
-    return parse_import(response, out);
+    SleepHqRemoteFileListStreamParser parser;
+    size_t count = 0;
+    bool more = false;
+    return parser.begin_import(out) && read_list(path, parser, count, more, operation);
 }
 
 bool SleepHqClient::parse_machine_list(const SleepHqHttpResponse &response,

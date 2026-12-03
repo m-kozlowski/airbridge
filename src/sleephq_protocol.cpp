@@ -92,6 +92,8 @@ bool SleepHqRemoteFileListStreamParser::begin(
     import_callback_ = nullptr;
     ctx_ = ctx;
     count_ = 0;
+    single_import_ = false;
+    ignored_array_depth_ = 0;
     stage_ = Stage::SeekData;
     container_depth_ = 0;
     item_depth_ = 0;
@@ -114,6 +116,15 @@ bool SleepHqRemoteFileListStreamParser::begin_imports(
         return false;
     import_callback_ = callback;
     return callback || fail("bad_import_list_request");
+}
+
+bool SleepHqRemoteFileListStreamParser::begin_import(SleepHqImportInfo &result) {
+    if (!begin_imports(1, [](void *ctx, const SleepHqImportInfo &value) {
+        *static_cast<SleepHqImportInfo *>(ctx) = value;
+        return true;
+    }, &result)) return false;
+    single_import_ = true;
+    return true;
 }
 
 bool SleepHqRemoteFileListStreamParser::fail(const char *error) {
@@ -139,7 +150,7 @@ bool SleepHqRemoteFileListStreamParser::feed_seek_data(char ch) {
             in_string_ = false;
             if (capture_key_) {
                 key_[key_length_] = '\0';
-                data_key_candidate_ = strcmp(key_, "data") == 0;
+                data_key_candidate_ = stage_ == Stage::SeekData && strcmp(key_, "data") == 0;
             }
             capture_key_ = false;
             return true;
@@ -178,6 +189,7 @@ bool SleepHqRemoteFileListStreamParser::feed_seek_data(char ch) {
 
 bool SleepHqRemoteFileListStreamParser::feed_seek_array(char ch) {
     if (isspace(static_cast<unsigned char>(ch))) return true;
+    if (single_import_) return ch == '{' ? feed_seek_item(ch) : fail("import_missing");
     if (ch != '[') return fail("file_list_missing");
     stage_ = Stage::SeekItem;
     return true;
@@ -186,7 +198,7 @@ bool SleepHqRemoteFileListStreamParser::feed_seek_array(char ch) {
 bool SleepHqRemoteFileListStreamParser::feed_seek_item(char ch) {
     if (isspace(static_cast<unsigned char>(ch)) || ch == ',') return true;
     if (ch == ']') {
-        stage_ = Stage::Done;
+        stage_ = Stage::EnvelopeEnd;
         return true;
     }
     if (ch != '{') return fail("file_list_json_parse");
@@ -219,14 +231,22 @@ bool SleepHqRemoteFileListStreamParser::publish_item() {
     }
     count_++;
     item_.clear();
-    stage_ = Stage::SeekItem;
+    stage_ = single_import_ ? Stage::EnvelopeEnd : Stage::SeekItem;
     return true;
 }
 
 bool SleepHqRemoteFileListStreamParser::feed_capture_item(char ch) {
-    if (item_.length() >= SLEEPHQ_REMOTE_FILE_ITEM_MAX ||
-        !item_.append(&ch, 1)) {
-        return fail("file_list_item_too_large");
+    // Import status fields are all scalars. Keep the array delimiters for
+    // JSON decoding, but stream past the potentially unbounded file ID list.
+    if (ignored_array_depth_ && !in_string_ && item_depth_ == ignored_array_depth_) {
+        if (ch == '}') return fail("file_list_json_parse");
+        if (ch == ']') ignored_array_depth_ = 0;
+    }
+    if (!ignored_array_depth_) {
+        if (item_.length() >= SLEEPHQ_REMOTE_FILE_ITEM_MAX || !item_.append(&ch, 1))
+            return fail("file_list_item_too_large");
+        if (import_callback_ && !in_string_ && ch == '[')
+            ignored_array_depth_ = item_depth_ + 1;
     }
 
     if (in_string_) {
@@ -264,7 +284,15 @@ bool SleepHqRemoteFileListStreamParser::feed(const uint8_t *data,
             case Stage::SeekArray: ok = feed_seek_array(ch); break;
             case Stage::SeekItem: ok = feed_seek_item(ch); break;
             case Stage::CaptureItem: ok = feed_capture_item(ch); break;
-            case Stage::Done: break;
+            case Stage::EnvelopeEnd:
+                if (!in_string_ && container_depth_ == 1 && ch == ']')
+                    return fail("file_list_json_parse");
+                ok = feed_seek_data(ch);
+                if (ok && !container_depth_) stage_ = Stage::Done;
+                break;
+            case Stage::Done:
+                if (!isspace(static_cast<unsigned char>(ch))) return fail("file_list_json_parse");
+                break;
             case Stage::Failed: return false;
         }
         if (!ok) return false;

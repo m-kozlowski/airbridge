@@ -733,6 +733,9 @@ struct RemoteDay {
     bool has_day = false;
     bool overflow = false;
     bool invalid = false;
+    aircannect::LargeTextBuffer *replay = nullptr;
+    bool unknown_path = false;
+    DayFiles *desired = nullptr;
 
     static bool receive(void *ctx, const SleepHqRemoteFile &remote) {
         auto &self = *static_cast<RemoteDay *>(ctx);
@@ -743,27 +746,33 @@ struct RemoteDay {
             !strcmp(remote.name, "Identification.crc") || !strcmp(remote.name, "STR.edf"));
         const bool detail = strlen(path) == 17 && !strncmp(path, "DATALOG/", 8) &&
             valid_digits(path + 8, 8) && path[16] == '/';
-        const bool selected = detail && (!self.day || !strncmp(path + 8, self.day, 8));
-        if (!strncmp(path, "DATALOG/", 8) && !selected) self.other_day = true;
-        if (!root_file && !selected) return true;
-        if (selected) self.has_day = true;
-        const bool invalid = !remote.name[0] || strlen(remote.name) >= sizeof(DayFile::name) ||
-            strpbrk(remote.name, "/\\") || !strcmp(remote.name, ".") ||
-            !strcmp(remote.name, "..") || !remote.id ||
-            !aircannect::hex_text_valid(remote.content_hash, 32);
-        if (invalid && (self.day || root)) { self.invalid = true; return false; }
-        DayFile file;
-        // Keep a rejected day's presence in a whole-account scan, but only
-        // reject the run if that day is actually selected for reconciliation.
-        if (!invalid) {
-            copy_cstr(file.name, sizeof(file.name), remote.name);
-            copy_cstr(file.hash, sizeof(file.hash), remote.content_hash);
+        const bool selected = detail && !strncmp(path + 8, self.day, 8);
+        if (!strncmp(path, "DATALOG/", 8) && !selected) {
+            self.other_day = true;
+            if (!detail) self.unknown_path = true;
         }
+        if (!root_file && !selected && !(self.replay && detail)) return true;
+        if (selected) self.has_day = true;
+        const bool valid = remote.name[0] && strlen(remote.name) < sizeof(DayFile::name) &&
+            !strpbrk(remote.name, "/\\") && strcmp(remote.name, ".") &&
+            strcmp(remote.name, "..") && remote.id &&
+            aircannect::hex_text_valid(remote.content_hash, 32);
+        if (!valid && (selected || root)) { self.invalid = true; return false; }
+        DayFile file;
+        copy_cstr(file.name, sizeof(file.name), remote.name);
+        copy_cstr(file.hash, sizeof(file.hash), remote.content_hash);
         file.size = remote.size;
         file.root = root;
-        file.available = !invalid;
+        file.available = valid;
         if (detail) memcpy(file.day, path + 8, 8);
-        if (!self.files.append(file)) { self.overflow = true; return false; }
+        if (self.replay && !self.replay->append(reinterpret_cast<const char *>(&file), sizeof(file)))
+            self.replay = nullptr;
+        // A multi-year import can carry thousands of historical root revisions.
+        // Discovery needs only the matching roots of the local device and day.
+        if (root && self.desired &&
+            (!self.desired->find(file.name, file.hash) || self.files.find(file.name, file.hash)))
+            return true;
+        if ((root || selected) && !self.files.append(file)) { self.overflow = true; return false; }
         return true;
     }
 };
@@ -776,6 +785,8 @@ static bool read_remote(SleepHqClient &client, uint32_t id, RemoteDay &remote,
         size_t count = 0;
         const size_t before = remote.files.count;
         const bool had_day = remote.has_day, had_other = remote.other_day;
+        const bool unknown = remote.unknown_path;
+        const size_t replay_before = remote.replay ? remote.replay->length() : 0;
         struct Page {
             RemoteDay *remote; Progress *progress; uint32_t page, received;
         } cursor{&remote, &progress, page, 0};
@@ -788,6 +799,8 @@ static bool read_remote(SleepHqClient &client, uint32_t id, RemoteDay &remote,
             }, &cursor, count, more, &operation); })) {
             // An interrupted response may already have delivered some records.
             remote.files.count = before;
+            if (remote.replay) remote.replay->truncate(replay_before);
+            remote.unknown_path = unknown;
             remote.has_day = had_day;
             remote.other_day = had_other;
             return false;
@@ -799,7 +812,7 @@ static bool read_remote(SleepHqClient &client, uint32_t id, RemoteDay &remote,
     return true;
 }
 
-static bool same_device(RemoteDay &remote, DayFiles &local) {
+static bool same_device(const RemoteDay &remote, DayFiles &local) {
     const DayFile *ident = local.find("Identification.tgt");
     for (size_t i = 0; i < remote.files.count; ++i) {
         const auto &file = remote.files.items[i];
@@ -900,14 +913,15 @@ static bool verify_source(const SdStorage::Session &storage,
 
 }  // namespace
 
-// One bounded, parsed inventory for the entire catalog pass. These records
-// describe observed objects, never prove current target membership or success.
+// Small legacy replays share membership across adjacent dates. Once the cache
+// fills, stream one import at a time and retain only the selected day's files.
 struct Run::Inventory {
     struct Import { uint32_t id, first, count; bool other_day; };
-    aircannect::LargeTextBuffer imports{4096 * sizeof(Import), 2048};
-    aircannect::LargeTextBuffer files{16384 * sizeof(DayFile), 8192};
-    aircannect::LargeTextBuffer stored{16 * sizeof(DayFile), 4096};
+    aircannect::LargeTextBuffer imports{64 * sizeof(Import), 2048};
+    aircannect::LargeTextBuffer files{128 * 1024, 8192};
     bool ready = false;
+    size_t import_start = 0;
+    bool cacheable = true;
     uint32_t page = 1, ids[16] = {}, remote_page = 1, visited = 0;
     size_t count = 0, next = 0;
     bool page_loaded = false, more = true;
@@ -922,14 +936,27 @@ struct Run::Inventory {
         count = next = 0;
         page_loaded = false;
         more = true;
+        remote.replay = cacheable ? &files : nullptr;
+        import_start = 0;
+        remote.unknown_path = false;
         remote.files.count = 0;
         remote.other_day = remote.has_day = remote.overflow = remote.invalid = false;
     }
 
-    bool load(SleepHqClient &client, uint32_t team, BackgroundOperationControl &operation,
+    static bool merge(const RemoteDay &remote, DayFiles &desired, uint32_t id,
+                      uint32_t &destination, char *error, size_t error_size) {
+        if (!remote.has_day || !same_device(remote, desired)) return true;
+        if (!merge_remote(desired, remote.files, error, error_size)) return false;
+        if (!destination && !remote.other_day) destination = id;
+        return true;
+    }
+
+    bool load(SleepHqClient &client, uint32_t team, const char *day, DayFiles &desired,
+              uint32_t &destination, BackgroundOperationControl &operation,
               Progress &progress, char *error, size_t error_size) {
         if (ready) return true;
-        const uint32_t started = millis();
+        remote.day = day;
+        remote.desired = &desired;
         struct Page {
             uint32_t ids[16]; size_t count; uint32_t team;
             Progress *progress; uint32_t page, received;
@@ -962,6 +989,8 @@ struct Run::Inventory {
                              visited * 2 + 1);
                 if (!read_remote(client, ids[next], remote, operation, progress, &remote_page)) {
                     if (missing_import(client)) {
+                        if (remote.replay) remote.replay->truncate(import_start);
+                        remote.unknown_path = false;
                         remote.files.count = 0;
                         remote_page = 1;
                         remote.other_day = remote.has_day = false;
@@ -973,15 +1002,24 @@ struct Run::Inventory {
                     return false;
                 }
                 progress.checkpoint_units = UINT64_MAX;
-                Import import{ids[next], uint32_t(files.length() / sizeof(DayFile)),
-                              uint32_t(remote.files.count), remote.other_day};
-                if (!files.append(reinterpret_cast<const char *>(remote.files.items),
-                                  remote.files.count * sizeof(DayFile)) ||
-                    !imports.append(reinterpret_cast<const char *>(&import), sizeof(import))) {
-                    set_error(error, error_size, files.overflowed() || imports.overflowed()
-                        ? "remote_inventory_limit" : "remote_inventory_alloc");
+                if (!merge(remote, desired, ids[next], destination, error, error_size))
                     return false;
+                if (cacheable) {
+                    const Import import{ids[next], uint32_t(import_start / sizeof(DayFile)),
+                        uint32_t((files.length() - import_start) / sizeof(DayFile)), remote.unknown_path};
+                    cacheable = remote.replay &&
+                        imports.append(reinterpret_cast<const char *>(&import), sizeof(import));
+                    if (!cacheable) {
+                        // This accelerator is optional. Release its partial contents
+                        // and finish reconciling the selected date in the same pass.
+                        aircannect::LargeTextBuffer old_files, old_imports;
+                        files.swap(old_files);
+                        imports.swap(old_imports);
+                        remote.replay = nullptr;
+                    }
+                    import_start = files.length();
                 }
+                remote.unknown_path = false;
                 free(remote.files.items);
                 remote.files.items = nullptr;
                 remote.files.count = remote.files.capacity = 0;
@@ -992,10 +1030,7 @@ struct Run::Inventory {
             page_loaded = false;
             ++page;
         }
-        ready = true;
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] Discovered imports=%u files=%u elapsed=%lums\n",
-                  unsigned(imports.length() / sizeof(Import)), unsigned(files.length() / sizeof(DayFile)),
-                  (unsigned long)(millis() - started));
+        ready = cacheable;
         return true;
     }
 
@@ -1014,22 +1049,11 @@ struct Run::Inventory {
         }
         return true;
     }
-
-    bool known(const DayFile &file) {
-        for (const auto *list : {&stored, &files})
-            for (size_t offset = 0; offset < list->length(); offset += sizeof(DayFile)) {
-                DayFile cached;
-                memcpy(&cached, list->c_str() + offset, sizeof(cached));
-                if (cached.available && cached.size == file.size && !strcmp(cached.name, file.name) &&
-                    !strcmp(cached.hash, file.hash)) return true;
-            }
-        return false;
-    }
 };
 
 struct Run::DayWork {
     enum class Phase : uint8_t {
-        Start, Existing, Discovery, Destination, Target, Files,
+        Start, Existing, Probe, Discovery, Destination, Target, Files,
         Verify, Process, RecoverProcess, WaitProcess, Confirm, Done,
     };
     DaySnapshot snapshot;
@@ -1046,6 +1070,7 @@ struct Run::DayWork {
     size_t merge_offset = 0, file_index = 0;
     uint32_t uploaded_before = 0, present_before = 0, attached_before = 0;
     bool migrating = false, reconcile_objects = false, info_loaded = false;
+    bool discover_imports = false;
     bool remote_loaded = false, object_finished = false, object_found = false;
     bool upload_unknown = false, process_unknown = false;
     bool finished = false;
@@ -1058,6 +1083,36 @@ struct Run::DayWork {
         remote.other_day = remote.has_day = remote.overflow = remote.invalid = false;
         remote_page = 1;
         remote_loaded = false;
+    }
+
+    bool probe_day(SleepHqClient &client, uint32_t team, bool known_target,
+                   BackgroundOperationControl &operation, Progress &progress) {
+        char path[20];
+        snprintf(path, sizeof(path), "DATALOG/%s/", day);
+        bool more = true;
+        while (more) {
+            size_t count = 0;
+            if (!network_request(progress, operation, [&] {
+                return client.list_team_files(team, remote_page, known_target ? 100 : 1,
+                    [](void *ctx, const SleepHqRemoteFile &file) {
+                        if (!ctx) return true;
+                        auto &work = *static_cast<DayWork *>(ctx);
+                        auto *local = work.snapshot.files.find(file.name, file.content_hash);
+                        if (!file.id || !local || local->size != file.size || local->root)
+                            work.discover_imports = true;
+                        else local->available = true;
+                        return true;
+                    }, known_target ? this : nullptr, count, more, &operation, nullptr, path);
+            })) return false;
+            if (!known_target) discover_imports = count != 0;
+            if (discover_imports) break;
+            progress.checkpoint_units = uint64_t(remote_page) << 32;
+            operation.note_progress(millis());
+            ++remote_page;
+        }
+        // With a validated destination, discovery can only contribute a
+        // version absent from the local snapshot and its current membership.
+        return true;
     }
 
     bool read_membership(SleepHqClient &client, BackgroundOperationControl &operation,
@@ -1117,7 +1172,7 @@ struct Run::DayWork {
         state = {};
         legacy = {};
         info = {};
-        info_loaded = false;
+        info_loaded = discover_imports = false;
         merge_offset = file_index = confirm_index = 0;
         object_page = 1;
         object_finished = object_found = upload_unknown = process_unknown = false;
@@ -1277,7 +1332,6 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         if (!memory) { set_error(error, error_size, "day_inventory_alloc"); return false; }
         day_ = new (memory) DayWork;
     }
-    if (inventory_ && !checkpointed_) inventory_->reset_scan();
     if (!day_->refresh(storage, day, checkpointed_ || day_->finished, checkpointed_, error, error_size))
         return false;
     checkpointed_ = false;
@@ -1289,6 +1343,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     auto &info = work.info;
     using Phase = DayWork::Phase;
     if (work.phase == Phase::Start) {
+        if (inventory_) inventory_->reset_scan();
         const auto loaded = load_day(storage, paths, day, state);
         const auto old = load_journal(storage, legacy_paths, legacy);
         if (loaded == JournalLoad::Invalid || old == JournalLoad::Invalid) {
@@ -1309,12 +1364,6 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         work.uploaded_before = progress.files_uploaded;
         work.present_before = progress.files_skipped;
         work.attached_before = progress.files_attached;
-        if (!inventory_) {
-            void *memory = aircannect::Memory::alloc_large(sizeof(Inventory));
-            if (!memory) { set_error(error, error_size, "remote_inventory_alloc"); return false; }
-            inventory_ = new (memory) Inventory;
-        }
-
         if (state.phase == 0) state.phase = 1;
         if (!save_day(storage, paths, day, state)) {
             set_error(error, error_size, "inflight_write");
@@ -1385,28 +1434,53 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 } else if (!merge_remote(snapshot.files, remote.files, error, error_size)) return false;
             }
         }
-        work.advance(Phase::Discovery);
+        work.advance(Phase::Probe);
     }
 
-    // Find a day destination or recover remote state; confirmed days skip discovery.
-    if (work.phase == Phase::Discovery) {
+    // Confirmed days skip discovery. An unknown destination needs only an
+    // existence check until the server actually reports files for this date.
+    if (work.phase == Phase::Probe) {
         if (!state.import_id || work.reconcile_objects) {
             checkpoint(progress, WorkStage::Discovery, "discover_imports");
-            if (!inventory_->load(client_, team_id_, operation, progress, error, error_size)) return false;
-            for (size_t &offset = work.merge_offset; offset < inventory_->imports.length(); offset += sizeof(Inventory::Import)) {
+            const bool known_target = state.import_id && !repair && !work.migrating;
+            if (!work.probe_day(client_, team_id_, known_target, operation, progress)) {
+                set_error(error, error_size, client_.last_error());
+                return false;
+            }
+        }
+        work.advance(work.discover_imports ? Phase::Discovery : Phase::Destination);
+    }
+    if (work.phase == Phase::Discovery) {
+        if (!inventory_) {
+            void *memory = aircannect::Memory::alloc_large(sizeof(Inventory));
+            if (!memory) { set_error(error, error_size, "remote_inventory_alloc"); return false; }
+            inventory_ = new (memory) Inventory;
+            inventory_->reset_scan();
+        }
+        if (inventory_->ready) {
+            for (size_t &offset = work.merge_offset; offset < inventory_->imports.length();
+                 offset += sizeof(Inventory::Import)) {
                 checkpoint(progress, WorkStage::Merge, "merge_inventory", offset / sizeof(Inventory::Import) + 1);
                 if (!operation_allows(operation, error, error_size)) return false;
-                RemoteDay remote{day};
+                RemoteDay remote{work.day};
                 uint32_t id;
                 if (!inventory_->select(offset, day, remote, id)) {
                     set_error(error, error_size, remote.invalid ? "remote_inventory_invalid" : "day_inventory_alloc");
                     return false;
                 }
-                if (!remote.has_day || !same_device(remote, snapshot.files)) continue;
-                if (!merge_remote(snapshot.files, remote.files, error, error_size)) return false;
-                if (!state.import_id && !remote.other_day) state.import_id = id;
+                if (!Inventory::merge(remote, snapshot.files, id, state.import_id, error, error_size))
+                    return false;
+            }
+            // Files exist on the server now. A replay predating them cannot
+            // authorize creating a second import for this device and date.
+            if (!state.import_id) {
+                inventory_->ready = false;
+                inventory_->reset_scan();
             }
         }
+        if (!inventory_->ready &&
+            !inventory_->load(client_, team_id_, work.day, snapshot.files, state.import_id,
+                              operation, progress, error, error_size)) return false;
         work.advance(Phase::Destination);
     }
     if (work.phase == Phase::Destination) {
@@ -1505,10 +1579,11 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             struct HashMatch {
                 const DayFile *file; bool found;
                 Progress *progress; uint32_t page, received;
-            } match{&f, work.object_found || f.available || inventory_->known(f), &progress, 0, 0};
+            } match{&f, work.object_found || f.available, &progress, 0, 0};
             // Normal day appends upload unknown objects without a per-file search.
             // Recovery can still find accepted objects missing their association.
-            bool more = work.reconcile_objects && !match.found && !work.object_finished;
+            const bool probe_root = f.root && !repair && !work.migrating;
+            bool more = work.reconcile_objects && !probe_root && !match.found && !work.object_finished;
             for (uint32_t &page = work.object_page; more && !match.found; ++page) {
                 size_t count = 0;
                 match.page = page;
@@ -1532,13 +1607,28 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             }
             ++progress.checkpoint_step;
             progress.checkpoint_units = 0;
-            if (match.found) {
-                if (!network_request(progress, operation, [&] { return client_.attach_file(attach, result, &operation); })) {
-                    set_error(error, error_size, client_.last_error());
-                    return false;
+            // Shared roots can already exist under another night. A hash-only
+            // POST reuses them without paging through years of STR revisions.
+            const bool try_root = probe_root && !match.found;
+            bool attached = false;
+            if (match.found || try_root) {
+                attached = network_request(progress, operation, [&] {
+                    return client_.attach_file(attach, result, &operation);
+                }, &work.upload_unknown);
+                if (!attached) {
+                    const char *reason = client_.last_error();
+                    // Only a completed rejection of a speculative attachment
+                    // permits sending the bytes. A lost response is ambiguous.
+                    if (!try_root || (strcmp(reason, "http_400") && strcmp(reason, "http_406") &&
+                                     strcmp(reason, "http_422"))) {
+                        set_error(error, error_size, reason);
+                        return false;
+                    }
                 }
-                ++progress.files_attached;
-            } else {
+                work.upload_unknown = false;
+            }
+            if (attached) ++progress.files_attached;
+            else {
                 struct YieldContext {
                     Run *run; SdStorage::Session *storage;
                     SdStorage::Session token;
@@ -1595,13 +1685,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 ++progress.files_uploaded;
                 progress.bytes_uploaded += result.bytes;
             }
-            // Only the shared roots can occur in subsequent local days.
             f.available = true;
-            if (f.root && !inventory_->known(f) &&
-                !inventory_->stored.append(reinterpret_cast<const char *>(&f), sizeof(f))) {
-                set_error(error, error_size, "remote_inventory_alloc");
-                return false;
-            }
             operation.note_progress(millis());
             progress.checkpoint_units = UINT64_MAX;
             f.present = f.counted = true;
