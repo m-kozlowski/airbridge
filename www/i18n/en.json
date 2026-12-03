@@ -547,6 +547,7 @@
   "error.remote_inventory_changed": "Remote file inventory changed during sync",
   "error.remote_inventory_invalid": "Remote file inventory is invalid",
   "error.remote_inventory_limit": "Remote file inventory limit exceeded",
+  "error.remote_membership_unverified": "SleepHQ has files for this date, but their import could not be verified",
   "error.remote_not_directory": "Remote path is not a folder",
   "error.remote_path_too_long": "Remote path is too long",
   "error.remote_verify_failed": "Remote file verification failed",

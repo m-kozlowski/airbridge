@@ -39,6 +39,7 @@ using SleepHqImportCallback = bool (*)(void *ctx, const SleepHqImportInfo &impor
 
 struct SleepHqRemoteFile {
     uint32_t id = 0;
+    uint32_t origin_import = 0;
     uint64_t size = 0;
     char name[AC_STORAGE_NAME_MAX] = {};
     char path[AC_STORAGE_PATH_MAX] = {};

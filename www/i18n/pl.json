@@ -549,6 +549,7 @@
   "error.remote_inventory_changed": "Lista zdalnych plików zmieniła się podczas synchronizacji",
   "error.remote_inventory_invalid": "Lista zdalnych plików jest nieprawidłowa",
   "error.remote_inventory_limit": "Przekroczono limit listy zdalnych plików",
+  "error.remote_membership_unverified": "SleepHQ ma pliki z tego dnia, ale nie udało się potwierdzić ich importu",
   "error.remote_not_directory": "Zdalna ścieżka nie jest folderem",
   "error.remote_path_too_long": "Zdalna ścieżka jest za długa",
   "error.remote_verify_failed": "Weryfikacja zdalnego pliku nie powiodła się",

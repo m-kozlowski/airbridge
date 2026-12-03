@@ -57,6 +57,8 @@ bool status_contains_failure_token(const char *status) {
 bool parse_remote_file_item(JsonVariantConst item, SleepHqRemoteFile &file) {
     JsonVariantConst attr = item["attributes"];
     json_variant_to_uint32(attr["id"], file.id);
+    if (!strcmp(json_string_or_empty(attr["added_by_type"]), "Import"))
+        json_variant_to_uint32(attr["added_by_id"], file.origin_import);
     json_string_to_u64(attr["size"], file.size);
     copy_cstr(file.name, sizeof(file.name),
               json_string_or_empty(attr["name"]));
