@@ -18,14 +18,14 @@ namespace EdfReport {
 bool Request::operator==(const Request &other) const {
     return action == other.action && view == other.view && day == other.day &&
         period == other.period && revision == other.revision && archive_id == other.archive_id &&
-        archive == other.archive && part == other.part && raw == other.raw && selected_publications == other.selected_publications &&
+        archive == other.archive && part == other.part && raw == other.raw && publications == other.publications &&
         from_ms == other.from_ms && to_ms == other.to_ms && channels == other.channels;
 }
 
 bool valid(const Request &request) {
     if (request.action > Action::Window || uint8_t(request.action) == 2 || request.view > View::Period ||
         request.day == UINT16_MAX) return false;
-    if (request.selected_publications && (request.action != Action::Days || request.view != View::Day)) return false;
+    if (request.publications && (request.action != Action::Days || request.view != View::Day)) return false;
     if (request.action != Action::Window && (request.channels || request.from_ms || request.to_ms)) return false;
     if (request.action == Action::Oximetry)
         return request.day && request.archive_id && request.archive && request.view == View::Day && (!request.raw || request.part);
@@ -929,7 +929,7 @@ bool selected_night(const Job &job) {
 }
 
 bool early_calendar_request(const Request &request, bool background = false) {
-    return !background && ((request.action == Action::Days && request.selected_publications) ||
+    return !background && ((request.action == Action::Days && request.publications) ||
         (request.view == View::Day && request.day &&
          (request.action == Action::Prepare || request.action == Action::Window || request.action == Action::History)));
 }
@@ -3063,7 +3063,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     const auto checkpoint_preempted = [&]() {
         const uint32_t epoch = __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE);
         if (durable) return session.yield_requested() || job.foreground_epoch != epoch;
-        if (job.request.selected_publications || job.selected_before_listing) return false;
+        if (job.request.publications || job.selected_before_listing) return false;
         if (job.foreground_epoch == epoch) {
             if (checked_long_listing || uint32_t(millis() - job.turn_started_ms) < DAYS_PROTECTED_TURN_MS)
                 return false;
@@ -3081,8 +3081,20 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         job.storage_yielded = job.selected_before_listing != 0;
         return job.storage_yielded;
     };
+    const bool focused = job.request.publications != Request::All;
+    const bool night = job.request.publications == Request::Night;
+    const uint16_t focus = last_day(job.request);
+    size_t first_row = 0, last_row = ordered_sessions;
+    if (night && ordered_sessions) {
+        const auto day = sessions_between(focus, focus);
+        const uint16_t previous = day.first != day_order ? index[day.first[-1]].day : focus;
+        const uint16_t next = day.last != day_order + ordered_sessions ? index[*day.last].day : focus;
+        const auto nearby = sessions_between(previous, next);
+        first_row = nearby.first - day_order;
+        last_row = nearby.last - day_order;
+    }
     bool partial = calendar_only;
-    for (size_t i = 0; !partial && i < ordered_sessions; ++i) {
+    for (size_t i = first_row; !partial && i < last_row; ++i) {
         const auto &key = index[day_order[i]].key;
         if (key.present != 31 || key.checksums != 31) { partial = true; break; }
     }
@@ -3090,8 +3102,6 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     if (durable) job.body.print("{\"source\":\"edf\",");
     else start_json(job.body, revision() + 1, job.data_revision);
     job.body.print("\"dataset\":\"%s\",\"partial\":%s,\"days\":[", dataset_id, partial ? "true" : "false");
-    const bool focused = job.request.selected_publications;
-    const uint16_t focus = last_day(job.request);
     const auto index_reference = [&](const Request &request, uint16_t period, const char *prefix,
                                      ReportArtifact::Document &document, uint8_t (&key)[32], bool read) {
         CachedPublication *entry = nullptr;
@@ -3104,18 +3114,18 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         }
         return emitted;
     };
-    for (size_t end = ordered_sessions; end;) {
-        if (end != ordered_sessions && (checkpoint_preempted() || aborted(&job, session, false))) return false;
+    for (size_t end = last_row; end > first_row;) {
+        if (end != last_row && (checkpoint_preempted() || aborted(&job, session, false))) return false;
         const uint16_t day = index[day_order[end - 1]].day;
         size_t begin = end - 1;
-        while (begin && index[day_order[begin - 1]].day == day) --begin;
-        job.body.print("%s{\"day\":%u,\"session_count\":%u", end == ordered_sessions ? "" : ",",
+        while (begin > first_row && index[day_order[begin - 1]].day == day) --begin;
+        job.body.print("%s{\"day\":%u,\"session_count\":%u", end == last_row ? "" : ",",
                        static_cast<unsigned>(day), static_cast<unsigned>(end - begin));
         char prefix[96]; uint8_t key[32];
         if (!calendar_only) publication_prefix(day, prefix);
         Request request; request.day = day;
         ReportArtifact::Document document;
-        if (!calendar_only && index_reference(request, 0, prefix, document, key, !focused || day == focus)) {
+        if (!calendar_only && (!night || day == focus) && index_reference(request, 0, prefix, document, key, !focused || day == focus)) {
             char digest[65], identity[65];
             aircannect::hex_encode(document.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
             aircannect::hex_encode(document.key, 32, identity, sizeof(identity), aircannect::HexCase::Lower);
@@ -3124,13 +3134,13 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         }
         job.body.print("}");
         end = begin;
-        job.listed_days = ordered_sessions - end;
+        job.listed_days = last_row - end;
         observe_report_jobs();
     }
     job.body.print("],\"periods\":[");
     bool period_comma = false;
     for (uint16_t period : PERIODS) {
-        if (!ordered_sessions || calendar_only) break;
+        if (night || !ordered_sessions || calendar_only) break;
         if (checkpoint_preempted()) return false;
         Request request; request.view = View::Period; request.period = period; request.day = last_day(request);
         char prefix[96]; uint8_t key[32];
@@ -3146,9 +3156,10 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         period_comma = true;
     }
     job.body.print("]");
-    if (focused) job.body.print(",\"publications\":\"selected\"");
+    if (night) job.body.print(",\"publications\":\"night\",\"focus\":%u", job.request.day);
+    else if (focused) job.body.print(",\"publications\":\"selected\"");
     if (calendar_only) job.body.print(",\"source_audit_pending\":true");
-    if (include_archive && !ReportOximetry::days(session, job.body, job.archive)) return false;
+    if (include_archive && !ReportOximetry::days(session, job.body, job.archive, night ? job.request.day : UINT16_MAX)) return false;
     return job.body.print("}") && job.body.good();
 }
 
@@ -5742,7 +5753,7 @@ bool work_once() {
     // Let one selected night finish before a full API listing. A second night
     // cannot displace the same listing again.
     const bool serve_night = days && days->request.action == Action::Days &&
-        !days->request.selected_publications && foreground && selected_night(*foreground) &&
+        !days->request.publications && foreground && selected_night(*foreground) &&
         (days->selected_before_listing == foreground->id ||
          (!days->selected_before_listing && int32_t(foreground->id - days->id) > 0));
     if (serve_night) days->selected_before_listing = foreground->id;
@@ -5766,7 +5777,7 @@ bool work_once() {
     // A cold picker needs only the loaded catalog. Let the recorder release
     // routine SD work while the picker waits for its first grant.
     const bool opening_calendar = !blocked && !scanned && !wait_for_append && job && !job->background &&
-        job->request.action == Action::Days && job->request.selected_publications &&
+        job->request.action == Action::Days && job->request.publications &&
         !EdfCatalog::Sources::failed();
     EdfCatalog::Sources::pause_remainder(opening_calendar);
     if (blocked || (wait_for_append && !EdfCatalog::Sources::failed() &&
@@ -5855,7 +5866,7 @@ bool work_once() {
     publish(State::Building);
     const uint32_t index_started = timing.stamp();
     bool recovered_index = false;
-    if (!early && job && job->request.action == Action::Days && !job->request.selected_publications && !index_ready) {
+    if (!early && job && job->request.action == Action::Days && !job->request.publications && !index_ready) {
         ReportArtifact::Document document;
         Payload saved;
         if (ReportArtifact::document_lookup(session, Paths::index, nullptr, document) == ReportArtifact::Lookup::Ready &&

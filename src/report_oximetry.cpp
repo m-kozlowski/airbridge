@@ -1080,7 +1080,7 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     return result;
 }
 
-bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive) {
+bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive, uint16_t focus) {
     archive = identity();
     if (!archive.id) return true;
     const auto prefix = out.length();
@@ -1089,6 +1089,12 @@ bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identi
              (unsigned long long)archive.id, unsigned(archive.version));
     out += text;
     bool comma = false;
+    const auto append_day = [&](unsigned day) {
+        const int n = snprintf(text, sizeof(text), "%s%u", comma ? "," : "", day);
+        comma = true;
+        return out.append(text, n);
+    };
+    uint16_t nearby[3] = {}; // Previous, selected, next in ascending month order.
     for (unsigned i = 0;; ++i) {
         OxiDayRegistry::V6::MonthEntry month;
         {
@@ -1102,12 +1108,31 @@ bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identi
             month = report_directory->months[i];
         }
         const auto first = Air10Clock::civil_seconds({1970 + month.number / 12, 1 + month.number % 12, 1, 0, 0, 0}) / 86400;
+        const uint32_t occupied = month.occupied_days;
+        if (!occupied) continue;
+        if (focus != UINT16_MAX) {
+            if (!focus) {
+                const auto newest = 31 - __builtin_clz(occupied);
+                const auto older = occupied ^ (1u << newest);
+                nearby[0] = older ? first + 31 - __builtin_clz(older) : nearby[1];
+                nearby[1] = first + newest;
+                continue;
+            }
+            const int offset = int(focus) - int(first);
+            const uint32_t lower = (1u << std::clamp(offset, 0, 31)) - 1;
+            const uint32_t selected = offset >= 0 && offset < 31 ? 1u << offset : 0;
+            const uint32_t before = occupied & lower;
+            const uint32_t after = occupied & ~(lower | selected);
+            if (before) nearby[0] = first + 31 - __builtin_clz(before);
+            if (occupied & selected) nearby[1] = focus;
+            if (after && !nearby[2]) nearby[2] = first + __builtin_ctz(after);
+            continue;
+        }
         for (auto bits = month.occupied_days; bits; bits &= bits-1) {
-            const int n = snprintf(text, sizeof(text), "%s%u", comma ? "," : "", unsigned(first + __builtin_ctz(bits)));
-            if (!out.append(text, n)) return false;
-            comma = true;
+            if (!append_day(first + __builtin_ctz(bits))) return false;
         }
     }
+    for (auto day : nearby) if (day && !append_day(day)) return false;
     return out.append("]");
 }
 

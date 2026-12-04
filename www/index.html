@@ -1819,7 +1819,7 @@ function renderStatus(d) {
       d.vpn_default_route !== undefined || d.vpn_handshake_age !== undefined || d.vpn_connects !== undefined)
     renderWireguardStatus();
   if (d.resmed !== undefined || d.file_upload !== undefined || d.firmware_repository_revision !== undefined) applyResmedStatus(d);
-  if (d.report_archive_id !== undefined || d.report_ready_jobs !== undefined || d.report_source !== undefined || d.report_revision !== undefined || d.report_data_revision !== undefined || d.report_state !== undefined || d.report_error !== undefined || d.report_available !== undefined) applyReportStatus(d);
+  if (d.report_archive_id !== undefined || d.report_oximetry_revision !== undefined || d.report_ready_jobs !== undefined || d.report_source !== undefined || d.report_revision !== undefined || d.report_data_revision !== undefined || d.report_state !== undefined || d.report_error !== undefined || d.report_available !== undefined) applyReportStatus(d);
   if (d.system !== undefined || d.rop !== undefined) renderReportAvailability();
   if (d.sd !== undefined) {
     configStorageSupported = d.sd !== 'unsupported';
@@ -2503,10 +2503,10 @@ function applyReportStatus(d) {
       if (previous && !currentReportArchive(previous)) reportPlot.summary.archiveIndex = null;
       if (reportPlot.oxi && !currentReportArchive(reportPlot.oxi)) configureReportOximetry(null);
     }
-    if (!discovered) reportCalendar.cache = null;
+    if (!discovered && (newArchive || !reportLoading)) reportCalendar.cache = null;
     if (source === 'edf' && document.getElementById('p-report').classList.contains('active')) {
-      if (discovered) {
-        // A pending document and its picker can finish in either order.
+      if (discovered || (reportLoading && !newArchive && document.getElementById('reportView').value === 'day')) {
+        // A pending CPAP document and its archive selection can finish in either order.
         if (reportCalendar.cache?.dataset && !reportReads.days) refreshReportOximetry().catch(reportOxiError);
       } else if (reportLoading) { reportDataEpoch++; reportDirty = true; }
       else if ((newArchive && previous && !currentReportArchive(previous)) || reportPlot.summary?.view === 'period') queueReportRefresh();
@@ -2726,11 +2726,13 @@ function reportDate(day) {
 }
 
 function closeReportCalendar() {
+  reportCalendar.epoch++;
+  reportReads.picker?.cancel();
   document.getElementById('reportCalendar').hidden = true;
   document.getElementById('reportDateButton').setAttribute('aria-expanded', 'false');
 }
 
-function toggleReportCalendar() {
+async function toggleReportCalendar() {
   const calendar = document.getElementById('reportCalendar');
   if (!calendar.hidden) { closeReportCalendar(); return; }
   const selected = document.getElementById('reportDay').value;
@@ -2738,9 +2740,25 @@ function toggleReportCalendar() {
   if (!Number.isFinite(day)) return;
   const date = new Date(day * 86400000);
   reportCalendar.month = Date.UTC(date.getUTCFullYear(),date.getUTCMonth(),1);
-  renderReportCalendar();
   calendar.hidden = false;
   document.getElementById('reportDateButton').setAttribute('aria-expanded', 'true');
+  const cached = reportCalendar.cache;
+  if (!cached || cached.publications === 'night') {
+    const generation = reportGeneration, epoch = reportCalendar.epoch, archive = reportArchiveRevision;
+    const dataset = cached?.dataset ?? reportPlot.summary?.artifact_manifest?.dataset;
+    document.getElementById('reportCalendarGrid').replaceChildren();
+    try {
+      const index = lastStatus.report_available === true
+        ? await readReportDates('picker','selected',day,generation,reportController.signal)
+        : await savedReportDates(day,true);
+      if (calendar.hidden || generation !== reportGeneration || epoch !== reportCalendar.epoch) return;
+      if (index && (!dataset || index.dataset === dataset) &&
+          (archive === reportArchiveRevision || currentReportArchive(index))) applyReportCalendar(index);
+    } catch (error) {
+      if (error.name !== 'AbortError') showMsg(document.getElementById('reportMsg'),uiError(error),'err',0);
+      if (generation === reportGeneration && epoch === reportCalendar.epoch) closeReportCalendar();
+    }
+  } else renderReportCalendar();
 }
 
 function stepReportMonth(delta) {
@@ -2869,23 +2887,47 @@ function renderReport(data) {
   if (!data.intervals.length) uiText(intervals, uiMessage('report.noIntervals'));
 }
 
+async function readReportDates(slot, scope, day, generation, signal) {
+  const epoch = reportDataEpoch;
+  const query = 'action=days' + (scope ? '&publications='+scope+'&day='+day : '');
+  const index = await edfReportRequest(slot,query,generation,signal);
+  if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
+  if (!index.source_audit_pending && index.dataset) {
+    const key = index.publications === 'night' ? 'night:'+index.dataset+':'+index.focus : reportIndexCacheKey;
+    await reportStoreBinary(key,index);
+    await reportStoreBinary('current-night-tiles2',{dataset:index.dataset,key});
+  }
+  return index;
+}
+
+async function savedReportDates(day, full) {
+  const last = await reportCachedBinary('current-night-tiles2');
+  if (last && !full) {
+    const night = await reportCachedBinary('night:'+last.dataset+':'+day);
+    if (night) return night;
+  }
+  const calendar = await reportCachedBinary(reportIndexCacheKey);
+  if (!last || calendar?.dataset === last.dataset) return calendar;
+  return last.key === reportIndexCacheKey ? null : reportCachedBinary(last.key);
+}
+
 async function loadArtifactReport(view, selection, generation, signal) {
   const epoch = reportDataEpoch;
   const offline = lastStatus.report_available !== true;
-  const verifyDay = !offline && view === 'day' && selection && reportCalendar.cache &&
+  let verifyDay = !offline && view === 'day' && selection && reportCalendar.cache &&
     (reportCalendar.publicationsChanged || reportCalendar.cache.stale) &&
     reportCalendar.days.some(d => d.day === selection && d.session_count);
   let days = !offline && reportCalendar.publicationsChanged && !verifyDay ? null : reportCalendar.cache;
+  if (days?.publications === 'night' && (view !== 'day' || (days.focus !== selection &&
+      !(days.focus === 0 && selection === reportCalendar.days.at(-1)?.day)))) days = null;
   if (!offline && view !== 'day' && days?.publications === 'selected') days = null;
   if (!days) {
-    if (offline) days = await reportCachedBinary(reportIndexCacheKey);
+    if (offline) days = await savedReportDates(selection, view !== 'day');
     else {
       const artifacts = reportArtifactRevision;
-      const query = view === 'day' ? 'action=days&publications=selected&day='+selection : 'action=days';
-      days = await edfReportRequest('days',query,generation,signal);
-      if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
+      days = await readReportDates('days',view === 'day' ? 'night' : '',selection,generation,signal);
+      verifyDay = false;
       reportCalendar.publicationsChanged = artifacts !== reportArtifactRevision;
-      if (!days.source_audit_pending) await reportStoreBinary(reportIndexCacheKey,days);
     }
   }
   if (!days?.dataset) throw new Error('report_no_cached_index');
@@ -3113,12 +3155,11 @@ async function refreshReportOximetry() {
   const selected = document.getElementById('reportDay').value;
   const day = selected ? Date.parse(selected)/86400000 : 0;
   const cached = reportCalendar.cache;
-  const index = currentReportArchive(cached) ? cached :
-    await edfReportRequest('oxi-days','action=days&publications=selected&day='+day,gen,signal);
+  const scope = document.getElementById('reportCalendar').hidden ? 'night' : 'selected';
+  const index = currentReportArchive(cached) ? cached : await readReportDates('oxi-days',scope,day,gen,signal);
   if (gen !== reportGeneration || epoch !== reportDataEpoch || signal.aborted ||
       index.dataset !== dataset || !currentReportArchive(index)) return;
-  applyReportCalendar(index);
-  if (index !== cached && !index.source_audit_pending) reportStoreBinary(reportIndexCacheKey,index).catch(reportOxiError);
+  if (scope === 'selected' || document.getElementById('reportCalendar').hidden) applyReportCalendar(index);
   const summary = reportPlot.summary;
   if (reportLoading || summary?.view !== 'day' || summary.artifact_manifest?.dataset !== dataset) return;
   if (!summary.day && index.oximetry_days?.length) { loadReport(true); return; }

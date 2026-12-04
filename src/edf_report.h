@@ -16,13 +16,16 @@ enum class View : uint8_t { Day, Period };
 constexpr size_t MAX_SESSION_COUNT = 8192;
 
 struct Request {
+    enum Publications : uint8_t { All, Selected, Night };
+
     Action action = Action::Summary;
     View view = View::Day;
     uint16_t day = 0;       // Native epoch day; zero selects latest catalog day.
     uint16_t period = 1;    // Actual days: 1/7/30/90/180/365, ending at day.
     uint32_t revision = 0;  // Dataset revision, NOT status.revision; zero accepts latest.
     uint32_t archive = 0, part = 0;
-    bool raw = false, selected_publications = false;
+    Publications publications = All;
+    bool raw = false;
     uint64_t archive_id = 0;
     uint64_t from_ms = 0, to_ms = 0;
     uint16_t channels = 0;

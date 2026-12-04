@@ -369,6 +369,11 @@ completed recording; device reports select the last day the device saved.
 For EDF, `action=summary&view=period&period=1&day=D` returns the seven
 days ending on D, inclusive. Device period requests do not accept `day`.
 Optional EDF `revision` takes the returned `data_revision`.
+To open a single night, `action=days&publications=night&day=D` returns the
+selected date and its nearest recorded neighbors in each of `days` (EDF)
+and `oximetry_days`. With D=0 each list contains its two newest dates when
+available. Only the selected EDF date can carry a publication reference.
+The response echoes D in `focus`. The `periods` array is empty.
 For a day picker, `action=days&publications=selected&day=D` lists all dates
 and session counts. It verifies the publication for D (zero selects latest)
 and includes other references already verified by the worker. A response

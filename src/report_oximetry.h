@@ -90,7 +90,7 @@ struct Original {
     int64_t start = 0, end = 0;
     bool live = false;
 };
-bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive);
+bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive, uint16_t focus = UINT16_MAX);
 int read(const SdStorage::Session &sd, uint16_t day, uint32_t version, uint32_t part, bool raw,
          aircannect::LargeTextBuffer &out, uint64_t archive_id);
 }

@@ -1251,8 +1251,10 @@ static void handleReport(AsyncWebServerRequest *request) {
     local.period = SleepReport::period_days(static_cast<uint16_t>(period));
     local.revision = static_cast<uint32_t>(revision);
     if (const auto *selection = request->getParam("publications")) {
-        if (local.action != EdfReport::Action::Days || selection->value() != "selected") { invalid(); return; }
-        local.selected_publications = true;
+        if (local.action != EdfReport::Action::Days) { invalid(); return; }
+        if (selection->value() == "selected") local.publications = EdfReport::Request::Selected;
+        else if (selection->value() == "night") local.publications = EdfReport::Request::Night;
+        else { invalid(); return; }
     }
     if (local.action == EdfReport::Action::Window || request->hasParam("from_ms") ||
         request->hasParam("to_ms") || request->hasParam("channels")) {
