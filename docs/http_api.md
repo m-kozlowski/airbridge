@@ -460,8 +460,11 @@ Preserve `partial`, `events_known` and null measurements in report results.
 
 `GET` or `HEAD /api/report/artifact` takes `day` (therapy date), `hash` from
 the manifest and `kind=document|tiles`. Index documents use `day=index`.
-`document` is JSON; `tiles` is binary. The hash is a 64-character SHA-256
-identity.
+Day and period documents are JSON. Each session's `event_groups[].histogram`
+reference also uses `kind=document` and returns binary `ABHIST02`. A day
+manifest declares `histogram_format: 2`. Clients decoding these histograms
+read six-byte little-endian pairs (u16 digital-bin ordinal, u32 count) after
+each channel descriptor. The hash is a 64-character SHA-256 identity.
 
 This route supports `ETag`, `If-None-Match` (`304`), `If-Range`, and
 explicit closed byte ranges (`206`), e.g. `Range: bytes=0-255`. Up to eight

@@ -453,14 +453,27 @@ bool add_sample(Histogram &histogram, int16_t raw, bool valid) {
     return true;
 }
 
-bool merge_histogram(Histogram &out, const Histogram &other) {
-    if (!out.bins || !other.bins || out.bins == other.bins || !out.bin_count ||
-        out.bin_count != other.bin_count || !out.signal.same_scale(other.signal) ||
-        other.count > UINT64_MAX - out.count || other.missing > UINT64_MAX - out.missing)
-        return false;
-    for (size_t i = 0; i < out.bin_count; i++)
-        if (other.bins[i] > UINT64_MAX - out.bins[i]) return false;
-    for (size_t i = 0; i < out.bin_count; i++) out.bins[i] += other.bins[i];
+bool valid_bins(const SparseBin *bins, size_t used, size_t base, size_t width, uint64_t samples) {
+    if (used && !bins) return false;
+    uint64_t sum = 0;
+    size_t next = base;
+    for (size_t i = 0; i < used; ++i) {
+        const size_t ordinal = bins[i].ordinal;
+        if (ordinal < next || ordinal - base >= width || !bins[i].count) return false;
+        next = ordinal + 1;
+        sum += bins[i].count;
+    }
+    return sum == samples;
+}
+
+// Input pairs have been produced in order or validated on cache read.
+bool merge_histogram(Histogram &out, const Histogram &other, const SparseBin *bins,
+                     size_t used, size_t base) {
+    if (!out.bins || !out.bin_count || out.bin_count != other.bin_count ||
+        !out.signal.same_scale(other.signal) || other.count > UINT64_MAX - out.count ||
+        other.missing > UINT64_MAX - out.missing) return false;
+    // Each bin is bounded by the validated sample count of its histogram.
+    for (size_t i = 0; i < used; ++i) out.bins[bins[i].ordinal - base] += bins[i].count;
     out.count += other.count;
     out.missing += other.missing;
     out.sum += other.sum;

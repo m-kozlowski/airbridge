@@ -98,7 +98,7 @@ Result::Result(Result &&other) noexcept
 
 namespace EdfReport {
 namespace {
-constexpr uint32_t STATS_CACHE_VERSION = 8;
+constexpr uint32_t STATS_CACHE_VERSION = 9;
 constexpr size_t MAX_BINS = 16384;
 constexpr size_t MAX_EVENTS = 4096;
 constexpr size_t MAX_DISK_EVENTS = 65536;
@@ -165,7 +165,7 @@ struct CachedChannel {
     ReportEdf::Signal signal;
     uint64_t count = 0, missing = 0;
     double sum = 0, coverage_seconds = 0;
-    uint32_t bins = 0;
+    uint32_t bins = 0, occupied = 0;
 };
 struct CacheHeader {
     uint32_t version = STATS_CACHE_VERSION, header_bytes = sizeof(CacheHeader), bytes = 0;
@@ -192,10 +192,12 @@ struct ReportWork {
 };
 struct SessionData : ReportWork {
     CacheHeader header;
-    uint64_t *bins = nullptr;
+    void *histogram_data = nullptr;
+    uint64_t *counters() const { return static_cast<uint64_t *>(histogram_data); }
+    ReportEdf::SparseBin *pairs() const { return static_cast<ReportEdf::SparseBin *>(histogram_data); }
     Event *events = nullptr;
     ~SessionData() {
-        aircannect::Memory::free(bins);
+        aircannect::Memory::free(histogram_data);
         aircannect::Memory::free(events);
     }
 };
@@ -1667,6 +1669,30 @@ size_t total_bins(const CacheHeader &header) {
     for (const auto &channel : header.channels) count += channel.bins;
     return count;
 }
+size_t packed_bytes(const CacheHeader &header) {
+    size_t entries = 0;
+    for (const auto &channel : header.channels) entries += channel.occupied;
+    return entries * sizeof(ReportEdf::SparseBin);
+}
+
+bool pack_session(SessionData &data) {
+    for (const auto &channel : data.header.channels) if (channel.count > UINT32_MAX) return false;
+    size_t base = 0, bytes = 0;
+    for (auto &channel : data.header.channels) {
+        for (size_t i = 0; i < channel.bins; ++i) {
+            const uint64_t count = data.counters()[base + i];
+            if (!count) continue;
+            const ReportEdf::SparseBin entry{uint16_t(base + i), uint32_t(count)};
+            // Each emitted pair ends before the next unread eight-byte counter.
+            memcpy(static_cast<uint8_t *>(data.histogram_data) + bytes, &entry, sizeof(entry));
+            bytes += sizeof(entry);
+            ++channel.occupied;
+        }
+        base += channel.bins;
+    }
+    return true;
+}
+
 bool allocate_data(SessionData &out, bool events = true) {
     const size_t count = total_bins(out.header);
     if (count > MAX_BINS || out.header.events > MAX_DISK_EVENTS) return false;
@@ -1683,9 +1709,9 @@ bool allocate_data(SessionData &out, bool events = true) {
         event_data = static_cast<Event *>(aircannect::Memory::alloc_large(bytes, bytes <= INTERNAL_WORK));
         if (!event_data) { aircannect::Memory::free(bins); return false; }
     }
-    aircannect::Memory::free(out.bins);
+    aircannect::Memory::free(out.histogram_data);
     aircannect::Memory::free(out.events);
-    out.bins = bins;
+    out.histogram_data = bins;
     out.events = event_data;
     return true;
 }
@@ -1693,16 +1719,19 @@ bool allocate_data(SessionData &out, bool events = true) {
 bool sane_header(const CacheHeader &h, const IndexedSession &entry, uint64_t bytes) {
     if (h.version != STATS_CACHE_VERSION || h.header_bytes != sizeof(h) ||
         memcmp(h.magic, "ABRPT01", 8) || !(h.key == entry.key) || h.day != entry.day ||
-        h.events > MAX_DISK_EVENTS || total_bins(h) > MAX_BINS ||
+        h.events > MAX_DISK_EVENTS ||
         h.start_ms < 0 || h.end_ms < h.start_ms ||
         h.chart_start_ms < 0 || h.chart_end_ms < h.chart_start_ms ||
         h.event_from_ms < 0 || h.event_to_ms < h.event_from_ms ||
         !std::isfinite(h.used_seconds) || h.used_seconds < 0 || h.used_seconds > 86400 ||
         !std::isfinite(h.csr_seconds) || h.csr_seconds < 0 || h.csr_seconds > h.used_seconds ||
         !std::isfinite(h.leak_high_seconds) || h.leak_high_seconds < 0 || h.leak_high_seconds > 86400 ||
-        bytes != sizeof(h) + total_bins(h) * sizeof(uint64_t) + h.events * sizeof(Event) ||
         h.bytes != bytes) return false;
+    size_t slots = 0;
     for (const auto &channel : h.channels) {
+        if (channel.bins > MAX_BINS - slots || channel.occupied > channel.bins ||
+            channel.occupied > channel.count || (!channel.occupied && channel.count)) return false;
+        slots += channel.bins;
         if (!channel.bins) continue;
         if (!memchr(channel.signal.label, 0, sizeof(channel.signal.label)) ||
             !memchr(channel.signal.unit, 0, sizeof(channel.signal.unit)) ||
@@ -1711,7 +1740,7 @@ bool sane_header(const CacheHeader &h, const IndexedSession &entry, uint64_t byt
             channel.coverage_seconds < 0 || channel.coverage_seconds > 86400)
             return false;
     }
-    return true;
+    return bytes == sizeof(h) + packed_bytes(h) + h.events * sizeof(Event);
 }
 
 bool load_cache(const SdStorage::Session &session, const IndexedSession &entry,
@@ -1721,13 +1750,20 @@ bool load_cache(const SdStorage::Session &session, const IndexedSession &entry,
     SdStorage::Reader local;
     auto &reader = retained ? *retained : local;
     if (!reader.open(session, path) || reader.read(reinterpret_cast<uint8_t *>(&out.header),
-        sizeof(out.header)) != sizeof(out.header) || !sane_header(out.header, entry, reader.size()) ||
-        !allocate_data(out, false)) return false;
-    const size_t bin_bytes = total_bins(out.header) * sizeof(uint64_t);
-    for (size_t offset = 0; offset < bin_bytes;) {
-        const size_t take = std::min(bin_bytes - offset, SdStorage::READ_CHUNK_BYTES);
-        if (reader.read(reinterpret_cast<uint8_t *>(out.bins) + offset, take) != take) return false;
-        offset += take;
+        sizeof(out.header)) != sizeof(out.header) || !sane_header(out.header, entry, reader.size())) return false;
+    const size_t bytes = packed_bytes(out.header);
+    aircannect::Memory::free(out.histogram_data);
+    out.histogram_data = nullptr;
+    if (bytes) {
+        out.histogram_data = aircannect::Memory::alloc_large(bytes, bytes <= INTERNAL_WORK);
+        if (!out.histogram_data || reader.read(static_cast<uint8_t *>(out.histogram_data), bytes) != bytes) return false;
+    }
+    size_t offset = 0, base = 0;
+    for (const auto &channel : out.header.channels) {
+        if (channel.occupied && !ReportEdf::valid_bins(out.pairs() + offset, channel.occupied,
+                base, channel.bins, channel.count)) return false;
+        offset += channel.occupied;
+        base += channel.bins;
     }
     return true;
 }
@@ -1804,7 +1840,7 @@ bool scan_channels(Input &input, uint8_t file, SessionData &data, uint32_t &next
     if (!input.scan_records(signals, CHANNEL_COUNT, next, input.header->records,
         [&](size_t c, uint64_t first, const ReportEdf::RecordSamples &samples) {
             auto &channel = data.header.channels[c];
-            auto hist = histogram(channel, data.bins + offsets[c]);
+            auto hist = histogram(channel, data.counters() + offsets[c]);
             const uint32_t count = samples.signal->samples_per_record;
             const auto prior = hist.count;
             for (uint32_t slot = 0; slot < count; ++slot) {
@@ -1943,7 +1979,7 @@ bool store_cache(const SdStorage::Session &session, const Job &job, const Indexe
     char path[96], part[96];
     cache_path(entry, "stats", path);
     cache_path(entry, "stats.part", part);
-    data.header.bytes = sizeof(data.header) + total_bins(data.header) * sizeof(uint64_t) +
+    data.header.bytes = sizeof(data.header) + packed_bytes(data.header) +
         data.header.events * sizeof(Event);
     if (!data.cache_store) {
         // Statistics have one private prefix, independent of chart production.
@@ -1979,11 +2015,11 @@ bool store_cache(const SdStorage::Session &session, const Job &job, const Indexe
     // Keep the committed private prefix across turns; stale/revoked writes may
     // leave a tail, which append admission truncates to this RAM cursor.
     part_guard.complete = true;
-    const size_t bin_bytes = total_bins(data.header) * sizeof(uint64_t);
+    const size_t bin_bytes = packed_bytes(data.header);
     while (work.bins < bin_bytes) {
         if (aborted(&job, session)) return false;
         const size_t take = std::min(bin_bytes - work.bins, SdStorage::WRITE_CHUNK_BYTES);
-        if (!part_guard.writer.write(reinterpret_cast<const uint8_t *>(data.bins) + work.bins, take)) return false;
+        if (!part_guard.writer.write(reinterpret_cast<const uint8_t *>(data.pairs()) + work.bins, take)) return false;
         work.bins += take;
         work.written += take;
     }
@@ -2160,6 +2196,7 @@ bool build_session(const SdStorage::Session &session, const Job &job,
     if (events) std::sort(out.events, out.events + std::min<uint32_t>(events, event_capacity), [](const Event &a, const Event &b) {
         return a.time_ms < b.time_ms;
     });
+    if (!pack_session(work)) return note_issue(job, "histogram_count");
     work.finished = true;
     return true;
 }
@@ -2206,7 +2243,7 @@ bool session_data(const SdStorage::Session &session, const Job &job,
     if (aborted(&job, session)) { built.pause(); return false; }
     job.accepted_issue.capture(job);
     out.header = built.header;
-    std::swap(out.bins, built.bins);
+    std::swap(out.histogram_data, built.histogram_data);
     std::swap(out.events, built.events);
     job.build.reset();
     return true;
@@ -2418,7 +2455,7 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
     Payload identity;
     const uint16_t last = last_day(request);
     const uint16_t first = first_day(request, last);
-    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 5u : 3u, dataset_id, first, last, request.period,
+    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 6u : 3u, dataset_id, first, last, request.period,
                    static_cast<unsigned long>(rebuild_generation));
     auto [begin, end] = sessions_between(first, last);
     // Only the report worker reads this vector. Hash the selected range in
@@ -2801,10 +2838,10 @@ bool publish_histograms(const SdStorage::Session &session, const IndexedSession 
                         const SessionData &data, ReportArtifact::Document &document) {
     Payload bytes;
     uint8_t header[16] = {};
-    memcpy(header, "ABHIST01", 8);
-    SdStorage::put_le16(header + 8, 1);
+    memcpy(header, "ABHIST02", 8);
+    SdStorage::put_le16(header + 8, 2);
     SdStorage::put_le16(header + 10, CHANNEL_COUNT);
-    const uint32_t length = sizeof(header) + CHANNEL_COUNT * 72 + total_bins(data.header) * 8;
+    const uint32_t length = sizeof(header) + CHANNEL_COUNT * 72 + packed_bytes(data.header);
     SdStorage::put_le32(header + 12, length);
     if (!bytes.reserve(length) || !bytes.append(reinterpret_cast<const char *>(header), sizeof(header))) return false;
     const auto u64 = [](uint8_t *out, uint64_t value) {
@@ -2828,11 +2865,11 @@ bool publish_histograms(const SdStorage::Session &session, const IndexedSession 
         u64(descriptor + 32, channel.count); u64(descriptor + 40, channel.missing);
         real(descriptor + 48, channel.sum); real(descriptor + 56, channel.coverage_seconds);
         SdStorage::put_le32(descriptor + 64, channel.signal.samples_per_record);
+        SdStorage::put_le32(descriptor + 68, channel.occupied);
         if (!bytes.append(reinterpret_cast<const char *>(descriptor), sizeof(descriptor))) return false;
-        for (uint32_t bin = 0; bin < channel.bins; ++bin) {
-            uint8_t value[8]; u64(value, data.bins[offset++]);
-            if (!bytes.append(reinterpret_cast<const char *>(value), sizeof(value))) return false;
-        }
+        if (channel.occupied && !bytes.append(reinterpret_cast<const char *>(data.pairs() + offset),
+                channel.occupied * sizeof(*data.pairs()))) return false;
+        offset += channel.occupied;
     }
     char prefix[96]; uint8_t key[32];
     cache_path(entry, "histograms", prefix);
@@ -3015,7 +3052,7 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
         job.body.clear();
         aircannect::hex_encode(manifest_key, 32, identity, sizeof(identity), aircannect::HexCase::Lower);
         start_json(job.body, revision() + 1, job.data_revision);
-        job.body.print("\"dataset\":\"%s\",\"identity\":\"%s\",\"day\":%u,\"tile_format\":2,\"artifacts\":[", dataset_id, identity, day);
+        job.body.print("\"dataset\":\"%s\",\"identity\":\"%s\",\"day\":%u,\"tile_format\":2,\"histogram_format\":2,\"artifacts\":[", dataset_id, identity, day);
     }
     const auto sessions = sessions_between(day, day);
     for (; work.next < sessions.size(); ++work.next) {
@@ -3624,17 +3661,19 @@ struct Aggregate {
                 return false;
             }
         }
-        size_t offset = 0;
+        size_t offset = 0, base = 0;
         for (size_t c = 0; c < CHANNEL_COUNT; ++c) {
             const auto &cached = data.header.channels[c];
             if (cached.bins && !incompatible[c]) {
-                auto next = histogram(cached, data.bins + offset);
-                if (!ReportEdf::merge_histogram(channels[c], next)) {
+                const auto next = histogram(cached, nullptr);
+                const auto *bins = cached.occupied ? data.pairs() + offset : nullptr;
+                if (!ReportEdf::merge_histogram(channels[c], next, bins, cached.occupied, base)) {
                     incompatible[c] = true;
                     partial = true;
                 } else coverage[c] += cached.coverage_seconds;
             }
-            offset += cached.bins;
+            offset += cached.occupied;
+            base += cached.bins;
         }
         return true;
     }
@@ -4263,7 +4302,7 @@ bool window_events(const SdStorage::Session &session, const Job &job,
     char path[96];
     cache_path(entry, "stats", path);
     if ((reader || reader.open(session, path)) && reader.size() == header.bytes &&
-        reader.seek(sizeof(header) + total_bins(header) * sizeof(uint64_t) + uint64_t(next) * sizeof(Event))) {
+        reader.seek(sizeof(header) + packed_bytes(header) + uint64_t(next) * sizeof(Event))) {
         Event block[32];
         for (uint32_t &n = next; n < header.events;) {
             const size_t take = std::min<uint32_t>(32, header.events - n);
@@ -4870,11 +4909,18 @@ struct DayCleanup {
                 auto &file = files[i];
                 file.discard |= source_count && obsolete(file);
                 const size_t n = strlen(file.name);
-                if (file.discard && n > 6 && !strcmp(file.name + n - 6, ".stats")) {
+                if (n > 6 && !strcmp(file.name + n - 6, ".stats") && obsolete(file, true) &&
+                    (file.discard || !source(file.name))) {
                     uint8_t header[20];
-                    if (file.bytes < sizeof(header)) return Lookup::Invalid;
+                    if (file.bytes < sizeof(header)) {
+                        if (file.discard) return Lookup::Invalid;
+                        continue;
+                    }
                     if (!read(file, header, sizeof(header))) return active() ? Lookup::Invalid : Lookup::Failed;
-                    file.discard = SdStorage::get_le32(header) == STATS_CACHE_VERSION && !memcmp(header + 12, "ABRPT01", 8);
+                    const auto version = SdStorage::get_le32(header);
+                    file.discard = version >= 7 && (version < STATS_CACHE_VERSION ||
+                        (file.discard && version == STATS_CACHE_VERSION)) &&
+                        !memcmp(header + 12, "ABRPT01", 8) && SdStorage::get_le32(header + 8) == file.bytes;
                 }
             }
             for (size_t at = 0; at < artifact_cleanup.anchors.length(); at += sizeof(CleanupAnchor)) {
@@ -4941,7 +4987,9 @@ struct DayCleanup {
                 memset(first, 0, sizeof(first));
                 if (file.bytes < 11) return Lookup::Invalid;
                 if (!read(file, first, std::min<size_t>(file.bytes, sizeof(first)))) return Lookup::Failed;
-                if (!memcmp(first, "ABHIST01", 8) && SdStorage::get_le16(first + 8) == 1 &&
+                const bool histogram = (!memcmp(first, "ABHIST01", 8) && SdStorage::get_le16(first + 8) == 1) ||
+                    (!memcmp(first, "ABHIST02", 8) && SdStorage::get_le16(first + 8) == 2);
+                if (histogram &&
                     SdStorage::get_le32(first + 12) == file.bytes) { file.discard = true; continue; }
                 if (!memcmp(first, "ABCHK001", 8) && file.bytes == 48) {
                     // Unheaded checkpoint bodies have no live resume point.
@@ -4982,7 +5030,8 @@ struct DayCleanup {
                     } else return Lookup::Invalid;
                     continue;
                 }
-                const bool tile_format = (root.size() == 10 && root["tile_format"] == 2) ||
+                const bool tile_format = (root.size() == 11 && root["histogram_format"] == 2 && root["tile_format"] == 2) ||
+                                         (root.size() == 10 && root["tile_format"] == 2) ||
                                          (root.size() == 9 && root["tile_format"].isNull());
                 if (!tile_format || !root["event_groups"].is<JsonArrayConst>() ||
                     !root["summary"].is<JsonObjectConst>() || root["dataset"] != dataset_id) return Lookup::Invalid;

@@ -2997,7 +2997,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
       manifest = saved; stale = true;
     }
   }
-  if (manifest?.tile_format !== 2) manifest = null;
+  if (manifest?.tile_format !== 2 || manifest.histogram_format !== 2) manifest = null;
   if ((!manifest || chosen?.stale || verifyDay) && !offline) {
     try {
       manifest = await edfReportRequest('summary','action=prepare&day='+day,generation,signal);
@@ -3008,7 +3008,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
       stale = true;
     }
   }
-  if (manifest?.tile_format !== 2 || manifest.dataset !== days.dataset || !Array.isArray(manifest.artifacts)) throw new Error('report_publication_unavailable');
+  if (manifest?.tile_format !== 2 || manifest.histogram_format !== 2 || manifest.dataset !== days.dataset || !Array.isArray(manifest.artifacts)) throw new Error('report_publication_unavailable');
   if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
   await reportStoreBinary('tile2-day:'+manifest.dataset+':'+manifest.day,manifest);
   reportPlot.selection = 'view=day&day='+manifest.day;
@@ -3450,12 +3450,12 @@ function setReportScope(subset) {
   if (subset && reportPlot.hiddenSessions.size && reportPlot.oxi?.device && !reportPlot.oxi.subsetChannels) scheduleReportDraw(true,true,new Set(['archive']));
 }
 
-// ABHIST01 stores exact digital-bin counts, interleaved with each track descriptor.
+// ABHIST02 uses ascending ordinals across the channels in descriptor order.
 function addReportHistogram(totals, buffer) {
   const v = new DataView(buffer);
-  if (v.byteLength < 16 || new TextDecoder().decode(new Uint8Array(buffer,0,8)) !== 'ABHIST01' ||
-      v.getUint16(8,true) !== 1 || v.getUint32(12,true) !== v.byteLength) throw Error('Invalid histogram');
-  let at = 16;
+  if (v.byteLength < 16 || new TextDecoder().decode(new Uint8Array(buffer,0,8)) !== 'ABHIST02' ||
+      v.getUint16(8,true) !== 2 || v.getUint32(12,true) !== v.byteLength) throw Error('Invalid histogram');
+  let at = 16, base = 0;
   const seen = new Set();
   for (let i=0;i<v.getUint16(10,true);i++) {
     if (at+72 > v.byteLength) throw Error('Incomplete histogram');
@@ -3463,20 +3463,24 @@ function addReportHistogram(totals, buffer) {
     const lo=v.getInt32(at+8,true), hi=v.getInt32(at+12,true);
     const min=v.getFloat64(at+16,true), max=v.getFloat64(at+24,true), sum=v.getFloat64(at+48,true);
     const count=Number(v.getBigUint64(at+32,true)), cadence=v.getUint32(at+64,true);
+    const used=v.getUint32(at+68,true);
     at+=72;
-    if (!id || seen.has(id) || at+bins*8>v.byteLength || !Number.isSafeInteger(count)) throw Error('Invalid histogram channel');
+    if (!id || seen.has(id) || used>bins || base+bins>16384 || at+used*6>v.byteLength || !Number.isSafeInteger(count)) throw Error('Invalid histogram channel');
     seen.add(id);
     if (!bins && !count) continue;
     if (bins!==hi-lo+1 || hi<=lo || bins>65536 || !cadence || ![min,max,sum].every(Number.isFinite)) throw Error('Invalid histogram scale');
     const t=totals.get(id) || {lo,hi,min,max,cadence,count:0,sum:0,bins:new Float64Array(bins)};
     totals.set(id,t);
     if (t.lo!==lo || t.hi!==hi || t.min!==min || t.max!==max || t.cadence!==cadence) t.incompatible=true;
-    let counted=0;
-    for (let j=0;j<bins;j++,at+=8) {
-      const n=Number(v.getBigUint64(at,true));
+    let counted=0, next=base;
+    for (let j=0;j<used;j++,at+=6) {
+      const ordinal=v.getUint16(at,true), n=v.getUint32(at+2,true);
+      if (ordinal<next || ordinal>=base+bins || !n) throw Error('Invalid histogram bin');
+      next=ordinal+1;
       counted+=n;
-      if (!t.incompatible) t.bins[j]+=n;
+      if (!t.incompatible) t.bins[ordinal-base]+=n;
     }
+    base+=bins;
     if (counted!==count || !Number.isSafeInteger(t.count+count)) throw Error('Invalid histogram count');
     t.count+=count; t.sum+=sum;
   }

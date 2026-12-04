@@ -159,7 +159,15 @@ size_t histogram_bins(const Signal &signal);
 bool init_histogram(const Signal &signal, uint64_t *bins, size_t capacity,
                     Histogram &out);
 bool add_sample(Histogram &histogram, int16_t raw, bool valid = true);
-bool merge_histogram(Histogram &out, const Histogram &other);
+// Both session formats store the same six-byte little-endian pairs. The
+// ordinal spans all channels in descriptor order. Aggregates use 64-bit bins.
+struct __attribute__((packed)) SparseBin { uint16_t ordinal; uint32_t count; };
+static_assert(sizeof(SparseBin) == 6 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__,
+              "session histogram pairs use six little-endian bytes");
+bool valid_bins(const SparseBin *bins, size_t used, size_t base, size_t width, uint64_t samples);
+// Pairs must pass valid_bins or come directly from the session counter encoder.
+bool merge_histogram(Histogram &out, const Histogram &other, const SparseBin *bins,
+                     size_t used, size_t base);
 // Nearest rank: ceil(count * percent / 100), percent in 1..100; no interpolation.
 bool percentile(const Histogram &histogram, unsigned percent, double &out);
 // Empty initialized histograms succeed with present=false, never invented zeros.
