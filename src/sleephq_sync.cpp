@@ -840,10 +840,12 @@ struct Run::DayWork {
     uint32_t uploaded_before = 0, present_before = 0, attached_before = 0;
     bool migrating = false;
     bool upload_unknown = false, process_unknown = false;
+    bool hash_rejected = false;
     bool finished = false;
 
     void advance(Phase next) {
         phase = next;
+        hash_rejected = false;
         wait_deadline = 0;
         remote_page = 1;
         remote_done = false;
@@ -1362,7 +1364,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             // outside the destination. Try its hash before repeating the body.
             const bool speculative = !f.available && (f.root || work.resuming_target);
             bool attached = false;
-            if (f.available || speculative) {
+            if (f.available || (speculative && !work.hash_rejected)) {
                 attached = network_request(progress, operation, [&] {
                     return client_.attach_file(attach, result, &operation);
                 }, &work.upload_unknown);
@@ -1375,6 +1377,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                         set_error(error, error_size, reason);
                         return false;
                     }
+                    // A storage yield before the body must not replay the same rejected hash.
+                    work.hash_rejected = true;
                 }
                 work.upload_unknown = false;
             }
@@ -1436,6 +1440,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 ++progress.files_uploaded;
                 progress.bytes_uploaded += result.bytes;
             }
+            work.hash_rejected = false;
             f.available = true;
             operation.note_progress(millis());
             progress.checkpoint_units = UINT64_MAX;
