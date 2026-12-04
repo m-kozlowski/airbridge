@@ -152,7 +152,11 @@ struct IndexedSession {
     EdfCatalog::Entry entry = {};
     // Fill the gap after Entry so the day-order vector fits in the former padding.
     uint16_t day = 0;
-    bool bounds_known = false, absent = false;
+    // A read failure belongs to this indexed recording only, for the current pass.
+    uint8_t bounds_known : 1;
+    uint8_t unreadable_file : 3; // One plus the EDF suffix index, zero when readable.
+    bool absent = false;
+    IndexedSession() : bounds_known(false), unreadable_file(0) {}
     SourceKey key;
     int64_t start_ms = 0, end_ms = 0;
     int64_t event_from_ms = 0, event_to_ms = 0;
@@ -699,6 +703,12 @@ uint16_t *day_order = nullptr;
 size_t ordered_sessions = 0;
 uint32_t ordered_days = 0;
 WorkProgress backfill_log;
+struct {
+    uint16_t count = 0;
+    uint32_t data = 0, sources = 0, mount = 0;
+    uint64_t card = 0;
+} unreadable_sources;
+
 struct BuildInventory {
     size_t cursor = 0;
     uint32_t revision = 0, missing = 0, unknown = 0, built = 0;
@@ -1216,6 +1226,8 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
             next.event_to_ms = index[i].event_to_ms;
             next.bounds_known = index[i].bounds_known;
         }
+        if (!changed && next.key == index[i].key)
+            next.unreadable_file = index[i].unreadable_file;
         index[i] = next;
     }
     if (index_scan.full) cache_usage_known = false;
@@ -2276,6 +2288,38 @@ SessionRange sessions_between(uint16_t first, uint16_t last) {
     return {begin, end};
 }
 
+const IndexedSession *unreadable_session(uint16_t day) {
+    if (unreadable_sources.count)
+        for (auto i : sessions_between(day, day))
+            if (index[i].unreadable_file) return &index[i];
+    return nullptr;
+}
+
+bool remember_unreadable_source(IndexedSession &entry, const Job &job) {
+    if (!job.issue || strcmp(job.issue, "source_read")) return false;
+    for (uint8_t kind = 0; kind < EdfCatalog::SESSION_FILE_COUNT; ++kind) {
+        char path[96];
+        source_path(entry, kind, "edf", path);
+        if (strcmp(path, job.issue_path)) continue;
+        if (entry.unreadable_file) return true;
+        entry.unreadable_file = kind + 1;
+        ++unreadable_sources.count;
+        unreadable_sources.data = job.data_revision;
+        unreadable_sources.sources = source_revision;
+        unreadable_sources.mount = SdStorage::mount_revision();
+        unreadable_sources.card = SdStorage::card_epoch();
+        if (auto *cached = publication_entry(entry.day, 0, false)) {
+            if (cached->counted_missing && build_inventory.missing) --build_inventory.missing;
+            cached->counted_missing = false;
+        }
+        invalidate_day(entry.day);
+        __atomic_add_fetch(&cache_generation, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&eviction_generation, 1, __ATOMIC_RELEASE);
+        return true;
+    }
+    return false;
+}
+
 bool selected(const IndexedSession &entry, uint16_t first, uint16_t last) {
     return entry.day >= first && entry.day <= last &&
         (entry.entry.flags & EdfCatalog::ENTRY_LIVE_COMPLETE);
@@ -2466,6 +2510,8 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
         const size_t i = *it;
         const auto &entry = index[i];
         if (((it - begin) & 15u) == 15u) yield_report_cpu();
+        // A partial period cannot confirm a complete one after a repair/remount.
+        if (entry.unreadable_file) identity.print("/unreadable:%u", unsigned(entry.unreadable_file));
         identity.print("/%u:%s:%s:%u:%u:%u:%u", unsigned(i), entry.entry.therapy_day,
             entry.entry.file_prefix, entry.entry.flags, entry.entry.str_digest,
             entry.key.present, entry.key.checksums);
@@ -2817,12 +2863,15 @@ bool prepare_period(const SdStorage::Session &session, Job &job) {
     period_prefix(job.request, prefix);
     if (!publication_key(job.request, key)) return note_issue(job, "publication_key");
     ReportArtifact::Document document;
-    if (ReportArtifact::document_lookup(session, prefix, key, document) == ReportArtifact::Lookup::Ready)
+    const auto known_failures = unreadable_sources.count;
+    if (!job.summary && ReportArtifact::document_lookup(session, prefix, key, document) == ReportArtifact::Lookup::Ready)
         return ReportArtifact::document_read(session, prefix, document, job.body, key);
     if (!summary_json(session, job) || job.issue || aborted(&job, session, false)) return false;
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
     if (current.generation != catalog_generation || SdStorage::files_revision(SdStorage::FileScope::Reports) != file_revision) return false;
+    // Reading the summary can itself discover the first bad EDF.
+    if (known_failures != unreadable_sources.count && !publication_key(job.request, key)) return note_issue(job, "publication_key");
     if (!ReportArtifact::document_publish(session, prefix, key,
         reinterpret_cast<const uint8_t *>(job.body.c_str()), job.body.length(), document))
         return note_issue(job, "publication_write", prefix);
@@ -3006,6 +3055,11 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
     publication_prefix(day, manifest);
     if (!publication_key(job.request, manifest_key)) return note_issue(job, "publication_key");
     ReportArtifact::Document saved;
+    if (const auto *failed = unreadable_session(day)) {
+        char path[96];
+        source_path(*failed, failed->unreadable_file - 1, "edf", path);
+        return note_issue(job, "source_read", path);
+    }
     const bool has_sessions = sessions_between(day, day).size() != 0;
     if (!job.preparation) job.preparation.reset(new (std::nothrow) PrepareWork);
     if (!job.preparation) return note_issue(job, "artifact_alloc");
@@ -3747,6 +3801,7 @@ struct SummaryWork : ReportWork {
     Aggregate aggregate;
     std::unique_ptr<PeriodNights> nights;
     size_t next = 0;
+    uint16_t known_failures = unreadable_sources.count;
     bool partial = false, session_comma = false;
     bool usage_known = true, events_known = true, csr_known = true;
     bool totals_written = false, complete = false;
@@ -3854,6 +3909,13 @@ bool add_summary_session(Job &job, Payload &body, unsigned id, const SessionData
 
 bool summary_json(const SdStorage::Session &session, Job &job) {
     const uint16_t last = last_day(job.request), first = first_day(job.request, last);
+    // A different job may discover a bad source between two period turns.
+    if (job.summary && job.summary->nights && job.summary->known_failures != unreadable_sources.count) {
+        job.summary.reset();
+        job.build.reset();
+        job.accepted_issue = {};
+        job.body.clear();
+    }
     if (!start_summary(job, job.body, first, last)) return false;
     auto &work = *job.summary;
     if (work.complete) return true;
@@ -3861,14 +3923,21 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
     const auto sessions_in_view = nights ? SessionRange{} : sessions_between(first, last);
     while (work.next < (nights ? nights->count : sessions_in_view.size())) {
         const size_t i = nights ? nights->order[work.next] : sessions_in_view.first[work.next];
-        const auto &entry = index[i];
+        auto &entry = index[i];
         if (aborted(&job, session)) return false;
         std::unique_ptr<SessionData> data;
-        if (entry.key.present & 7) {
+        if ((entry.key.present & 7) && !(nights && entry.unreadable_file)) {
             data.reset(new (std::nothrow) SessionData);
             if (!data) return note_issue(job, "session_alloc");
             if (!session_data(session, job, entry, *data)) {
                 if (aborted(&job, session)) return false;
+                if (nights && remember_unreadable_source(entry, job)) {
+                    // This session already contributes a missing row to this period.
+                    work.known_failures = unreadable_sources.count;
+                    job.build.reset();
+                    job.issue = nullptr;
+                    job.issue_path[0] = 0;
+                }
                 data.reset();
             }
         }
@@ -5646,6 +5715,7 @@ bool check_backfill(const SdStorage::Session &session, const Request &request, b
     char prefix[96]; uint8_t key[32];
     const uint16_t period = request.view == View::Period ? request.period : 0;
     const auto day = last_day(request);
+    if (!period && unreadable_session(day)) { done = true; return true; }
     publication_prefix(day, prefix, period);
     if (!publication_key(request, key)) return false;
     ReportArtifact::Document document;
@@ -5810,6 +5880,18 @@ bool work_once() {
     finish_maintenance_progress();
     observe_report_jobs(true);
     const auto mount_at_start = SdStorage::mount_revision();
+    if (unreadable_sources.count &&
+        (unreadable_sources.data != __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE) ||
+         unreadable_sources.sources != EdfCatalog::Sources::revision() ||
+         unreadable_sources.card != SdStorage::card_epoch() || unreadable_sources.mount != mount_at_start)) {
+        for (size_t i = 0; i < index_count; ++i) index[i].unreadable_file = 0;
+        unreadable_sources = {};
+        backfill_revision = 0;
+        backfill_before = UINT16_MAX;
+        background_retry = 0;
+        __atomic_add_fetch(&cache_generation, 1, __ATOMIC_RELEASE);
+        __atomic_add_fetch(&eviction_generation, 1, __ATOMIC_RELEASE);
+    }
     portENTER_CRITICAL(&status_mux);
     if (closed_mount != mount_at_start) closed_day = 0;
     const auto fresh = closed_day;
@@ -6186,7 +6268,7 @@ bool work_once() {
         error_body(*job, 409, "stale_revision");
     else {
         bool resumed = true;
-        if (job->build) {
+        if (job->build && job->request.view != View::Period) {
             Log::ScopedMicros measured(job->prepare_resume_us,
                 job->diagnostics && job->request.action == Action::Prepare);
             uint64_t *phase_time = nullptr;
@@ -6249,6 +6331,16 @@ bool work_once() {
         // turn after returning this result, including after post-therapy builds.
         index_commit_pending = true;
     }
+    bool skipped_source = false;
+    if (!success && !interrupted && !changed && !yielded && !job->cancelled &&
+        job->request.action == Action::Prepare && job->request.view == View::Day &&
+        job->issue && !strcmp(job->issue, "source_read")) {
+        const uint16_t day = last_day(job->request);
+        for (auto i : sessions_between(day, day)) {
+            if (remember_unreadable_source(index[i], *job)) { skipped_source = true; break; }
+        }
+        error_body(*job, 503, "source_read");
+    }
     if (job->background && !interrupted && !changed && !yielded) {
         foreground_turns = 0;
         if (job->request.view == View::Period) ++backfill_period;
@@ -6268,7 +6360,7 @@ bool work_once() {
                     --build_inventory.missing;
                 }
             }
-        } else if (!success && (!job->issue || strcmp(job->issue, "recording_headroom"))) background_retry = millis() + 30000;
+        } else if (!success && !skipped_source && (!job->issue || strcmp(job->issue, "recording_headroom"))) background_retry = millis() + 30000;
     }
     if (job->build) job->build->pause();
     if (job->window) job->window->input.file.close();

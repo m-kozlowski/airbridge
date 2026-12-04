@@ -454,7 +454,10 @@ numbers start at a random nonzero value each boot, not a persistent unique
 ID. Changes to `report_revision` alone do not signal job completion.
 Reports can return `409` (`stale_revision`, `not_idle`) or `503` (`no_sd`,
 busy/unavailable worker).
-Preserve `partial`, `events_known` and null measurements in report results.
+Preparing a night with an unreadable EDF returns `503 source_read`.
+A period containing that recording returns `partial: true` and includes its
+readable sessions. Preserve `partial`, `events_known` and null measurements
+in report results.
 
 ### Report artifacts
 
