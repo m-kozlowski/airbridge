@@ -832,9 +832,30 @@ struct StrReadCursor {
     uint8_t signal = 0;
 };
 
+struct StrReadTrace {
+    const char *result = "identity_failed";
+    uint32_t started_ms = 0, checked_ms = 0;
+    uint32_t generation = 0;
+    uint16_t probes = 0;
+    bool generation_read = false;
+
+    bool check_generation(uint32_t expected, bool required) {
+        generation_read = read_u32_variable("ZEN", generation);
+        if (!generation_read) {
+            // A missed intermediate probe leaves the final check mandatory.
+            if (required) result = "ZEN_read_failed";
+            return !required;
+        }
+        if (generation == expected) return true;
+        result = "ZEN_changed";
+        return false;
+    }
+};
+
 static bool fetch_str_record(uint8_t *record, size_t capacity, StrReadCursor &cursor,
-                              const Air10Stored::Value *date = nullptr,
-                              const Air10Stored::Value *mask_events = nullptr) {
+                             StrReadTrace &trace, uint32_t generation,
+                             const Air10Stored::Value *date = nullptr,
+                             const Air10Stored::Value *mask_events = nullptr) {
     const Air10Edf::Schema &schema = Air10Edf::str_schema();
     const size_t sample_count = Air10Edf::numeric_sample_count(schema);
     auto &samples = cursor.samples;
@@ -864,6 +885,11 @@ static bool fetch_str_record(uint8_t *record, size_t capacity, StrReadCursor &cu
         if (post_processing_cancelled()) {
             complete = false;
             break;
+        }
+        if (millis() - trace.checked_ms >= 1000) {
+            ++trace.probes;
+            if (!trace.check_generation(generation, false)) return false;
+            trace.checked_ms = millis();
         }
         const char *tag = Air10Edf::str_signal_tag(signal);
         failed_tag = tag;
@@ -1529,17 +1555,14 @@ struct StrResultCache {
 static_assert(sizeof(StrResultCache::Records) == 1552, "bounded STR result cache");
 static StrResultCache str_results;
 
-struct StrReadTrace {
-    const char *result = "identity_failed";
-    uint32_t generation = 0;
-    bool generation_read = false;
-};
-
 static bool collect_str_summary(uint8_t *&record, uint32_t generation,
                                 StrReadTrace &trace, StrReadCursor &cursor, bool compare_saved) {
     trace.result = "read_failed";
     auto &date = cursor.date;
-    if (!cursor.date_read) cursor.date_read = read_stored_value("LSD", session_native_day, date);
+    if (!cursor.date_read) {
+        trace.started_ms = trace.checked_ms = millis();
+        cursor.date_read = read_stored_value("LSD", session_native_day, date);
+    }
     if (!cursor.date_read) return false;
     if (date.present) {
         if (date.sample_count != 1 || uint16_t(date.samples[0]) != session_native_day) {
@@ -1594,19 +1617,17 @@ static bool collect_str_summary(uint8_t *&record, uint32_t generation,
             }
             cursor.compared = true;
         }
-        if (!unchanged && !fetch_str_record(record, record_size, cursor, &date,
+        if (!unchanged && !fetch_str_record(record, record_size, cursor, trace, generation, &date,
                                              compare_saved ? &mask_events : nullptr)) return false;
         if (unchanged) trace.result = "unchanged";
     }
-    trace.generation_read = read_u32_variable("ZEN", trace.generation);
-    if (!trace.generation_read) trace.result = "ZEN_read_failed";
-    else if (trace.generation != generation) trace.result = "ZEN_changed";
-    else if (post_processing_cancelled()) trace.result = "interrupted";
-    else {
-        if (strcmp(trace.result, "unchanged")) trace.result = date.present ? "ready" : "absent";
-        return true;
+    if (!trace.check_generation(generation, true)) return false;
+    if (post_processing_cancelled()) {
+        trace.result = "interrupted";
+        return false;
     }
-    return false;
+    if (strcmp(trace.result, "unchanged")) trace.result = date.present ? "ready" : "absent";
+    return true;
 }
 
 static bool session_files_complete_at(const char *directory,
@@ -3981,9 +4002,10 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
             const bool observed = trace.generation_read && (str_collected.ready ||
                 !strcmp(trace.result, "ZEN_changed") || !strcmp(trace.result, "interrupted"));
             Log::logf(CAT_EDF, LOG_DEBUG,
-                "STR pending read day=%s result=%s ZEN=%lu->%lld yielded=%u\n",
+                "STR pending read day=%s result=%s ZEN=%lu->%lld yielded=%u elapsed_ms=%lu probes=%u\n",
                 day_text, trace.result, (unsigned long)generation,
-                observed ? static_cast<long long>(trace.generation) : -1LL, unsigned(post_processing_yielded));
+                observed ? static_cast<long long>(trace.generation) : -1LL, unsigned(post_processing_yielded),
+                (unsigned long)(millis() - trace.started_ms), unsigned(trace.probes));
         }
         trace_recorder_step(started, "str_read", true);
         if (!str_collected.ready && !post_processing_yielded) str_results.clear();

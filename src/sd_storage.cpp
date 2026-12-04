@@ -743,17 +743,6 @@ void io_task(void *) {
             continue;
         }
         process_request(*request);
-        if (!request->success && request->kind == Request::Begin &&
-            request->access == Access::Background && Log::get_cat_level(CAT_STORAGE) >= LOG_DEBUG &&
-            !strcmp(pcTaskGetName(request->caller), "edf_rec")) {
-            Log::logf(CAT_STORAGE, LOG_DEBUG,
-                "recorder SD begin denied ticket=%lu first=%lu client=%s busy_slot=%u "
-                "maintenance=%u direct=%s exclusive=%u\n",
-                (unsigned long)request->generation, (unsigned long)first_background_waiter,
-                first_background_client, unsigned(sessions[0].generation != 0),
-                unsigned(maintenance_pending()), direct_owner ? pcTaskGetName(direct_owner) : "-",
-                unsigned(exclusive_waiter != 0));
-        }
         if (request->done) xSemaphoreGive(request->done);
     }
 }
