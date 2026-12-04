@@ -1080,7 +1080,7 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     return result;
 }
 
-bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive, uint16_t focus) {
+bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identity &archive, uint16_t focus, CalendarWindow *window) {
     archive = identity();
     if (!archive.id) return true;
     const auto prefix = out.length();
@@ -1094,6 +1094,7 @@ bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identi
         comma = true;
         return out.append(text, n);
     };
+    CalendarWindow bounds = window ? *window : CalendarWindow{};
     uint16_t nearby[3] = {}; // Previous, selected, next in ascending month order.
     for (unsigned i = 0;; ++i) {
         OxiDayRegistry::V6::MonthEntry month;
@@ -1105,11 +1106,30 @@ bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identi
                 return sd.valid() && !out.overflowed();
             }
             if (i == report_directory->month_count) break;
-            month = report_directory->months[i];
+            month = report_directory->months[window ? report_directory->month_count - 1 - i : i];
         }
         const auto first = Air10Clock::civil_seconds({1970 + month.number / 12, 1 + month.number % 12, 1, 0, 0, 0}) / 86400;
         const uint32_t occupied = month.occupied_days;
         if (!occupied) continue;
+        if (window) {
+            // Newest month first so a zero focus resolves before emitting any dates.
+            const uint16_t last = first + 31 - __builtin_clz(occupied);
+            const uint16_t earliest = first + __builtin_ctz(occupied);
+            bounds.newest = std::max(bounds.newest, last);
+            if (!bounds.oldest || earliest < bounds.oldest) bounds.oldest = earliest;
+            const int end = focus ? focus : bounds.newest;
+            const int start = end - bounds.span + 1;
+            const uint32_t before = occupied & ((1u << std::clamp(start - int(first), 0, 31)) - 1);
+            if (before) bounds.previous = std::max<uint16_t>(bounds.previous, first + 31 - __builtin_clz(before));
+            if (earliest > end || last < start) continue;
+            const uint32_t through = (1u << std::clamp(end - int(first) + 1, 0, 31)) - 1;
+            for (auto bits = occupied & through & ~before; bits;) {
+                const auto bit = 31 - __builtin_clz(bits);
+                if (!append_day(first + bit)) return false;
+                bits ^= 1u << bit;
+            }
+            continue;
+        }
         if (focus != UINT16_MAX) {
             if (!focus) {
                 const auto newest = 31 - __builtin_clz(occupied);
@@ -1132,6 +1152,7 @@ bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identi
             if (!append_day(first + __builtin_ctz(bits))) return false;
         }
     }
+    if (window) *window = bounds;
     for (auto day : nearby) if (day && !append_day(day)) return false;
     return out.append("]");
 }

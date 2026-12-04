@@ -375,9 +375,16 @@ and `oximetry_days`. With D=0 each list contains its two newest dates when
 available. Only the selected EDF date can carry a publication reference.
 The response echoes D in `focus`. The `periods` array is empty.
 For a day picker, `action=days&publications=selected&day=D` lists all dates
-and session counts. It verifies the publication for D (zero selects latest)
-and includes other references already verified by the worker. A response
-marked `publications: "selected"` can omit existing references. During the
+and session counts, all oximetry dates, and only the publication for D
+(zero selects the latest EDF night). Its `periods` array is empty.
+For a period, use `action=days&publications=period&view=period&period=1&day=D`
+for the seven days ending on D. The same period selector supports 1–365 days.
+The response gives the resolved end in `focus`, the span in `period`, EDF
+dates and session counts, oximetry dates in that window, and the matching
+period publication when available. With D=0 the end is the latest EDF or
+oximetry date. `oldest` and `newest` bound navigation. `previous` is the
+nearest recorded date before the window, or zero. `window_key`, when
+available, identifies the EDF inputs for the selected period. During the
 card scan, `source_audit_pending: true` identifies dates and counts from
 the saved catalog. A request to prepare a night then checks its directory
 before building the report. The default

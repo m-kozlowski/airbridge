@@ -25,7 +25,8 @@ bool Request::operator==(const Request &other) const {
 bool valid(const Request &request) {
     if (request.action > Action::Window || uint8_t(request.action) == 2 || request.view > View::Period ||
         request.day == UINT16_MAX) return false;
-    if (request.publications && (request.action != Action::Days || request.view != View::Day)) return false;
+    if (request.publications && (request.action != Action::Days || request.publications > Request::Period ||
+        (request.view == View::Period) != (request.publications == Request::Period))) return false;
     if (request.action != Action::Window && (request.channels || request.from_ms || request.to_ms)) return false;
     if (request.action == Action::Oximetry)
         return request.day && request.archive_id && request.archive && request.view == View::Day && (!request.raw || request.part);
@@ -3083,7 +3084,16 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     };
     const bool focused = job.request.publications != Request::All;
     const bool night = job.request.publications == Request::Night;
-    const uint16_t focus = last_day(job.request);
+    const bool window = job.request.publications == Request::Period;
+    ReportOximetry::CalendarWindow bounds{job.request.period,
+        ordered_sessions ? index[day_order[0]].day : uint16_t(0), last_day(Request{}), 0};
+    // Keep the durable root's serialized order stable. For a period, the
+    // latest archive-only night can determine the window even without EDF.
+    if (durable) job.body.print("{\"source\":\"edf\",");
+    else start_json(job.body, revision() + 1, job.data_revision);
+    job.body.print("\"dataset\":\"%s\"", dataset_id);
+    if (window && !ReportOximetry::days(session, job.body, job.archive, job.request.day, &bounds)) return false;
+    const uint16_t focus = job.request.day ? job.request.day : bounds.newest;
     size_t first_row = 0, last_row = ordered_sessions;
     if (night && ordered_sessions) {
         const auto day = sessions_between(focus, focus);
@@ -3093,19 +3103,22 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         first_row = nearby.first - day_order;
         last_row = nearby.last - day_order;
     }
+    if (window && ordered_sessions) {
+        const auto range = sessions_between(first_day(job.request, focus), focus);
+        first_row = range.first - day_order;
+        last_row = range.last - day_order;
+        if (first_row) bounds.previous = std::max(bounds.previous, index[day_order[first_row - 1]].day);
+    }
     bool partial = calendar_only;
     for (size_t i = first_row; !partial && i < last_row; ++i) {
         const auto &key = index[day_order[i]].key;
         if (key.present != 31 || key.checksums != 31) { partial = true; break; }
     }
-    // Runtime counters belong to the HTTP snapshot, not content-addressed SD data.
-    if (durable) job.body.print("{\"source\":\"edf\",");
-    else start_json(job.body, revision() + 1, job.data_revision);
-    job.body.print("\"dataset\":\"%s\",\"partial\":%s,\"days\":[", dataset_id, partial ? "true" : "false");
+    job.body.print(",\"partial\":%s,\"days\":[", partial ? "true" : "false");
     const auto index_reference = [&](const Request &request, uint16_t period, const char *prefix,
-                                     ReportArtifact::Document &document, uint8_t (&key)[32], bool read) {
+                                     ReportArtifact::Document &document, uint8_t (&key)[32]) {
         CachedPublication *entry = nullptr;
-        const auto state = lookup_publication(session, request.day, period, prefix, document, read, &entry);
+        const auto state = lookup_publication(session, request.day, period, prefix, document, true, &entry);
         const bool emitted = state == ReportArtifact::Lookup::Ready && publication_key(request, key);
         if (durable) {
             if (!entry || entry->in_root != emitted || state == ReportArtifact::Lookup::Failed)
@@ -3122,10 +3135,11 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         job.body.print("%s{\"day\":%u,\"session_count\":%u", end == last_row ? "" : ",",
                        static_cast<unsigned>(day), static_cast<unsigned>(end - begin));
         char prefix[96]; uint8_t key[32];
-        if (!calendar_only) publication_prefix(day, prefix);
+        const bool reference = !calendar_only && (!focused || (!window && day == focus));
+        if (reference) publication_prefix(day, prefix);
         Request request; request.day = day;
         ReportArtifact::Document document;
-        if (!calendar_only && (!night || day == focus) && index_reference(request, 0, prefix, document, key, !focused || day == focus)) {
+        if (reference && index_reference(request, 0, prefix, document, key)) {
             char digest[65], identity[65];
             aircannect::hex_encode(document.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
             aircannect::hex_encode(document.key, 32, identity, sizeof(identity), aircannect::HexCase::Lower);
@@ -3139,14 +3153,24 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     }
     job.body.print("],\"periods\":[");
     bool period_comma = false;
+    char window_key[65] = {};
     for (uint16_t period : PERIODS) {
-        if (night || !ordered_sessions || calendar_only) break;
+        if ((focused && !window) || !ordered_sessions || calendar_only) break;
+        if (window && period != job.request.period) continue;
         if (checkpoint_preempted()) return false;
-        Request request; request.view = View::Period; request.period = period; request.day = last_day(request);
+        Request request; request.view = View::Period; request.period = period; request.day = window ? focus : last_day(request);
         char prefix[96]; uint8_t key[32];
         period_prefix(request, prefix);
         ReportArtifact::Document document;
-        if (!index_reference(request, period, prefix, document, key, !focused)) continue;
+        if (window) {
+            if (!publication_key(request, key)) return note_issue(job, "publication_key");
+            aircannect::hex_encode(key, sizeof(key), window_key, sizeof(window_key), aircannect::HexCase::Lower);
+            // Historical ends must not evict the cached head of the current period.
+            const auto state = focus == last_day(Request{})
+                ? lookup_publication(session, focus, period, prefix, document)
+                : ReportArtifact::document_lookup(session, prefix, key, document);
+            if (state != ReportArtifact::Lookup::Ready) continue;
+        } else if (!index_reference(request, period, prefix, document, key)) continue;
         if (durable) *period_end = request.day;
         char digest[65];
         aircannect::hex_encode(document.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
@@ -3157,9 +3181,13 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     }
     job.body.print("]");
     if (night) job.body.print(",\"publications\":\"night\",\"focus\":%u", job.request.day);
-    else if (focused) job.body.print(",\"publications\":\"selected\"");
+    else if (window) {
+        job.body.print(",\"publications\":\"period\",\"focus\":%u,\"period\":%u,\"oldest\":%u,\"newest\":%u,\"previous\":%u",
+                       focus, bounds.span, bounds.oldest, bounds.newest, bounds.previous);
+        if (window_key[0]) job.body.print(",\"window_key\":\"%s\"", window_key);
+    } else if (focused) job.body.print(",\"publications\":\"selected\",\"focus\":%u", job.request.day);
     if (calendar_only) job.body.print(",\"source_audit_pending\":true");
-    if (include_archive && !ReportOximetry::days(session, job.body, job.archive, night ? job.request.day : UINT16_MAX)) return false;
+    if (include_archive && !window && !ReportOximetry::days(session, job.body, job.archive, night ? job.request.day : UINT16_MAX)) return false;
     return job.body.print("}") && job.body.good();
 }
 

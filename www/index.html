@@ -2505,7 +2505,11 @@ function applyReportStatus(d) {
     }
     if (!discovered && (newArchive || !reportLoading)) reportCalendar.cache = null;
     if (source === 'edf' && document.getElementById('p-report').classList.contains('active')) {
-      if (discovered || (reportLoading && !newArchive && document.getElementById('reportView').value === 'day')) {
+      if (discovered && document.getElementById('reportView').value !== 'day') {
+        if (reportLoading) reportDataEpoch++;
+        reportCalendar.cache = null;
+        queueReportRefresh();
+      } else if (discovered || (reportLoading && !newArchive && document.getElementById('reportView').value === 'day')) {
         // A pending CPAP document and its archive selection can finish in either order.
         if (reportCalendar.cache?.dataset && !reportReads.days) refreshReportOximetry().catch(reportOxiError);
       } else if (reportLoading) { reportDataEpoch++; reportDirty = true; }
@@ -2683,12 +2687,14 @@ function renderReportAvailability() {
   for (const id of ['reportNightMode','reportPeriodMode','reportView', 'reportDay', 'reportLatest', 'reportRefresh']) {
     document.getElementById(id).disabled = navigationBlocked || (id === 'reportRefresh' && busy);
   }
-  document.getElementById('reportDateButton').disabled = navigationBlocked || !reportCalendar.days.length;
+  const oldest = reportCalendar.cache?.oldest || reportCalendar.days[0]?.day;
+  const newest = reportCalendar.cache?.newest || reportCalendar.days.at(-1)?.day;
+  document.getElementById('reportDateButton').disabled = navigationBlocked || !oldest;
   const selected = document.getElementById('reportDay').value;
   const first=edfPeriod && selected ? reportDate(Date.parse(selected)/86400000-reportPeriodDays[document.getElementById('reportView').value]+1) : selected;
   const prev=document.getElementById('reportDayPrevious'), next=document.getElementById('reportDayNext');
-  prev.disabled = navigationBlocked || !reportCalendar.days.some(d => reportDate(d.day) < first);
-  next.disabled = navigationBlocked || !reportCalendar.days.some(d => reportDate(d.day) > selected);
+  prev.disabled = navigationBlocked || (!oldest || reportDate(oldest) >= first);
+  next.disabled = navigationBlocked || (!newest || reportDate(newest) <= selected);
   uiText(prev,uiMessage(edfPeriod?'report.previousPeriod':'report.previousDay'),'aria-label');
   uiText(next,uiMessage(edfPeriod?'report.nextPeriod':'report.nextDay'),'aria-label');
   uiText(document.getElementById('reportAvailability'), !source ? uiMessage('report.waiting')
@@ -2709,7 +2715,7 @@ function switchReportView(night, targetDay) {
     select.dataset.period = select.value;
     if (reportSource()==='edf') {
       select.dataset.periodEnd=date.value;
-      const target=targetDay ?? reportCalendar.days.filter(d=>reportDate(d.day)<=date.value).at(-1)?.day;
+      const target=targetDay ?? reportCalendar.days.filter(d=>reportDate(d.day)<=date.value).at(-1)?.day ?? reportCalendar.cache?.previous;
       if (target) date.value=reportDate(target);
       select.dataset.returnNight=date.value;
     }
@@ -2743,7 +2749,7 @@ async function toggleReportCalendar() {
   calendar.hidden = false;
   document.getElementById('reportDateButton').setAttribute('aria-expanded', 'true');
   const cached = reportCalendar.cache;
-  if (!cached || cached.publications === 'night') {
+  if (!cached || cached.publications === 'night' || cached.publications === 'period') {
     const generation = reportGeneration, epoch = reportCalendar.epoch, archive = reportArchiveRevision;
     const dataset = cached?.dataset ?? reportPlot.summary?.artifact_manifest?.dataset;
     document.getElementById('reportCalendarGrid').replaceChildren();
@@ -2770,9 +2776,9 @@ function stepReportMonth(delta) {
 function stepReportDay(delta) {
   const selected = document.getElementById('reportDay').value;
   const span=reportPeriodDays[document.getElementById('reportView').value];
-  if (span && reportCalendar.days.length && selected) {
+  if (span && selected && (reportCalendar.days.length || reportCalendar.cache?.oldest)) {
     const end=Date.parse(selected)/86400000+delta*span;
-    document.getElementById('reportDay').value=reportDate(Math.min(reportCalendar.days.at(-1).day,Math.max(reportCalendar.days[0].day,end)));
+    document.getElementById('reportDay').value=reportDate(Math.min(reportCalendar.cache?.newest || reportCalendar.days.at(-1).day,Math.max(reportCalendar.cache?.oldest || reportCalendar.days[0].day,end)));
     loadReport(); return;
   }
   const days = reportCalendar.days.filter(d => delta < 0 ? reportDate(d.day) < selected : reportDate(d.day) > selected);
@@ -2887,28 +2893,35 @@ function renderReport(data) {
   if (!data.intervals.length) uiText(intervals, uiMessage('report.noIntervals'));
 }
 
-async function readReportDates(slot, scope, day, generation, signal) {
+async function readReportDates(slot, scope, day, generation, signal, period) {
   const epoch = reportDataEpoch;
-  const query = 'action=days' + (scope ? '&publications='+scope+'&day='+day : '');
+  const query = 'action=days&publications='+scope+'&day='+day + (scope === 'period' ? '&view=period&period='+period : '');
   const index = await edfReportRequest(slot,query,generation,signal);
   if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
   if (!index.source_audit_pending && index.dataset) {
-    const key = index.publications === 'night' ? 'night:'+index.dataset+':'+index.focus : reportIndexCacheKey;
+    const key = scope === 'period' ? 'window:'+index.dataset+':'+period+':'+index.focus :
+      index.publications === 'night' ? 'night:'+index.dataset+':'+index.focus : reportIndexCacheKey;
     await reportStoreBinary(key,index);
     await reportStoreBinary('current-night-tiles2',{dataset:index.dataset,key});
   }
   return index;
 }
 
-async function savedReportDates(day, full) {
+async function savedReportDates(day, full, period) {
   const last = await reportCachedBinary('current-night-tiles2');
   if (last && !full) {
     const night = await reportCachedBinary('night:'+last.dataset+':'+day);
     if (night) return night;
   }
   const calendar = await reportCachedBinary(reportIndexCacheKey);
-  if (!last || calendar?.dataset === last.dataset) return calendar;
-  return last.key === reportIndexCacheKey ? null : reportCachedBinary(last.key);
+  if (!last) return calendar;
+  const fullIndex = calendar?.dataset === last.dataset ? calendar : null;
+  const fallback = fullIndex || await reportCachedBinary(last.key);
+  if (period !== undefined && fallback) {
+    const end = day || fallback.newest || reportArchiveDates(fallback).at(-1)?.day;
+    return await reportCachedBinary('window:'+last.dataset+':'+period+':'+end) || fallback;
+  }
+  return fallback;
 }
 
 async function loadArtifactReport(view, selection, generation, signal) {
@@ -2918,14 +2931,20 @@ async function loadArtifactReport(view, selection, generation, signal) {
     (reportCalendar.publicationsChanged || reportCalendar.cache.stale) &&
     reportCalendar.days.some(d => d.day === selection && d.session_count);
   let days = !offline && reportCalendar.publicationsChanged && !verifyDay ? null : reportCalendar.cache;
-  if (days?.publications === 'night' && (view !== 'day' || (days.focus !== selection &&
-      !(days.focus === 0 && selection === reportCalendar.days.at(-1)?.day)))) days = null;
-  if (!offline && view !== 'day' && days?.publications === 'selected') days = null;
+  const date = document.getElementById('reportDay');
+  const endDay = date.value ? Date.parse(date.value)/86400000 : 0;
+  if (view === 'period') {
+    const matches = days?.publications === 'period' && days.period === reportPeriodDays[selection] &&
+      days.focus === (endDay || days.newest);
+    if (!matches) days = null;
+  } else if (days?.publications === 'period' || (days?.publications && days.focus !== selection &&
+      !(days.focus === 0 && selection === reportCalendar.days.at(-1)?.day))) days = null;
   if (!days) {
-    if (offline) days = await savedReportDates(selection, view !== 'day');
+    if (offline) days = await savedReportDates(view === 'day' ? selection : endDay, view !== 'day', view === 'day' ? undefined : selection);
     else {
       const artifacts = reportArtifactRevision;
-      days = await readReportDates('days',view === 'day' ? 'night' : '',selection,generation,signal);
+      days = view === 'day' ? await readReportDates('days','night',selection,generation,signal) :
+        await readReportDates('days','period',endDay,generation,signal,selection);
       verifyDay = false;
       reportCalendar.publicationsChanged = artifacts !== reportArtifactRevision;
     }
@@ -2933,10 +2952,10 @@ async function loadArtifactReport(view, selection, generation, signal) {
   if (!days?.dataset) throw new Error('report_no_cached_index');
   if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
   applyReportCalendar(days);
-  const dates = reportCalendar.days, date = document.getElementById('reportDay');
+  const dates = reportCalendar.days;
   if (view !== 'day') {
     const span=reportPeriodDays[selection];
-    const end=date.value ? Date.parse(date.value)/86400000 : dates.at(-1)?.day || 0;
+    const end=endDay || days.newest || dates.at(-1)?.day || 0;
     const first=Math.max(0,end-span+1);
     const base='period:'+days.dataset+':'+selection, key=base+':'+end;
     const matches=data=>data?.view==='period' && data.first_day===first && data.last_day===end;
@@ -2948,11 +2967,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
       return {...saved,stale:true};
     }
     const publication = days.periods?.find(p => p.period === span && p.day===reportDate(end).replaceAll('-','') && !p.stale);
-    // A new, changed or unpublished EDF day invalidates a historical range.
-    // Archive-only changes affect the night list, not its CPAP summary.
-    const sources=(days.days || []).filter(d=>d.day>=first && d.day<=end);
-    const proof=publication?.digest || (sources.every(d=>d.identity && !d.stale)
-      ? sources.map(d=>d.day+':'+d.identity).join('|') : null);
+    const proof=publication?.digest || days.window_key || null;
     if (proof!==null && cached?.proof===proof && matches(cached.summary) && Array.isArray(cached.summary.nights)) return cached.summary;
     const data = publication
       ? JSON.parse(new TextDecoder().decode(await reportArtifactBytes(days.dataset,publication,true,signal)))
@@ -3130,8 +3145,9 @@ function applyReportCalendar(index) {
   reportCalendar.cache = index;
   const dates = reportCalendar.days = reportArchiveDates(index);
   const date = document.getElementById('reportDay');
-  date.min = dates.length ? reportDate(dates[0].day) : '';
-  date.max = dates.length ? reportDate(dates.at(-1).day) : '';
+  const oldest = index.oldest || dates[0]?.day, newest = index.newest || dates.at(-1)?.day;
+  date.min = oldest ? reportDate(oldest) : '';
+  date.max = newest ? reportDate(newest) : '';
   renderReportAvailability();
   if (!document.getElementById('reportCalendar').hidden) renderReportCalendar();
 }
@@ -3155,8 +3171,9 @@ async function refreshReportOximetry() {
   const selected = document.getElementById('reportDay').value;
   const day = selected ? Date.parse(selected)/86400000 : 0;
   const cached = reportCalendar.cache;
-  const scope = document.getElementById('reportCalendar').hidden ? 'night' : 'selected';
-  const index = currentReportArchive(cached) ? cached : await readReportDates('oxi-days',scope,day,gen,signal);
+  const view = document.getElementById('reportView').value;
+  const scope = !document.getElementById('reportCalendar').hidden ? 'selected' : view === 'day' ? 'night' : 'period';
+  const index = currentReportArchive(cached) ? cached : await readReportDates('oxi-days',scope,day,gen,signal,Number(view));
   if (gen !== reportGeneration || epoch !== reportDataEpoch || signal.aborted ||
       index.dataset !== dataset || !currentReportArchive(index)) return;
   if (scope === 'selected' || document.getElementById('reportCalendar').hidden) applyReportCalendar(index);

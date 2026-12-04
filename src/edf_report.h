@@ -16,7 +16,7 @@ enum class View : uint8_t { Day, Period };
 constexpr size_t MAX_SESSION_COUNT = 8192;
 
 struct Request {
-    enum Publications : uint8_t { All, Selected, Night };
+    enum Publications : uint8_t { All, Selected, Night, Period };
 
     Action action = Action::Summary;
     View view = View::Day;

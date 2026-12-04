@@ -1254,6 +1254,7 @@ static void handleReport(AsyncWebServerRequest *request) {
         if (local.action != EdfReport::Action::Days) { invalid(); return; }
         if (selection->value() == "selected") local.publications = EdfReport::Request::Selected;
         else if (selection->value() == "night") local.publications = EdfReport::Request::Night;
+        else if (selection->value() == "period") local.publications = EdfReport::Request::Period;
         else { invalid(); return; }
     }
     if (local.action == EdfReport::Action::Window || request->hasParam("from_ms") ||
