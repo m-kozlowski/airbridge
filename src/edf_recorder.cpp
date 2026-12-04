@@ -3977,6 +3977,14 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         uint32_t started = millis();
         str_collected.ready = collect_str_summary(record, generation, trace,
             str_collected.cursor, compare_saved && !required && !str_collected.force_full_read);
+        if (required) {
+            const bool observed = trace.generation_read && (str_collected.ready ||
+                !strcmp(trace.result, "ZEN_changed") || !strcmp(trace.result, "interrupted"));
+            Log::logf(CAT_EDF, LOG_DEBUG,
+                "STR pending read day=%s result=%s ZEN=%lu->%lld yielded=%u\n",
+                day_text, trace.result, (unsigned long)generation,
+                observed ? static_cast<long long>(trace.generation) : -1LL, unsigned(post_processing_yielded));
+        }
         trace_recorder_step(started, "str_read", true);
         if (!str_collected.ready && !post_processing_yielded) str_results.clear();
     }
