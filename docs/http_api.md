@@ -462,9 +462,8 @@ Preserve `partial`, `events_known` and null measurements in report results.
 the manifest and `kind=document|tiles`. Index documents use `day=index`.
 Day and period documents are JSON. Each session's `event_groups[].histogram`
 reference also uses `kind=document` and returns binary `ABHIST02`. A day
-manifest declares `histogram_format: 2`. Clients decoding these histograms
-read six-byte little-endian pairs (u16 digital-bin ordinal, u32 count) after
-each channel descriptor. The hash is a 64-character SHA-256 identity.
+manifest declares `histogram_format: 2`. The hash is a 64-character SHA-256
+identity.
 
 This route supports `ETag`, `If-None-Match` (`304`), `If-Range`, and
 explicit closed byte ranges (`206`), e.g. `Range: bytes=0-255`. Up to eight
@@ -481,6 +480,53 @@ Each response block contains the session ordinal, signal identifier, first
 sample ordinal and signed digital values or nulls. Apply the track's
 calibration when displaying values. The response identity must match the
 day manifest. A window exceeding 32768 samples returns 413.
+
+#### Session histogram (`ABHIST02`)
+
+All offsets and lengths are in bytes. Integers are little-endian. Floating
+point fields are little-endian IEEE 754 binary64. The 16-byte header precedes
+one block per channel.
+
+| Header offset | Type | Field |
+| --- | --- | --- |
+| 0 | 8 bytes | ASCII `ABHIST02` |
+| 8 | u16 | Version, 2 |
+| 10 | u16 | Number of channel blocks |
+| 12 | u32 | Total document length, including this header |
+
+Each channel block starts with a 72-byte descriptor. Offsets below are
+relative to the start of that descriptor.
+
+| Descriptor offset | Type | Field |
+| --- | --- | --- |
+| 0 | u16 | Signal ID |
+| 2 | u16 | Reserved, zero |
+| 4 | u32 | Full number of digital bins, including bins with no samples |
+| 8, 12 | i32 each | Digital minimum and maximum, inclusive |
+| 16, 24 | f64 each | Physical values at the digital minimum and maximum |
+| 32, 40 | u64 each | Valid sample count and missing sample count |
+| 48 | f64 | Sum of valid samples in physical units |
+| 56 | f64 | Coverage in seconds |
+| 64 | u32 | Samples per EDF record |
+| 68 | u32 | Number of occupied bins, equal to the number of pairs that follow |
+
+Signal IDs 1 through 15 are `Press`, `EprPress`, `MaskPress`, `Leak`,
+`MinVent`, `RespRate`, `TidVol`, `SpO2`, `Pulse`, `FlowLim`, `Snore`,
+`TgtVent`, `Ti`, `IERatio` and `AlvMinVent`, respectively.
+
+Read exactly the declared number of six-byte pairs immediately after each
+descriptor. Each pair contains a `u16` global bin ordinal at offset 0 and a
+positive `u32` sample count at offset 2. Ordinals increase strictly across
+the document. Unlisted bins have zero samples.
+
+Start with `base = 0`. Within a channel, the digital sample value for an
+ordinal is `digital_min + (ordinal - base)`, where
+`base <= ordinal < base + full_bin_count`. After each block, advance
+`base` by its **full bin count**, even when it contains zero pairs. A missing
+channel has zero bins and takes only its descriptor. The next descriptor
+starts immediately after the final pair, with no padding. For example, after
+a four-bin channel and a three-bin channel with zero pairs, the first bin
+of the next channel has ordinal 7.
 
 ## Events and live data
 
