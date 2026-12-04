@@ -167,10 +167,8 @@ bool SleepHqClient::open_request(
     snprintf(last_request_, sizeof(last_request_), "%s %s",
              method ? method : "GET", path ? path : "/");
     last_http_status_ = 0;
-    if (!operation_allows(operation)) {
-        disconnect();
-        return false;
-    }
+    // A cooperative SD yield here precedes the request. The previous response is drained.
+    if (!operation_allows(operation)) return false;
     if (content_length > INT_MAX) {
         set_error("request_too_large");
         return false;
@@ -465,7 +463,11 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
     }
 
     operation_ = nullptr;
-    if (!esp_http_client_is_persistent_connection(client_)) disconnect();
+    if (!esp_http_client_is_persistent_connection(client_)) {
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] HTTP response closed connection: %s status=%d\n",
+                  last_request_, out.status);
+        disconnect();
+    }
     if (!successful_status) {
         snprintf(last_error_, sizeof(last_error_), "http_%d", out.status);
         return false;
