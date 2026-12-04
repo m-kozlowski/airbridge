@@ -819,7 +819,7 @@ static bool verify_source(const SdStorage::Session &storage,
 
 struct Run::DayWork {
     enum class Phase : uint8_t {
-        Start, Existing, Probe, Destination, Target, Files,
+        Start, Hash, Existing, Probe, Destination, Target, Files,
         Verify, Process, RecoverProcess, WaitProcess, Confirm, Done,
     };
     DaySnapshot snapshot;
@@ -1125,7 +1125,6 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         return false;
     };
     if (work.phase == Phase::Start) {
-
         const auto loaded = load_day(storage, paths, day, state);
         const auto old = load_journal(storage, legacy_paths, legacy);
         if (loaded == JournalLoad::Invalid || old == JournalLoad::Invalid) {
@@ -1137,11 +1136,11 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             return false;
         }
         work.migrating = old == JournalLoad::Valid && !strcmp(legacy.therapy_day, day);
-        const bool unfinished = loaded == JournalLoad::Valid && state.phase != 0;
-        bool confirmed = loaded == JournalLoad::Valid && state.phase == 0 && state.team_id;
+        bool confirmed = !repair && !work.migrating && loaded == JournalLoad::Valid &&
+            state.phase == 0 && state.team_id;
         for (uint32_t i = 0; confirmed && i < snapshot.count; ++i)
             confirmed = marker_valid(storage, legacy_paths, snapshot.entries[i]);
-        if (confirmed && !repair && !work.migrating) { work.finished = true; return true; }
+        if (confirmed) { work.finished = true; return true; }
         work.uploaded_before = progress.files_uploaded;
         work.present_before = progress.files_skipped;
         work.attached_before = progress.files_attached;
@@ -1150,6 +1149,10 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         progress.checkpoint_units = 0;
         progress.phase = "day_inventory";
         publish(progress, callback, context);
+        work.advance(Phase::Hash);
+    }
+    if (work.phase == Phase::Hash) {
+        const bool unfinished = state.phase != 0;
         auto hash_one = [&](size_t i) {
             if (snapshot.files.items[i].hash[0]) return true;
             checkpoint(progress, WorkStage::Hash, "hash", i + 1);
