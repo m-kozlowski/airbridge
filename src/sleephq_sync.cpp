@@ -553,6 +553,20 @@ struct DaySnapshot {
     DayFiles files;
     ~DaySnapshot() { free(entries); }
 
+    uint32_t catalog_fingerprint() const {
+        uint32_t crc = crc32_ieee_initial();
+        for (uint32_t i = 0; i < count; ++i) {
+            // snapshot_day sorts by prefix, the key of each session marker.
+            const auto &entry = entries[i];
+            uint8_t marker[MARKER_SIZE];
+            encode_marker(entry, marker);
+            crc = crc32_ieee_update(crc, reinterpret_cast<const uint8_t *>(entry.file_prefix),
+                                    strlen(entry.file_prefix) + 1);
+            crc = crc32_ieee_update(crc, marker, sizeof(marker) - sizeof(uint32_t));
+        }
+        return crc32_ieee_finish(crc);
+    }
+
     void swap(DaySnapshot &other) {
         std::swap(entries, other.entries);
         std::swap(count, other.count);
@@ -562,7 +576,8 @@ struct DaySnapshot {
     }
 };
 
-enum class ProcessResult : uint8_t { None, Rejected, TimedOut };
+// ABHD v1 encodes the fingerprint kind in the processing result.
+enum class ProcessResult : uint8_t { None = 0, RejectedManifest = 1, TimedOut = 2, RejectedCatalog = 3 };
 
 struct DayState {
     uint32_t import_id = 0, team_id = 0, fingerprint = 0;
@@ -588,7 +603,7 @@ static JournalLoad load_day(SdStorage::Session &storage, const StatePaths &paths
     if (loaded == ExportRecords::State::Missing) return JournalLoad::Missing;
     const bool valid = loaded == ExportRecords::State::Ready && size == sizeof(b) &&
         !memcmp(b, "ABHD", 4) && b[4] == 1 && b[5] <= 2 &&
-        b[6] <= uint8_t(ProcessResult::TimedOut) &&
+        b[6] <= uint8_t(ProcessResult::RejectedCatalog) &&
         (!b[6] || (b[5] && SdStorage::get_le32(b + 8) && SdStorage::get_le32(b + 12))) &&
         !memcmp(b + 52, day, 8) && b[51] == 0 &&
         SdStorage::get_le32(b + 60) == crc32_ieee(b, 60);
@@ -1109,7 +1124,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     using Phase = DayWork::Phase;
     auto remember_result = [&](ProcessResult result, const char *reason) {
         state.result = result;
-        state.fingerprint = work.fingerprint;
+        state.fingerprint = result == ProcessResult::RejectedCatalog ?
+            snapshot.catalog_fingerprint() : work.fingerprint;
         const bool saved = save_day(storage, paths, day, state);
         if (changes && saved) changes->other_entries = true;
         set_error(error, error_size, saved ? reason : "inflight_write");
@@ -1119,7 +1135,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         if (wait_import(client_, state.import_id, operation, info, previous,
                         progress, callback, context, error, error_size, &work.wait_deadline)) return true;
         if (!strcmp(error, "import_failed"))
-            return remember_result(ProcessResult::Rejected, "import_failed");
+            return remember_result(ProcessResult::RejectedCatalog, "import_failed");
         if (!strcmp(error, "import_process_timeout"))
             return remember_result(ProcessResult::TimedOut, "import_process_timeout");
         return false;
@@ -1136,6 +1152,11 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             return false;
         }
         work.migrating = old == JournalLoad::Valid && !strcmp(legacy.therapy_day, day);
+        if (!repair && state.result == ProcessResult::RejectedCatalog &&
+            state.fingerprint == snapshot.catalog_fingerprint()) {
+            set_error(error, error_size, "import_failed");
+            return false;
+        }
         bool confirmed = !repair && !work.migrating && loaded == JournalLoad::Valid &&
             state.phase == 0 && state.team_id;
         for (uint32_t i = 0; confirmed && i < snapshot.count; ++i)
@@ -1168,14 +1189,15 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         for (size_t i = 0; i < snapshot.files.count; ++i)
             if (!hash_one(i)) return false;
         work.fingerprint = manifest_fingerprint(snapshot.files);
-        if (!repair && state.result == ProcessResult::Rejected && state.fingerprint == work.fingerprint) {
-            set_error(error, error_size, "import_failed");
-            return false;
-        }
-        // Keep the rejection on disk until repair or changed input makes progress.
-        work.changed_submission = state.result == ProcessResult::Rejected ||
-            (unfinished && state.phase == 2 && state.fingerprint != work.fingerprint);
-        if (repair || state.result == ProcessResult::Rejected) state.result = ProcessResult::None;
+        if (!repair && state.result == ProcessResult::RejectedManifest && state.fingerprint == work.fingerprint)
+            return remember_result(ProcessResult::RejectedCatalog, "import_failed");
+
+        const bool rejected = state.result == ProcessResult::RejectedCatalog ||
+            state.result == ProcessResult::RejectedManifest;
+        work.changed_submission = rejected || (state.phase == 2 && state.fingerprint != work.fingerprint);
+        // A known rejection needs a new processing attempt, even if only catalog flags changed.
+        if (rejected) state.phase = 1;
+        if (repair || rejected) state.result = ProcessResult::None;
         // A confirmed destination can have been deleted. New sessions use
         // their own import; only an interrupted write resumes its saved target.
         if (!unfinished) {
@@ -1233,7 +1255,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             const bool newer = info.processed_at[0] && strcmp(state.processed_at, info.processed_at);
             if (kind == SleepHqImportStatusKind::Failure && same &&
                 (timed_out || (state.phase == 2 && newer)))
-                return remember_result(ProcessResult::Rejected, "import_failed");
+                return remember_result(ProcessResult::RejectedCatalog, "import_failed");
             if (timed_out) {
                 const bool success = kind == SleepHqImportStatusKind::Success;
                 // Phase 2 was saved after verifying the entire submission.
@@ -1486,7 +1508,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         const auto kind = sleephq_classify_import_status(info.status);
         if (kind == SleepHqImportStatusKind::Failure && strcmp(info.processed_at, state.processed_at))
-            return remember_result(ProcessResult::Rejected, "import_failed");
+            return remember_result(ProcessResult::RejectedCatalog, "import_failed");
         const bool completed = kind == SleepHqImportStatusKind::Success &&
             info.processed_at[0] && strcmp(info.processed_at, state.processed_at);
         work.process_unknown = false;
