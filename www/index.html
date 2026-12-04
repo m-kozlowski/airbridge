@@ -1128,8 +1128,6 @@ function uiValue(value) {
 function uiError(error) {
   if (error?.ui) return error.ui;
   const code = error?.message ?? error;
-  const held = /^remote_membership_unverified: (\d{4})(\d\d)(\d\d)$/.exec(code);
-  if (held) return uiMessage('error.remote_membership_unverified', {date:held.slice(1).join('-')});
   return UI_CATALOGS.en['error.' + code] ? uiMessage('error.' + code) : String(code ?? '');
 }
 
@@ -5814,8 +5812,6 @@ function syncCardStatus(id, state, fresh, requestError) {
   if (state.backlog_state === 'unconfigured' || state.sync_blocked === 'not_configured')
     return result('sync.configureFirst');
   if (state.state === 'unsupported') return result('sync.state.unsupported');
-  if (state.state === 'idle' && state.backlog_state !== 'error' &&
-      state.error?.startsWith('remote_membership_unverified: ')) return result('sync.state.pending');
   if (state.state === 'error' || state.error || state.backlog_state === 'error')
     return result('sync.failed', 'error');
   const waits = {offline:'sync.waitingWifi', not_idle:'sync.waitingStandby',
@@ -5836,6 +5832,8 @@ function syncCardStatus(id, state, fresh, requestError) {
     }
   }
   if (state.retry_pending) return result('sync.waitingRetry');
+  if (state.state === 'idle' && state.warning === 'import_failed')
+    return result('sync.failedDays', '', {count:state.failed_days, date:state.first_failed_day});
   if (state.state === 'pending') return result('sync.state.pending');
   if (state.backlog_state === 'confirming') return result('sync.awaitingConfirmation');
   if (state.backlog_state === 'ready') {

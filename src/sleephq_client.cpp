@@ -970,36 +970,33 @@ bool SleepHqClient::upload_file(const SleepHqUploadRequest &request,
     return upload_file_once(request, out, response);
 }
 
-bool SleepHqClient::list_team_files(uint32_t team_id,
-                                    uint32_t page,
-                                    uint32_t per_page,
-                                    SleepHqRemoteFileCallback callback,
-                                    void *ctx,
-                                    size_t &count,
-                                    bool &has_more,
-                                    const BackgroundOperationControl *operation,
-                                    const char *day_path, bool processed_only) {
+bool SleepHqClient::list_processed_day_files(uint32_t team_id,
+                                             uint32_t page,
+                                             SleepHqRemoteFileCallback callback,
+                                             void *ctx,
+                                             size_t &count,
+                                             bool &has_more,
+                                             const BackgroundOperationControl *operation,
+                                             const char *day_path) {
     count = 0;
     has_more = false;
-    if (!day_path || !*day_path || !team_id || !callback || per_page == 0 || per_page > 100) {
+    if (!day_path || !*day_path || !team_id || !callback) {
         set_error("bad_file_list_request");
         return false;
     }
     char path[96];
     snprintf(path, sizeof(path),
-             "/api/v1/teams/%lu/files?page=%lu&per_page=%lu",
+             "/api/v1/teams/%lu/files?page=%lu&per_page=100&processed=true",
              static_cast<unsigned long>(team_id),
-             static_cast<unsigned long>(page ? page : 1),
-             static_cast<unsigned long>(per_page));
+             static_cast<unsigned long>(page ? page : 1));
     SleepHqRemoteFileListStreamParser parser;
-    if (!parser.begin(per_page, callback, ctx)) {
+    if (!parser.begin(100, callback, ctx)) {
         set_error("bad_file_list_request");
         return false;
     }
     LargeTextBuffer filtered;
     if (!filtered.append(path) || !filtered.append("&path=") ||
-        !form_encode_append(filtered, day_path) ||
-        (processed_only && !filtered.append("&processed=true"))) {
+        !form_encode_append(filtered, day_path)) {
         set_error("request_alloc_failed");
         return false;
     }
@@ -1015,20 +1012,6 @@ bool SleepHqClient::list_import_files(uint32_t import_id, uint32_t page,
     SleepHqRemoteFileListStreamParser parser;
     if (!import_id || !parser.begin(100, callback, ctx)) {
         set_error("bad_file_list_request");
-        return false;
-    }
-    return read_list(path, parser, count, has_more, operation);
-}
-
-bool SleepHqClient::list_sessions(uint32_t date_id, uint32_t page,
-    SleepHqSessionCallback callback, void *ctx, size_t &count, bool &has_more,
-    const BackgroundOperationControl *operation) {
-    char path[96];
-    snprintf(path, sizeof(path), "/api/v1/machine_dates/%lu/sessions?page=%lu&per_page=100",
-             (unsigned long)date_id, (unsigned long)page);
-    SleepHqRemoteFileListStreamParser parser;
-    if (!date_id || !parser.begin_sessions(100, callback, ctx)) {
-        set_error("bad_session_list_request");
         return false;
     }
     return read_list(path, parser, count, has_more, operation);
@@ -1097,28 +1080,6 @@ bool SleepHqClient::list_team_machines(uint32_t team_id,
                               count, has_more);
 }
 
-bool SleepHqClient::get_machine_date(uint32_t machine_id,
-                                     const char *date,
-                                     SleepHqMachineDate &out,
-                                     const BackgroundOperationControl *operation) {
-    out = SleepHqMachineDate();
-    if (!machine_id || !date || strlen(date) != 10) {
-        set_error("bad_machine_date_request");
-        return false;
-    }
-    char path[80];
-    snprintf(path, sizeof(path),
-             "/api/v1/machines/%lu/machine_dates/%s",
-             static_cast<unsigned long>(machine_id),
-             date);
-    SleepHqHttpResponse response;
-    if (!request("GET", path, nullptr, nullptr, true, response,
-                 nullptr, nullptr, operation)) {
-        return false;
-    }
-    return parse_machine_date(response, out);
-}
-
 bool SleepHqClient::process_import(uint32_t import_id,
                                    const BackgroundOperationControl *operation) {
     char path[64];
@@ -1158,17 +1119,6 @@ bool SleepHqClient::parse_machine_list(const SleepHqHttpResponse &response,
                                                     has_more,
                                                     error,
                                                     sizeof(error));
-    if (!ok) set_error(error);
-    return ok;
-}
-
-bool SleepHqClient::parse_machine_date(const SleepHqHttpResponse &response,
-                                       SleepHqMachineDate &out) {
-    char error[AC_SLEEPHQ_ERROR_MAX] = {};
-    const bool ok = sleephq_parse_machine_date_json(response.body.c_str(),
-                                                   out,
-                                                   error,
-                                                   sizeof(error));
     if (!ok) set_error(error);
     return ok;
 }

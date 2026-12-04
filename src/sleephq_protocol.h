@@ -15,7 +15,6 @@ static constexpr size_t AC_SLEEPHQ_SECRET_MAX = 193;
 static constexpr size_t AC_SLEEPHQ_ID_MAX = 21;
 static constexpr size_t AC_SLEEPHQ_ERROR_MAX = 96;
 static constexpr size_t AC_SLEEPHQ_STATUS_MAX = 32;
-static constexpr size_t AC_SLEEPHQ_SERIAL_MAX = 33;
 static constexpr size_t AC_SLEEPHQ_HTTP_RESPONSE_MAX = 16 * 1024;
 static constexpr size_t AC_SLEEPHQ_CONTENT_HASH_MAX = 33;
 
@@ -39,7 +38,6 @@ using SleepHqImportCallback = bool (*)(void *ctx, const SleepHqImportInfo &impor
 
 struct SleepHqRemoteFile {
     uint32_t id = 0;
-    uint32_t origin_import = 0;
     uint64_t size = 0;
     char name[AC_STORAGE_NAME_MAX] = {};
     char path[AC_STORAGE_PATH_MAX] = {};
@@ -48,20 +46,7 @@ struct SleepHqRemoteFile {
 
 struct SleepHqMachine {
     uint32_t id = 0;
-    char serial_number[AC_SLEEPHQ_SERIAL_MAX] = {};
 };
-
-struct SleepHqMachineDate {
-    uint32_t id = 0;
-    uint32_t machine_id = 0;
-    char date[11] = {};
-};
-
-struct SleepHqSession {
-    uint32_t machine, date, native_start;
-    bool active;
-};
-using SleepHqSessionCallback = bool (*)(void *, const SleepHqSession &);
 
 using SleepHqRemoteFileCallback =
     bool (*)(void *ctx, const SleepHqRemoteFile &file);
@@ -75,7 +60,6 @@ public:
     bool begin_imports(uint32_t per_page, SleepHqImportCallback callback,
                        void *ctx);
     bool begin_import(SleepHqImportInfo &result);
-    bool begin_sessions(uint32_t per_page, SleepHqSessionCallback callback, void *ctx);
     bool feed(const uint8_t *data, size_t size);
     bool finish(size_t &count, bool &has_more,
                 char *error, size_t error_size);
@@ -101,7 +85,6 @@ private:
     uint32_t per_page_ = 0;
     SleepHqRemoteFileCallback callback_ = nullptr;
     SleepHqImportCallback import_callback_ = nullptr;
-    SleepHqSessionCallback session_callback_ = nullptr;
     void *ctx_ = nullptr;
     size_t count_ = 0;
 
@@ -130,11 +113,6 @@ bool sleephq_parse_machine_list_json(const char *json,
                                      void *ctx,
                                      size_t &count,
                                      bool &has_more,
-                                     char *error,
-                                     size_t error_size);
-
-bool sleephq_parse_machine_date_json(const char *json,
-                                     SleepHqMachineDate &out,
                                      char *error,
                                      size_t error_size);
 

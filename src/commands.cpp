@@ -415,6 +415,10 @@ static void __attribute__((noinline)) command_export(
                         String(sleephq_status.import_status);
         if (sleephq_status.current_day[0])
             response += " day=" + String(sleephq_status.current_day);
+        if (sleephq_status.failed_days) {
+            response += " warning=import_failed first=" + String(sleephq_status.first_failed_day);
+            response += " failed_days=" + String(sleephq_status.failed_days);
+        }
         if (sleephq_status.last_error[0])
             response += " error=" + String(sleephq_status.last_error);
         response += "\n";

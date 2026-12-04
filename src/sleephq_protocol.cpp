@@ -57,8 +57,6 @@ bool status_contains_failure_token(const char *status) {
 bool parse_remote_file_item(JsonVariantConst item, SleepHqRemoteFile &file) {
     JsonVariantConst attr = item["attributes"];
     json_variant_to_uint32(attr["id"], file.id);
-    if (!strcmp(json_string_or_empty(attr["added_by_type"]), "Import"))
-        json_variant_to_uint32(attr["added_by_id"], file.origin_import);
     if (!json_string_to_u64(attr["size"], file.size)) file.size = UINT64_MAX;
     copy_cstr(file.name, sizeof(file.name),
               json_string_or_empty(attr["name"]));
@@ -93,7 +91,6 @@ bool SleepHqRemoteFileListStreamParser::begin(
     per_page_ = per_page;
     callback_ = callback;
     import_callback_ = nullptr;
-    session_callback_ = nullptr;
     ctx_ = ctx;
     count_ = 0;
     single_import_ = false;
@@ -120,14 +117,6 @@ bool SleepHqRemoteFileListStreamParser::begin_imports(
         return false;
     import_callback_ = callback;
     return callback || fail("bad_import_list_request");
-}
-
-bool SleepHqRemoteFileListStreamParser::begin_sessions(
-    uint32_t per_page, SleepHqSessionCallback callback, void *ctx) {
-    if (!callback || !begin(per_page, [](void *, const SleepHqRemoteFile &) { return true; }, ctx))
-        return false;
-    session_callback_ = callback;
-    return true;
 }
 
 bool SleepHqRemoteFileListStreamParser::begin_import(SleepHqImportInfo &result) {
@@ -232,19 +221,7 @@ bool SleepHqRemoteFileListStreamParser::publish_item() {
     const DeserializationError err = deserializeJson(doc, item_.c_str());
     if (err) return fail("file_list_json_parse");
 
-    if (session_callback_) {
-        auto attr = doc["attributes"].as<JsonObjectConst>();
-        SleepHqSession session{};
-        if (!json_variant_to_uint32(attr["machine_id"], session.machine) ||
-            !json_variant_to_uint32(attr["machine_date_id"], session.date) ||
-            attr["archived_at"].isUnbound() || !attr["omitted"].is<bool>())
-            return fail("session_list_invalid");
-        session.active = attr["archived_at"].isNull() && !attr["omitted"].as<bool>();
-        // AirSense 10 uses the native EDF civil timestamp for this key, even
-        // when started_at is returned in a different timezone.
-        json_variant_to_uint32(attr["device_session_key"], session.native_start);
-        if (!session_callback_(ctx_, session)) return fail("session_list_invalid");
-    } else if (import_callback_) {
+    if (import_callback_) {
         SleepHqImportInfo import;
         if (!parse_import_item(doc.as<JsonVariantConst>(), import) ||
             !import_callback_(ctx_, import)) return fail("import_list_item_failed");
@@ -466,10 +443,6 @@ bool sleephq_parse_machine_list_json(const char *json,
             id = item["attributes"]["id"];
             (void)json_variant_to_uint32(id, machine.id);
         }
-        copy_cstr(machine.serial_number,
-                  sizeof(machine.serial_number),
-                  json_string_or_empty(
-                      item["attributes"]["serial_number"]));
         if (!callback(ctx, machine)) {
             set_error(error, error_size, "machine_list_callback_failed");
             return false;
@@ -478,54 +451,6 @@ bool sleephq_parse_machine_list_json(const char *json,
     }
 
     has_more = count >= per_page;
-    set_error(error, error_size, "");
-    return true;
-}
-
-bool sleephq_parse_machine_date_json(const char *json,
-                                     SleepHqMachineDate &out,
-                                     char *error,
-                                     size_t error_size) {
-    out = SleepHqMachineDate();
-    if (!json) {
-        set_error(error, error_size, "bad_machine_date_request");
-        return false;
-    }
-
-    JsonAllocator allocator;
-    JsonDocument doc(&allocator);
-    DeserializationError err = deserializeJson(doc, json);
-    if (err) {
-        set_error(error, error_size, "machine_date_json_parse");
-        return false;
-    }
-
-    // SleepHQ returns HTTP 200 with an explicit null data member for an
-    // absent machine date. A missing member or malformed envelope is an error.
-    if (!doc["data"].isUnbound() && doc["data"].isNull()) {
-        set_error(error, error_size, "");
-        return true;
-    }
-    JsonObjectConst data = doc["data"].as<JsonObjectConst>();
-    if (data.isNull()) {
-        set_error(error, error_size, "machine_date_missing");
-        return false;
-    }
-
-    JsonVariantConst id = data["id"];
-    if (!json_variant_to_uint32(id, out.id)) {
-        id = data["attributes"]["id"];
-        (void)json_variant_to_uint32(id, out.id);
-    }
-    (void)json_variant_to_uint32(data["attributes"]["machine_id"],
-                                 out.machine_id);
-    copy_cstr(out.date,
-              sizeof(out.date),
-              json_string_or_empty(data["attributes"]["date"]));
-    if (!out.id || !out.date[0]) {
-        set_error(error, error_size, "machine_date_incomplete");
-        return false;
-    }
     set_error(error, error_size, "");
     return true;
 }

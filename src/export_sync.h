@@ -87,6 +87,8 @@ struct SleepHqStatus {
     char current_day[9];
     char import_status[32];
     char last_error[96];
+    uint32_t failed_days;
+    char first_failed_day[9];
     bool retry_pending;
     uint32_t retry_at_epoch;
     Activity activity;

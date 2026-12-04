@@ -1288,7 +1288,7 @@ static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt,
             "catalog_not_ready", "catalog_read", "storage_unavailable", "state_directory",
             "local_open", "local_read_short", "inflight_write", "inflight_remove",
             "done_marker_write", "source_changed", "source_read_failed", "day_not_ready",
-            "remote_inventory_changed", "remote_inventory_alloc", "hash_buffer_alloc",
+            "remote_inventory_changed", "hash_buffer_alloc",
         };
         for (const char *value : transient)
             if (strcmp(error, value) == 0) { retryable = true; break; }
@@ -1448,8 +1448,10 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     };
     const bool supplement = sleephq_retry.supplement;
     char held_day[9]{};
+    uint32_t failed_days = 0;
     auto continue_after_date = [&](bool ok) {
-        if (ok || strcmp(error, "remote_membership_unverified")) return ok;
+        if (ok || strcmp(error, "import_failed")) return ok;
+        ++failed_days;
         if (!held_day[0]) copy_text(held_day, sizeof(held_day), progress.current_day);
         Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Day %s pending: %s\n", progress.current_day, error);
         error[0] = 0;
@@ -1461,6 +1463,11 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     }));
     bool backlog_changed = changes.other_entries;
     aircannect::LargeTextBuffer visited(65536, 4096);
+    // A resumed legacy journal also appears in the catalog loop.
+    if (failed_days && !visited.append(held_day, sizeof(held_day))) {
+        copy_text(error, sizeof(error), "day_inventory_alloc");
+        success = false;
+    }
     uint32_t selected_days = 0, waiting_sessions = 0;
     uint32_t first = catalog.entries;
     for (uint32_t i = supplement ? 0 : catalog.entries; success && i > 0; i--) {
@@ -1509,7 +1516,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     if (success) success = step([&] {
         return shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
     });
-    if (backlog_changed) {
+    if (backlog_changed || failed_days) {
         for (uint32_t n = 0; n < backlog_entry_count; ++n)
             backlog_entries[n].flags &= ~SHQ_VALID;
         portENTER_CRITICAL(&sleephq_status_mux);
@@ -1537,19 +1544,21 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         completed_backlog(run, catalog, files_revision, waiting_sessions);
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(&sleephq_status_mux);
-    if (!held_day[0]) sleephq_status.last_sync_epoch = epoch;
+    sleephq_status.last_sync_epoch = epoch;
     sleephq_status.current_day[0] = 0;
     if (!request.from_day[0] && !held_day[0]) sleephq_status.backlog = completed;
-    if (held_day[0]) snprintf(sleephq_status.last_error, sizeof(sleephq_status.last_error),
-                             "remote_membership_unverified: %s", held_day);
-    else sleephq_status.last_error[0] = 0;
-    capture_run_outcome(sleephq_status.last_run, sleephq_status, !held_day[0], epoch);
+    if (!supplement) {
+        sleephq_status.failed_days = failed_days;
+        copy_text(sleephq_status.first_failed_day, sizeof(sleephq_status.first_failed_day), held_day);
+    }
+    sleephq_status.last_error[0] = 0;
+    capture_run_outcome(sleephq_status.last_run, sleephq_status, true, epoch);
     __atomic_store_n(&sleephq_status.state, State::Idle, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&sleephq_status_mux);
     publish_change();
     reset_sleephq_retry(config_revision);
     run.sleephq_progress = nullptr;
-    return !held_day[0];
+    return true;
 }
 
 static bool check_smb(RunContext &run, char *error, size_t error_size) {

@@ -83,22 +83,18 @@ public:
                      const BackgroundOperationControl *operation = nullptr);
     bool upload_file(const SleepHqUploadRequest &request,
                      SleepHqUploadResult &out);
-    bool list_team_files(uint32_t team_id,
-                         uint32_t page,
-                         uint32_t per_page,
-                         SleepHqRemoteFileCallback callback,
-                         void *ctx,
-                         size_t &count,
-                         bool &has_more,
-                         const BackgroundOperationControl *operation,
-                         const char *day_path, bool processed_only);
+    bool list_processed_day_files(uint32_t team_id,
+                                  uint32_t page,
+                                  SleepHqRemoteFileCallback callback,
+                                  void *ctx,
+                                  size_t &count,
+                                  bool &has_more,
+                                  const BackgroundOperationControl *operation,
+                                  const char *day_path);
     bool list_import_files(uint32_t import_id, uint32_t page,
                            SleepHqRemoteFileCallback callback, void *ctx,
                            size_t &count, bool &has_more,
                            const BackgroundOperationControl *operation = nullptr);
-    bool list_sessions(uint32_t date_id, uint32_t page, SleepHqSessionCallback callback,
-                       void *ctx, size_t &count, bool &has_more,
-                       const BackgroundOperationControl *operation);
     bool list_team_machines(uint32_t team_id,
                             uint32_t page,
                             uint32_t per_page,
@@ -107,10 +103,6 @@ public:
                             size_t &count,
                             bool &has_more,
                             const BackgroundOperationControl *operation = nullptr);
-    bool get_machine_date(uint32_t machine_id,
-                          const char *date,
-                          SleepHqMachineDate &out,
-                          const BackgroundOperationControl *operation = nullptr);
     bool process_import(
         uint32_t import_id,
         const BackgroundOperationControl *operation = nullptr);
@@ -176,8 +168,6 @@ private:
                             void *ctx,
                             size_t &count,
                             bool &has_more);
-    bool parse_machine_date(const SleepHqHttpResponse &response,
-                            SleepHqMachineDate &out);
     bool upload_file_once(const SleepHqUploadRequest &request,
                           SleepHqUploadResult &out,
                           SleepHqHttpResponse &response);
