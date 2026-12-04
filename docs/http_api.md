@@ -287,9 +287,9 @@ If SleepHQ rejects processing for one or more CPAP dates, the pass continues
 through the remaining dates and oximetry. Its result has
 `sleephq.warning="import_failed"`, `first_failed_day` (YYYYMMDD) and
 `failed_days` (count). A completed pass updates `last_sync_epoch` and the
-backlog. Rejected dates retain this warning until repair or a change
-to their session identities in the catalog. A previously timed-out date still
-processing contributes to the backlog. Only rejected dates count towards `failed_days`.
+backlog. AirBridge retries a rejected date when you run a repair or the
+recordings for that date change. A previously timed-out date still processing
+contributes to the backlog. Only rejected dates count towards `failed_days`.
 
 ```sh
 curl --anyauth -u "$AUTH" -X POST "$BASE/api/export/sleephq"
