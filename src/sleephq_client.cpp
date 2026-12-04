@@ -66,6 +66,9 @@ void note_operation_progress(
 
 SleepHqClient::~SleepHqClient() {
     disconnect();
+    if (tls_connections_ || requests_sent_)
+        Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] HTTPS requests=%u tls_connections=%u\n",
+                  unsigned(requests_sent_), unsigned(tls_connections_));
 }
 
 void SleepHqClient::set_error(const char *error) {
@@ -136,7 +139,10 @@ bool SleepHqClient::operation_allows(
 
 esp_err_t SleepHqClient::http_event(esp_http_client_event_t *event) {
     auto *self = static_cast<SleepHqClient *>(event->user_data);
-    if (!self || !self->operation_) return ESP_OK;
+    if (!self) return ESP_OK;
+    if (event->event_id == HTTP_EVENT_ON_CONNECTED) ++self->tls_connections_;
+    if (event->event_id == HTTP_EVENT_HEADERS_SENT) ++self->requests_sent_;
+    if (!self->operation_) return ESP_OK;
 
     if (event->event_id == HTTP_EVENT_ON_CONNECTED ||
         event->event_id == HTTP_EVENT_ON_HEADER ||
@@ -157,8 +163,7 @@ bool SleepHqClient::open_request(
     const char *content_type,
     bool authorize,
     uint64_t content_length,
-    const BackgroundOperationControl *operation,
-    bool close_after) {
+    const BackgroundOperationControl *operation) {
     snprintf(last_request_, sizeof(last_request_), "%s %s",
              method ? method : "GET", path ? path : "/");
     last_http_status_ = 0;
@@ -237,8 +242,7 @@ bool SleepHqClient::open_request(
         esp_http_client_set_header(client_, "Accept",
             "application/vnd.api+json, application/json") == ESP_OK &&
         esp_http_client_set_header(client_, "Accept-Encoding", "identity") == ESP_OK &&
-        esp_http_client_set_header(client_, "Connection",
-            close_after ? "close" : "keep-alive") == ESP_OK &&
+        esp_http_client_set_header(client_, "Connection", "keep-alive") == ESP_OK &&
         esp_http_client_set_header(client_, "Content-Type",
             content_type ? content_type : "application/json") == ESP_OK &&
         (auth_header == ESP_OK ||
@@ -461,13 +465,11 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
     }
 
     operation_ = nullptr;
+    if (!esp_http_client_is_persistent_connection(client_)) disconnect();
     if (!successful_status) {
         snprintf(last_error_, sizeof(last_error_), "http_%d", out.status);
-        disconnect();
         return false;
     }
-    if (!esp_http_client_is_persistent_connection(client_)) disconnect();
-
     return true;
 }
 
@@ -491,7 +493,6 @@ bool SleepHqClient::request(const char *method,
     if (!authorize || !out.unauthorized) return false;
 
     access_token_.clear();
-    disconnect();
     if (!authenticate(operation)) return false;
     return raw_request(method, path, body, content_type, true, out,
                        body_callback, body_ctx, operation);
@@ -735,7 +736,6 @@ bool SleepHqClient::attach_file(const SleepHqAttachRequest &attach,
     const bool request_ok = request("POST", api_path, body.c_str(),
                                     content_type, true, response,
                                     nullptr, nullptr, operation);
-    disconnect();
     if (!request_ok) {
         return false;
     }
@@ -813,7 +813,7 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
     snprintf(content_type, sizeof(content_type),
              "multipart/form-data; boundary=%s", boundary);
     if (!open_request("POST", api_path, content_type, true, content_length,
-                      request.operation, true)) {
+                      request.operation)) {
         return false;
     }
 
@@ -947,7 +947,6 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
                   static_cast<unsigned long long>(out.bytes),
                   static_cast<unsigned long>(upload_elapsed_ms));
     }
-    disconnect();
     return response_ok;
 }
 
@@ -962,7 +961,6 @@ bool SleepHqClient::upload_file(const SleepHqUploadRequest &request,
     if (!response.unauthorized) return false;
 
     access_token_.clear();
-    disconnect();
     if (!request.reset || !request.reset(request.ctx) ||
         !authenticate(request.operation)) {
         return false;

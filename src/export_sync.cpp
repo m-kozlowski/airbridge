@@ -1448,9 +1448,16 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     };
     const bool supplement = sleephq_retry.supplement;
     char held_day[9]{};
+    bool processing_pending = false;
     uint32_t failed_days = 0;
     auto continue_after_date = [&](bool ok) {
-        if (ok || strcmp(error, "import_failed")) return ok;
+        if (ok) return true;
+        if (!strcmp(error, "import_still_processing")) {
+            processing_pending = true;
+            error[0] = 0;
+            return true;
+        }
+        if (strcmp(error, "import_failed")) return false;
         ++failed_days;
         if (!held_day[0]) copy_text(held_day, sizeof(held_day), progress.current_day);
         Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Day %s pending: %s\n", progress.current_day, error);
@@ -1464,7 +1471,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     bool backlog_changed = changes.other_entries;
     aircannect::LargeTextBuffer visited(65536, 4096);
     // A resumed legacy journal also appears in the catalog loop.
-    if (failed_days && !visited.append(held_day, sizeof(held_day))) {
+    if ((failed_days || processing_pending) && !visited.append(progress.current_day, sizeof(held_day))) {
         copy_text(error, sizeof(error), "day_inventory_alloc");
         success = false;
     }
@@ -1516,7 +1523,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     if (success) success = step([&] {
         return shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
     });
-    if (backlog_changed || failed_days) {
+    if (backlog_changed || failed_days || processing_pending) {
         for (uint32_t n = 0; n < backlog_entry_count; ++n)
             backlog_entries[n].flags &= ~SHQ_VALID;
         portENTER_CRITICAL(&sleephq_status_mux);
@@ -1540,13 +1547,13 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     }
 
     // A range repair proves only its selected days, never the global queue.
-    const Backlog completed = held_day[0] || supplement || request.from_day[0] ? Backlog{} :
+    const Backlog completed = failed_days || processing_pending || supplement || request.from_day[0] ? Backlog{} :
         completed_backlog(run, catalog, files_revision, waiting_sessions);
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(&sleephq_status_mux);
     sleephq_status.last_sync_epoch = epoch;
     sleephq_status.current_day[0] = 0;
-    if (!request.from_day[0] && !held_day[0]) sleephq_status.backlog = completed;
+    if (!request.from_day[0] && !failed_days && !processing_pending) sleephq_status.backlog = completed;
     if (!supplement) {
         sleephq_status.failed_days = failed_days;
         copy_text(sleephq_status.first_failed_day, sizeof(sleephq_status.first_failed_day), held_day);

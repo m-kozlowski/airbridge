@@ -143,8 +143,7 @@ private:
     bool open_request(const char *method, const char *path,
                       const char *content_type, bool authorize,
                       uint64_t content_length,
-                      const BackgroundOperationControl *operation,
-                      bool close_after = false);
+                      const BackgroundOperationControl *operation);
     static esp_err_t http_event(esp_http_client_event_t *event);
     bool tls_heap_available();
     bool operation_allows(const BackgroundOperationControl *operation);
@@ -180,6 +179,7 @@ private:
     SleepHqConfig config_;
     esp_http_client_handle_t client_ = nullptr;
     size_t header_capacity_ = 0;
+    uint32_t tls_connections_ = 0, requests_sent_ = 0;
     const BackgroundOperationControl *operation_ = nullptr;
     LargeTextBuffer access_token_;
     char last_error_[AC_SLEEPHQ_ERROR_MAX] = {};

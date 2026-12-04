@@ -562,9 +562,12 @@ struct DaySnapshot {
     }
 };
 
+enum class ProcessResult : uint8_t { None, Rejected, TimedOut };
+
 struct DayState {
     uint32_t import_id = 0, team_id = 0, fingerprint = 0;
     uint8_t phase = 0; // 0 confirmed, 1 preparing files, 2 process submitted/unknown
+    ProcessResult result = ProcessResult::None;
     char processed_at[32] = {};
 };
 
@@ -585,10 +588,13 @@ static JournalLoad load_day(SdStorage::Session &storage, const StatePaths &paths
     if (loaded == ExportRecords::State::Missing) return JournalLoad::Missing;
     const bool valid = loaded == ExportRecords::State::Ready && size == sizeof(b) &&
         !memcmp(b, "ABHD", 4) && b[4] == 1 && b[5] <= 2 &&
+        b[6] <= uint8_t(ProcessResult::TimedOut) &&
+        (!b[6] || (b[5] && SdStorage::get_le32(b + 8) && SdStorage::get_le32(b + 12))) &&
         !memcmp(b + 52, day, 8) && b[51] == 0 &&
         SdStorage::get_le32(b + 60) == crc32_ieee(b, 60);
     if (valid) {
         state.phase = b[5];
+        state.result = static_cast<ProcessResult>(b[6]);
         state.import_id = SdStorage::get_le32(b + 8);
         state.team_id = SdStorage::get_le32(b + 12);
         state.fingerprint = SdStorage::get_le32(b + 16);
@@ -612,6 +618,7 @@ static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
     memcpy(b, "ABHD", 4);
     b[4] = 1;
     b[5] = state.phase;
+    b[6] = uint8_t(state.result);
     SdStorage::put_le32(b + 8, state.import_id);
     SdStorage::put_le32(b + 12, state.team_id);
     SdStorage::put_le32(b + 16, state.fingerprint);
@@ -747,8 +754,14 @@ static bool missing_import(const SleepHqClient &client) {
 static bool wait_import(SleepHqClient &client, uint32_t id,
                          BackgroundOperationControl &operation, SleepHqImportInfo &info,
                          const char *previous, Progress &progress, ProgressCallback callback,
-                         void *context, char *error, size_t error_size) {
-    const uint32_t started = millis();
+                         void *context, char *error, size_t error_size,
+                         uint32_t *retained_deadline = nullptr) {
+    uint32_t local_deadline = 0;
+    uint32_t &deadline = retained_deadline ? *retained_deadline : local_deadline;
+    if (!deadline) {
+        deadline = millis() + IMPORT_POLL_TIMEOUT_MS;
+        if (!deadline) deadline = 1;
+    }
     for (;;) {
         if (!operation_allows(operation, error, error_size)) return false;
         if (!network_request(progress, operation, [&] { return client.get_import(id, info, &operation); })) {
@@ -770,7 +783,7 @@ static bool wait_import(SleepHqClient &client, uint32_t id,
             (!previous || (info.processed_at[0] && strcmp(previous, info.processed_at))))
             return true;
         if (!previous && status_needs_process(info.status)) return true;
-        if (millis() - started >= IMPORT_POLL_TIMEOUT_MS) {
+        if (int32_t(millis() - deadline) >= 0) {
             set_error(error, error_size, "import_process_timeout");
             return false;
         }
@@ -821,6 +834,7 @@ struct Run::DayWork {
     bool resuming_target = false;
     bool changed_submission = false;
     bool remote_done = false;
+    uint32_t wait_deadline = 0;
     uint32_t remote_page = 1, fingerprint = 0, confirm_index = 0;
     size_t file_index = 0;
     uint32_t uploaded_before = 0, present_before = 0, attached_before = 0;
@@ -830,6 +844,7 @@ struct Run::DayWork {
 
     void advance(Phase next) {
         phase = next;
+        wait_deadline = 0;
         remote_page = 1;
         remote_done = false;
     }
@@ -1090,6 +1105,23 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     auto &legacy = work.legacy;
     auto &info = work.info;
     using Phase = DayWork::Phase;
+    auto remember_result = [&](ProcessResult result, const char *reason) {
+        state.result = result;
+        state.fingerprint = work.fingerprint;
+        const bool saved = save_day(storage, paths, day, state);
+        if (changes && saved) changes->other_entries = true;
+        set_error(error, error_size, saved ? reason : "inflight_write");
+        return false;
+    };
+    auto wait_for_day = [&](const char *previous) {
+        if (wait_import(client_, state.import_id, operation, info, previous,
+                        progress, callback, context, error, error_size, &work.wait_deadline)) return true;
+        if (!strcmp(error, "import_failed"))
+            return remember_result(ProcessResult::Rejected, "import_failed");
+        if (!strcmp(error, "import_process_timeout"))
+            return remember_result(ProcessResult::TimedOut, "import_process_timeout");
+        return false;
+    };
     if (work.phase == Phase::Start) {
 
         const auto loaded = load_day(storage, paths, day, state);
@@ -1131,23 +1163,31 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         for (size_t i = 0; i < snapshot.files.count; ++i)
             if (!hash_one(i)) return false;
         work.fingerprint = manifest_fingerprint(snapshot.files);
-        work.changed_submission = unfinished && state.phase == 2 && state.fingerprint != work.fingerprint;
+        if (!repair && state.result == ProcessResult::Rejected && state.fingerprint == work.fingerprint) {
+            set_error(error, error_size, "import_failed");
+            return false;
+        }
+        // Keep the rejection on disk until repair or changed input makes progress.
+        work.changed_submission = state.result == ProcessResult::Rejected ||
+            (unfinished && state.phase == 2 && state.fingerprint != work.fingerprint);
+        if (repair || state.result == ProcessResult::Rejected) state.result = ProcessResult::None;
         // A confirmed destination can have been deleted. New sessions use
         // their own import; only an interrupted write resumes its saved target.
         if (!unfinished) {
             state.import_id = 0;
             state.phase = 1;
         }
-        if (!save_day(storage, paths, day, state)) {
+        if (!unfinished && !save_day(storage, paths, day, state)) {
             set_error(error, error_size, "inflight_write");
             return false;
         }
-        if (changes) changes->other_entries = true;
+        if (changes && !unfinished) changes->other_entries = true;
         work.advance(Phase::Existing);
     }
-    if (work.phase == Phase::Existing) {
-        checkpoint(progress, WorkStage::ExistingImport, "existing_import");
-        if (!team_id_ && !network_request(progress, operation, [&] { return client_.resolve_team_id(team_id_, &operation); })) {
+    auto select_team = [&] {
+        if (!team_id_ && !network_request(progress, operation, [&] {
+                return client_.resolve_team_id(team_id_, &operation);
+            })) {
             set_error(error, error_size, client_.last_error());
             return false;
         }
@@ -1155,8 +1195,14 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             set_error(error, error_size, "import_team_changed");
             return false;
         }
+        return true;
+    };
+    if (work.phase == Phase::Existing) {
+        checkpoint(progress, WorkStage::ExistingImport, "existing_import");
+        if (state.result != ProcessResult::TimedOut && !select_team()) return false;
         if (!state.import_id && work.migrating && legacy.team_id == team_id_) {
             state.import_id = legacy.import_id;
+            state.team_id = legacy.team_id;
             state.phase = 1;
         }
         if (state.import_id) {
@@ -1169,16 +1215,39 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 }
                 state.import_id = 0;
                 state.phase = 1;
-            } else if (info.id != state.import_id || info.team_id != team_id_) {
+            } else if (info.id != state.import_id || info.team_id != state.team_id ||
+                       (team_id_ && team_id_ != state.team_id)) {
                 set_error(error, error_size, "import_team_changed");
                 return false;
             }
         }
+        if (state.import_id && !repair) {
+            const auto kind = sleephq_classify_import_status(info.status);
+            const bool same = state.fingerprint == work.fingerprint;
+            const bool timed_out = state.result == ProcessResult::TimedOut;
+            const bool newer = info.processed_at[0] && strcmp(state.processed_at, info.processed_at);
+            if (kind == SleepHqImportStatusKind::Failure && same &&
+                (timed_out || (state.phase == 2 && newer)))
+                return remember_result(ProcessResult::Rejected, "import_failed");
+            if (timed_out) {
+                const bool success = kind == SleepHqImportStatusKind::Success;
+                // Phase 2 was saved after verifying the entire submission.
+                const bool finished = state.phase == 2 ? success && newer :
+                    success || status_needs_process(info.status);
+                if (kind != SleepHqImportStatusKind::Failure && !finished) {
+                    set_error(error, error_size, "import_still_processing");
+                    return false;
+                }
+                if (state.phase == 2 && success && same) work.advance(Phase::Confirm);
+            }
+        }
+        state.result = ProcessResult::None;
         work.resuming_target = state.import_id != 0;
-        work.advance(Phase::Probe);
+        if (work.phase == Phase::Existing) work.advance(Phase::Probe);
     }
 
     if (work.phase == Phase::Probe) {
+        if (!team_id_ && !select_team()) return false;
         checkpoint(progress, WorkStage::Discovery, "day_files");
         if (!work.match_files(client_, team_id_, operation, progress)) {
             set_error(error, error_size, client_.last_error());
@@ -1231,8 +1300,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
 
         progress.phase = "import_status";
-        if (!wait_import(client_, state.import_id, operation, info, nullptr,
-                         progress, callback, context, error, error_size)) return false;
+        if (!wait_for_day(nullptr)) return false;
         work.advance(Phase::Target);
     }
     if (work.phase == Phase::Target) {
@@ -1409,6 +1477,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             return false;
         }
         const auto kind = sleephq_classify_import_status(info.status);
+        if (kind == SleepHqImportStatusKind::Failure && strcmp(info.processed_at, state.processed_at))
+            return remember_result(ProcessResult::Rejected, "import_failed");
         const bool completed = kind == SleepHqImportStatusKind::Success &&
             info.processed_at[0] && strcmp(info.processed_at, state.processed_at);
         work.process_unknown = false;
@@ -1428,8 +1498,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         work.advance(Phase::WaitProcess);
     }
     if (work.phase == Phase::WaitProcess) {
-        if (!wait_import(client_, state.import_id, operation, info, state.processed_at,
-                         progress, callback, context, error, error_size)) return false;
+        if (!wait_for_day(state.processed_at)) return false;
         work.advance(Phase::Confirm);
     }
     if (!verify_source(source, operation, error, error_size)) return false;
