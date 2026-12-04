@@ -1,6 +1,7 @@
 #pragma once
 
 #include "edf_pending.h"
+#include "edf_day_set.h"
 #include "debug_log.h"
 #include "storage_bank_file.h"
 #include "storage_month.h"
@@ -276,16 +277,18 @@ inline SdStorage::CleanupResult cleanup(fs::FS &fs, Cleanup &state) {
     }
     return advance();
 }
-inline bool inventory(fs::FS &fs, const char *after, Record *selected, uint32_t &count) {
+inline bool inventory(fs::FS &fs, const char *after, Record *selected, uint32_t &count,
+                      EdfDaySet *days = nullptr) {
     StorageMonths::Owned<Table> work;
     if (!work.value || !imported(fs, *work.value)) return false;
-    struct Inventory { const char *after; Record *selected; uint32_t count = 0; } state{after, selected};
+    struct Inventory { const char *after; Record *selected; EdfDaySet *days; uint32_t count = 0; } state{after, selected, days};
     const bool valid = Table::each(fs, Root, *work.value, [](const Table::Row &row, void *context) {
         auto &s = *static_cast<Inventory *>(context);
         if (!row.present || strlen(row.key) != 15) return true;
         Record record;
         if (!decode(row.data, row.size, record) || strcmp(row.key, record.prefix)) return false;
         ++s.count;
+        if (s.days) s.days->add(record.native_day);
         if (s.selected && strcmp(record.prefix, s.after) > 0 &&
             (!s.selected->prefix[0] || strcmp(record.prefix, s.selected->prefix) < 0)) *s.selected = record;
         return true;

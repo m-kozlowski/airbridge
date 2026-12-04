@@ -1,6 +1,7 @@
 #pragma once
 
 #include "edf_catalog.h"
+#include "edf_day_set.h"
 #include "sd_storage.h"
 
 namespace EdfCatalog::Sources {
@@ -53,7 +54,13 @@ uint32_t revision();
 void force_recheck();
 void invalidate();
 // Recorder holds SD ownership after appending one new catalog ordinal.
-bool resume_append(const Entry &entry);
+bool resume_append(const Entry &entry, uint16_t day);
+// Recorder publications. Unknown STR inventory conservatively covers all days.
+void pending_str_days(const EdfDaySet &days);
+void pending_str_added(uint16_t day, bool first);
+void str_committed(uint16_t day);
+// Returns the covered catalog generation (zero for unknown) and excluded dates.
+uint32_t append_dates(uint32_t version, size_t count, uint32_t generation, EdfDaySet &dates);
 // The one-day append retained both rows and presence for [0, count) from version.
 // Readiness and card revisions still gate consumption of the completed inventory.
 bool retains_prefix(uint32_t version, size_t count);

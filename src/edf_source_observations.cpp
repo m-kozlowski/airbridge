@@ -48,7 +48,11 @@ uint64_t verified_epoch = 0;
 uint32_t verified_mount = 0, verified_files = 0, verified_catalog_files = 0, verified_force = 0, verified_request = 0;
 uint32_t verified_count = 0;
 // Only resume_append carries evidence for earlier ordinals across an audit.
-uint32_t append_base = 0, unchanged_prefix = 0;
+uint32_t append_base = 0, unchanged_prefix = 0, append_generation = 0;
+uint32_t append_latest = 0;
+EdfDaySet changed_days;
+EdfDaySet pending_days{{}, 0, true};
+uint32_t pending_mount = 0, pending_files = 0;
 uint32_t last_full_force = 0;
 uint32_t focus_dates[MAX_FOCUS_DAYS] = {};
 uint16_t focus_count = 0, checked_dates = 0;
@@ -131,17 +135,25 @@ static uint16_t date_bit(uint32_t date) {
         if (focus_dates[i] == date) return uint16_t(1u << i);
     return 0;
 }
+// Sample storage before taking the source publication lock.
+struct SourceStorage {
+    uint64_t epoch = SdStorage::card_epoch();
+    uint32_t mount = SdStorage::mount_revision();
+    uint32_t files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
+    uint32_t catalog_files = SdStorage::files_revision(SdStorage::FileScope::Catalog);
+
+    bool matches_verified() const {
+        return verified_epoch == epoch && verified_mount == mount && verified_files == files &&
+            verified_catalog_files == catalog_files && verified_force == __atomic_load_n(&forced, __ATOMIC_ACQUIRE) &&
+            verified_request == __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
+    }
+};
 static bool inventory_ready(const uint32_t *dates, size_t count, bool prioritize, bool require_eof = false) {
     Status catalog;
     get_status(catalog);
-    const uint64_t epoch = SdStorage::card_epoch();
-    const uint32_t mount = SdStorage::mount_revision();
-    const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
-    const uint32_t catalog_files = SdStorage::files_revision(SdStorage::FileScope::Catalog);
+    const SourceStorage storage;
     portENTER_CRITICAL(&publication_mux);
-    const bool same = catalog.entries == verified_count && verified_epoch == epoch && verified_mount == mount &&
-        verified_files == files && verified_catalog_files == catalog_files && verified_force == __atomic_load_n(&forced, __ATOMIC_ACQUIRE) &&
-        verified_request == __atomic_load_n(&requested, __ATOMIC_ACQUIRE);
+    const bool same = catalog.entries == verified_count && storage.matches_verified();
     bool result = same && verified && (!require_eof || (catalog.ready && full_eof));
     if (count && !result) {
         uint16_t retained = 0;
@@ -212,7 +224,57 @@ bool retains_prefix(uint32_t version, size_t count) {
     return retained;
 }
 
-bool resume_append(const Entry &entry) {
+void pending_str_days(const EdfDaySet &days) {
+    const auto mount = SdStorage::mount_revision();
+    const auto files = SdStorage::files_revision(SdStorage::FileScope::PendingBanks);
+    portENTER_CRITICAL(&publication_mux);
+    pending_mount = mount;
+    pending_files = files;
+    pending_days = days;
+    portEXIT_CRITICAL(&publication_mux);
+}
+
+void pending_str_added(uint16_t day, bool first) {
+    portENTER_CRITICAL(&publication_mux);
+    if (first && !pending_days.full) pending_days = {};
+    pending_days.add(day);
+    portEXIT_CRITICAL(&publication_mux);
+}
+
+// A successful STR commit only changes metadata for this therapy date.
+// A gap in generations leaves the scope unknown until the recorder reaches EOF.
+void str_committed(uint16_t day) {
+    Status catalog;
+    get_status(catalog);
+    portENTER_CRITICAL(&publication_mux);
+    if (unchanged_prefix && catalog.ready && catalog.generation == append_latest + 1) {
+        changed_days.add(day);
+        append_latest = catalog.generation;
+    }
+    portEXIT_CRITICAL(&publication_mux);
+}
+
+uint32_t append_dates(uint32_t version, size_t count, uint32_t generation, EdfDaySet &dates) {
+    Status catalog;
+    get_status(catalog);
+    const SourceStorage storage;
+    const auto journals = SdStorage::files_revision(SdStorage::FileScope::PendingBanks);
+    portENTER_CRITICAL(&publication_mux);
+    // The extra ordinal and the STR commits above cover every generation.
+    const bool valid = count && count == unchanged_prefix && version == append_base &&
+        generation + 1 == append_generation && catalog.generation == append_latest &&
+        catalog.ready && catalog.entries == count + 1 && full_eof && !failed() &&
+        storage.matches_verified() && pending_mount == storage.mount && pending_files == journals && !pending_days.full;
+    if (valid) {
+        dates = pending_days;
+        if (changed_days.full) dates.full = true;
+        for (size_t i = 0; i < changed_days.count; ++i) dates.add(changed_days.dates[i]);
+    }
+    portEXIT_CRITICAL(&publication_mux);
+    return valid && !dates.full ? catalog.generation : 0;
+}
+
+bool resume_append(const Entry &entry, uint16_t day) {
     // All older ordinals still have the recorder's EOF proof on this mount.
     // An intervening close, recovery, REINDEX or external edit needs a full scan.
     if (scan.active || !verified || !seen || scan.count >= LIMIT) return false;
@@ -225,6 +287,9 @@ bool resume_append(const Entry &entry) {
     scan.active = true;
     if (!current()) { scan.active = false; return false; }
     portENTER_CRITICAL(&publication_mux);
+    changed_days = {};
+    changed_days.add(day);
+    append_latest = append_generation = catalog.generation;
     append_base = revision();
     unchanged_prefix = ordinal;
     verified = false;
@@ -467,7 +532,11 @@ void fail() {}
 uint32_t revision() { return 0; }
 void force_recheck() {}
 void invalidate() {}
-bool resume_append(const Entry &) { return false; }
+bool resume_append(const Entry &, uint16_t) { return false; }
+void pending_str_days(const EdfDaySet &) {}
+void pending_str_added(uint16_t, bool) {}
+void str_committed(uint16_t) {}
+uint32_t append_dates(uint32_t, size_t, uint32_t, EdfDaySet &) { return 0; }
 bool retains_prefix(uint32_t, size_t) { return false; }
 bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &, SdStorage::Reader *, uint32_t, bool *) { return false; }
 }

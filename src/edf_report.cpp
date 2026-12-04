@@ -622,22 +622,7 @@ struct CleanupAnchor {
     uint8_t digest[32] = {};
     uint32_t bytes = 0;
 };
-// Eligibility only. An overflow loses precision, never a date to collect.
-struct CleanupDates {
-    uint16_t dates[32] = {};
-    uint8_t count = 0;
-    bool full = false;
-
-    bool contains(uint16_t day) const {
-        return full || std::find(dates, dates + count, day) != dates + count;
-    }
-
-    void add(uint16_t day) {
-        if (!day || contains(day)) return;
-        if (count == std::size(dates)) full = true;
-        else dates[count++] = day;
-    }
-};
+using CleanupDates = EdfDaySet;
 CleanupDates cleanup_due{{}, 0, true}, cleanup_after_result;
 // Changes since the newest root, and those committed by its last rotation.
 // Neither inventory belongs to a GC pass.
@@ -906,10 +891,10 @@ void withdraw_result(size_t slot) {
     status.jobs.stale |= bit;
 }
 
-void complete_job(Job &job) {
+void complete_job(Job &job, uint32_t generation) {
     const ResultInputs inputs;
     const size_t slot = &job - jobs.data;
-    job.result_catalog = catalog_generation;
+    job.result_catalog = generation;
     portENTER_CRITICAL(&status_mux);
     job.state = JobState::Complete;
     if (inputs.stale(job, status.data_revision)) withdraw_result(slot);
@@ -941,7 +926,8 @@ void admit_job(Job &job) {
     portENTER_CRITICAL(&status_mux);
     status.jobs.ids[&job - jobs.data] = job.id;
     status.jobs.last_admitted = job.id;
-    if (!job.background && short_read(job.request.action))
+    if (!job.background && (short_read(job.request.action) ||
+        (job.request.action == Action::History && (closed_day || closed_job))))
         __atomic_add_fetch(&days_epoch, 1, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
 }
@@ -2317,6 +2303,18 @@ constexpr size_t HISTORY_DAYS = 14;
 static_assert(HISTORY_DAYS <= EdfCatalog::Sources::MAX_FOCUS_DAYS);
 uint16_t history_first(uint16_t last) {
     return last >= HISTORY_DAYS ? last - HISTORY_DAYS + 1 : 0;
+}
+
+// Only explicit night reads have a known dependency range on the old index.
+bool outside_append(const Job &job, const EdfDaySet &affected) {
+    const auto &request = job.request;
+    if (job.background || !request.day || affected.full) return false;
+    const bool history = request.action == Action::History;
+    if (!history && !(request.action == Action::Days && request.publications == Request::Night)) return false;
+    const auto first = history ? history_first(request.day) : request.day;
+    for (size_t i = 0; i < affected.count; ++i)
+        if (affected.dates[i] >= first && affected.dates[i] <= request.day) return false;
+    return true;
 }
 
 // The persisted session list supplies dates immediately. Only the recorder's
@@ -5737,6 +5735,12 @@ bool work_once() {
     // entries. Let the one-day append finish while the worker keeps its keys.
     const bool wait_for_append = !scanned && index_ready &&
         EdfCatalog::Sources::retains_prefix(source_revision, index_count);
+    EdfDaySet affected;
+    const uint32_t append_generation = wait_for_append && !calendar_only &&
+        indexed_invalidation == __atomic_load_n(&invalidation_generation, __ATOMIC_ACQUIRE) &&
+        file_revision == SdStorage::files_revision(SdStorage::FileScope::Reports)
+        ? EdfCatalog::Sources::append_dates(source_revision, index_count, catalog_generation, affected) : 0;
+    Job *trend = nullptr;
     Job *foreground = nullptr, *days = nullptr, *backfill = nullptr, *early_job = nullptr, *early_history = nullptr;
     xSemaphoreTake(mutex, portMAX_DELAY);
     for (auto &candidate : jobs) {
@@ -5757,7 +5761,10 @@ bool work_once() {
         Job *&oldest = candidate.background ? backfill :
             short_read(candidate.request.action) ? days : foreground;
         if (!oldest || int32_t(candidate.id - oldest->id) < 0) oldest = &candidate;
-        if (!scanned && early_calendar_request(candidate.request, candidate.background)) {
+        if (closed_job && !candidate.background && candidate.request.action == Action::History &&
+            (!trend || int32_t(candidate.id - trend->id) < 0)) trend = &candidate;
+        if (!scanned && (wait_for_append ? append_generation && outside_append(candidate, affected) :
+            early_calendar_request(candidate.request, candidate.background))) {
             Job *&first = candidate.request.action == Action::History ? early_history : early_job;
             if (!first || int32_t(candidate.id - first->id) < 0) first = &candidate;
         }
@@ -5777,6 +5784,10 @@ bool work_once() {
         (backfill_due || foreground_turns >= FOREGROUND_BURST);
     const bool protected_backfill = (foreground || days) && backfill &&
         (backfill_due || foreground_turns >= FOREGROUND_BURST);
+    // Give a requested trend one bounded turn ahead of the automatic day.
+    // The usual burst limit reserves progress for that day under repeated reads.
+    const bool trend_turn = !days && trend && foreground && foreground->id == closed_job;
+    if (trend_turn) days = trend;
     const bool protected_foreground = days && foreground && days_turns >= FOREGROUND_BURST;
     // Let one selected night finish before a full API listing. A second night
     // cannot displace the same listing again.
@@ -5787,11 +5798,16 @@ bool work_once() {
     if (serve_night) days->selected_before_listing = foreground->id;
     Job *job = space_cleanup.pending || discover_backfill ? nullptr : protected_backfill ? backfill : (serve_night || protected_foreground) ? foreground :
         days ? days : foreground ? foreground : backfill;
-    if (early_job && (!job || job->request.action == Action::History || !early_calendar_request(job->request, job->background)) &&
-        (!space_cleanup.pending || early_job->request.action == Action::Days)) job = early_job;
+    if (early_job && (!space_cleanup.pending || early_job->request.action == Action::Days)) {
+        const bool may_pass = !job || (wait_for_append ? job->request.action != Action::Reindex :
+            job->request.action == Action::History || !early_calendar_request(job->request, job->background));
+        if (may_pass) job = early_job;
+    }
+    const bool retained = wait_for_append && job && job == early_job;
+    const bool interactive_trend = trend_turn && job == trend;
     if (job) {
         job->state = JobState::Running;
-        job->protected_turn = protected_backfill || (protected_foreground && !serve_night);
+        job->protected_turn = interactive_trend || protected_backfill || (protected_foreground && !serve_night);
         job->turn_budget_ms = protected_backfill ? BACKGROUND_TURN_MS - backfill_work_ms : DAYS_PROTECTED_TURN_MS;
         job->backfill_waiting = (backfill || backfill_pending) && !job->background;
         job->foreground_epoch = __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE);
@@ -5808,7 +5824,7 @@ bool work_once() {
         job->request.action == Action::Days && job->request.publications &&
         !EdfCatalog::Sources::failed();
     EdfCatalog::Sources::pause_remainder(opening_calendar);
-    if (blocked || (wait_for_append && !EdfCatalog::Sources::failed() &&
+    if (blocked || (wait_for_append && !retained && !EdfCatalog::Sources::failed() &&
                     (!job || job->request.action != Action::Reindex))) {
         const char *reason = blocked ? blocked : "catalog_not_ready";
         session.end();
@@ -5859,7 +5875,7 @@ bool work_once() {
     // In particular, REINDEX must not exhaust its turns before committing the
     // new rebuild generation and let old-generation backfill run in between.
     const bool early = !scanned && !wait_for_append && !EdfCatalog::Sources::failed() && job && early_calendar_request(job->request, job->background);
-    if (!scanned && !early && !EdfCatalog::Sources::failed()) {
+    if (!scanned && !early && !retained && !EdfCatalog::Sources::failed()) {
         session.end();
         maintenance_wait("catalog_not_ready");
         defer_job(job, "catalog_not_ready");
@@ -5868,8 +5884,9 @@ bool work_once() {
     }
     if (job) {
         if (!job->background && foreground_turns < FOREGROUND_BURST) ++foreground_turns;
-        if (!job->background && !short_read(job->request.action)) days_turns = 0;
-        else if (short_read(job->request.action) && days_turns < FOREGROUND_BURST) ++days_turns;
+        const bool read_turn = short_read(job->request.action) || interactive_trend;
+        if (!job->background && !read_turn) days_turns = 0;
+        else if (read_turn && days_turns < FOREGROUND_BURST) ++days_turns;
         job->turn_started_ms = millis();
         job->turn_progress_set = false;
         job->progress.attempt();
@@ -5908,7 +5925,7 @@ bool work_once() {
     const bool observe_index = !job && (dirty() || maintenance_progress[size_t(MaintenancePhase::Index)].active);
     const bool epoch_failed = job && job->request.action == Action::Reindex && !job->card_invalidated;
     if (epoch_failed) { index_failure = IndexFailure::Error; index_error = "card_epoch"; index_error_entry = SIZE_MAX; }
-    const bool indexed = !epoch_failed && (recovered_index || (early ? refresh_calendar(session, *job) : observe_index ?
+    const bool indexed = !epoch_failed && (retained || recovered_index || (early ? refresh_calendar(session, *job) : observe_index ?
         maintenance_work(session, MaintenancePhase::Index,
             [](const SdStorage::Session &source) { return refresh_index(source); }) : refresh_index(session, job)));
     observe_report_jobs(true);
@@ -5940,7 +5957,7 @@ bool work_once() {
                 job->data_revision = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
                 error_body(*job, job->cancelled ? 410 : 503, job->cancelled ? "cancelled" : "index_unavailable");
                 job->completed_ms = millis();
-                complete_job(*job);
+                complete_job(*job, catalog_generation);
                 log_result(*job);
                 timing.log();
                 xSemaphoreGive(mutex);
@@ -5974,7 +5991,7 @@ bool work_once() {
         defer_job(job, "space_unavailable");
         return false;
     }
-    if (!early && !recovered_index && !load_cleanup_snapshot(session)) {
+    if (!early && !retained && !recovered_index && !load_cleanup_snapshot(session)) {
         const bool again = session.valid() && AirSenseState::local_background_allowed();
         session.end();
         defer_job(job, "gc_snapshot");
@@ -6116,9 +6133,14 @@ bool work_once() {
     const bool interrupted = !AirSenseState::local_background_allowed() || !session.valid();
     EdfCatalog::Status catalog;
     EdfCatalog::get_status(catalog);
-    const bool changed = SdStorage::files_revision(SdStorage::FileScope::Reports) != job->files_revision ||
+    const auto result_generation = retained ? append_generation : catalog_generation;
+    const bool lost_scope = retained &&
+        (EdfCatalog::Sources::append_dates(source_revision, index_count, catalog_generation, affected) != result_generation ||
+         !outside_append(*job, affected) ||
+         indexed_invalidation != __atomic_load_n(&invalidation_generation, __ATOMIC_ACQUIRE));
+    const bool changed = lost_scope || SdStorage::files_revision(SdStorage::FileScope::Reports) != job->files_revision ||
         job->data_revision != __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE) ||
-        (!recovered_index && (catalog.generation != catalog_generation || SdStorage::files_revision(SdStorage::FileScope::Reports) != file_revision));
+        (!recovered_index && (catalog.generation != result_generation || SdStorage::files_revision(SdStorage::FileScope::Reports) != file_revision));
     const bool yielded = !success && (job->storage_yielded || session.yield_requested());
     if (success && !job->background && job->request.action == Action::Prepare &&
         !interrupted && !changed && !yielded) {
@@ -6162,6 +6184,7 @@ bool work_once() {
     xSemaphoreTake(mutex, portMAX_DELAY);
     if (job->cancelled) error_body(*job, 410, "cancelled");
     else if (interrupted || changed || yielded) {
+        if (lost_scope) clear_assembly(*job);
         if (!job->preparation && !job->summary && !job->history && !job->window) {
             job->body.~Payload();
             new (&job->body) Payload;
@@ -6183,7 +6206,7 @@ bool work_once() {
     job->completed_ms = millis();
     job->cache_generation = __atomic_load_n(job->request.action == Action::Prepare ? &eviction_generation : &cache_generation, __ATOMIC_ACQUIRE);
     job->artifact_revision = status.artifact_revision;
-    complete_job(*job);
+    complete_job(*job, result_generation);
     log_result(*job);
     timing.log();
     xSemaphoreGive(mutex);

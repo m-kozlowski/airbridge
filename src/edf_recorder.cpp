@@ -578,6 +578,7 @@ static bool save_pending(const AirSenseState::Identity &identity,
         post_error("STR pending journal write failed");
         return false;
     }
+    EdfCatalog::Sources::pending_str_added(pending.native_day, !status.pending_str);
     portENTER_CRITICAL(&status_mux);
     status.pending_str++;
     portEXIT_CRITICAL(&status_mux);
@@ -2050,7 +2051,9 @@ static bool audit_catalog_entry(const char *day, const char *directory,
 
 static void check_closed_session(const EdfCatalog::Entry &entry) {
     const auto parent = audit.cursor.parent;
-    if (!segment_state.audit && parent && !audit.days && EdfCatalog::Sources::resume_append(entry) &&
+    uint16_t day;
+    if (!segment_state.audit && parent && !audit.days && parse_therapy_day(entry.therapy_day, day) &&
+        EdfCatalog::Sources::resume_append(entry, day) &&
         push_item(audit.days, entry.therapy_day, 0, true)) {
         audit.full_listing = false;
         audit.sources_started = audit.root_done = true;
@@ -4073,6 +4076,7 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
             if (old_flags != entry.flags || old_digest != entry.str_digest) {
                 success = EdfCatalog::commit(entry);
                 if (success) {
+                    EdfCatalog::Sources::str_committed(day);
                     catalog_changed = true;
                     identification_changed |= !(old_flags & EdfCatalog::ENTRY_IDENTIFICATION_READY);
                     ready_changed |= !(old_flags & EdfCatalog::ENTRY_STR_READY) &&
@@ -4186,7 +4190,10 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
 static bool scan_pending(EdfPending::Record *selected = nullptr) {
     if (selected) *selected = {};
     uint32_t count = 0;
-    const bool complete = EdfPending::Store::inventory(*storage, pending_cursor, selected, count);
+    EdfDaySet days;
+    const bool complete = EdfPending::Store::inventory(*storage, pending_cursor, selected, count, &days);
+    if (!complete) days.full = true;
+    EdfCatalog::Sources::pending_str_days(days);
     const char *error = complete ? nullptr : "STR pending journal read failed";
     portENTER_CRITICAL(&status_mux);
     if (complete) status.pending_str = count;
