@@ -5982,10 +5982,12 @@ bool work_once() {
             // one long foreground job remains queued. No extra job slot.
             const auto before_day = backfill_before;
             const auto before_period = backfill_period;
+            const auto before_inventory = build_inventory.cursor;
             const bool more = enqueue_backfill(session);
-            if (!more || before_day != backfill_before || before_period != backfill_period) {
-                // Checking a current or refused night is useful backfill work.
-                // Return to the request instead of walking every prepared night.
+            if (!more || before_inventory != build_inventory.cursor ||
+                before_day != backfill_before || before_period != backfill_period) {
+                // Both inventory and candidate selection get one turn before
+                // the waiting request, even on a fully prepared card.
                 backfill_due = false;
                 backfill_work_ms = 0;
                 foreground_turns = 0;
