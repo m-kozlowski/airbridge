@@ -39,6 +39,26 @@ struct DayRecord {
     uint32_t date = 0, clock = 0, name_generation = 0;
 };
 static_assert(sizeof(DayRecord) == 124, "day record stays below one wire row");
+// A worker turn borrows one job's verified day rows. Other jobs and GC
+// can rewrite the banks while that job is suspended.
+class DayTables {
+public:
+    DayTables() = default;
+    ~DayTables();
+    static void discard();  // Orphan GC removed a bank outright.
+    DayTables(const DayTables &) = delete;
+    DayTables &operator=(const DayTables &) = delete;
+    struct State;
+    class Scope {
+    public:
+        explicit Scope(DayTables *tables);
+        ~Scope();
+    private:
+        State *previous;
+    };
+private:
+    State *state = nullptr;
+};
 using DayVisitor = bool (*)(const DayRecord &, void *);
 class DayRead {
 public:

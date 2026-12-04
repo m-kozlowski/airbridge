@@ -1369,8 +1369,12 @@ struct Input {
         if (base < window_start || base + size > window_start + window_bytes) {
             const size_t span = std::min<size_t>(header->records - index, record_capacity / size) * size;
             if (base != window_start) {
+                // A short grant may end partway through the next record.
+                const size_t consumed = base >= window_start && base - window_start < window_bytes
+                    ? size_t(base - window_start) : window_bytes;
+                window_bytes -= consumed;
+                if (window_bytes) memmove(buffer, buffer + consumed, window_bytes);
                 window_start = base;
-                window_bytes = 0;
             }
             record_offset = base;
             record_loaded = std::min(window_bytes, size);
@@ -1437,14 +1441,18 @@ bool artifact_identity(const IndexedSession &entry, uint8_t kind, char (&prefix)
     return ReportArtifact::fingerprint(identity, sizeof(identity), key);
 }
 
+ReportArtifact::Publication *prepared_tile(const Job &, const IndexedSession &, uint8_t);
+
 struct ArtifactBuild {
     Input &input;
     std::unique_ptr<ReportArtifact::Producer> &producer;
     bool failed = false;
+    ReportArtifact::Publication *tile = nullptr;
 
     ArtifactBuild(Input &input, const IndexedSession &entry, uint8_t kind, bool enabled,
                   std::unique_ptr<ReportArtifact::Producer> &producer) : input(input), producer(producer) {
         if (!enabled) return;
+        tile = prepared_tile(*input.job, entry, kind);
         if (producer) {
             if (producer->resume(input.session)) input.artifact = producer.get();
             else { failed = true; input.artifact_stopped(producer.get(), input.path); }
@@ -1456,7 +1464,8 @@ struct ArtifactBuild {
             failed = true; note_issue(*input.job, "artifact_digest"); return;
         }
         ReportArtifact::Publication existing;
-        const auto lookup = ReportArtifact::lookup(input.session, prefix, key, existing);
+        const auto lookup = tile ? (tile->bytes ? ReportArtifact::Lookup::Ready : ReportArtifact::Lookup::Missing)
+                                 : ReportArtifact::lookup(input.session, prefix, key, existing);
         if (lookup == ReportArtifact::Lookup::Ready) return;
         if (lookup != ReportArtifact::Lookup::Missing) {
             failed = true;
@@ -1492,7 +1501,7 @@ struct ArtifactBuild {
         input.artifact = nullptr;
         ReportArtifact::Publication publication;
         const uint32_t started = input.job->diagnostics ? micros() : 0;
-        const bool complete = !producer || producer->finish(publication);
+        const bool complete = !producer || producer->finish(tile ? *tile : publication);
         if (!complete && !aborted(input.job, input.session))
             input.artifact_stopped(producer.get(), input.path);
         if (input.job->diagnostics) input.job->tiles_us += uint32_t(micros() - started);
@@ -1706,10 +1715,11 @@ bool sane_header(const CacheHeader &h, const IndexedSession &entry, uint64_t byt
 }
 
 bool load_cache(const SdStorage::Session &session, const IndexedSession &entry,
-                SessionData &out) {
+                SessionData &out, SdStorage::Reader *retained = nullptr) {
     char path[96];
     cache_path(entry, "stats", path);
-    SdStorage::Reader reader;
+    SdStorage::Reader local;
+    auto &reader = retained ? *retained : local;
     if (!reader.open(session, path) || reader.read(reinterpret_cast<uint8_t *>(&out.header),
         sizeof(out.header)) != sizeof(out.header) || !sane_header(out.header, entry, reader.size()) ||
         !allocate_data(out, false)) return false;
@@ -2155,12 +2165,14 @@ bool build_session(const SdStorage::Session &session, const Job &job,
 }
 
 bool session_data(const SdStorage::Session &session, const Job &job,
-                  const IndexedSession &entry, SessionData &out, bool artifacts = false) {
-    if (!artifacts && !(job.build && job.build->matches(entry, artifacts)) && load_cache(session, entry, out)) {
+                  const IndexedSession &entry, SessionData &out, bool artifacts = false,
+                  SdStorage::Reader *stats = nullptr) {
+    if (!artifacts && !(job.build && job.build->matches(entry, artifacts)) && load_cache(session, entry, out, stats)) {
         if (out.header.partial) note_issue(job, "partial_source", entry.entry.file_prefix);
         job.accepted_issue.capture(job);
         return true;
     }
+    if (stats) stats->close();
     if (job.build && !job.build->matches(entry, artifacts)) job.build.reset();
     if (!job.build) {
         // One source's private spool has one owner even when a foreground
@@ -2238,11 +2250,13 @@ void start_json(Payload &body, uint32_t publication, uint32_t dataset) {
 }
 
 bool summary_json(const SdStorage::Session &session, Job &job);
+bool start_summary(Job &job, Payload &body, uint16_t first, uint16_t last);
+bool add_summary_session(Job &job, Payload &body, unsigned id, const SessionData *data);
 bool history_json(const SdStorage::Session &session, Job &job);
 bool window_events(const SdStorage::Session &session, const Job &job,
                    const IndexedSession &entry, const CacheHeader &header,
                    int64_t from, int64_t to, Payload &out, bool &comma, bool &truncated,
-                   uint32_t &next, CsrPairing &csr);
+                   uint32_t &next, CsrPairing &csr, SdStorage::Reader &reader, const Event *events);
 
 bool dataset(const SdStorage::Session &session, bool explicit_rebuild) {
     const uint64_t epoch = SdStorage::card_epoch();
@@ -2831,128 +2845,120 @@ bool publish_histograms(const SdStorage::Session &session, const IndexedSession 
 struct PrepareWork : ReportWork {
     enum Phase { Numeric, Events, Summary, Publish } phase = Numeric;
     size_t next = 0;
-    bool comma = false, loaded = false, numeric_missing = false, event_comma = false, events_ready = false;
+    bool started = false, loaded = false, summarized = false, numeric_comma = false;
+    bool event_comma = false, events_ready = false;
+    uint8_t inspected = 0;
     uint32_t next_event = 0;
     CsrPairing csr;
-    Payload envelope, events;
+    Payload groups, summary_body, events;
     std::unique_ptr<SessionData> data;
     ReportArtifact::Document histogram;
+    ReportArtifact::Publication tiles[3];
+    ReportArtifact::DayTables tables;
 };
 
-// Keep this phase's publication buffers off the stack of the other phases.
-__attribute__((noinline)) bool prepare_numeric(const SdStorage::Session &session, Job &job, uint16_t day) {
-    auto &work = *job.preparation;
-    auto &comma = work.comma;
-    Log::ScopedMicros measured(job.prepare_numeric_us, job.diagnostics);
-    const auto sessions = sessions_between(day, day);
-    for (; work.next < sessions.size(); ++work.next) {
-        const auto i = sessions.first[work.next];
-        const auto &entry = index[i];
-        if (aborted(&job, session)) return false;
-        if (!work.loaded) {
-            work.numeric_missing = false;
-            for (uint8_t kind = 0; kind < 3; ++kind) {
-                if (!(entry.key.present & (1u << kind))) continue;
-                char prefix[96]; uint8_t key[32];
-                ReportArtifact::Publication publication;
-                if (!artifact_identity(entry, kind, prefix, key)) return note_issue(job, "artifact_digest");
-                const auto found = ReportArtifact::lookup(session, prefix, key, publication);
-                if (found == ReportArtifact::Lookup::Missing) work.numeric_missing = true;
-                else if (found != ReportArtifact::Lookup::Ready) return note_issue(job, "artifact_lookup", prefix);
-            }
-            work.loaded = true;
-        }
-        if (work.numeric_missing && !work.data) {
-            std::unique_ptr<SessionData> data(new (std::nothrow) SessionData);
-            if (!data) return note_issue(job, "artifact_alloc");
-            if (!session_data(session, job, entry, *data, true)) return false;
-            if (sessions.size() == 1) work.data = std::move(data);
-        }
-        Payload references;
-        bool reference_comma = comma;
-        for (uint8_t kind = 0; kind < 3; ++kind) {
-            if (!(entry.key.present & (1u << kind))) continue;
-            char prefix[96], digest[65]; uint8_t key[32];
-            ReportArtifact::Publication publication;
-            if (!artifact_identity(entry, kind, prefix, key) ||
-                ReportArtifact::lookup(session, prefix, key, publication) != ReportArtifact::Lookup::Ready)
-                return note_issue(job, "artifact_unavailable", entry.entry.file_prefix);
-            aircannect::hex_encode(publication.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
-            references.print("%s{\"session\":%u,\"day\":\"%s\",\"kind\":\"%s\",\"digest\":\"%s\",\"bytes\":%u}",
-                           reference_comma ? "," : "", unsigned(i), entry.entry.therapy_day, SUFFIXES[kind], digest, publication.bytes);
-            reference_comma = true;
-        }
-        if (!references.good() || !job.body.append(references.c_str(), references.length())) return false;
-        comma = reference_comma;
-        work.loaded = false;
-    }
-    job.body.print("],\"event_groups\":[");
-    comma = false;
-    work.loaded = bool(work.data);
-    work.next = 0;
-    work.phase = PrepareWork::Events;
-    return true;
+ReportArtifact::Publication *prepared_tile(const Job &job, const IndexedSession &entry, uint8_t kind) {
+    auto *work = job.preparation.get();
+    if (!work || work->phase != PrepareWork::Numeric || work->inspected <= kind) return nullptr;
+    const auto sessions = sessions_between(entry.day, entry.day);
+    if (work->next >= sessions.size() || &index[sessions.first[work->next]] != &entry) return nullptr;
+    return &work->tiles[kind];
 }
 
-__attribute__((noinline)) bool prepare_events(const SdStorage::Session &session, Job &job, uint16_t day) {
+__attribute__((noinline)) bool prepare_numeric(const SdStorage::Session &session, Job &job,
+                                               const IndexedSession &entry, unsigned i) {
     auto &work = *job.preparation;
-    auto &comma = work.comma;
-    Log::ScopedMicros measured(job.prepare_events_us, job.diagnostics);
-    const auto sessions = sessions_between(day, day);
-    for (; work.next < sessions.size(); ++work.next) {
-        const auto i = sessions.first[work.next];
-        const auto &entry = index[i];
-        if (!work.data) work.data.reset(new (std::nothrow) SessionData);
-        if (!work.data) return note_issue(job, "session_alloc");
-        auto &data = *work.data;
-        if (!work.loaded) {
-            if (!session_data(session, job, entry, data)) return false;
-            work.loaded = true;
-        }
-        auto &histogram = work.histogram;
-        if (!histogram.bytes) {
-            Log::ScopedMicros histogram_time(job.prepare_histograms_us, job.diagnostics);
-            ReportArtifact::Document published;
-            if (!publish_histograms(session, entry, data, published))
-                return note_issue(job, "histogram_publish");
-            histogram = published;
-        }
-        auto &events = work.events;
-        if (!work.events_ready) {
-            bool truncated = false;
-            if (!events.length()) events.print("{\"events\":[");
-            if (!window_events(session, job, entry, data.header, 0, INT64_MAX,
-                events, work.event_comma, truncated, work.next_event, work.csr) || truncated)
-                return note_issue(job, "event_limit");
-            events.print("]}");
-            work.events_ready = true;
-        }
-        char prefix[96], digest[65];
-        cache_path(entry, "events", prefix);
-        uint8_t event_key[32];
-        ReportArtifact::Document publication;
-        if (!events.good() || !ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(events.c_str()), events.length(), event_key) ||
-            !ReportArtifact::document_publish(session, prefix, event_key,
-                reinterpret_cast<const uint8_t *>(events.c_str()), events.length(), publication)) return note_issue(job, "events_publish");
-        aircannect::hex_encode(publication.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
-        job.body.print("%s{\"session\":%u,\"day\":\"%s\",\"digest\":\"%s\",\"bytes\":%u,",
-            comma ? "," : "", unsigned(i), entry.entry.therapy_day, digest, publication.bytes);
-        aircannect::hex_encode(histogram.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
-        job.body.print("\"histogram\":{\"day\":\"%s\",\"digest\":\"%s\",\"bytes\":%u}}",
-            entry.entry.therapy_day, digest, histogram.bytes);
-        comma = true;
-        work.data.reset();
-        work.loaded = work.event_comma = work.events_ready = false;
-        work.histogram = {};
-        work.next_event = 0;
-        work.csr = {};
-        work.events.~Payload();
-        new (&work.events) Payload;
+    Log::ScopedMicros measured(job.prepare_numeric_us, job.diagnostics);
+    for (; work.inspected < 3; ++work.inspected) {
+        const auto kind = work.inspected;
+        if (!(entry.key.present & (1u << kind))) continue;
+        char prefix[96]; uint8_t key[32];
+        if (!artifact_identity(entry, kind, prefix, key)) return note_issue(job, "artifact_digest");
+        const auto state = ReportArtifact::lookup(session, prefix, key, work.tiles[kind]);
+        if (state == ReportArtifact::Lookup::Missing) work.tiles[kind] = {};
+        else if (state != ReportArtifact::Lookup::Ready)
+            return note_issue(job, "artifact_lookup", prefix);
     }
-    job.body.print("],\"summary\":");
-    work.envelope.swap(job.body);
-    work.phase = PrepareWork::Summary;
-    return true;
+    bool missing = false;
+    for (unsigned kind = 0; kind < 3; ++kind)
+        missing |= (entry.key.present & (1u << kind)) && !work.tiles[kind].bytes;
+    if ((missing || (job.build && job.build->matches(entry, true))) && !work.loaded) {
+        if (!session_data(session, job, entry, *work.data, true)) return false;
+        work.loaded = true;
+    }
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        if (!(entry.key.present & (1u << kind))) continue;
+        auto &tile = work.tiles[kind];
+        if (!tile.bytes) {
+            // A finished producer can be transferred from a different job.
+            char prefix[96]; uint8_t key[32];
+            if (!artifact_identity(entry, kind, prefix, key) ||
+                ReportArtifact::lookup(session, prefix, key, tile) != ReportArtifact::Lookup::Ready)
+                return note_issue(job, "artifact_unavailable", entry.entry.file_prefix);
+        }
+    }
+    for (unsigned kind = 0; kind < 3; ++kind) {
+        if (!(entry.key.present & (1u << kind))) continue;
+        char digest[65];
+        const auto &tile = work.tiles[kind];
+        aircannect::hex_encode(tile.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
+        job.body.print("%s{\"session\":%u,\"day\":\"%s\",\"kind\":\"%s\",\"digest\":\"%s\",\"bytes\":%u}",
+                       work.numeric_comma ? "," : "", i, entry.entry.therapy_day, SUFFIXES[kind], digest, tile.bytes);
+        work.numeric_comma = true;
+    }
+    work.phase = PrepareWork::Events;
+    return job.body.good();
+}
+
+__attribute__((noinline)) bool prepare_session_documents(const SdStorage::Session &session, Job &job,
+                                                         const IndexedSession &entry, unsigned i) {
+    auto &work = *job.preparation;
+    auto &data = *work.data;
+    Log::ScopedMicros measured(job.prepare_events_us, job.diagnostics);
+    SdStorage::Reader stats;
+    if (!work.loaded) {
+        if (!session_data(session, job, entry, data, false, &stats)) return false;
+        work.loaded = true;
+    }
+    auto &events = work.events;
+    if (!work.events_ready) {
+        bool truncated = false;
+        if (!events.length()) events.print("{\"events\":[");
+        if (!window_events(session, job, entry, data.header, 0, INT64_MAX,
+            events, work.event_comma, truncated, work.next_event, work.csr, stats,
+            data.header.events_truncated ? nullptr : data.events) || truncated)
+            return note_issue(job, "event_limit");
+        events.print("]}");
+        work.events_ready = true;
+    }
+    stats.close();
+    if (!work.summarized) {
+        if (!start_summary(job, work.summary_body, entry.day, entry.day) ||
+            !add_summary_session(job, work.summary_body, i, &data)) return false;
+        work.summarized = true;
+    }
+    auto &histogram = work.histogram;
+    if (!histogram.bytes) {
+        Log::ScopedMicros histogram_time(job.prepare_histograms_us, job.diagnostics);
+        ReportArtifact::Document published;
+        if (!publish_histograms(session, entry, data, published))
+            return note_issue(job, "histogram_publish");
+        histogram = published;
+    }
+    char prefix[96], digest[65];
+    cache_path(entry, "events", prefix);
+    uint8_t event_key[32];
+    ReportArtifact::Document publication;
+    if (!events.good() || !ReportArtifact::fingerprint(reinterpret_cast<const uint8_t *>(events.c_str()), events.length(), event_key) ||
+        !ReportArtifact::document_publish(session, prefix, event_key,
+            reinterpret_cast<const uint8_t *>(events.c_str()), events.length(), publication)) return note_issue(job, "events_publish");
+    aircannect::hex_encode(publication.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
+    work.groups.print("%s{\"session\":%u,\"day\":\"%s\",\"digest\":\"%s\",\"bytes\":%u,",
+        work.next ? "," : "", unsigned(i), entry.entry.therapy_day, digest, publication.bytes);
+    aircannect::hex_encode(histogram.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
+    work.groups.print("\"histogram\":{\"day\":\"%s\",\"digest\":\"%s\",\"bytes\":%u}}",
+        entry.entry.therapy_day, digest, histogram.bytes);
+    return work.groups.good();
 }
 
 bool prepare_json(const SdStorage::Session &session, Job &job) {
@@ -2964,7 +2970,11 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
     if (!publication_key(job.request, manifest_key)) return note_issue(job, "publication_key");
     ReportArtifact::Document saved;
     const bool has_sessions = sessions_between(day, day).size() != 0;
-    if (!job.preparation) {
+    if (!job.preparation) job.preparation.reset(new (std::nothrow) PrepareWork);
+    if (!job.preparation) return note_issue(job, "artifact_alloc");
+    auto &work = *job.preparation;
+    ReportArtifact::DayTables::Scope tables(&work.tables);
+    if (!work.started) {
         const auto known = has_sessions ? ReportArtifact::document_lookup(session, manifest, manifest_key, saved)
                                         : ReportArtifact::Lookup::Missing;
         if (known == ReportArtifact::Lookup::Ready) {
@@ -3001,22 +3011,42 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
         if (known == ReportArtifact::Lookup::Failed || known == ReportArtifact::Lookup::Invalid)
             return note_issue(job, "publication_read", manifest);
         if (has_sessions && !artifact_headroom(session, day, job)) return note_issue(job, "recording_headroom");
-        job.preparation.reset(new (std::nothrow) PrepareWork);
-        if (!job.preparation) return note_issue(job, "artifact_alloc");
+        work.started = true;
         job.body.clear();
         aircannect::hex_encode(manifest_key, 32, identity, sizeof(identity), aircannect::HexCase::Lower);
         start_json(job.body, revision() + 1, job.data_revision);
         job.body.print("\"dataset\":\"%s\",\"identity\":\"%s\",\"day\":%u,\"tile_format\":2,\"artifacts\":[", dataset_id, identity, day);
     }
-    auto &work = *job.preparation;
-    if (work.phase == PrepareWork::Numeric && !prepare_numeric(session, job, day)) return false;
-    if (work.phase == PrepareWork::Events && !prepare_events(session, job, day)) return false;
-    if (work.phase == PrepareWork::Summary) {
+    const auto sessions = sessions_between(day, day);
+    for (; work.next < sessions.size(); ++work.next) {
+        if (aborted(&job, session)) return false;
+        const auto i = sessions.first[work.next];
+        const auto &entry = index[i];
+        if (!work.data) work.data.reset(new (std::nothrow) SessionData);
+        if (!work.data) return note_issue(job, "session_alloc");
+        if (work.phase == PrepareWork::Numeric && !prepare_numeric(session, job, entry, i)) return false;
+        if (!prepare_session_documents(session, job, entry, i)) return false;
+        work.phase = PrepareWork::Numeric;
+        work.data.reset();
+        work.inspected = 0;
+        for (auto &tile : work.tiles) tile = {};
+        work.loaded = work.summarized = work.event_comma = work.events_ready = false;
+        work.histogram = {};
+        work.next_event = 0;
+        work.csr = {};
+        work.events.clear();
+    }
+    if (work.phase != PrepareWork::Publish) {
+        work.phase = PrepareWork::Summary;
         Log::ScopedMicros measured(job.prepare_summary_us, job.diagnostics);
-        if (!summary_json(session, job)) return false;
-        work.envelope.append(job.body.c_str(), job.body.length());
-        work.envelope.print("}");
-        job.body.swap(work.envelope);
+        work.summary_body.swap(job.body);
+        const bool ok = summary_json(session, job);
+        work.summary_body.swap(job.body);
+        if (!ok || !job.body.print("],\"event_groups\":[") ||
+            !job.body.append(work.groups.c_str(), work.groups.length()) ||
+            !job.body.print("],\"summary\":") ||
+            !job.body.append(work.summary_body.c_str(), work.summary_body.length()) ||
+            !job.body.print("}")) return false;
         work.phase = PrepareWork::Publish;
     }
     Log::ScopedMicros publication_time(job.prepare_publish_us, job.diagnostics);
@@ -3685,7 +3715,7 @@ struct SummaryWork : ReportWork {
     uint64_t counts[5] = {};
     double seconds = 0, csr_seconds = 0, leak_high_seconds = 0;
 
-    void add_session(Job &job, const IndexedSession &entry, unsigned id, const CacheHeader *h) {
+    void add_session(Payload &body, bool day, const IndexedSession &entry, unsigned id, const CacheHeader *h) {
         if (nights) nights->add(entry.day, h);
         const bool usage = h && h->usage_known;
         const bool events = usage && (!h->recorded || h->events_known);
@@ -3703,9 +3733,7 @@ struct SummaryWork : ReportWork {
         if (events)
             for (unsigned c = 0; c < 5; ++c) counts[c] += event_counts[c];
 
-        const bool day = job.request.view == View::Day;
         if (!h && !day) return;
-        auto &body = job.body;
         body.print("%s{\"id\":%u,\"day\":%u,\"prefix\":\"%s\",\"start_ms\":",
                    session_comma ? "," : "", id, entry.day, entry.entry.file_prefix);
         if (h && entry.bounds_known)
@@ -3740,31 +3768,74 @@ struct SummaryWork : ReportWork {
     }
 };
 
-bool summary_json(const SdStorage::Session &session, Job &job) {
-    const uint16_t last = last_day(job.request), first = first_day(job.request, last);
-    if (!job.summary) {
-        job.summary.reset(new (std::nothrow) SummaryWork);
-        if (!job.summary) return note_issue(job, "aggregate_alloc");
-        if (job.request.view == View::Period) {
-            auto &nights = job.summary->nights;
-            nights.reset(new (std::nothrow) PeriodNights);
-            if (!nights || !nights->select(first, last)) {
-                job.summary.reset();
-                return note_issue(job, "aggregate_alloc");
-            }
-        }
-        start_json(job.body, revision() + 1, job.data_revision);
-        job.body.print("\"view\":\"%s\",\"day\":%u,\"first_day\":%u,\"last_day\":%u,\"sessions\":[",
-                       job.request.view == View::Day ? "day" : "period", last, first, last);
-    }
-    auto &work = *job.summary;
-    if (work.complete) return true;
-    auto &aggregate = work.aggregate;
-    if (!aggregate.channels) {
+bool start_summary(Job &job, Payload &body, uint16_t first, uint16_t last) {
+    if (job.summary) return true;
+    job.summary.reset(new (std::nothrow) SummaryWork);
+    if (!job.summary || !job.summary->aggregate.channels) {
         job.summary.reset();
-        job.body.clear();
         return note_issue(job, "aggregate_alloc");
     }
+    if (job.request.view == View::Period) {
+        auto &nights = job.summary->nights;
+        nights.reset(new (std::nothrow) PeriodNights);
+        if (!nights || !nights->select(first, last)) {
+            job.summary.reset();
+            return note_issue(job, "aggregate_alloc");
+        }
+    }
+    start_json(body, revision() + 1, job.data_revision);
+    body.print("\"view\":\"%s\",\"day\":%u,\"first_day\":%u,\"last_day\":%u,\"sessions\":[",
+                   job.request.view == View::Day ? "day" : "period", last, first, last);
+    return body.good();
+}
+
+bool add_summary_session(Job &job, Payload &body, unsigned id, const SessionData *data) {
+    auto &work = *job.summary;
+    auto &entry = index[id];
+    if (!(entry.key.present & 7)) {
+        note_issue(job, "numeric_files_missing", entry.entry.file_prefix);
+        data = nullptr;
+    }
+    if (data) {
+        if (!work.aggregate.merge(*data, work.partial)) return false;
+        work.partial |= data->header.partial;
+        entry.bounds_known = data->header.chart_end_ms > data->header.chart_start_ms;
+        entry.start_ms = data->header.chart_start_ms;
+        entry.end_ms = data->header.chart_end_ms;
+        entry.event_from_ms = data->header.event_from_ms;
+        entry.event_to_ms = data->header.event_to_ms;
+    } else {
+        job.accepted_issue.capture(job);
+        work.partial = true;
+    }
+    work.add_session(body, job.request.view == View::Day, entry, id, data ? &data->header : nullptr);
+    ++work.next;
+    return body.good();
+}
+
+bool summary_json(const SdStorage::Session &session, Job &job) {
+    const uint16_t last = last_day(job.request), first = first_day(job.request, last);
+    if (!start_summary(job, job.body, first, last)) return false;
+    auto &work = *job.summary;
+    if (work.complete) return true;
+    const auto *nights = work.nights.get();
+    const auto sessions_in_view = nights ? SessionRange{} : sessions_between(first, last);
+    while (work.next < (nights ? nights->count : sessions_in_view.size())) {
+        const size_t i = nights ? nights->order[work.next] : sessions_in_view.first[work.next];
+        const auto &entry = index[i];
+        if (aborted(&job, session)) return false;
+        std::unique_ptr<SessionData> data;
+        if (entry.key.present & 7) {
+            data.reset(new (std::nothrow) SessionData);
+            if (!data) return note_issue(job, "session_alloc");
+            if (!session_data(session, job, entry, *data)) {
+                if (aborted(&job, session)) return false;
+                data.reset();
+            }
+        }
+        if (!add_summary_session(job, job.body, i, data.get())) return false;
+    }
+    auto &aggregate = work.aggregate;
     auto &partial = work.partial;
     auto &usage_known = work.usage_known;
     auto &events_known = work.events_known;
@@ -3774,38 +3845,6 @@ bool summary_json(const SdStorage::Session &session, Job &job) {
     auto &seconds = work.seconds;
     auto &csr_seconds = work.csr_seconds;
     auto &leak_high_seconds = work.leak_high_seconds;
-    const auto *nights = work.nights.get();
-    const auto sessions_in_view = nights ? SessionRange{} : sessions_between(first, last);
-    for (size_t &n = work.next; n < (nights ? nights->count : sessions_in_view.size()); ++n) {
-        const size_t i = nights ? nights->order[n] : sessions_in_view.first[n];
-        auto &entry = index[i];
-        if (aborted(&job, session)) return false;
-        if (!(entry.key.present & 7)) {
-            note_issue(job, "numeric_files_missing", entry.entry.file_prefix);
-            job.accepted_issue.capture(job);
-            partial = true;
-            work.add_session(job, entry, i, nullptr);
-            continue;
-        }
-        std::unique_ptr<SessionData> storage(new (std::nothrow) SessionData);
-        if (!storage) return note_issue(job, "session_alloc");
-        auto &data = *storage;
-        if (!session_data(session, job, entry, data)) {
-            if (aborted(&job, session)) return false;
-            job.accepted_issue.capture(job);
-            partial = true;
-            work.add_session(job, entry, i, nullptr);
-            continue;
-        }
-        if (!aggregate.merge(data, partial)) return false;
-        partial |= data.header.partial;
-        entry.bounds_known = data.header.chart_end_ms > data.header.chart_start_ms;
-        entry.start_ms = data.header.chart_start_ms;
-        entry.end_ms = data.header.chart_end_ms;
-        entry.event_from_ms = data.header.event_from_ms;
-        entry.event_to_ms = data.header.event_to_ms;
-        work.add_session(job, entry, i, &data.header);
-    }
     if (!work.totals_written) {
         HistoricalStr str(session, job);
         bool str_expected = false;
@@ -3942,7 +3981,7 @@ aircannect::JobProgressPoint report_progress_point(const Job &job) {
         (job.request.action == Action::Prepare && job.request.view == View::Period);
     if (job.preparation) {
         const auto &work = *job.preparation;
-        phase += work.phase;
+        phase += work.phase == PrepareWork::Numeric ? PrepareWork::Events : work.phase;
         item = work.next;
         summary = work.phase == PrepareWork::Summary;
         if (work.phase == PrepareWork::Publish) phase = 6;
@@ -4194,7 +4233,7 @@ bool history_json(const SdStorage::Session &session, Job &job) {
 bool window_events(const SdStorage::Session &session, const Job &job,
                    const IndexedSession &entry, const CacheHeader &header,
                    int64_t from, int64_t to, Payload &out, bool &comma, bool &truncated,
-                   uint32_t &next, CsrPairing &csr) {
+                   uint32_t &next, CsrPairing &csr, SdStorage::Reader &reader, const Event *events) {
     if (truncated) return true;
     auto append = [&](const Event &event, const char *type = nullptr) {
         const bool intersects = type ?
@@ -4212,10 +4251,18 @@ bool window_events(const SdStorage::Session &session, const Job &job,
     auto consume = [&](const Event &event) {
         csr.consume(event, [&](const Event &value, bool paired) { append(value, paired ? "csr" : nullptr); });
     };
+    if (!header.events || events) {
+        while (next < header.events) {
+            if (aborted(&job, session)) return false;
+            consume(events[next++]);
+            if (truncated) return out.good();
+        }
+        if (csr.active) append(csr.start);
+        return out.good();
+    }
     char path[96];
     cache_path(entry, "stats", path);
-    SdStorage::Reader reader;
-    if (reader.open(session, path) && reader.size() == header.bytes &&
+    if ((reader || reader.open(session, path)) && reader.size() == header.bytes &&
         reader.seek(sizeof(header) + total_bins(header) * sizeof(uint64_t) + uint64_t(next) * sizeof(Event))) {
         Event block[32];
         for (uint32_t &n = next; n < header.events;) {
@@ -5028,6 +5075,8 @@ struct DayCleanup {
                     if (reader) CleanupTrace::stopped("artifact_reader");
                     return Lookup::Failed;
                 }
+                if (orphan && (!strcmp(file.name, "daytab0.bin") || !strcmp(file.name, "daytab1.bin")))
+                    ReportArtifact::DayTables::discard();
                 ++removed; removed_bytes += file.bytes;
             }
             advance(bodies ? Done : RemoveBodies);
@@ -6104,7 +6153,10 @@ bool work_once() {
             for (auto i : sessions_between(job->build->header.day, job->build->header.day))
                 if (job->build->matches(index[i], job->build->artifacts)) { entry = &index[i]; break; }
             if (!entry) job->build.reset();
-            else resumed = build_session(session, *job, *entry, *job->build);
+            else {
+                ReportArtifact::DayTables::Scope tables(job->preparation ? &job->preparation->tables : nullptr);
+                resumed = build_session(session, *job, *entry, *job->build);
+            }
         }
         // Resume before repeating day/publication lookups: small recurring SD
         // grants must advance the source, not be consumed by the same prelude.

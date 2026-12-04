@@ -65,7 +65,7 @@ struct Buffer {
     Buffer &operator=(const Buffer &) = delete;
 };
 
-template<class Traits, class Io = SessionIo, bool Cached = false>
+template<class Traits, class Io = SessionIo, bool Cached = false, bool BufferRows = false>
 struct Walk {
     using Lookup = typename Traits::State;
     using Row = typename Traits::Row;
@@ -91,6 +91,12 @@ struct Walk {
             crc32_ieee(bytes, 60) == SdStorage::get_le32(bytes + 60);
     }
     void next() { ++walk_phase; offset = 0; validated_header = false; rows.reset(); whole.reset(); }
+    bool visit(Row &row, Visitor visitor, void *context, unsigned slot, bool (*cancelled)(void *)) {
+        if (!visitor) return true;
+        if (cancelled && cancelled(context)) return false;
+        if (walk_phase >= 2 && int(slot) != newest) Traits::retire(row);
+        return visitor(row, context);
+    }
     Lookup step_read(const typename Io::Session &session, const char *prefix, Visitor visitor,
                 void *context, uint8_t *block, size_t capacity, bool (*cancelled)(void *),
                 BankRead &io, bool retained) {
@@ -99,13 +105,32 @@ struct Walk {
         const unsigned slot = walk_phase & 1;
         auto &bank = banks[slot];
         if (walk_phase >= 2 && bank.state != Lookup::Ready) { next(); return Lookup::Missing; }
+        if constexpr (BufferRows) {
+            if (const auto *saved = Traits::saved(prefix, slot); saved && saved->complete) {
+                if ((validated_header || walk_phase >= 2 || offset) && !saved->matches(bank)) return Lookup::Invalid;
+                bank = saved->bank;
+                if (visitor) {
+                    const auto end = std::min(bank.count, offset + uint32_t(capacity / ROW_BYTES));
+                    while (offset < end) {
+                        io.row = saved->rows[offset];
+                        if (!visit(io.row, visitor, context, slot, cancelled)) return Lookup::Failed;
+                        ++offset;
+                    }
+                    if (offset < bank.count) return Lookup::Missing;
+                }
+                next();
+                return walk_phase == 4 ? Lookup::Ready : Lookup::Missing;
+            }
+        }
         auto &path = io.path;
         auto &reader = io.reader;
         if (!Traits::path(prefix, slot, path)) return Lookup::Failed;
         const bool reopening = !reader;
         if (reopening && !reader.open(session, path)) {
             if (walk_phase >= 2 || !reader.missing()) return Lookup::Failed;
-            bank.state = Lookup::Missing; next(); return Lookup::Missing;
+            bank.state = Lookup::Missing;
+            if constexpr (BufferRows) Traits::missing(prefix, slot);
+            next(); return Lookup::Missing;
         }
         if (cancelled && cancelled(context)) return Lookup::Failed;
         if (reader.size() < HEADER_BYTES) {
@@ -138,6 +163,7 @@ struct Walk {
                         bank.state = Lookup::Ready; next(); return Lookup::Missing;
                     }
                 }
+                if constexpr (BufferRows) Traits::begin_rows(prefix, slot, bank);
                 if (!whole.add(block, HEADER_BYTES)) return Lookup::Failed;
                 validated_header = true;
             }
@@ -148,6 +174,10 @@ struct Walk {
             const size_t count = std::min<size_t>(capacity / ROW_BYTES, bank.count - offset);
             const size_t bytes = count * ROW_BYTES;
             if (reader.read(block, bytes) != bytes) return Lookup::Failed;
+            Row *capture = nullptr;
+            if constexpr (BufferRows) {
+                if (walk_phase < 2) capture = Traits::row_block(prefix, slot, bank, offset);
+            }
             for (size_t i = 0; i < count; ++i) {
                 auto &row = io.row;
                 if (!Traits::decode(block + i * ROW_BYTES, row)) {
@@ -156,15 +186,15 @@ struct Walk {
                 }
                 // A validation visitor must stage observations until the
                 // footer passes. GC passes no visitor until enumeration.
-                if (visitor) {
-                    if (cancelled && cancelled(context)) return Lookup::Failed;
-                    if (walk_phase >= 2 && int(slot) != newest) Traits::retire(row);
-                    if (!visitor(row, context)) return Lookup::Failed;
-                }
+                if (capture) new (capture + i) Row(row);
+                if (!visit(row, visitor, context, slot, cancelled)) return Lookup::Failed;
                 if (walk_phase >= 2) ++offset;
             }
             if (walk_phase < 2) {
                 if (!whole.add(block, bytes) || !rows.add(block, bytes)) return Lookup::Failed;
+                if constexpr (BufferRows) {
+                    if (capture) Traits::saved(prefix, slot)->filled += count;
+                }
                 offset += count;
             }
             return Lookup::Missing;
@@ -175,6 +205,7 @@ struct Walk {
             bank.state = memcmp(hash, bank.digest, 32) ? Lookup::Invalid : Lookup::Ready;
             if (!whole.snapshot(hash)) return Lookup::Failed;
             if (memcmp(hash, block, FOOTER_BYTES)) bank.state = Lookup::Invalid;
+            if constexpr (BufferRows) Traits::finish_rows(prefix, slot, bank);
             if constexpr (Cached) {
                 if (bank.state == Lookup::Ready) Traits::remember(prefix, bank);
             }
@@ -223,9 +254,9 @@ struct AppendRows<Row, true> {
     bool appending() const { return append != nullptr; }
 };
 
-template<class Traits, class Io = SessionIo, bool Bulk = false, bool RepairInvalid = false, bool Cached = false>
-struct Rewrite : Walk<Traits, Io, Cached>, AppendRows<typename Traits::Row, Bulk> {
-    using Base = Walk<Traits, Io, Cached>;
+template<class Traits, class Io = SessionIo, bool Bulk = false, bool RepairInvalid = false, bool Cached = false, bool BufferRows = false>
+struct Rewrite : Walk<Traits, Io, Cached, BufferRows>, AppendRows<typename Traits::Row, Bulk> {
+    using Base = Walk<Traits, Io, Cached, BufferRows>;
     using typename Base::Lookup;
     using typename Base::Row;
     using typename Base::Visitor;
@@ -285,20 +316,30 @@ struct Rewrite : Walk<Traits, Io, Cached>, AppendRows<typename Traits::Row, Bulk
             return true;
         }
         auto &reader = io.reader;
-        if (!Traits::path(prefix, unsigned(source), path)) return false;
-        if (!reader && (!reader.open(session, path) ||
-            reader.read(block, HEADER_BYTES) != HEADER_BYTES ||
-            SdStorage::get_le32(block + 12) != bank.generation ||
-            SdStorage::get_le32(block + 16) != bank.count || memcmp(block + 24, bank.digest, 32) ||
-            crc32_ieee(block, 60) != SdStorage::get_le32(block + 60))) return false;
-        if (!reader.seek(HEADER_BYTES + uint64_t(offset) * ROW_BYTES)) return false;
         const size_t n = std::min<size_t>(capacity / ROW_BYTES, bank.count - offset);
-        if (reader.read(block, n * ROW_BYTES) != n * ROW_BYTES) return false;
-        if (!Retained || offset + n == bank.count) reader.close();
+        const Row *saved_rows = nullptr;
+        if constexpr (BufferRows) {
+            if (const auto *saved = Traits::saved(prefix, source); saved && saved->complete) {
+                if (!saved->matches(bank)) return false;
+                saved_rows = saved->rows;
+            }
+        }
+        if (!saved_rows) {
+            if (!Traits::path(prefix, unsigned(source), path)) return false;
+            if (!reader && (!reader.open(session, path) ||
+                reader.read(block, HEADER_BYTES) != HEADER_BYTES ||
+                SdStorage::get_le32(block + 12) != bank.generation ||
+                SdStorage::get_le32(block + 16) != bank.count || memcmp(block + 24, bank.digest, 32) ||
+                crc32_ieee(block, 60) != SdStorage::get_le32(block + 60))) return false;
+            if (!reader.seek(HEADER_BYTES + uint64_t(offset) * ROW_BYTES)) return false;
+            if (reader.read(block, n * ROW_BYTES) != n * ROW_BYTES) return false;
+            if (!Retained || offset + n == bank.count) reader.close();
+        }
         size_t used = 0;
         for (size_t i = 0; i < n; ++i) {
             auto &row = io.row;
-            if (!Traits::decode(block + i * ROW_BYTES, row)) return false;
+            if (saved_rows) row = saved_rows[offset + i];
+            else if (!Traits::decode(block + i * ROW_BYTES, row)) return false;
             if (keep && !keep(row, context)) continue;
             if (added && !Traits::retain(row, *added)) continue;
             Traits::encode(row, block + used); used += ROW_BYTES;
@@ -395,6 +436,7 @@ struct Rewrite : Walk<Traits, Io, Cached>, AppendRows<typename Traits::Row, Bulk
         auto &path = io.path;
         if (!Traits::path(prefix, unsigned(source ^ 1), path)) return false;
         if (phase == Header) {
+            if constexpr (BufferRows) Traits::before_write(prefix, source ^ 1);
             if (!output.put(session, path, 0, header, sizeof(header), cancelled, context)) return false;
             whole.reset();
             if (!whole.add(header, sizeof(header))) return false;

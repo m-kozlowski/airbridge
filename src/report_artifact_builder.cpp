@@ -150,6 +150,58 @@ uint32_t table_day(const char *prefix) {
     if (date) for (unsigned i = 0; i < 8; ++i) value = value * 10 + date[i] - '0';
     return value;
 }
+}  // namespace
+
+struct DayTables::State {
+    struct Slot {
+        StorageBanks::Bank<Lookup> bank;
+        DayRecord *rows = nullptr;
+        uint32_t filled = 0;
+        bool complete = false;
+        void clear() {
+            aircannect::Memory::free(rows);
+            rows = nullptr; filled = 0; complete = false; bank = {};
+        }
+        bool matches(const StorageBanks::Bank<Lookup> &other) const {
+            return bank.generation == other.generation && bank.count == other.count &&
+                !memcmp(bank.digest, other.digest, sizeof(bank.digest));
+        }
+    } slots[2];
+    uint64_t card = 0;
+    uint32_t mount = 0, files = 0, writes = 0, day = 0;
+    ~State() { for (auto &slot : slots) slot.clear(); }
+};
+
+namespace {
+// StorageBrowser also resolves aliases on its own task. Only the day
+// producer may borrow its job's rows, even while that other reader runs.
+thread_local DayTables::State *active_tables;
+uint32_t bank_writes;
+}  // namespace
+void DayTables::discard() { ++bank_writes; }
+DayTables::~DayTables() {
+    if (state) { state->~State(); aircannect::Memory::free(state); }
+}
+DayTables::Scope::Scope(DayTables *tables) : previous(active_tables) {
+    if (tables && !tables->state) {
+        if (void *memory = aircannect::Memory::alloc_large(sizeof(State), false))
+            tables->state = new (memory) State;
+    }
+    active_tables = tables ? tables->state : nullptr;
+    if (!active_tables) return;
+    auto &s = *active_tables;
+    const auto card = SdStorage::card_epoch();
+    const auto mount = SdStorage::mount_revision();
+    const auto files = SdStorage::files_revision(SdStorage::FileScope::Reports);
+    if (s.card != card || s.mount != mount || s.files != files || s.writes != bank_writes) {
+        for (auto &slot : s.slots) slot.clear();
+        s.card = card; s.mount = mount; s.files = files; s.writes = bank_writes;
+        s.day = 0;
+    }
+}
+DayTables::Scope::~Scope() { active_tables = previous; }
+
+namespace {
 struct DayBankTraits {
     using State = Lookup;
     using Row = DayRecord;
@@ -157,6 +209,43 @@ struct DayBankTraits {
     static constexpr uint32_t MAX_ROWS = DAY_MAX_ROWS;
     static constexpr uint16_t VERSION = 1;
     static constexpr char MAGIC[] = "ABRDAY01";
+    using Bank = StorageBanks::Bank<State>;
+    static DayTables::State::Slot *saved(const char *prefix, unsigned slot) {
+        if (!active_tables) return nullptr;
+        auto &s = *active_tables;
+        const auto day = table_day(prefix);
+        if (!s.day) s.day = day;
+        return s.day == day ? &s.slots[slot] : nullptr;
+    }
+    static void missing(const char *prefix, unsigned slot) {
+        if (auto *s = saved(prefix, slot)) { s->clear(); s->complete = true; }
+    }
+    static void begin_rows(const char *prefix, unsigned slot, const Bank &bank) {
+        if (auto *s = saved(prefix, slot)) {
+            s->clear();
+            s->bank = bank;
+            const size_t bytes = bank.count * sizeof(Row);
+            if (bytes) s->rows = static_cast<Row *>(aircannect::Memory::alloc_large(bytes, false));
+        }
+    }
+    static Row *row_block(const char *prefix, unsigned slot, const Bank &bank, uint32_t offset) {
+        auto *s = saved(prefix, slot);
+        if (!s || !s->rows || s->filled != offset || !s->matches(bank)) return nullptr;
+        return s->rows + offset;
+    }
+    static void finish_rows(const char *prefix, unsigned slot, const Bank &bank) {
+        if (auto *s = saved(prefix, slot); s && s->matches(bank) && s->filled == bank.count) {
+            s->bank = bank;
+            s->complete = bank.state == Lookup::Ready;
+        }
+    }
+    static void before_write(const char *prefix, unsigned slot) {
+        ++bank_writes;
+        if (active_tables) {
+            active_tables->writes = bank_writes;
+            if (auto *s = saved(prefix, slot)) s->clear();
+        }
+    }
     static bool path(const char *prefix, unsigned bank, char (&out)[PATH_BYTES]) {
         return bank_path(prefix, bank, out);
     }
@@ -173,7 +262,7 @@ struct DayBankTraits {
 using Bank = StorageBanks::Bank<Lookup>;
 using BankRead = StorageBanks::Read<DayBankTraits>;
 using BankBuffer = StorageBanks::Buffer<DayBankTraits>;
-using BankWalk = StorageBanks::Walk<DayBankTraits>;
+using BankWalk = StorageBanks::Walk<DayBankTraits, StorageBanks::SessionIo, false, true>;
 using StorageBanks::chosen_bank;
 using StorageBanks::bank_failure;
 
@@ -299,7 +388,7 @@ Lookup day_records(const SdStorage::Session &session, const char *prefix, DayVis
     }
 }
 
-struct DayPrune::Work : StorageBanks::Rewrite<DayBankTraits> {};
+struct DayPrune::Work : StorageBanks::Rewrite<DayBankTraits, StorageBanks::SessionIo, false, false, false, true> {};
 
 DayPrune::~DayPrune() {
     if (work) { work->~Work(); aircannect::Memory::free(work); }
