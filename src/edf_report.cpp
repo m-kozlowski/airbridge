@@ -5984,7 +5984,7 @@ bool work_once() {
             const auto before_period = backfill_period;
             const auto before_inventory = build_inventory.cursor;
             const bool more = enqueue_backfill(session);
-            if (!more || before_inventory != build_inventory.cursor ||
+            if (!more || build_inventory.cursor < before_inventory ||
                 before_day != backfill_before || before_period != backfill_period) {
                 // Both inventory and candidate selection get one turn before
                 // the waiting request, even on a fully prepared card.
