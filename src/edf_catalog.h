@@ -84,7 +84,7 @@ PageResult copy_page(const char *since, Page &out, const char *cursor = nullptr,
 void release_page(Page &page);
 // Live updates copy a fixed-size value; closing also updates the historical row.
 void publish_session(const SessionMetadata &session);
-// Standby worker only. Acquires/releases its own opportunistic SD access.
+// Standby worker only. One background SD turn per EDF or STR chunk.
 void refresh_metadata();
 
 // EDF civil seconds minus ESP seconds for this instant. When no recorded

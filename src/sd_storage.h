@@ -23,7 +23,7 @@ enum class CardType : uint8_t { Unknown, Sd, Sdhc, Mmc, Sdio };
 enum class Bus : uint8_t { None, Sdmmc, Spi };
 // Firmware is exclusive and remains valid under the ResMed owner's OTA claim.
 // Only ResmedOta may request it; ordinary sessions still stop during raw UART.
-enum class Access : uint8_t { Background, ReadOnly, Exclusive, Firmware, LiveOximetry };
+enum class Access : uint8_t { Background, ReadOnly, Exclusive, Firmware, LiveOximetry, BackgroundOnRelease };
 enum class IoEvent : uint8_t { Waiting, WaitingForReader, Complete, BeforeWrite };
 
 struct SpiError {
@@ -166,6 +166,9 @@ enum class FileScope : uint8_t {
     OximetryExport, RingSamples, OximetryExportUnknown, ReceiptBanks, PendingBanks, Count
 };
 uint32_t files_revision(FileScope scope = FileScope::All);
+// Local named edits can invalidate individual EDF sessions. A missed revision
+// (including a raw USB remount) requires checking every session.
+void observe_session_files(void (*changed)(const char *, const char *, uint32_t));
 struct OximetryFolder { char source[33]{}, day[9]{}; };
 struct OximetryChange : OximetryFolder { char file[41]{}; };
 OximetryChange oximetry_folder(const char *path);
@@ -209,6 +212,8 @@ public:
     // root protects a download's file/subtree from mutation, not all SD work.
     // Exclusive access reserves admission until other sessions finish. Call
     // end even after failed admission to abandon its reservation/FIFO ticket.
+    // BackgroundOnRelease waits in the same FIFO without asking the current
+    // owner to interrupt its work.
     // Background tickets expire after 1.5 s without begin. Copies borrow the
     // token; the owner ends it after its Readers/Writer. Recording revokes all.
     bool begin(Access access = Access::Background, const char *read_root = nullptr);

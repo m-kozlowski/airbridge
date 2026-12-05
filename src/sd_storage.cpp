@@ -61,6 +61,14 @@ static Status status = {
 };
 static portMUX_TYPE status_mux = portMUX_INITIALIZER_UNLOCKED;
 static uint32_t file_mutation_revision[size_t(FileScope::Count)] = {};
+static void (*session_file_change)(const char *, const char *, uint32_t) = nullptr;
+
+void observe_session_files(void (*changed)(const char *, const char *, uint32_t)) {
+    portENTER_CRITICAL(&status_mux);
+    session_file_change = changed;
+    portEXIT_CRITICAL(&status_mux);
+}
+
 static uint32_t mount_generation = 0;
 static uint32_t directory_generation = 0;
 
@@ -249,10 +257,10 @@ struct BackgroundWaiter {
     Session::AdmissionNotify notify = nullptr;
     void *context = nullptr;
     char client[16] = {};
+    bool request_yield = false;
 };
-// Report, export, ring archive, live CSV and recorder catalog audit can all
-// queue while an exclusive owner holds slot zero.
-BackgroundWaiter background_waiters[5];
+// Report, export, ring archive, live CSV, recorder audit and EDF metadata.
+BackgroundWaiter background_waiters[6];
 bool background_queue_full = false;
 char first_background_client[16] = {};
 uint32_t first_background_waiter = 0;
@@ -397,17 +405,22 @@ void revoke_sessions(bool preserve_waiters = false) {
 
 void refresh_background_waiters(uint32_t remove = 0) {
     size_t next = 0;
+    const BackgroundWaiter *peer = nullptr;
     for (const auto &waiting : background_waiters) {
         if (waiting.token && waiting.token != remove &&
-            uint32_t(millis() - waiting.requested_ms) < BACKGROUND_RESUME_MS)
-            background_waiters[next++] = waiting;
+            uint32_t(millis() - waiting.requested_ms) < BACKGROUND_RESUME_MS) {
+            background_waiters[next] = waiting;
+            if (!peer && waiting.request_yield) peer = &background_waiters[next];
+            ++next;
+        }
     }
     if (next < sizeof(background_waiters) / sizeof(background_waiters[0])) background_queue_full = false;
     while (next < sizeof(background_waiters) / sizeof(background_waiters[0]))
         background_waiters[next++] = {};
     portENTER_CRITICAL(&status_mux);
-    memcpy(first_background_client, background_waiters[0].client, sizeof(first_background_client));
-    __atomic_store_n(&first_background_waiter_at, background_waiters[0].requested_ms, __ATOMIC_RELEASE);
+    if (peer) memcpy(first_background_client, peer->client, sizeof(first_background_client));
+    else first_background_client[0] = 0;
+    first_background_waiter_at = peer ? peer->requested_ms : 0;
     __atomic_store_n(&first_background_waiter, background_waiters[0].token, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
 }
@@ -420,6 +433,7 @@ bool request_background_turn(Request &request) {
             waiting.token = request.generation = generation;
             snprintf(waiting.client, sizeof(waiting.client), "%s", pcTaskGetName(request.caller));
         }
+        waiting.request_yield = request.access != Access::BackgroundOnRelease;
         waiting.requested_ms = millis();
         waiting.notify = request.admission_notify;
         waiting.context = request.admission_context;
@@ -480,7 +494,7 @@ bool firmware_allowed() {
 }
 
 bool background_slot(Access access) {
-    return access == Access::Background || access == Access::LiveOximetry;
+    return access == Access::Background || access == Access::LiveOximetry || access == Access::BackgroundOnRelease;
 }
 
 bool access_allowed(Access access) {
@@ -1255,7 +1269,8 @@ void mount_card(bool known_usb_return) {
     __atomic_add_fetch(&mount_generation, 1u, __ATOMIC_RELEASE);
     for (size_t i = 0; i < size_t(FileScope::Count); ++i) {
         const auto scope = FileScope(i);
-        if (known_usb_return && same_card && (scope == FileScope::Oximetry || scope == FileScope::LiveOximetry ||
+        if (known_usb_return && same_card && (scope == FileScope::SessionFiles ||
+            scope == FileScope::Oximetry || scope == FileScope::LiveOximetry ||
             scope == FileScope::RingSamples || scope == FileScope::OximetryExport ||
             scope == FileScope::OximetryExportUnknown)) continue;
         ++file_mutation_revision[i];
@@ -1723,7 +1738,11 @@ void notify_files_changed(const char *path, const char *destination) {
     portENTER_CRITICAL(&status_mux);
     for (size_t i = 0; i < size_t(FileScope::Count); ++i)
         if (mask & (1u << i)) ++file_mutation_revision[i];
+    const auto changed = session_file_change;
+    const auto revision = file_mutation_revision[size_t(FileScope::SessionFiles)];
     portEXIT_CRITICAL(&status_mux);
+    if (changed && (mask & (1u << unsigned(FileScope::SessionFiles))))
+        changed(path, destination, revision);
 }
 
 void notify_str_changed() {
@@ -1893,10 +1912,10 @@ bool Session::valid() const {
 bool Session::yield_requested(YieldReason *observed) const {
 #if AB_STORAGE_HAS_SDCARD
     if (!background_slot(access_) || !valid()) return false;
-    if (observed) portENTER_CRITICAL(&status_mux);
+    portENTER_CRITICAL(&status_mux);
     const auto now = millis();
-    const bool peer = __atomic_load_n(&first_background_waiter, __ATOMIC_ACQUIRE) &&
-        uint32_t(now - __atomic_load_n(&first_background_waiter_at, __ATOMIC_ACQUIRE)) < BACKGROUND_RESUME_MS &&
+    const bool peer = first_background_client[0] && __atomic_load_n(&first_background_waiter, __ATOMIC_ACQUIRE) &&
+        uint32_t(now - first_background_waiter_at) < BACKGROUND_RESUME_MS &&
         uint32_t(now - __atomic_load_n(&background_turn_at, __ATOMIC_ACQUIRE)) >= BACKGROUND_TURN_MS;
     const bool maintenance = maintenance_pending();
     const char *reason = maintenance ? "recorder_maintenance" : peer ? "background" :
@@ -1908,8 +1927,8 @@ bool Session::yield_requested(YieldReason *observed) const {
             memcpy(observed->client, first_background_client, sizeof(observed->client));
             if (!peer || maintenance) observed->client[0] = 0;
         }
-        portEXIT_CRITICAL(&status_mux);
     }
+    portEXIT_CRITICAL(&status_mux);
     return reason != nullptr;
 #else
     (void)observed;
