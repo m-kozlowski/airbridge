@@ -128,6 +128,7 @@ input::file-selector-button{font:inherit}
 #p-report .btn-row{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .report-header{margin-bottom:10px}
 #reportRefresh{margin-inline-start:auto}
+#reportLatest .report-last-icon{display:none}
 .report-heading{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
 #p-report .report-heading h3{margin:0;font-size:18px}
 .report-mode{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
@@ -138,6 +139,7 @@ input::file-selector-button{font:inherit}
 .report-controls label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 #reportOxiChoice:has(select:disabled){display:none}
 #reportOxiSource{max-width:100%}
+#reportSourceChoice{min-width:0;field-sizing:content}
 .report-date-controls{display:flex;gap:4px}
 .report-date-controls .btn{padding:7px 9px}
 .report-night-list{margin-top:18px}
@@ -162,6 +164,10 @@ input::file-selector-button{font:inherit}
 #reportAvailability{display:block;min-height:1.5em;margin:4px 0 0}
 @media(max-width:600px){
   .report-controls{gap:4px}
+  #reportLatest .report-last-icon{display:inline}
+  #reportLatest span[data-i18n]{display:none}
+  #reportLatest{min-width:32px}
+  #reportSourceChoice{min-width:0}
   .report-controls .btn,.report-controls select{min-height:36px;padding:4px;font-size:12px}
   .report-date-controls{gap:2px}
   .report-date-controls .btn{min-width:24px}
@@ -226,7 +232,7 @@ input::file-selector-button{font:inherit}
 .report-channel-options{display:grid;gap:4px;margin:8px 0;max-width:30rem}
 .report-channel-options>div{display:flex;align-items:center;gap:6px}
 #reportChartDialog label{flex:1;margin:0;padding:5px 0}
-#reportChartDialog{max-height:85dvh}
+#reportChartDialog{margin:auto;max-height:85dvh}
 #reportChartDialog .btn-row{position:sticky;bottom:0;background:var(--surface);padding-block:6px}
 .report-channel-options .report-members{padding-inline-start:1.5rem;display:grid;gap:0}
 .report-channel-options .btn{padding:4px 9px;font-weight:500}
@@ -699,7 +705,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               <button id="reportNightMode" aria-pressed="true" onclick="switchReportView(true)" data-i18n="report.night"></button>
               <button id="reportPeriodMode" aria-pressed="false" onclick="switchReportView(false)" data-i18n="report.period"></button>
             </div>
-            <button class="btn" id="reportRefresh" onclick="loadReport(false,true)"><span data-i18n="common.refresh"></span></button>
+            <button class="btn icon-button" id="reportRefresh" onclick="loadReport(false,true)" data-i18n-aria-label="common.refresh" data-i18n-title="common.refresh"><svg aria-hidden="true"><use href="#icon-refresh"/></svg></button>
           </div>
           <div class="report-controls">
           <div class="row" id="reportPeriodRow" hidden><label for="reportView" data-i18n="report.period"></label><select id="reportView" onchange="loadReport()"><option value="day" hidden data-i18n="report.day"></option><option value="1" data-i18n="report.days7"></option><option value="2" data-i18n="report.days30"></option><option value="3" data-i18n="report.days90"></option><option value="4" data-i18n="report.days180"></option><option value="5" data-i18n="report.days365"></option></select></div>
@@ -713,7 +719,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               </div>
             </div>
           </div>
-          <button class="btn" id="reportLatest" onclick="loadReport(true)" title="" data-i18n-title="report.latest"><span data-i18n="common.latest"></span></button>
+          <button class="btn" id="reportLatest" onclick="loadReport(true)" title="" data-i18n-title="report.latest" data-i18n-aria-label="report.latest"><span class="report-last-icon" aria-hidden="true">⇥</span><span data-i18n="common.latest"></span></button>
           <button class="btn" id="reportChartButton" aria-haspopup="dialog" onclick="document.getElementById('reportChartDialog').showModal()" data-i18n="report.charts" hidden></button>
           <div class="row" id="reportSourceRow" hidden><label for="reportSourceChoice" data-i18n="common.source"></label><select id="reportSourceChoice" onchange="loadReport(true)"><option value="">EDF</option><option value="device">AirSense</option></select></div>
           <div class="row" id="reportOxiChoice" hidden><label for="reportOxiSource" data-i18n="report.oximetrySource"></label><select id="reportOxiSource" onchange="chooseReportOximetry(this.value)" disabled><option value="">--</option></select></div>
