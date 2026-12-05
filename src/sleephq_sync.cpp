@@ -450,9 +450,9 @@ bool complete(SdStorage::Session &storage, const Config &config,
 }
 
 bool pending_files(SdStorage::Session &storage, const Config &config,
-                   const EdfCatalog::Entry &entry, uint32_t &files,
+                   const EdfCatalog::Entry &entry, PendingFiles &files,
                    bool &incomplete, char *error, size_t error_size) {
-    files = 0;
+    files = PendingFiles::None;
     incomplete = false;
     StatePaths paths = {};
     if (!configured(config) || !build_state_paths(config, paths)) {
@@ -468,8 +468,8 @@ bool pending_files(SdStorage::Session &storage, const Config &config,
             ? "inflight_invalid" : "storage_unavailable");
         return false;
     }
-    files = marker_valid(storage, paths, entry) ? 0 :
-        marker_valid(storage, paths, entry, false) ? 3 : FILE_COUNT;
+    files = marker_valid(storage, paths, entry) ? PendingFiles::None :
+        marker_valid(storage, paths, entry, false) ? PendingFiles::Roots : PendingFiles::Recording;
     return true;
 }
 

@@ -217,9 +217,9 @@ Step begin(const SdStorage::Session &session) {
     return Step::Ready;
 }
 
-bool retains_prefix(uint32_t version, size_t count) {
+uint32_t retained_prefix(uint32_t version) {
     portENTER_CRITICAL(&publication_mux);
-    const bool retained = count && count <= unchanged_prefix && version == append_base;
+    const uint32_t retained = version == append_base ? unchanged_prefix : 0;
     portEXIT_CRITICAL(&publication_mux);
     return retained;
 }
@@ -479,8 +479,8 @@ Retirement retire_missing() {
     return retired ? Retirement::Rescan : Retirement::Done;
 }
 
-bool read(const SdStorage::Session &session, uint32_t index,
-          const Entry &entry, Key &key, SdStorage::Reader *shared, uint32_t date, bool *absent) {
+static bool read_row(const SdStorage::Session &session, uint32_t index, const Entry &entry,
+                     uint8_t (&row)[ROW], SdStorage::Reader &reader, uint32_t date, bool *absent) {
     const uint32_t version = revision();
     if ((date && date != strtoul(entry.therapy_day, nullptr, 10)) || !ready(date)) return false;
     portENTER_CRITICAL(&publication_mux);
@@ -488,17 +488,29 @@ bool read(const SdStorage::Session &session, uint32_t index,
     const bool observed = valid && (seen[index / 8] & (1u << (index % 8)));
     portEXIT_CRITICAL(&publication_mux);
     if (!valid) return false;
-    key = {};
     if (absent) *absent = !observed;
     if (!observed)
         return ready(date) && version == revision();
-    SdStorage::Reader local;
-    auto &reader = shared ? *shared : local;
-    uint8_t row[ROW] = {};
     bool missing = false;
     if (!load(session, HEADER + uint64_t(index) * ROW, row, ROW, missing, reader) || missing)
         return false;
-    if (!matches(row, entry)) return false;
+    return matches(row, entry) && ready(date) && version == revision();
+}
+
+bool sidecar_count(const SdStorage::Session &session, uint32_t index, const Entry &entry,
+                   SdStorage::Reader &reader, uint8_t &count) {
+    uint8_t row[ROW] = {};
+    if (!read_row(session, index, entry, row, reader, 0, nullptr)) return false;
+    // The export copies existing sidecars, including ones unsuitable as CRC proof.
+    count = __builtin_popcount((SdStorage::get_le16(row + 24) >> SESSION_FILE_COUNT) & 31u);
+    return true;
+}
+
+bool read(const SdStorage::Session &session, uint32_t index,
+          const Entry &entry, Key &key, SdStorage::Reader *shared, uint32_t date, bool *absent) {
+    uint8_t row[ROW] = {};
+    SdStorage::Reader local;
+    if (!read_row(session, index, entry, row, shared ? *shared : local, date, absent)) return false;
     key.present = SdStorage::get_le16(row + 24) & 31;
     key.checksums = row[26];
     for (size_t i = 0; i < 5; ++i) {
@@ -506,7 +518,7 @@ bool read(const SdStorage::Session &session, uint32_t index,
         key.modified[i] = SdStorage::get_le32(row + 32 + i * 8);
         memcpy(key.sidecars[i], row + 108 + i * 8, 8);
     }
-    return ready(date) && version == revision();
+    return true;
 }
 }
 #else
@@ -537,7 +549,8 @@ void pending_str_days(const EdfDaySet &) {}
 void pending_str_added(uint16_t, bool) {}
 void str_committed(uint16_t) {}
 uint32_t append_dates(uint32_t, size_t, uint32_t, EdfDaySet &) { return 0; }
-bool retains_prefix(uint32_t, size_t) { return false; }
+uint32_t retained_prefix(uint32_t) { return 0; }
+bool sidecar_count(const SdStorage::Session &, uint32_t, const Entry &, SdStorage::Reader &, uint8_t &) { return false; }
 bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &, SdStorage::Reader *, uint32_t, bool *) { return false; }
 }
 #endif

@@ -22,6 +22,7 @@
 #include "app_config.h"
 #include "background_operation_control.h"
 #include "crc.h"
+#include "edf_source_observations.h"
 #include "export_cleanup.h"
 #include "export_month.h"
 #include "debug_log.h"
@@ -161,14 +162,16 @@ static uint32_t backlog_smb_revision = UINT32_MAX;
 static uint32_t backlog_shq_revision = UINT32_MAX;
 static uint32_t backlog_catalog_generation = UINT32_MAX;
 static uint32_t backlog_files_revision = UINT32_MAX;
-enum : uint8_t { SMB_VALID = 1, SHQ_VALID = 2, WAITING = 4, SHQ_PENDING = 8 };
+enum : uint8_t { SMB_VALID = 1, SHQ_VALID = 2, WAITING = 4, SHQ_PENDING = 8, SMB_PENDING = 16 };
 struct BacklogEntry {
-    uint8_t smb_files;
-    uint8_t shq_files;
+    uint8_t recording_files;
+    SleepHqSync::PendingFiles shq;
     uint8_t flags;
 };
 static BacklogEntry *backlog_entries = nullptr;
 static uint32_t backlog_entry_count = 0;
+static uint32_t backlog_source_revision = UINT32_MAX;
+static uint32_t backlog_session_files_revision = UINT32_MAX;
 static bool roots_cached = false;
 static uint32_t roots_pending = 0;
 static uint32_t roots_endpoint = 0;
@@ -1738,7 +1741,7 @@ static bool month_receipts_complete(uint32_t index, void *owner) {
     const auto &entry = backlog_entries[index];
     const uint8_t valid = smb ? SMB_VALID : SHQ_VALID;
     return (entry.flags & (valid | WAITING)) == valid &&
-        (smb ? !entry.smb_files : !entry.shq_files && !(entry.flags & SHQ_PENDING));
+        !(entry.flags & (smb ? SMB_PENDING : SHQ_PENDING));
 }
 
 static void restore_month(ExportRecords::MonthProof &proof, uint32_t ordinal, bool smb,
@@ -1749,10 +1752,9 @@ static void restore_month(ExportRecords::MonthProof &proof, uint32_t ordinal, bo
         auto &row = backlog_entries[i];
         row.flags &= ~WAITING;
         if (smb) {
-            row.smb_files = 0;
-            row.flags |= SMB_VALID;
+            row.flags = (row.flags & ~SMB_PENDING) | SMB_VALID;
         } else {
-            row.shq_files = 0;
+            row.shq = SleepHqSync::PendingFiles::None;
             row.flags = (row.flags & ~SHQ_PENDING) | SHQ_VALID;
         }
     }
@@ -1779,12 +1781,15 @@ static void refresh_backlog() {
     }
     if (ox_queue.changed()) request_backlog_refresh();
     const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
+    const auto sources = EdfCatalog::Sources::revision();
+    const auto session_files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
     EdfCatalog::Changes changes;
     const bool incremental = EdfCatalog::changes_since(backlog_catalog_generation, changes);
     const auto &catalog = changes.catalog;
     const uint32_t smb_revision = Config::revision(Config::Section::Smb);
     const uint32_t shq_revision = Config::revision(Config::Section::SleepHq);
     if (!__atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) &&
+        sources == backlog_source_revision && session_files == backlog_session_files_revision &&
         catalog.generation == backlog_catalog_generation &&
         files_revision == backlog_files_revision && backlog_receipt_writes == ExportRecords::writes &&
         smb_revision == backlog_smb_revision && shq_revision == backlog_shq_revision) return;
@@ -1811,6 +1816,9 @@ static void refresh_backlog() {
     smb.known = config.smb_enabled && snapshot_smb_config(smb_config, smb.error, sizeof(smb.error), false);
     shq.known = config.sleephq_enabled && snapshot_sleephq_config(shq_config, shq.error, sizeof(shq.error), false);
 
+    uint32_t keep_counts = backlog_entry_count;
+    if (!incremental || session_files != backlog_session_files_revision) keep_counts = 0;
+    else if (sources != backlog_source_revision) keep_counts = EdfCatalog::Sources::retained_prefix(backlog_source_revision);
     bool cache_ready = true;
     if (catalog.entries > backlog_entry_count) {
         // Three bytes per session; large catalogs require PSRAM.
@@ -1830,15 +1838,19 @@ static void refresh_backlog() {
     backlog_receipt_writes = ExportRecords::writes;
     if (smb_revision != backlog_smb_revision) invalidate |= SMB_VALID;
     if (shq_revision != backlog_shq_revision) invalidate |= SHQ_VALID;
-    for (uint32_t i = 0; i < backlog_entry_count; ++i)
+    for (uint32_t i = 0; i < backlog_entry_count; ++i) {
         backlog_entries[i].flags &= ~invalidate;
+        if (i >= keep_counts) backlog_entries[i].recording_files = 0;
+    }
     for (uint32_t i = 0; i < changes.count; ++i) {
         if (changes.indexes[i] < backlog_entry_count)
-            backlog_entries[changes.indexes[i]].flags = 0;
+            backlog_entries[changes.indexes[i]] = {};
     }
     if (cache_ready) {
         backlog_catalog_generation = catalog.generation;
         backlog_files_revision = files_revision;
+        backlog_source_revision = sources;
+        backlog_session_files_revision = session_files;
         backlog_smb_revision = smb_revision;
         backlog_shq_revision = shq_revision;
     } else {
@@ -1847,6 +1859,9 @@ static void refresh_backlog() {
         copy_text(shq.error, sizeof(shq.error), "backlog_alloc");
     }
 
+    SdStorage::Reader observations;
+    uint32_t shq_root_sets = 0;
+    int identification_crc = -1;
     ExportRecords::MonthProof smb_month, shq_month;
     const auto smb_account = endpoint_hash(smb_config);
     const auto shq_account = SleepHqSync::account_hash(shq_config);
@@ -1868,7 +1883,9 @@ static void refresh_backlog() {
         const bool read_smb = smb.known && !(cached.flags & SMB_VALID);
         const bool read_shq = shq.known && !(cached.flags & SHQ_VALID);
         EdfCatalog::Entry entry = {};
-        if ((read_smb || read_shq) &&
+        const bool need_recording = (smb.known && (cached.flags & SMB_PENDING)) ||
+            (shq.known && cached.shq == SleepHqSync::PendingFiles::Recording);
+        if ((read_smb || read_shq || (need_recording && !cached.recording_files)) &&
             !storage.run([&](fs::FS &) { return EdfCatalog::read(i, entry); })) {
             smb.known = shq.known = false;
             copy_text(smb.error, sizeof(smb.error), "catalog_read");
@@ -1886,25 +1903,39 @@ static void refresh_backlog() {
             continue;
         }
         if (read_smb) {
-            cached.smb_files = state_marker_exists(smb_config, entry) ? 0 :
-                2 * (sizeof(SESSION_SUFFIXES) / sizeof(SESSION_SUFFIXES[0]));
-            cached.flags |= SMB_VALID;
+            const bool pending = !state_marker_exists(smb_config, entry);
+            cached.flags = (cached.flags & ~SMB_PENDING) | SMB_VALID | (pending ? SMB_PENDING : 0);
         }
-        smb.files += cached.smb_files;
-        smb.sessions += cached.smb_files ? 1 : 0;
         if (read_shq) {
-            uint32_t files = 0;
             bool incomplete = false;
             shq.known = SleepHqSync::pending_files(storage, shq_config, entry,
-                files, incomplete, shq.error, sizeof(shq.error));
-            if (shq.known) {
-                cached.shq_files = files;
-                cached.flags = (cached.flags & ~SHQ_PENDING) | SHQ_VALID |
-                    (incomplete ? SHQ_PENDING : 0);
+                cached.shq, incomplete, shq.error, sizeof(shq.error));
+            if (shq.known)
+                cached.flags = (cached.flags & ~SHQ_PENDING) | SHQ_VALID | (incomplete ? SHQ_PENDING : 0);
+        }
+        const bool smb_details = smb.known && (cached.flags & SMB_PENDING);
+        const bool shq_details = shq.known && cached.shq == SleepHqSync::PendingFiles::Recording;
+        if ((smb_details || shq_details) && !cached.recording_files) {
+            uint8_t sidecars = 0;
+            if (EdfCatalog::Sources::sidecar_count(storage, i, entry, observations, sidecars)) {
+                cached.recording_files = EdfCatalog::SESSION_FILE_COUNT + sidecars;
+            } else {
+                // Receipt proofs stay cached while the recorder finishes its audit.
+                if (smb_details) smb.known = false;
+                if (shq_details) shq.known = false;
+                if (EdfCatalog::Sources::ready()) {
+                    if (smb_details) copy_text(smb.error, sizeof(smb.error), "source_inventory_read");
+                    if (shq_details) copy_text(shq.error, sizeof(shq.error), "source_inventory_read");
+                }
             }
         }
-        shq.files += cached.shq_files;
-        shq.sessions += (cached.flags & SHQ_PENDING) ? 1 : 0;
+        if (smb_details) {
+            smb.files += cached.recording_files;
+            ++smb.sessions;
+        }
+        if (shq_details) shq.files += cached.recording_files;
+        if (shq.known && cached.shq != SleepHqSync::PendingFiles::None) ++shq_root_sets;
+        if (cached.flags & SHQ_PENDING) ++shq.sessions;
         if (run_aborted(&run)) {
             if (!storage.valid()) cached.flags = 0;
             // Keep the last lookup pending when handoff precedes sealing.
@@ -1917,6 +1948,7 @@ static void refresh_backlog() {
         if (smb.known) finish_month(smb_month, i + 1, true, smb_account, catalog.generation);
         if (shq.known) finish_month(shq_month, i + 1, false, shq_account, catalog.generation);
     }
+    observations.close();
     if (smb.known && (!roots_cached || roots_endpoint != endpoint_hash(smb_config) ||
                       roots_catalog_generation != catalog.generation)) {
         run.sd_phase = "smb_roots";
@@ -1930,6 +1962,7 @@ static void refresh_backlog() {
             RootFileState state;
             smb.known = read_root_state(smb_config, path, buffer,
                 SdStorage::READ_CHUNK_BYTES, state, smb.error, sizeof(smb.error), run);
+            if (smb.known && !strcmp(path, "/Identification.crc")) identification_crc = state.exists;
             if (state.exists && !state.confirmed) ++pending;
         }
         aircannect::Memory::free(buffer);
@@ -1939,6 +1972,17 @@ static void refresh_backlog() {
             roots_endpoint = endpoint_hash(smb_config);
             roots_catalog_generation = catalog.generation;
         }
+    }
+    if (shq.known && shq_root_sets) {
+        if (identification_crc < 0) {
+            SdStorage::Reader root;
+            identification_crc = root.open(storage, "/Identification.crc");
+            if (!identification_crc && !root.missing()) {
+                shq.known = false;
+                copy_text(shq.error, sizeof(shq.error), "local_open:/Identification.crc");
+            }
+        }
+        shq.files += shq_root_sets * (2 + identification_crc);
     }
     if (smb.known) smb.files += roots_pending;
     if (smb.known) {
@@ -1953,6 +1997,8 @@ static void refresh_backlog() {
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
     if (!storage.valid() || !current.ready || current.generation != catalog.generation ||
+        EdfCatalog::Sources::revision() != sources ||
+        SdStorage::files_revision(SdStorage::FileScope::SessionFiles) != session_files ||
         SdStorage::files_revision(SdStorage::FileScope::Export) != files_revision ||
         Config::revision(Config::Section::Smb) != smb_revision ||
         Config::revision(Config::Section::SleepHq) != shq_revision) {

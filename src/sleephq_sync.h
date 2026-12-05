@@ -50,8 +50,9 @@ bool check_account(const Config &config,
                    char *error, size_t error_size);
 bool complete(SdStorage::Session &storage, const Config &config,
               const EdfCatalog::Entry &entry);
+enum class PendingFiles : uint8_t { None, Roots, Recording };
 bool pending_files(SdStorage::Session &storage, const Config &config,
-                   const EdfCatalog::Entry &entry, uint32_t &files,
+                   const EdfCatalog::Entry &entry, PendingFiles &files,
                    bool &incomplete, char *error, size_t error_size);
 // One run owns authentication and team resolution across catalog entries.
 class Run {

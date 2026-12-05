@@ -63,7 +63,12 @@ void str_committed(uint16_t day);
 uint32_t append_dates(uint32_t version, size_t count, uint32_t generation, EdfDaySet &dates);
 // The one-day append retained both rows and presence for [0, count) from version.
 // Readiness and card revisions still gate consumption of the completed inventory.
-bool retains_prefix(uint32_t version, size_t count);
+uint32_t retained_prefix(uint32_t version);
+inline bool retains_prefix(uint32_t version, size_t count) {
+    return count && count <= retained_prefix(version);
+}
+bool sidecar_count(const SdStorage::Session &session, uint32_t index, const Entry &entry,
+                   SdStorage::Reader &reader, uint8_t &count);
 bool read(const SdStorage::Session &session, uint32_t index,
           const Entry &entry, Key &key, SdStorage::Reader *shared = nullptr, uint32_t date = 0,
           bool *absent = nullptr);
