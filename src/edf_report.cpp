@@ -146,7 +146,8 @@ constexpr ChannelSpec CHANNELS[] = {
 };
 constexpr size_t CHANNEL_COUNT = sizeof(CHANNELS) / sizeof(CHANNELS[0]);
 
-// Sidecars are identity inputs, not recomputed source-data checksums.
+// Sidecar bytes contribute to source identity. Only reclaim_oldest_tiles
+// recomputes the EDF checksums to verify tiles can be rebuilt before deletion.
 using SourceKey = EdfCatalog::Sources::Key;
 struct IndexedSession {
     EdfCatalog::Entry entry = {};
