@@ -44,11 +44,27 @@ struct Folder {
 
 struct Candidate : Original {
     File::Stamp stamp{};
-    uint32_t index;
+    uint32_t index, period_ms = 0;
+    bool counterpart = false;
     bool resume = false, published = false, confirmed = false, blocked = false, remember = false;
     bool pending() const { return published && !confirmed && !blocked; }
-    bool suppressed_by(const Candidate &other, bool counted = false) const {
-        return other.published && (other.confirmed || counted || (live && !other.live)) && overlaps(*this, other);
+    bool suppressed_by(const Candidate &other, bool counted = false) {
+        if (!other.published || !overlaps(*this, other)) return false;
+        if (other.confirmed || counted) return true;
+        if (live == other.live) return false;
+        counterpart = true;
+        const auto &memory = live ? other : *this;
+        const auto &capture = live ? *this : other;
+        // A selected original BIN or a memory CSV of equal or unknown cadence wins.
+        const bool denser_live = memory.period_ms && capture.period_ms < memory.period_ms;
+        return live != denser_live;
+    }
+    bool wait_for_noon(const Downloads &downloads, time_t now, time_t &deadline) const {
+        if (counterpart || (OximetryCsv::live_source(device) ? !downloads(device) : live)) return false;
+        const auto noon = closing_noon(start);
+        if (now >= noon) return false;
+        if (!deadline || deadline > noon) deadline = noon;
+        return true;
     }
 };
 
@@ -141,7 +157,8 @@ struct Receipts {
         bool exists = false;
         if (!sd.run([&](fs::FS &fs) { exists = fs.exists(f.local.c_str()); return true; })) return false;
         if (!exists) return true;
-        if (!OxiExport::inspect(sd, c.source, c.name, kind, true, f, c.published)) return false;
+        c.period_ms = 0;
+        if (!OxiExport::inspect(sd, c.source, c.name, kind, true, f, c.published, &c.period_ms)) return false;
         if (kind == Kind::Bin) {
             uint64_t revision;
             if (!OxiExport::revision(sd, f.local, revision) || revision > UINT32_MAX) return false;
@@ -208,8 +225,8 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         const uint8_t delimiter=0;
         policy=crc32_ieee_update(policy,&delimiter,1);
     }
-    if (prefer_bin) {
-        const uint8_t format = 1;
+    {
+        const uint8_t format = prefer_bin ? 1 : 2;
         policy = crc32_ieee_update(policy, &format, 1);
         policy = crc32_ieee_update(policy, reinterpret_cast<const uint8_t *>(&download_policy), sizeof(download_policy));
     }
@@ -318,13 +335,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                     if (c.suppressed_by(other,simulated)) { c.blocked = true; break; }
                     c.remember |= other.published && !other.confirmed;
                 }
-                if (c.pending() && c.live && downloads(c.device)) {
-                    const auto noon = closing_noon(c.start);
-                    if (now < noon) {
-                        if (!deadline || deadline > noon) deadline = noon;
-                        c.blocked = true;
-                    }
-                }
+                if (c.pending() && !prefer_bin && c.wait_for_noon(downloads, now, deadline)) c.blocked = true;
                 if (c.pending()) {
                     auto f = receipts.file(c);
                     if (!count_only && !c.live && !strcmp(strrchr(c.name, '.'), ".bin"))

@@ -1360,7 +1360,7 @@ static bool selected_oximetry(const std::string &account, const char *preference
     bool ready;
     const auto policy = OxiBle::recordings_revision();
     const auto ok = SleepHqOximetry::sync(storage, account, preference, from, to, count_only, visit,
-        [&] { return (prefer_bin && OxiBle::recordings_revision() != policy) ||
+        [&] { return OxiBle::recordings_revision() != policy ||
                      (run_aborted(&run) && !resume_export_storage(run.request, run)); },
         OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy);
     if (!ready && error) copy_text(error, error_size, "catalog_not_ready");

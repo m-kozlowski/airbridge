@@ -1,6 +1,7 @@
 #pragma once
 
 #include "air10_clock.h"
+#include <charconv>
 #include <cstdio>
 #include <cctype>
 #include <ctime>
@@ -19,6 +20,15 @@ inline std::string source_day(std::string_view source, std::string_view day) {
 }
 inline constexpr char Columns[] =
     "Time,Oxygen Level,Pulse Rate,Motion,O2 Reminder,PR Reminder,UTC,PI\r\n";
+
+// Live PollMs and ring Interval occur before the variable-length axis list.
+inline uint16_t period_field(std::string_view header, size_t value) {
+    const auto text = header.substr(value);
+    uint16_t period = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, period);
+    return parsed.ec == std::errc{} && (parsed.ptr == end || *parsed.ptr == ' ') ? period : 0;
+}
 
 inline bool live_source(std::string_view s) {
     return s == "udp" || (s.size() == 16 && s.substr(0, 4) == "ble-" &&

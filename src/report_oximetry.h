@@ -8,6 +8,7 @@ namespace EdfCatalog { struct AlignmentWait; }
 
 namespace ReportOximetry {
 constexpr uint16_t DefaultHold = 1200;
+uint16_t live_period(std::string_view source, std::string_view header, std::string_view first_rows);
 // One bounded read on the EDF timeline. CSV offsets delimit complete rows;
 // ring blocks never straddle two Air10 clock offsets.
 struct Recording {

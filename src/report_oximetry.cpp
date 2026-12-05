@@ -103,35 +103,6 @@ bool csv_row(char *line, Row &r) {
     return true;
 }
 
-uint16_t live_hold(const char *source, std::string_view header, char *prefix_rows) {
-    if (!strcmp(source, "udp")) return DefaultHold;
-    constexpr uint16_t slow = 2000; // Older Viatom CSVs sampled every two seconds.
-    const auto pos = header.find(" PollMs=");
-    if (pos != header.npos) {
-        const auto field = header.substr(pos + 8);
-        uint16_t period = 0;
-        auto end = field.data() + field.size();
-        const auto parsed = std::from_chars(field.data(), end, period);
-        return parsed.ec == std::errc{} && (parsed.ptr == end || *parsed.ptr == ' ') && period == slow
-            ? slow + JitterMs : DefaultHold;
-    }
-    // Untagged v3: only ring live rows have motion. A single missing
-    // one-second reading is not evidence of a two-second polling period.
-    int64_t last = 0;
-    unsigned rows = 0;
-    while (auto *end = strstr(prefix_rows, "\r\n")) {
-        *end = 0;
-        Row r;
-        if (!csv_row(prefix_rows, r) || r.values[2] < 0 ||
-            (rows && (r.utc - last < slow - JitterMs || r.utc - last > slow + JitterMs)))
-            return DefaultHold;
-        last = r.utc;
-        ++rows;
-        prefix_rows = end + 2;
-    }
-    return rows >= 3 ? slow + JitterMs : DefaultHold;
-}
-
 struct LiveFile { char text[41]; uint16_t fdate, ftime; uint32_t size; };
 bool live_file_parts(const char *source, const std::string &path, const LiveFile &file, Parts &parts) {
     Turn sd;
@@ -161,7 +132,8 @@ bool live_file_parts(const char *source, const std::string &path, const LiveFile
     part.fdate = file.fdate;
     part.ftime = file.ftime;
     part.first = (eol - buf) + 2 + sizeof(OximetryCsv::Columns) - 1;
-    part.hold_ms = live_hold(source, {buf, size_t(eol - buf)}, buf + part.first);
+    const auto period = live_period(source, {buf, size_t(eol - buf)}, {buf + part.first, n - part.first});
+    part.hold_ms = period == 2000 ? period + JitterMs : DefaultHold;
     const auto initial = parts.count;
     const auto files = parts.recordings.count;
     while (part.first < size) {
@@ -392,6 +364,34 @@ bool samples(const SdStorage::Session &sd, const Part &part, bool raw, aircannec
     if (!rows || used) return false;
     return raw ? out.append("]}") : credit(part.end) && summary.finish();
 }
+}
+
+uint16_t live_period(std::string_view source, std::string_view header, std::string_view rows) {
+    constexpr uint16_t nominal = 1000, slow = 2000;
+    if (source == "udp") return nominal;
+    const auto tag = header.find(" PollMs=");
+    if (tag != header.npos) {
+        const auto period = OximetryCsv::period_field(header, tag + 8);
+        return period ? period : nominal;
+    }
+
+    // Only older ring CSVs have motion and a sustained two-second cadence.
+    int64_t last = 0;
+    unsigned count = 0;
+    for (auto end = rows.find("\r\n"); end != rows.npos; end = rows.find("\r\n")) {
+        char line[112];
+        if (end >= sizeof(line)) return nominal;
+        rows.copy(line, end);
+        line[end] = 0;
+        Row row;
+        if (!csv_row(line, row) || row.values[2] < 0 ||
+            (count && (row.utc - last < slow - JitterMs || row.utc - last > slow + JitterMs)))
+            return nominal;
+        last = row.utc;
+        ++count;
+        rows.remove_prefix(end + 2);
+    }
+    return count >= 3 ? slow : nominal;
 }
 
 bool Parts::push(const Part &part) {

@@ -131,7 +131,7 @@ is inactive.
 | `sleephq_team_id` | *(empty)* | Optional numeric team ID; current team is resolved when empty |
 | `sleephq_device_id` | *(empty)* | Optional SleepHQ device ID for CPAP imports |
 | `sleephq_oximetry_source` | *(empty)* | Empty disables oximetry uploads; `auto` includes all devices; `udp` or a device ID selects just that source. Independent of the local report selection. |
-| `sleephq_prefer_bin` | false | By default SleepHQ receives CSV. When enabled it receives original BIN recordings where available. Devices with history downloads enabled wait for their original; live-only devices and UDP still send CSV. |
+| `sleephq_prefer_bin` | false | By default SleepHQ receives CSV. When live and ring-memory CSVs from the same device overlap, the shorter sampling interval wins. At equal intervals SleepHQ receives the memory recording. When enabled it receives original BIN recordings where available. Devices with history downloads enabled wait for their original; live-only devices and UDP still send CSV. |
 
 ### Oximetry
 

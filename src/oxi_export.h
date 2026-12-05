@@ -2,6 +2,7 @@
 
 #include "oxi_archive_walk.h"
 #include "oxi_export_path.h"
+#include "report_oximetry.h"
 #include "crc.h"
 #include "oxi_export_changes.h"
 #include "export_records.h"
@@ -73,7 +74,7 @@ inline bool revision(const Session &sd, const std::string &dir, uint64_t &out) {
 }
 
 inline bool inspect(const Session &sd, const std::string &source, const std::string &name,
-                    Kind kind, bool csv_only, File &f, bool &eligible) {
+                    Kind kind, bool csv_only, File &f, bool &eligible, uint32_t *period_ms = nullptr) {
     eligible = false;
     Reader local;
     if (!local.open(sd, f.local.c_str(), false, true)) return false;
@@ -90,6 +91,17 @@ inline bool inspect(const Session &sd, const std::string &source, const std::str
             const auto signature = "# Source=" + source + "/" + id +
                                    " Version=3 ";
             if (prefix.substr(0, signature.size()) != signature) return true;
+            if (period_ms) {
+                const auto header = prefix.substr(0, prefix.find_first_of("\r\n"));
+                if (OximetryCsv::live_file(name)) {
+                    const auto first_row = header.size() + 2 + sizeof(OximetryCsv::Columns) - 1;
+                    const auto rows = prefix.substr(std::min(first_row, prefix.size()));
+                    *period_ms = ReportOximetry::live_period(source, header, rows);
+                } else {
+                    const auto at = header.find(" Interval=");
+                    *period_ms = at == header.npos ? 0u : 1000u * OximetryCsv::period_field(header, at + 10);
+                }
+            }
             uint64_t pos = 0;
             for (;;) {
                 const auto end = prefix.find('\n');
