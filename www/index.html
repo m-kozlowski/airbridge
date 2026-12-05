@@ -210,14 +210,18 @@ input::file-selector-button{font:inherit}
 .report-statistics>summary{cursor:pointer;font-size:13px;color:var(--text);padding:8px 0}
 .report-statistics[open]>summary{margin-bottom:8px}
 .report-stat-source{margin-left:8px;color:var(--text-dim);font-size:10px}
-.report-sessions{display:flex;align-items:flex-start;height:35px;overflow-x:auto;scrollbar-width:thin}
+.report-session-slot{min-height:calc(1lh + 12px);font-size:13px}
+.report-sessions{display:grid;gap:4px;max-width:28rem;font-variant-numeric:tabular-nums}
+.report-sessions>div{display:flex;align-items:center;justify-content:space-between;gap:12px}
+.report-sessions label{display:flex;align-items:center;gap:8px}
+.report-sessions .btn{padding:3px 8px}
 .report-chart-picker{font-size:13px;color:var(--text-dim)}
 .report-chart-picker summary{cursor:pointer;padding:6px 0}
 .report-fold{border:0;background:transparent;padding:4px 0;color:inherit;font:inherit;cursor:pointer}
 .report-fold::before{content:'▾';margin-inline-end:6px}
 .report-fold[aria-expanded=false]::before{content:'▸'}
 .report-chart-head label{display:inline-flex;align-items:center;gap:4px}
-.report-channel-options button,.report-session{flex:none;white-space:nowrap}
+.report-channel-options button{flex:none;white-space:nowrap}
 .report-channel-options{display:grid;gap:4px;margin:8px 0;max-width:30rem}
 .report-channel-options>div{display:flex;align-items:center;gap:6px}
 .report-channel-options>div>button:first-child{flex:1;text-align:start}
@@ -227,14 +231,12 @@ input::file-selector-button{font:inherit}
 .report-channel-options .btn[aria-pressed=false]{color:var(--text-dim)}
 .report-interval{display:flex;align-items:baseline;gap:6px 16px;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--border)}
 .report-interval:last-child{border-bottom:none}
-.report-sessions{gap:8px}
-.report-session{border:1px solid var(--accent);border-radius:999px;padding:5px 10px;background:var(--accent-dim);color:var(--accent);font:inherit;font-size:12px;font-weight:600;font-variant-numeric:tabular-nums;cursor:pointer}
-.report-session[aria-pressed=false]{border-color:var(--border);background:transparent;color:var(--text-dim);text-decoration:line-through}
 .report-picker{position:relative}
 .report-calendar{position:absolute;left:0;top:calc(100% + 6px);z-index:10;width:262px;max-width:calc(100vw - 72px);padding:10px;background:var(--card);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px var(--shadow)}
 .report-calendar-head{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;font-size:13px}
 .report-calendar-head .btn{padding:4px 10px}
 .report-calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:2px}
+.report-calendar-grid[data-view=year]{grid-template-columns:repeat(3,minmax(0,1fr))}
 .report-calendar-grid span{text-align:center;padding:5px 0;font-size:11px;color:var(--text-dim)}
 .report-calendar-grid button{position:relative;border:0;border-radius:5px;padding:8px 0;background:transparent;color:var(--text);font:inherit;font-size:12px;cursor:pointer}
 .report-calendar-grid button:disabled{color:var(--text-dim);opacity:.35;cursor:default}
@@ -704,7 +706,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
             <div class="report-picker" id="reportDatePicker" hidden>
               <div class="report-date-controls"><button class="btn" id="reportDayPrevious" aria-label="" data-i18n-aria-label="report.previousDay" onclick="stepReportDay(-1)">&lt;</button><button class="btn" id="reportDateButton" aria-expanded="false" aria-controls="reportCalendar" onclick="toggleReportCalendar()"><span data-i18n="report.latest"></span></button><button class="btn" id="reportDayNext" aria-label="" data-i18n-aria-label="report.nextDay" onclick="stepReportDay(1)">&gt;</button></div>
               <div class="report-calendar" id="reportCalendar" hidden>
-                <div class="report-calendar-head"><button class="btn" id="reportMonthPrevious" aria-label="" data-i18n-aria-label="report.previousMonth" onclick="stepReportMonth(-1)">&lt;</button><span id="reportMonth"></span><button class="btn" id="reportMonthNext" aria-label="" data-i18n-aria-label="report.nextMonth" onclick="stepReportMonth(1)">&gt;</button></div>
+                <div class="report-calendar-head"><button class="btn" id="reportMonthPrevious" aria-label="" data-i18n-aria-label="report.previousMonth" onclick="stepReportMonth(-1)">&lt;</button><button class="btn" id="reportMonth" onclick="reportCalendar.yearView=!reportCalendar.yearView; renderReportCalendar()"></button><button class="btn" id="reportMonthNext" aria-label="" data-i18n-aria-label="report.nextMonth" onclick="stepReportMonth(1)">&gt;</button></div>
                 <div class="report-calendar-grid" id="reportCalendarGrid"></div>
                 <div class="report-calendar-legend"><span data-cpap>CPAP</span><span data-oxi data-i18n="nav.oximetry"></span></div>
               </div>
@@ -761,7 +763,10 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               <button class="btn" data-i18n-aria-label="report.zoomIn" onclick="zoomReportViewport(0.5)">+</button><button class="btn" data-i18n-aria-label="report.zoomOut" onclick="zoomReportViewport(2)">-</button><button class="btn" onclick="resetReportViewport()" title="" data-i18n-title="report.resetZoom"><span data-i18n="common.reset"></span></button>
             </fieldset>
           </div>
-          <div class="report-sessions" id="reportSessions" role="group" aria-label="" data-i18n-aria-label="report.sessions"></div>
+          <div class="report-session-slot"><details class="report-chart-picker" id="reportSessionDetails" hidden><summary id="reportSessionCount"></summary>
+            <button class="btn" id="reportAllSessions" onclick="toggleReportSession(null,'all')" data-i18n="report.allSessions"></button>
+            <div class="report-sessions" id="reportSessions"></div>
+          </details></div>
           <div class="report-inline-status"><span id="reportOxiNote" role="status"></span><button class="btn" id="reportOxiRetry" hidden onclick="retryReportOximetry()" data-i18n="report.retry"></button></div>
           <p class="report-note" id="reportSeriesNote" role="status"></p>
           <button class="btn" id="reportChartRetry" hidden onclick="scheduleReportDraw(true)" data-i18n="report.retry"></button>
@@ -1943,7 +1948,7 @@ let reportController = null, reportJobs = null, reportPublishedSource = null;
 let reportDataRevision = null, reportArtifactRevision = null, reportDataEpoch = 0, reportLoading = false, reportDirty = false, reportRefreshQueued = false;
 const reportReads = {};
 let reportArchiveRevision = 0, reportArchiveId = null;
-const reportCalendar = {days:[], month:null, cache:null, publicationsChanged:false, epoch:0};
+const reportCalendar = {days:[], month:null, yearView:false, boot:null, full:null, cache:null, publicationsChanged:false, epoch:0};
 const reportIndexCacheKey = 'current-index-tiles2';
 const reportPeriodDays = [1,7,30,90,180,365];
 // Origin-local therapy data. Failure/denial of IndexedDB only loses persistence,
@@ -2489,6 +2494,7 @@ function reportSource() {
 }
 
 function applyReportStatus(d) {
+  if (d.uptime !== undefined && reportCalendar.boot === null) reportCalendar.boot = Date.now() - d.uptime*1000;
   const source = reportSource();
   const changed = source !== reportPublishedSource;
   reportPublishedSource = source;
@@ -2550,13 +2556,14 @@ function queueReportRefresh() {
     reportRefreshQueued = false;
     if (!reportDirty || reportLoading || document.hidden || reportSource() !== 'edf' || !document.getElementById('p-report').classList.contains('active')) return;
     reportDirty = false;
-    loadReport();
+    loadReport(false,false,true);
   });
 }
 
 function reportReconnect() {
   // Wait for the new connection's status before trusting cached oximetry.
   reportArchiveId = null;
+  reportCalendar.boot = null;
   reportDataEpoch++;
   invalidateReportDays();
   if (reportLoading) reportDirty = true;
@@ -2748,28 +2755,39 @@ async function toggleReportCalendar() {
   reportCalendar.month = Date.UTC(date.getUTCFullYear(),date.getUTCMonth(),1);
   calendar.hidden = false;
   document.getElementById('reportDateButton').setAttribute('aria-expanded', 'true');
-  const cached = reportCalendar.cache;
-  if (!cached || cached.publications === 'night' || cached.publications === 'period') {
-    const generation = reportGeneration, epoch = reportCalendar.epoch, archive = reportArchiveRevision;
-    const dataset = cached?.dataset ?? reportPlot.summary?.artifact_manifest?.dataset;
-    document.getElementById('reportCalendarGrid').replaceChildren();
-    try {
-      const index = lastStatus.report_available === true
-        ? await readReportDates('picker','selected',day,generation,reportController.signal)
-        : await savedReportDates(day,true);
-      if (calendar.hidden || generation !== reportGeneration || epoch !== reportCalendar.epoch) return;
-      if (index && (!dataset || index.dataset === dataset) &&
-          (archive === reportArchiveRevision || currentReportArchive(index))) applyReportCalendar(index);
-    } catch (error) {
-      if (error.name !== 'AbortError') showMsg(document.getElementById('reportMsg'),uiError(error),'err',0);
-      if (generation === reportGeneration && epoch === reportCalendar.epoch) closeReportCalendar();
+  reportCalendar.yearView = false;
+  await refreshReportPicker(day);
+}
+
+async function refreshReportPicker(day) {
+  const generation = reportGeneration, epoch = ++reportCalendar.epoch;
+  const dataset = reportCalendar.cache?.dataset ?? reportPlot.summary?.artifact_manifest?.dataset;
+  const current = () => generation === reportGeneration && epoch === reportCalendar.epoch;
+  let full = reportCalendar.full;
+  if (!full || (dataset && full.dataset !== dataset)) {
+    full = await reportCachedBinary(reportIndexCacheKey);
+    if (!current()) return;
+    reportCalendar.full = full = full && (!dataset || full.dataset === dataset) ? full : null;
+  }
+  renderReportCalendar();
+  if (lastStatus.report_available !== true || (full && full.data_revision === (reportDataRevision ?? reportCalendar.cache?.data_revision) &&
+      (reportCalendar.boot === null || full.savedAt >= reportCalendar.boot) &&
+      (full.archive_id || '0') === (reportArchiveId || '0') && (full.archive || 0) === reportArchiveRevision &&
+      !!full.source_audit_pending === !!reportCalendar.cache?.source_audit_pending)) return;
+  try {
+    const index = await readReportDates('picker','selected',day,generation,reportController.signal);
+    if (current() && (!dataset || index.dataset === dataset)) {
+      reportCalendar.full = index;
+      renderReportCalendar();
     }
-  } else renderReportCalendar();
+  } catch (error) {
+    if (current() && error.name !== 'AbortError') showMsg(document.getElementById('reportMsg'),uiError(error),'err',0);
+  }
 }
 
 function stepReportMonth(delta) {
   const date = new Date(reportCalendar.month);
-  reportCalendar.month = Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+delta,1);
+  reportCalendar.month = Date.UTC(date.getUTCFullYear(),date.getUTCMonth()+delta*(reportCalendar.yearView ? 12 : 1),1);
   renderReportCalendar();
 }
 
@@ -2792,11 +2810,35 @@ function renderReportCalendar() {
   const focused = document.activeElement?.dataset.day;
   const grid = document.getElementById('reportCalendarGrid'); grid.replaceChildren();
   const date = new Date(reportCalendar.month), year = date.getUTCFullYear(), month = date.getUTCMonth();
-  document.getElementById('reportMonth').textContent = uiDate(date, {month:'long',year:'numeric'});
-  const from = Date.UTC(year,month,1)/86400000, to = Date.UTC(year,month+1,1)/86400000;
-  document.getElementById('reportMonthPrevious').disabled = !reportCalendar.days.some(d => d.day < from);
-  document.getElementById('reportMonthNext').disabled = !reportCalendar.days.some(d => d.day >= to);
-  const days = new Map(reportCalendar.days.map(d => [d.day,d]));
+  const dates = reportCalendar.full ? reportArchiveDates(reportCalendar.full,true) : reportCalendar.days;
+  const yearly = reportCalendar.yearView;
+  grid.dataset.view = yearly ? 'year' : 'month';
+  document.getElementById('reportMonth').textContent = uiDate(date, yearly ? {year:'numeric'} : {month:'long',year:'numeric'});
+  const from = Date.UTC(year,yearly ? 0 : month,1)/86400000, to = Date.UTC(year,yearly ? 12 : month+1,1)/86400000;
+  for (const [id,label,enabled] of [
+    ['reportMonthPrevious',yearly ? 'report.previousYear' : 'report.previousMonth',dates[0]?.day < from],
+    ['reportMonthNext',yearly ? 'report.nextYear' : 'report.nextMonth',dates.at(-1)?.day >= to]]) {
+    const arrow = document.getElementById(id);
+    arrow.disabled = !enabled;
+    uiText(arrow,uiMessage(label),'aria-label');
+  }
+  if (yearly) {
+    for (let m=0; m<12; m++) {
+      const first=Date.UTC(year,m,1), end=Date.UTC(year,m+1,1);
+      const button=document.createElement('button');
+      button.textContent=uiDate(first,{month:'long'});
+      button.disabled=!dates.some(d=>d.day>=first/86400000 && d.day<end/86400000);
+      button.addEventListener('click',()=>{
+        reportCalendar.month=first;
+        reportCalendar.yearView=false;
+        renderReportCalendar();
+        document.getElementById('reportMonth').focus();
+      });
+      grid.append(button);
+    }
+    return;
+  }
+  const days = new Map(dates.map(d => [d.day,d]));
   const period=document.getElementById('reportView').value!=='day';
   const selected = document.getElementById('reportDay').value;
   for (let weekday = 0; weekday < 7; weekday++) {
@@ -2807,7 +2849,7 @@ function renderReportCalendar() {
     const button = document.createElement('button'), value = reportDate(day);
     button.dataset.day = day;
     button.textContent = String(day-from+1);
-    button.disabled = period ? !(day>=reportCalendar.days[0]?.day && day<=reportCalendar.days.at(-1)?.day) : !days.has(day);
+    button.disabled = period ? !(day>=dates[0]?.day && day<=dates.at(-1)?.day) : !days.has(day);
     const entry=days.get(day), sources=[];
     if (entry?.session_count>0) {
       button.dataset.cpap='';
@@ -2831,7 +2873,7 @@ function renderReportCalendar() {
 }
 
 document.addEventListener('click', event => {
-  if (!event.target.closest?.('#reportDatePicker')) closeReportCalendar();
+  if (!event.composedPath().includes(document.getElementById('reportDatePicker'))) closeReportCalendar();
 });
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape' && !document.getElementById('reportCalendar').hidden) {
@@ -2898,6 +2940,7 @@ async function readReportDates(slot, scope, day, generation, signal, period) {
   const query = 'action=days&publications='+scope+'&day='+day + (scope === 'period' ? '&view=period&period='+period : '');
   const index = await edfReportRequest(slot,query,generation,signal);
   if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
+  if (scope === 'selected') index.savedAt = Date.now();
   if (!index.source_audit_pending && index.dataset) {
     const key = scope === 'period' ? 'window:'+index.dataset+':'+period+':'+index.focus :
       index.publications === 'night' ? 'night:'+index.dataset+':'+index.focus : reportIndexCacheKey;
@@ -3015,7 +3058,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
   return {...manifest.summary,data_revision:days.data_revision,artifact_manifest:manifest,stale,archiveIndex};
 }
 
-async function loadReport(latest = false, refresh = false) {
+async function loadReport(latest = false, refresh = false, keepPicker = false) {
   const active = document.activeElement?.closest?.('#p-report') && document.activeElement;
   const focus = active?.id ? '#'+CSS.escape(active.id) : active?.dataset.reportFocus
     ? '[data-report-focus="'+CSS.escape(active.dataset.reportFocus)+'"]' : null;
@@ -3025,7 +3068,7 @@ async function loadReport(latest = false, refresh = false) {
   reportController = new AbortController();
   reportPlot.pending = null; reportPlot.request = false;
   reportPlot.gesture = null; reportPlot.pointers.clear();
-  closeReportCalendar();
+  if (!keepPicker) closeReportCalendar();
   if (refresh || reportPublishedSource !== reportSource()) {
     invalidateReportDays();
   }
@@ -3135,13 +3178,15 @@ function currentReportArchive(index) {
     !!reportArchiveId && (index.archive ?? index.version) === reportArchiveRevision;
 }
 
-function reportArchiveDates(index) {
+function reportArchiveDates(index, includeOxi = currentReportArchive(index)) {
   const days = new Map((index.days || []).filter(d => Number.isInteger(d.day) && d.day > 0).map(d => [d.day,d]));
-  for (const day of (currentReportArchive(index) && index.oximetry_days) || []) days.set(day,{day,session_count:0,...days.get(day),oximetry:true});
+  for (const day of (includeOxi && index.oximetry_days) || []) days.set(day,{day,session_count:0,...days.get(day),oximetry:true});
   return [...days.values()].sort((a,b)=>a.day-b.day);
 }
 
 function applyReportCalendar(index) {
+  if (reportCalendar.full && index.dataset !== reportCalendar.full.dataset) reportCalendar.full = null;
+  if (index.publications !== 'night' && index.publications !== 'period') reportCalendar.full = index;
   reportCalendar.cache = index;
   const dates = reportCalendar.days = reportArchiveDates(index);
   const date = document.getElementById('reportDay');
@@ -3149,7 +3194,10 @@ function applyReportCalendar(index) {
   date.min = oldest ? reportDate(oldest) : '';
   date.max = newest ? reportDate(newest) : '';
   renderReportAvailability();
-  if (!document.getElementById('reportCalendar').hidden) renderReportCalendar();
+  if (!document.getElementById('reportCalendar').hidden) {
+    if (index === reportCalendar.full) renderReportCalendar();
+    else if (date.value) refreshReportPicker(Date.parse(date.value)/86400000);
+  }
 }
 
 async function reportOxiIndex(index, day, generation, signal, offline) {
@@ -3927,33 +3975,54 @@ function renderReportStats(channels) {
   document.getElementById('reportStats').replaceChildren(statistics);
 }
 
-function renderReportSessions(focusId = null) {
+function renderReportSessions(focusId = null, action = 'toggle') {
   const sessions = document.getElementById('reportSessions'); sessions.replaceChildren();
-  for (const session of reportSessions()) {
-    const button = document.createElement('button'); button.className = 'report-session';
-    button.dataset.reportFocus = 'session:'+session.prefix;
+  const rows = reportSessions();
+  document.getElementById('reportSessionDetails').hidden = !rows.length;
+  uiText(document.getElementById('reportSessionCount'),uiMessage('report.sessionsVisible',{
+    shown:rows.filter(s=>!reportPlot.hiddenSessions.has(s.id)).length,total:rows.length}));
+  for (const [at,session] of rows.entries()) {
+    const row=document.createElement('div'), label=document.createElement('label');
+    const check=document.createElement('input'), text=document.createElement('span'), only=document.createElement('button');
+    check.type='checkbox';
+    text.id='reportSessionLabel-'+at;
+    only.setAttribute('aria-describedby',text.id);
+    check.dataset.reportFocus='session:'+session.prefix;
+    only.dataset.reportFocus='only:'+session.prefix;
     if (reportHasChart(session)) {
-      uiText(button, uiMessage('report.session', {start:reportTime(session.start_ms).slice(11,16),
+      uiText(text, uiMessage('report.session', {start:reportTime(session.start_ms).slice(11,16),
         end:reportTime(session.end_ms).slice(11,16), duration:reportDurationMessage((session.end_ms-session.start_ms)/1000)}));
-      uiText(button, uiMessage('report.dateRange', {from:{date:session.start_ms,options:{dateStyle:'medium',timeStyle:'medium',hourCycle:'h23'}},
+      uiText(text, uiMessage('report.dateRange', {from:{date:session.start_ms,options:{dateStyle:'medium',timeStyle:'medium',hourCycle:'h23'}},
         to:{date:session.end_ms,options:{dateStyle:'medium',timeStyle:'medium',hourCycle:'h23'}}}), 'title');
     } else {
       const clock=/^\d{8}_(\d{2})(\d{2})\d{2}$/.exec(session.prefix);
       const value=clock ? clock[1]+':'+clock[2] : session.prefix;
-      uiText(button, uiMessage(session.used_seconds===0 ? 'report.sessionNoSamples' : 'common.value',{value}));
+      uiText(text, uiMessage(session.used_seconds===0 ? 'report.sessionNoSamples' : 'common.value',{value}));
     }
-    button.setAttribute('aria-pressed', String(!reportPlot.hiddenSessions.has(session.id)));
-    button.disabled = !Number.isInteger(session.id) || session.id < 0 || session.id >= 8192;
-    button.addEventListener('click', () => toggleReportSession(session.id));
-    sessions.append(button);
-    if (session.id === focusId) button.focus();
+    check.checked = !reportPlot.hiddenSessions.has(session.id);
+    only.disabled = check.disabled = !selectableReportSession(session);
+    check.addEventListener('change', () => toggleReportSession(session.id));
+    only.className='btn';
+    uiText(only,uiMessage('report.onlySession'));
+    only.addEventListener('click',()=>toggleReportSession(session.id,'only'));
+    label.append(check,text); row.append(label,only); sessions.append(row);
+    if (session.id === focusId) (action === 'only' ? only : check).focus();
   }
 }
 
-function toggleReportSession(id) {
+function selectableReportSession(session) {
+  return Number.isInteger(session.id) && session.id >= 0 && session.id < 8192;
+}
+
+function toggleReportSession(id, action = 'toggle') {
   if (reportLoading) return;
   const wasEmpty = !reportSessionRange();
-  if (reportPlot.hiddenSessions.has(id)) reportPlot.hiddenSessions.delete(id);
+  if (action === 'all' || action === 'only') {
+    reportPlot.hiddenSessions.clear();
+    if (action === 'only') for (const session of reportSessions()) {
+      if (session.id !== id && selectableReportSession(session)) reportPlot.hiddenSessions.add(session.id);
+    }
+  } else if (reportPlot.hiddenSessions.has(id)) reportPlot.hiddenSessions.delete(id);
   else reportPlot.hiddenSessions.add(id);
   const full = reportSessionRange();
   document.getElementById('reportZoom').disabled = !full;
@@ -3966,7 +4035,7 @@ function toggleReportSession(id) {
   // Reject in-flight display results; immutable per-session bytes remain reusable.
   reportPlot.fullSeries = reportPlot.series = reportPlot.cursor = reportPlot.pending = null;
   reportPlot.flight?.controller?.abort();
-  renderReportSessions(id);
+  renderReportSessions(id,action);
   reportPlot.selectedStats = null;
   if (reportPlot.oxi) reportPlot.oxi.subsetChannels = null;
   if (reportPlot.subset) renderReportSummaryNumbers();
@@ -4000,6 +4069,7 @@ function clearReportPlots() {
   reportPlot.pointers.clear();
   reportPlot.rows = [];
   reportPlot.availableChannels = [];
+  document.getElementById('reportSessionDetails').hidden = true;
   document.getElementById('reportSessions').replaceChildren();
   document.getElementById('reportChannelOptions').replaceChildren();
   reportPlot.request = false;
