@@ -156,11 +156,13 @@ bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept,
 // Calendar traversal closes each listing before descending or calling an
 // owner. The largest list is one month, independent of history length.
 template<class Visit>
-bool calendar_months(const std::string &root, bool sorted, bool *capacity_failed, Visit visit, const Session *inherited = nullptr) {
+bool calendar_months(const std::string &root, bool sorted, bool *capacity_failed, Visit visit,
+                     const Session *inherited = nullptr, uint32_t first_date = 0) {
     Items<Name> years;
     if (!names(root, years, true, [](auto n) { return digits(n, 4); }, capacity_failed, "", inherited)) return false;
     if (sorted) sort_names(years);
     for (size_t y = 0; y < years.count; ++y) {
+        if (first_date && unsigned(atoi(years.p[y].text)) < first_date / 10000) continue;
         const auto year = root + "/" + years.p[y].text;
         Items<Name> months;
         if (!names(year, months, true, [](auto n) { return digits(n, 2); }, capacity_failed, "", inherited)) return false;
@@ -168,7 +170,7 @@ bool calendar_months(const std::string &root, bool sorted, bool *capacity_failed
         for (size_t m = 0; m < months.count; ++m) {
             const auto month = year + "/" + months.p[m].text;
             const uint32_t ym = atoi(years.p[y].text)*100 + atoi(months.p[m].text);
-            if (!visit(month, ym)) return false;
+            if (ym >= first_date / 100 && !visit(month, ym)) return false;
         }
     }
     return true;
@@ -190,7 +192,8 @@ bool clock_files(const std::string &root, bool sorted, bool *capacity_failed, Vi
 
 template<class Visit>
 bool recording_days_with_revisions(const std::string &root, const char *day,
-                                    bool *capacity_failed, Visit visit, const Session *inherited = nullptr) {
+                                    bool *capacity_failed, Visit visit, const Session *inherited = nullptr,
+                                    uint32_t first_date = 0) {
     if (*day) {
         Turn owned;
         const Session &sd = inherited ? *inherited : owned;
@@ -230,13 +233,13 @@ bool recording_days_with_revisions(const std::string &root, const char *day,
         });
         for (size_t i=0;i<dates.count;++i) {
             const auto &d=dates.p[i];
-            if (!d.directory) continue;
+            if (!d.directory || (first_date && strtoul(d.text,nullptr,10) < first_date)) continue;
             const auto revision=i+1<dates.count && !strcmp(d.text,dates.p[i+1].text)
                 ? dates.p[i+1].revision : 0;
             if (!visit(d.text,revision)) return false;
         }
         return true;
-    }, inherited);
+    }, inherited, first_date);
 }
 
 template<class Visit>

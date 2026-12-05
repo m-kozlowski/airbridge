@@ -211,6 +211,42 @@ inline bool erase(const SdStorage::Session &session, const char *legacy) {
     return write(session, legacy, nullptr, 0, false);
 }
 
+// Collect rows while checking the two banks. A torn newer bank may have
+// supplied rows before its footer failed. Only then replay the surviving bank.
+template<class Reset, class Add>
+bool collect_month(const SdStorage::Session &sd, const char *month, Table::Work &work,
+                   Reset reset, Add add) {
+    auto &engine = work.engine;
+    engine.reset(); // prepare() may have used this work for the import proof.
+    struct Collect {
+        Table::Engine &engine;
+        Reset &reset;
+        Add &add;
+        uint32_t generation = 0;
+    } collect{engine,reset,add};
+    const auto visit = [](const Table::Row &row, void *ctx) {
+        auto &c = *static_cast<Collect *>(ctx);
+        const auto generation = c.engine.banks[c.engine.walk_phase & 1].generation;
+        if (generation < c.generation) return true;
+        if (generation != c.generation) {
+            c.generation = generation;
+            c.reset();
+        }
+        return !row.present || c.add(row);
+    };
+    while (engine.walk_phase < 2) {
+        const auto state = engine.walk(sd,month,visit,&collect,work.bytes,nullptr,
+                                       work.reader,sizeof(work.bytes),true);
+        if (state == State::Failed || state == State::Invalid) return false;
+    }
+    const int chosen = StorageBanks::chosen_bank(engine.banks);
+    if (chosen < 0) return StorageBanks::bank_failure(engine.banks) == State::Missing;
+    if (engine.banks[chosen].generation == collect.generation) return true;
+    reset();
+    collect.generation = 0;
+    return Table::scan_on(sd,month,work,visit,&collect) == State::Ready;
+}
+
 // One export turn owns this cache. It stages only acknowledgements; remote
 // import identities still use write() and become durable before upload.
 class Batch {
@@ -249,16 +285,13 @@ class Batch {
         if (!prepared) revision=SdStorage::files_revision(SdStorage::FileScope::Export);
         prepared=true;
         slot={}; strcpy(slot.month,where.month); memcpy(slot.day,where.key,8);
-        struct Collect { Slot &slot; Table::Work &work; uint32_t generation=0; } collect{slot,*work.value};
-        const auto visitor=[](const Table::Row &row,void *ctx) {
-            auto &c=*static_cast<Collect *>(ctx); auto &s=c.slot;
-            const auto generation=c.work.engine.banks[c.work.engine.walk_phase&1].generation;
-            if (generation<c.generation) return true;
-            if (generation>c.generation) {
-                c.generation=generation; s.count=0; s.overflow=false;
-                for (auto &r:s.records) r={};
-            }
-            if (strncmp(row.key,s.day,8) || !row.present) return true;
+        const auto reset = [&] {
+            slot.count=0; slot.overflow=false;
+            for (auto &r:slot.records) r={};
+        };
+        const auto add = [&](const Table::Row &row) {
+            auto &s=slot;
+            if (strncmp(row.key,s.day,8)) return true;
             const char *key=short_key(row.key);
             const auto len=strlen(key);
             if (len<5 || strcmp(key+len-5,".done")) {
@@ -273,22 +306,10 @@ class Batch {
             memcpy(r.data,row.data,row.size); r.size=row.size; r.present=true;
             return true;
         };
-        auto &engine=work.value->engine;
-        while (engine.walk_phase<2) {
-            const auto result=engine.walk(sd,slot.month,visitor,&collect,work.value->bytes,nullptr,
-                                         work.value->reader,sizeof(work.value->bytes),true);
-            if (result==State::Failed || result==State::Invalid) return false;
-        }
-        const int chosen=StorageBanks::chosen_bank(engine.banks);
-        auto state=chosen<0 ? StorageBanks::bank_failure(engine.banks) : State::Ready;
-        if (chosen>=0 && engine.banks[chosen].generation!=collect.generation) {
-            collect.generation=0; slot.count=0; slot.overflow=false;
-            for (auto &r:slot.records) r={};
-            state=Table::scan_on(sd,slot.month,*work.value,visitor,&collect);
-        }
+        if (!collect_month(sd,slot.month,*work.value,reset,add)) return false;
         slot.writes=ExportRecords::writes;
         slot.banks[0]=work.value->engine.banks[0]; slot.banks[1]=work.value->engine.banks[1];
-        return valid() && (state==State::Ready || state==State::Missing);
+        return valid();
     }
     Slot *get(const char *legacy, Address &where) {
         if (!valid() || !address(legacy,where) || !strstr(where.month,"/ox/") ||
