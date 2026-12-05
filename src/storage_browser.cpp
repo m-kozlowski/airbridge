@@ -611,7 +611,9 @@ size_t range_header(const Job &job, unsigned index, char (&out)[160]) {
 
 bool immutable_file(const std::shared_ptr<Job> &transfer) {
     auto &job = *transfer;
-    if ((job.resolve && !job.resolve(job.session, job.request)) || !job.open_input(job.request.path)) {
+    CheckFile check = nullptr;
+    if ((job.resolve && !job.resolve(job.session, job.request, check)) || !job.open_input(job.request.path) ||
+        (check && !check(job.input))) {
         job.ready(404, "artifact_unavailable", nullptr, 0);
         return job.fail("file_open_failed");
     }
@@ -643,7 +645,8 @@ bool immutable_file(const std::shared_ptr<Job> &transfer) {
         // Start HTTP with body bytes already available. An empty first TCP
         // callback otherwise waits for its poll even after the SD read ends.
         const uint64_t first = std::min<uint64_t>(length, job.capacity);
-        if ((job.request.range_count && !file.seek(job.request.ranges[0].first)) ||
+        const auto offset = job.request.range_count ? job.request.ranges[0].first : 0;
+        if (((job.request.range_count || check) && !file.seek(offset)) ||
             (first && !copy_file(job, nullptr, nullptr, first))) {
             job.ready(503, "artifact_read_failed", nullptr, 0);
             return job.fail("artifact_read_failed");

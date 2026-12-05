@@ -6748,7 +6748,8 @@ void cancel(uint32_t id) {
     if (wake) xSemaphoreGive(wake);
 }
 
-bool resolve_artifact(const SdStorage::Session &session, StorageBrowser::Request &operation) {
+bool resolve_artifact(const SdStorage::Session &session, StorageBrowser::Request &operation,
+                      StorageBrowser::CheckFile &check) {
     const size_t length = strlen(operation.selection);
     if (length != 68 || operation.selection[64] != '.') return false;
     const bool document = !strcmp(operation.selection + 65, "abp");
@@ -6761,10 +6762,11 @@ bool resolve_artifact(const SdStorage::Session &session, StorageBrowser::Request
         ReportArtifact::resolve_content(session, prefix, digest, document, path) != ReportArtifact::Lookup::Ready)
         return false;
     if (!document) {
-        uint8_t header[10];
-        SdStorage::Reader reader;
-        if (!reader.open(session, path) || !reader.read_at(0, header, sizeof(header)) ||
-            memcmp(header, "ABTILE02", 8) || SdStorage::get_le16(header + 8) != ReportArtifact::VERSION) return false;
+        check = [](SdStorage::Reader &file) {
+            uint8_t header[10];
+            return file.read_at(0, header, sizeof(header)) && !memcmp(header, "ABTILE02", 8) &&
+                SdStorage::get_le16(header + 8) == ReportArtifact::VERSION;
+        };
     }
     snprintf(operation.path, sizeof(operation.path), "%s", path);
     return true;

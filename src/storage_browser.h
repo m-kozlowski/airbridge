@@ -5,7 +5,7 @@
 #include <functional>
 #include <memory>
 
-namespace SdStorage { class Session; }
+namespace SdStorage { class Session; class Reader; }
 
 namespace StorageBrowser {
 
@@ -38,8 +38,9 @@ using Ready = std::function<void(int code, const char *error,
     std::shared_ptr<Transfer> transfer, uint64_t size)>;
 using Released = void (*)();
 // Owner resolution runs in the admitted worker, before an immutable read.
-// The callback may replace path using its logical token in selection.
-using Resolve = bool (*)(const SdStorage::Session &, Request &);
+// Resolve the logical token to a path and optionally verify the opened file.
+using CheckFile = bool (*)(SdStorage::Reader &);
+using Resolve = bool (*)(const SdStorage::Session &, Request &, CheckFile &);
 // Optional metadata consumer instead of a JSON transfer. A null path marks the
 // end of the page; more then indicates another page. Runs in the list worker.
 using ListSink = std::function<bool(const char *path, uint64_t size,
