@@ -349,10 +349,12 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .oxi-source-value{min-width:0;text-align:right}
 .oxi-source-name{display:block;font-size:13px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .oxi-address{display:block;min-height:16px;font:11px/16px 'SF Mono',Consolas,monospace;color:var(--text-dim)}
-.oxi-values{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-bottom:12px}
+.oxi-values{display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);gap:12px;margin-bottom:12px}
 .oxi-metric{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px}
 .oxi-metric .label{font-size:11px;color:var(--text-dim);text-transform:uppercase;letter-spacing:0.5px}
 .oxi-metric .big{font-size:32px;font-weight:700;line-height:1.2}
+.oxi-values:has([data-oxi-pi]:not([hidden])) .oxi-metric{padding-inline:6px}
+.oxi-values:has([data-oxi-pi]:not([hidden])) .big{font-size:clamp(18px,4vw,25px)}
 .oxi-metric .unit{font-size:12px;font-weight:400;color:var(--text-dim);margin-left:2px}
 .ble-device{display:flex;align-items:center;justify-content:space-between;gap:12px 20px;padding:12px 0;border-bottom:1px solid var(--border)}
 .ble-device:last-child{border-bottom:none}
@@ -631,6 +633,10 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               <div class="oxi-metric">
                 <div><span class="big" style="color:var(--green)" id="dashSpo2">--</span><span class="unit">%</span></div>
                 <div class="label">SpO2</div>
+              </div>
+              <div class="oxi-metric" data-oxi-pi hidden>
+                <div><span class="big" data-field="pi_percent"></span><span class="unit">%</span></div>
+                <div class="label">PI</div>
               </div>
               <div class="oxi-metric">
                 <div><span class="big" style="color:var(--cyan)" id="dashPulse">--</span><span class="unit">bpm</span></div>
@@ -1461,7 +1467,16 @@ function updateStatusFromPush(d) {
   if (!uiStarted && d.version) { uiStarted = true; startUI(); }
 }
 
+function renderOxiPi(value) {
+  const available = Number.isFinite(value) && value >= 0;
+  for (const tile of document.querySelectorAll('[data-oxi-pi]')) {
+    tile.hidden = !available;
+    if (available) tile.querySelector('[data-field="pi_percent"]').textContent = uiNumber(value, 3);
+  }
+}
+
 function updateBleFromPush(d) {
+  if (d.pi_percent !== undefined) renderOxiPi(d.pi_percent);
   if (d.ble_revision !== undefined) bleRevision = d.ble_revision;
   // Update dashboard oxi card from any push
   var st = d.oxi || d.state;
@@ -6757,17 +6772,19 @@ function loadBle() {
     Object.assign(d, {state:lastStatus.oxi, feeding:lastStatus.feeding,
       spo2:lastStatus.spo2, pulse:lastStatus.pulse});
     const g = document.getElementById('bleStatusGrid'); g.innerHTML = '';
-    const fields = {state:d.state,feeding:d.feeding,spo2:d.spo2>=0?d.spo2+'%':'--',pulse:d.pulse>=0?d.pulse+' bpm':'--',auto_start:d.auto_start};
+    const fields = {state:d.state,feeding:d.feeding,spo2:d.spo2>=0?d.spo2+'%':'--',pi_percent:'',pulse:d.pulse>=0?d.pulse+' bpm':'--',auto_start:d.auto_start};
     for (const [k,v] of Object.entries(fields)) {
       const stat = document.createElement('div'); stat.className = 'stat';
       stat.innerHTML = '<span class="k"></span> <span class="v"></span>';
-      uiText(stat.querySelector('.k'), uiMessage('ble.field.' + k, {}, k));
+      uiText(stat.querySelector('.k'), k === 'pi_percent' ? 'PI (%)' : uiMessage('ble.field.' + k, {}, k));
+      if (k === 'pi_percent') stat.dataset.oxiPi = '';
       const value = stat.querySelector('.v');
       value.dataset.field = k;
       uiText(value, k === 'state' ? uiMessage('state.' + v, {}, v)
         : ['feeding','auto_start'].includes(k) ? uiMessage('common.' + v, {}, v) : v);
       g.appendChild(stat);
     }
+    renderOxiPi(lastStatus.pi_percent ?? d.pi_percent);
     const fb = document.getElementById('btnFeed');
     if (d.feeding === 'yes') { uiText(fb, uiMessage('ble.stopFeed')); fb.onclick = () => bleAction('stop_feed'); }
     else { uiText(fb, uiMessage('ble.startFeed')); fb.onclick = () => bleAction('start_feed'); }

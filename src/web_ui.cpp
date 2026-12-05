@@ -536,6 +536,15 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Storage &status,
 }
 
 template<class Output>
+static void appendOxiReadings(Output &json, const oxi_reading_t &r) {
+    jsonAddInt(json, "spo2", r.valid ? r.spo2 : -1);
+    jsonAddInt(json, "pulse", r.valid ? r.pulse_bpm : -1);
+    char field[40];
+    snprintf(field, sizeof(field), ",\"pi_percent\":%.6g", double(r.pi_percent));
+    jsonAppend(json, field);
+}
+
+template<class Output>
 static void appendStatusGroup(Output &json, const DeviceStatus::Oximetry &status,
                               bool http_details = false) {
     const auto &r = status.reading;
@@ -544,8 +553,7 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Oximetry &status
     jsonAddString(json, "oxi_addr", status.oxi_source);
     jsonAddString(json, "oxi_name", status.oxi_name);
     jsonAddString(json, "feeding", status.feeding ? "yes" : "no");
-    jsonAddInt(json, "spo2", r.valid ? r.spo2 : -1);
-    jsonAddInt(json, "pulse", r.valid ? r.pulse_bpm : -1);
+    appendOxiReadings(json, r);
 }
 
 template<class Output>
@@ -2006,8 +2014,7 @@ static void handleBleStatus(AsyncWebServerRequest *request) {
     String json = "{";
     jsonAddString(json, "state", oxi_state_name(st), false);
     jsonAddString(json, "feeding", OxiArbiter::is_feeding() ? "yes" : "no");
-    jsonAddInt(json, "spo2", r.valid ? r.spo2 : -1);
-    jsonAddInt(json, "pulse", r.valid ? r.pulse_bpm : -1);
+    appendOxiReadings(json, r);
     jsonAddString(json, "auto_start", cfg.oxi_auto_start ? "yes" : "no");
 
 
@@ -3241,7 +3248,7 @@ static uint16_t statusChanges(const DeviceStatus::Oximetry &a,
                              const DeviceStatus::Oximetry &b) {
     if (a.ble_revision != b.ble_revision || a.oxi != b.oxi || a.feeding != b.feeding ||
         strcmp(a.oxi_source, b.oxi_source) || strcmp(a.oxi_name, b.oxi_name) ||
-        a.reading.valid != b.reading.valid ||
+        a.reading.valid != b.reading.valid || a.reading.pi_percent != b.reading.pi_percent ||
         (a.reading.valid && (a.reading.spo2 != b.reading.spo2 ||
                             a.reading.pulse_bpm != b.reading.pulse_bpm))) return STATUS_OXI;
     return 0;

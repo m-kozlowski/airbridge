@@ -51,6 +51,7 @@ static char source_id[32] = "";
 static char source_name[32] = "";
 static portMUX_TYPE reading_mux = portMUX_INITIALIZER_UNLOCKED;
 
+constexpr uint32_t PI_FRESH_MS = 1200;
 #define SOURCE_TIMEOUT_MS 10000
 
 static uint8_t oxh_seq = 0;
@@ -139,7 +140,7 @@ void OxiArbiter::init() {
     last_inject = 0;
 }
 
-void OxiArbiter::feed(oxi_source_t src, int8_t spo2, int16_t pulse_bpm, bool valid) {
+void OxiArbiter::feed(oxi_source_t src, int8_t spo2, int16_t pulse_bpm, bool valid, float pi_percent) {
     bool source_claimed = false;
     bool feed_started = false;
     const bool auto_start = Config::get().oxi_auto_start;
@@ -162,6 +163,12 @@ void OxiArbiter::feed(oxi_source_t src, int8_t spo2, int16_t pulse_bpm, bool val
         }
     }
     if (!valid && src_active == OXI_SRC_NONE) {
+        // A connected BLE sensor can measure PI while acquiring SpO2/pulse.
+        // Leave the AirSense feed and its source claim to the first valid pair.
+        if (src == OXI_SRC_BLE) {
+            reading.pi_percent = pi_percent;
+            reading.timestamp_ms = millis();
+        }
         portEXIT_CRITICAL(&reading_mux);
         return;
     }
@@ -171,6 +178,7 @@ void OxiArbiter::feed(oxi_source_t src, int8_t spo2, int16_t pulse_bpm, bool val
     reading.spo2 = spo2;
     reading.pulse_bpm = pulse_bpm;
     reading.valid = valid;
+    reading.pi_percent = pi_percent;
     reading.timestamp_ms = src_last_time;
     reading_history[history_next] = reading;
     history_next = (history_next + 1) % READING_HISTORY_SIZE;
@@ -261,6 +269,7 @@ void OxiArbiter::release_source(oxi_source_t source) {
         source_owner = OXI_SRC_NONE;
         source_id[0] = source_name[0] = '\0';
     }
+    if (src_active == OXI_SRC_NONE && source == OXI_SRC_BLE) reading.pi_percent = -1;
     if (src_active == source) {
         src_active = OXI_SRC_NONE;
         reading = {-1, -1, false, millis()};
@@ -287,7 +296,9 @@ void OxiArbiter::poll() {
     oxi_source_t timed_out_source = OXI_SRC_NONE;
     bool feed_stopped = false;
     portENTER_CRITICAL(&reading_mux);
-    if (src_active != OXI_SRC_NONE && millis() - src_last_time > SOURCE_TIMEOUT_MS) {
+    const uint32_t now = millis();
+    if (now - reading.timestamp_ms >= PI_FRESH_MS) reading.pi_percent = -1;
+    if (src_active != OXI_SRC_NONE && now - src_last_time > SOURCE_TIMEOUT_MS) {
         timed_out_source = src_active;
         src_active = OXI_SRC_NONE;
         reading.valid = false;

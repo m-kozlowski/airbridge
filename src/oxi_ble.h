@@ -24,6 +24,7 @@ typedef struct {
     int16_t     pulse_bpm;
     bool        valid;
     uint32_t    timestamp_ms;
+    float       pi_percent = -1;
 } oxi_reading_t;
 
 #define MAX_SCAN_RESULTS 8

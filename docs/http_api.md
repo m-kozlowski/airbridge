@@ -78,7 +78,7 @@ your snapshot with the new one. Events missed while disconnected are not replaye
 | `mhr` | Blower runtime in seconds, or −1 if unknown |
 | `esp_time`, `resmed_time` | Local clock strings, or `"--"` if unknown |
 | `sd`, `edf` | Card and recording state. `edf` is `"unsupported"` on builds without SD |
-| `oxi_name`, `spo2`, `pulse` | Oximeter name, oxygen saturation (%) and pulse (beats/min). An invalid reading is −1 |
+| `oxi_name`, `spo2`, `pi_percent`, `pulse` | Oximeter name, oxygen saturation (%), perfusion index (%) and pulse (beats/min). An unavailable value is −1. PI can be available while SpO2 and pulse are acquiring. |
 | `report_data_revision` | Revision of the data used for EDF summaries |
 | `report_available`, `report_state`, `report_error` | Whether EDF reporting is available, its current state (`ready`, `building`, `waiting_storage`, `blocked`, `error`), and the reported error. A `ready` state does not identify a particular completed job. |
 | `sd_total_mb`, `sd_used_mb`, `sd_error` | Card capacity and used space in whole MiB (1,048,576 bytes), and the reported storage error. On SD builds, check `sd` before using the sizes. |

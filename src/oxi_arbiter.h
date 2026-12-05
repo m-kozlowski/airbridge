@@ -15,7 +15,7 @@ int16_t parse_sfloat(uint16_t raw);
 namespace OxiArbiter {
     void init();
 
-    void feed(oxi_source_t src, int8_t spo2, int16_t pulse_bpm, bool valid);
+    void feed(oxi_source_t src, int8_t spo2, int16_t pulse_bpm, bool valid, float pi_percent = -1);
     // The claiming transport publishes its address and display name together.
     void set_source(oxi_source_t source, const char *id, const char *name);
     void release_source(oxi_source_t source);
