@@ -4745,12 +4745,12 @@ function drawArtifactSegment(ctx, segment, x, y, channelId) {
     if (pixel !== null) bar(pixel+0.5,low,high);
     pixel = null;
   };
-  const pressure=reportPressureIds.includes(channelId);
+  const flow=channelId==='Flow';
   let contiguous=false;
-  ctx.globalAlpha = pressure ? 1 : 0.55; ctx.beginPath();
+  ctx.globalAlpha = flow ? 0.55 : 1; ctx.beginPath();
   for (let i = 0; i < points.length; i++) {
     if (!complete(i)) { flush(); contiguous=false; continue; }
-    if (pressure) {
+    if (!flow) {
       const t=segment.from_ms+i*segment.step_ms, left=x(t), right=x(Math.min(t+segment.step_ms,segment.end_ms ?? Infinity));
       const [min,max]=points[i], mid=y((min+max)/2);
       if (max>min) {
@@ -4772,7 +4772,7 @@ function drawArtifactSegment(ctx, segment, x, y, channelId) {
     if (reportBucket(points[i]) && !complete(i)) bar(xx(i),points[i][0],points[i][1]);
   }
   ctx.stroke(); ctx.globalAlpha = 1;
-  if (channelId==='Flow') {
+  if (flow) {
     let connected = false;
     ctx.beginPath();
     for (let i = 0; i < points.length; i++) {
