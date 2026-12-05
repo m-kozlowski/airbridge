@@ -4408,7 +4408,8 @@ function renderReportChannelOptions() {
   function toggle(parent,set,id,label,key) {
     const line=document.createElement('label'), box=document.createElement('input');
     box.type='checkbox'; box.checked=!set.has(id); box.dataset.reportFocus='channel:'+id;
-    line.append(box,document.createTextNode(label)); parent.append(line);
+    const caption=document.createElement('span'); uiText(caption,label);
+    line.append(box,caption); parent.append(line);
     box.addEventListener('change',()=>{
       if (box.checked) set.delete(id); else set.add(id);
       saveReportChartPrefs(); applyReportChartLayout(); requestMissingReportTracks(key);
