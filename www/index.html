@@ -2387,7 +2387,7 @@ async function reportArtifactSeries(request, px, signal, publish) {
   const wanted = id => !previous || request.retry.has(id);
   const visibleAtStart = new Set(reportSignalIds.filter(id=>reportTrackVisible({id})));
   const data = {from_ms:request.view[0],to_ms:request.view[1],requested_from_ms:request.view[0],requested_to_ms:request.view[1],
-    channels:[],events:[],partial:!!reportPlot.summary.partial,events_truncated:false,excluded:request.excluded,data_revision:reportPlot.summary.data_revision};
+    channels:[],events:[],partial:false,events_truncated:false,excluded:request.excluded,data_revision:reportPlot.summary.data_revision};
   const channels = new Map();
   if (previous) {
     for (const c of previous.channels) {
@@ -2483,7 +2483,10 @@ async function reportArtifactSeries(request, px, signal, publish) {
     c.loading=false; c.loaded=visibleAtStart.has(c.id) && !c.error;
   }
   const retryOxi = previous && request.retry.has('archive');
-  if (previous && !retryOxi && reportPlot.oxi?.device) data.channels.push(...previous.channels.filter(c=>!channels.has(c.id)));
+  if (previous && !retryOxi && reportPlot.oxi?.device) {
+    data.channels.push(...previous.channels.filter(c=>!channels.has(c.id)));
+    data.oxiError=previous.oxiError;
+  }
   if ((!previous || retryOxi) && reportPlot.oxi?.device) {
     reportOxiNotice(uiMessage('report.oxiLoading'));
     try {
@@ -2491,9 +2494,13 @@ async function reportArtifactSeries(request, px, signal, publish) {
       reportOxiNotice(''); publish(data);
     } catch (e) {
       if (signal.aborted || e.name === 'AbortError') throw e;
+      data.oxiError=true;
       reportOxiError(e,'parts');
     }
   }
+  data.partial = reportSessions().some(s=>s.chart_partial && !reportPlot.hiddenSessions.has(s.id) &&
+    (!reportHasChart(s) || (s.start_ms < data.to_ms && s.end_ms > data.from_ms))) ||
+    !!data.eventError || !!data.oxiError || data.channels.some(c=>c.error && visibleAtStart.has(c.id));
   data.complete=true;
   return data;
 }
@@ -3517,6 +3524,14 @@ const reportEventRows=['csr','ca','oa','ua','h','rera'];
 const reportEventColors={oa:'cyan',ca:'magenta',ua:'violet',h:'orange',rera:'slate',
   csr:'green',csr_start:'green',csr_end:'green'};
 
+// EDF channels may use different physical ranges on the same measurement grid.
+function reportBinOffset(target, source) {
+  const [lo,hi,min,max]=target, span=source[1]-source[0], step=(max-min)/(hi-lo);
+  const first=(source[2]-min)/step, offset=Math.round(first), end=(source[3]-min)/step;
+  return Math.abs(first-offset)<=1e-8 && Math.abs(end-offset-span)<=1e-8 &&
+    Math.max(hi-lo,offset+span)-Math.min(0,offset)<=65535 ? offset : null;
+}
+
 function reportScopedSummary(s=reportPlot.summary, hidden=reportPlot.subset ? reportPlot.hiddenSessions : null, channels=reportPlot.selectedStats) {
   if (!hidden?.size) return s;
   const sessions=s.sessions.filter(x=>!hidden.has(x.id));
@@ -3528,8 +3543,8 @@ function reportScopedSummary(s=reportPlot.summary, hidden=reportPlot.subset ? re
   const rate=keys=>used_seconds>0 && keys.every(k=>Number.isFinite(counts[k]))
     ? keys.reduce((n,k)=>n+counts[k],0)*3600/used_seconds : null;
   const leak=sessions.filter(x=>Number.isFinite(x.leak_high_seconds));
-  const scales=new Set(sessions.filter(x=>x.leak_scale).map(x=>x.leak_scale.join(',')));
-  const leakKnown=scales.size<=1 && leak.length>0 && sessions.every(x=>'leak_high_seconds' in x)
+  const scales=leak.map(x=>x.leak_scale).filter(Boolean);
+  const leakKnown=scales.every(scale=>reportBinOffset(scales[0],scale)!==null) && leak.length>0 && sessions.every(x=>'leak_high_seconds' in x)
     && (sessions.length===1 || leak.every(x=>x.leak_scale));
   return {...s,used_seconds,counts,ahi:rate(reportAhiEvents),rdi:rate(Object.keys(counts)),
     csr_seconds:hasTime ? sum(x=>x.csr_seconds) : null,
@@ -3565,16 +3580,29 @@ function addReportHistogram(totals, buffer) {
     seen.add(id);
     if (!bins && !count) continue;
     if (bins!==hi-lo+1 || hi<=lo || bins>65536 || !cadence || ![min,max,sum].every(Number.isFinite)) throw Error('Invalid histogram scale');
-    const t=totals.get(id) || {lo,hi,min,max,cadence,count:0,sum:0,bins:new Float64Array(bins)};
+    if (!used && !count) { base+=bins; continue; }
+    const scale=[lo,hi,min,max];
+    const t=totals.get(id) || {scale,count:0,sum:0,bins:new Float64Array(bins)};
     totals.set(id,t);
-    if (t.lo!==lo || t.hi!==hi || t.min!==min || t.max!==max || t.cadence!==cadence) t.incompatible=true;
+    let offset=reportBinOffset(t.scale,scale);
+    if (offset===null) t.incompatible=true;
+    if (!t.incompatible) {
+      const first=Math.min(0,offset), end=Math.max(t.bins.length,offset+bins);
+      if (end-first>t.bins.length) {
+        const merged=new Float64Array(end-first);
+        merged.set(t.bins,-first);
+        t.scale=[0,merged.length-1,first<0 ? min : t.scale[2],end>t.bins.length ? max : t.scale[3]];
+        t.bins=merged;
+      }
+      offset-=first;
+    }
     let counted=0, next=base;
     for (let j=0;j<used;j++,at+=6) {
       const ordinal=v.getUint16(at,true), n=v.getUint32(at+2,true);
       if (ordinal<next || ordinal>=base+bins || !n) throw Error('Invalid histogram bin');
       next=ordinal+1;
       counted+=n;
-      if (!t.incompatible) t.bins[ordinal-base]+=n;
+      if (!t.incompatible) t.bins[offset+ordinal-base]+=n;
     }
     base+=bins;
     if (counted!==count || !Number.isSafeInteger(t.count+count)) throw Error('Invalid histogram count');
@@ -3587,14 +3615,15 @@ function selectedReportChannels(labels,totals) {
   return labels.map(({id,label,unit})=>{
     const t=totals.get(id), c={id,label,unit};
     if (!t?.count || t.incompatible) return c;
+    const [lo,hi,min,max]=t.scale;
     const targets=[1,Math.ceil(t.count/2),Math.ceil(t.count*0.95),t.count];
     const values=[];
     let n=0;
     for (let j=0;j<t.bins.length && values.length<4;j++) {
-      const k=t.max<t.min?t.bins.length-1-j:j;
+      const k=max<min?t.bins.length-1-j:j;
       n+=t.bins[k];
       while (values.length<4 && n>=targets[values.length])
-        values.push(t.min+k*(t.max-t.min)/(t.hi-t.lo));
+        values.push(min+k*(max-min)/(hi-lo));
     }
     return {...c,min:values[0],median:values[1],p95:values[2],max:values[3],mean:t.sum/t.count};
   });

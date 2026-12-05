@@ -196,6 +196,7 @@ struct ReportWork {
 };
 struct SessionData : ReportWork {
     CacheHeader header;
+    bool chart_partial = false;
     void *histogram_data = nullptr;
     uint64_t *counters() const { return static_cast<uint64_t *>(histogram_data); }
     ReportEdf::SparseBin *pairs() const { return static_cast<ReportEdf::SparseBin *>(histogram_data); }
@@ -1969,7 +1970,7 @@ struct SessionBuild : SessionData {
         snprintf(prefix, sizeof(prefix), "%s", entry.entry.file_prefix);
         header.key = entry.key;
         header.day = entry.day;
-        header.partial = entry.key.present != 31 || entry.key.checksums != 31;
+        header.partial = entry.key.present != 31;
     }
     bool matches_source(const IndexedSession &entry) const {
         return header.key == entry.key && header.day == entry.day &&
@@ -2208,6 +2209,8 @@ bool build_session(const SdStorage::Session &session, const Job &job,
     if (events) std::sort(out.events, out.events + std::min<uint32_t>(events, event_capacity), [](const Event &a, const Event &b) {
         return a.time_ms < b.time_ms;
     });
+    out.chart_partial = out.header.partial;
+    out.header.partial |= entry.key.checksums != 31;
     if (!pack_session(work)) return note_issue(job, "histogram_count");
     work.finished = true;
     return true;
@@ -2255,6 +2258,7 @@ bool session_data(const SdStorage::Session &session, const Job &job,
     if (aborted(&job, session)) { built.pause(); return false; }
     job.accepted_issue.capture(job);
     out.header = built.header;
+    out.chart_partial = built.chart_partial;
     std::swap(out.histogram_data, built.histogram_data);
     std::swap(out.events, built.events);
     job.build.reset();
@@ -2503,7 +2507,7 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
     Payload identity;
     const uint16_t last = last_day(request);
     const uint16_t first = first_day(request, last);
-    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 6u : 3u, dataset_id, first, last, request.period,
+    identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 7u : 4u, dataset_id, first, last, request.period,
                    static_cast<unsigned long>(rebuild_generation));
     auto [begin, end] = sessions_between(first, last);
     // Only the report worker reads this vector. Hash the selected range in
@@ -3715,20 +3719,48 @@ struct Aggregate {
         // once even if a later channel cannot be allocated on the first pass.
         for (size_t c = 0; c < CHANNEL_COUNT; ++c) {
             const auto &cached = data.header.channels[c];
-            if (!cached.bins || incompatible[c] || channels[c].bins) continue;
-            const size_t bytes = cached.bins * sizeof(uint64_t);
-            auto *bins = static_cast<uint64_t *>(aircannect::Memory::alloc_large(bytes,
-                                                           bytes <= INTERNAL_WORK));
-            if (!bins || !ReportEdf::init_histogram(cached.signal, bins,
-                                                   cached.bins, channels[c])) {
-                aircannect::Memory::free(bins);
-                return false;
+            if (!cached.count || incompatible[c]) continue;
+            auto &out = channels[c];
+            int32_t offset = 0;
+            if (out.bins && !out.signal.bin_offset(cached.signal, offset)) {
+                incompatible[c] = true;
+                partial = true;
+                continue;
             }
+            const int32_t first = std::min<int32_t>(0, offset);
+            const int32_t end = std::max<int32_t>(out.bin_count, offset + int32_t(cached.bins));
+            const size_t width = end - first;
+            if (width == out.bin_count) continue;
+            const size_t bytes = width * sizeof(uint64_t);
+            auto *bins = static_cast<uint64_t *>(aircannect::Memory::realloc_large(
+                out.bins, bytes, bytes <= INTERNAL_WORK));
+            if (!bins) return false;
+            if (!out.bin_count) {
+                ReportEdf::init_histogram(cached.signal, bins, width, out);
+                continue;
+            }
+            const size_t prefix = -first;
+            if (prefix) {
+                memmove(bins + prefix, bins, out.bin_count * sizeof(*bins));
+                memset(bins, 0, prefix * sizeof(*bins));
+                out.signal.physical_min = cached.signal.physical_min;
+            }
+            const size_t kept = prefix + out.bin_count;
+            if (width > kept) {
+                memset(bins + kept, 0, (width - kept) * sizeof(*bins));
+                out.signal.physical_max = cached.signal.physical_max;
+            }
+            // Only physical positions matter in the combined grid. Keep
+            // its synthetic digital endpoints representable as EDF int16.
+            out.signal.digital_min = INT16_MIN;
+            out.signal.digital_max = INT16_MIN + int32_t(width) - 1;
+            out.bins = bins;
+            out.bin_count = width;
         }
         size_t offset = 0, base = 0;
         for (size_t c = 0; c < CHANNEL_COUNT; ++c) {
             const auto &cached = data.header.channels[c];
-            if (cached.bins && !incompatible[c]) {
+            if (cached.count && !incompatible[c]) {
                 const auto next = histogram(cached, nullptr);
                 const auto *bins = cached.occupied ? data.pairs() + offset : nullptr;
                 if (!ReportEdf::merge_histogram(channels[c], next, bins, cached.occupied, base)) {
@@ -3800,9 +3832,10 @@ struct PeriodNights : ReportWork {
         values.add(*header);
         for (size_t c = 0; c < 4; ++c) {
             const auto &channel = header->channels[DailyValues::channels[c]];
-            if (!channel.bins) continue;
+            if (!channel.count) continue;
+            int32_t offset;
             if (!scales[c].label[0]) scales[c] = channel.signal;
-            else if (!scales[c].same_scale(channel.signal)) incompatible |= 1u << c;
+            else if (!scales[c].bin_offset(channel.signal, offset)) incompatible |= 1u << c;
         }
     }
 };
@@ -3819,7 +3852,8 @@ struct SummaryWork : ReportWork {
     uint64_t counts[5] = {};
     double seconds = 0, csr_seconds = 0, leak_high_seconds = 0;
 
-    void add_session(Payload &body, bool day, const IndexedSession &entry, unsigned id, const CacheHeader *h) {
+    void add_session(Payload &body, bool day, const IndexedSession &entry, unsigned id, const SessionData *data) {
+        const auto *h = data ? &data->header : nullptr;
         if (nights) nights->add(entry.day, h);
         const bool usage = h && h->usage_known;
         const bool events = usage && (!h->recorded || h->events_known);
@@ -3845,6 +3879,8 @@ struct SummaryWork : ReportWork {
                        static_cast<long long>(entry.end_ms));
         else body.print("null,\"end_ms\":null");
         if (day) {
+            if (!data || data->chart_partial)
+                body.print(",\"chart_partial\":true");
             body.print(",\"used_seconds\":");
             if (usage) body.print("%.10g", used); else body.print("null");
             body.print(",\"counts\":");
@@ -3912,7 +3948,7 @@ bool add_summary_session(Job &job, Payload &body, unsigned id, const SessionData
         job.accepted_issue.capture(job);
         work.partial = true;
     }
-    work.add_session(body, job.request.view == View::Day, entry, id, data ? &data->header : nullptr);
+    work.add_session(body, job.request.view == View::Day, entry, id, data);
     ++work.next;
     return body.good();
 }

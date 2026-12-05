@@ -117,10 +117,20 @@ bool record_has_valid(const Reader &reader, const Header &header, size_t signal,
 
 }  // namespace
 
-bool Signal::same_scale(const Signal &other) const {
-    return !strcmp(label, other.label) && !strcmp(unit, other.unit) &&
-           digital_min == other.digital_min && digital_max == other.digital_max &&
-           physical_min == other.physical_min && physical_max == other.physical_max;
+// Offset of the other first bin on this physical grid. Both endpoints
+// must match: equal increments alone do not rule out a half-bin shift.
+bool Signal::bin_offset(const Signal &other, int32_t &offset) const {
+    if (strcmp(label, other.label) || strcmp(unit, other.unit)) return false;
+    const double step = (physical_max - physical_min) / (digital_max - digital_min);
+    const double first = (other.physical_min - physical_min) / step;
+    const double start = round(first);
+    const double end = (other.physical_max - physical_min) / step;
+    const int32_t span = other.digital_max - other.digital_min;
+    if (!(fabs(first - start) <= 1e-8 && fabs(end - (start + span)) <= 1e-8 &&
+          start >= -65535 && start + span <= 65535 &&
+          digital_max - digital_min - start <= 65535)) return false;
+    offset = static_cast<int32_t>(start);
+    return true;
 }
 
 double Signal::physical(int32_t raw) const {
@@ -469,11 +479,12 @@ bool valid_bins(const SparseBin *bins, size_t used, size_t base, size_t width, u
 // Input pairs have been produced in order or validated on cache read.
 bool merge_histogram(Histogram &out, const Histogram &other, const SparseBin *bins,
                      size_t used, size_t base) {
-    if (!out.bins || !out.bin_count || out.bin_count != other.bin_count ||
-        !out.signal.same_scale(other.signal) || other.count > UINT64_MAX - out.count ||
+    int32_t offset;
+    if (!out.bins || !out.signal.bin_offset(other.signal, offset) || offset < 0 ||
+        size_t(offset) + other.bin_count > out.bin_count || other.count > UINT64_MAX - out.count ||
         other.missing > UINT64_MAX - out.missing) return false;
     // Each bin is bounded by the validated sample count of its histogram.
-    for (size_t i = 0; i < used; ++i) out.bins[bins[i].ordinal - base] += bins[i].count;
+    for (size_t i = 0; i < used; ++i) out.bins[offset + bins[i].ordinal - base] += bins[i].count;
     out.count += other.count;
     out.missing += other.missing;
     out.sum += other.sum;

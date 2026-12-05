@@ -26,7 +26,7 @@ struct Signal {
     bool valid(int32_t raw) const {
         return !crc && !annotation && raw >= digital_min && raw <= digital_max;
     }
-    bool same_scale(const Signal &other) const;
+    bool bin_offset(const Signal &other, int32_t &offset) const;
     double physical(int32_t raw) const;
 };
 

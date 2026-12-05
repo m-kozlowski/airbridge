@@ -463,6 +463,11 @@ in report results.
 
 `GET` or `HEAD /api/report/artifact` takes `day` (therapy date), `hash` from
 the manifest and `kind=document|tiles`. Index documents use `day=index`.
+A day session sets `chart_partial: true` when chart source files are missing
+or the session could not be read. The summary can also be partial when only
+statistics are unavailable. Day and period statistics combine populated bins
+on the same physical grid across sessions, including different signal ranges.
+
 Day and period documents are JSON. Each session's `event_groups[].histogram`
 reference also uses `kind=document` and returns binary `ABHIST02`. A day
 manifest declares `histogram_format: 2`. The hash is a 64-character SHA-256
