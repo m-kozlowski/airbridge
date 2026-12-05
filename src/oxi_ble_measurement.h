@@ -11,10 +11,22 @@ struct ViatomReading {
     bool valid() const { return oxygen != 255 && pulse != 255 && !charging; }
 };
 
+struct Wear {
+    uint32_t last_contact = 0;
+    bool worn = false;
+
+    bool observe(bool evidence, bool charging, uint32_t now) {
+        if (evidence && !charging) last_contact = now;
+        worn = !charging && (evidence || (worn && now - last_contact < 3000));
+        return worn;
+    }
+};
+
 struct ViatomLive {
     static constexpr uint16_t PollMs = 1000;
-    uint32_t deadline = 0, last_contact = 0;
-    bool armed = false, worn = false;
+    Wear wear;
+    uint32_t deadline = 0;
+    bool armed = false;
 
     bool take_poll(uint32_t now) {
         if (armed && int32_t(now - deadline) < 0) return false;
@@ -31,8 +43,7 @@ struct ViatomLive {
         const uint8_t hr = pulse > 0 && pulse < 250 ? pulse : 255;
         const bool charging = p[8] == 1 || p[8] == 2;
         const bool contact = (p[11] & 1) || oxygen != 255 || hr != 255;
-        if (contact && !charging) last_contact = now;
-        worn = !charging && (contact || (worn && now - last_contact < 3000));
+        const bool worn = wear.observe(contact, charging, now);
         return {oxygen, hr, p[9], p[10] == 255 ? -1.0f : p[10] / 10.0f, worn, charging};
     }
 };
@@ -58,14 +69,14 @@ struct Nonin {
     uint8_t oxygen;
     uint16_t pulse;
     float pi;
-    bool valid;
+    bool has_oxygen() const { return oxygen <= 100; }
+    bool has_pulse() const { return pulse <= 321; }
 };
 inline bool df19(const uint8_t *p, size_t n, Nonin &s) {
     if (!p || n < 10) return false;
     s.oxygen = p[7];
     s.pulse = uint16_t(p[8]) << 8 | p[9];
     s.pi = (uint16_t(p[3]) << 8 | p[4]) / 100.0f;
-    s.valid = s.oxygen <= 100 && s.pulse <= 321;
     return true;
 }
 }

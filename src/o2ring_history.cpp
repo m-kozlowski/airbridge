@@ -303,9 +303,12 @@ uint8_t *take_frame(size_t &length) {
     return length ? rx : nullptr;
 }
 
-void contact(bool measured, uint8_t state, bool on_charger, uint32_t now) {
+bool off_finger_file_open() {
     // T8520 reports state 3 while serving a file, including on an unworn ring.
-    bool worn = measured || (state && !(state == 3 && remote_open && modern.removed));
+    return remote_open && modern.removed;
+}
+
+void contact(bool worn, bool on_charger, uint32_t now) {
     modern.removed = on_charger || !worn;
     history.contact(worn, on_charger, now);
     if (!modern.removed) {

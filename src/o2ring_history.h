@@ -27,7 +27,8 @@ struct Request {
 };
 void expect(uint8_t cmd, uint8_t sequence);
 uint8_t *take_frame(size_t &length);
-void contact(bool measured, uint8_t sensor_state, bool charging, uint32_t now);
+bool off_finger_file_open();
+void contact(bool worn, bool charging, uint32_t now);
 bool next(uint32_t now, Request &request);
 bool reply(uint8_t cmd, uint8_t *payload, size_t length, uint32_t sent_ms, uint32_t now);
 }

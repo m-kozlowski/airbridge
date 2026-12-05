@@ -480,9 +480,10 @@ static void nonin_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size
     OxiBleMeasurement::Nonin s;
     if (!OxiBleMeasurement::df19(data, len, s)) return;
 #if AB_STORAGE_HAS_SDCARD
-    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), s.valid ? s.oxygen : 255, s.valid ? s.pulse : 255, s.pi);
+    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), s.has_oxygen() ? s.oxygen : 255,
+                     s.has_pulse() ? s.pulse : 255, s.pi);
 #endif
-    const bool valid = s.valid && s.oxygen > 0 && s.pulse > 0;
+    const bool valid = s.has_oxygen() && s.has_pulse() && s.oxygen > 0 && s.pulse > 0;
     feed_ble_sample(valid ? s.oxygen : -1, valid ? s.pulse : -1, valid);
 }
 
@@ -719,6 +720,9 @@ static void sensor_notify_cb(NimBLERemoteCharacteristic *, uint8_t *data, size_t
     portEXIT_CRITICAL(&sensor_rx_mux);
 }
 
+#if AB_STORAGE_HAS_SDCARD
+static OxiBleMeasurement::Wear oxyii_wear;
+#endif
 static NimBLERemoteCharacteristic *oxyii_write_chr = nullptr;
 static uint8_t oxyii_rx_buf[OXYII_RX_BUF_LEN];
 static size_t oxyii_rx_len = 0;
@@ -769,6 +773,9 @@ static void oxyii_clear_pending() {
 }
 
 static void oxyii_reset() {
+#if AB_STORAGE_HAS_SDCARD
+    oxyii_wear = {};
+#endif
     oxyii_write_chr = nullptr;
     oxyii_reset_rx();
     oxyii_clear_pending();
@@ -856,18 +863,22 @@ static void oxyii_process_frame(uint8_t *frame, size_t frame_len) {
     uint8_t spo2 = payload[6];
     uint16_t pulse = payload[8];
     if (payload_len >= 10) pulse |= uint16_t(payload[9]) << 8;
-    bool valid = spo2 > 0 && spo2 <= 100 && pulse > 0 && pulse != 0xFF && pulse < 250;
+    const bool have_oxygen = spo2 > 0 && spo2 <= 100;
+    const bool have_pulse = pulse > 0 && pulse < 250;
+    const bool valid = have_oxygen && have_pulse;
 #if AB_STORAGE_HAS_SDCARD
-    const bool measured = valid || payload[5] == 1;
     const bool charging = payload_len >= 13 && (payload[12] == 1 || payload[12] == 2);
+    const bool contact = payload[5] && !(payload[5] == 3 && history_link && O2Ring::Oxyii::off_finger_file_open());
+    const auto received = millis();
+    const bool worn = oxyii_wear.observe(have_oxygen || have_pulse || contact, charging, received);
     if (history_link) {
-        O2Ring::Oxyii::contact(measured, payload[5], charging, millis());
+        O2Ring::Oxyii::contact(worn, charging, received);
         if (charging) charging_requested.store(true);
     }
-    if (!charging && payload_len >= 10)
-        OxiLive::observe(pClient->getPeerAddress().getVal(), valid ? spo2 : 255, valid ? pulse : 255,
-                         measured ? payload[7] / 10.0f : -1.0f,
-                         measured && payload_len >= 12 ? payload[11] : -1, OXYII_SENSOR_POLL_MS);
+    if (!charging && payload_len >= 10 && (!history_link || worn))
+        OxiLive::observe(pClient->getPeerAddress().getVal(), have_oxygen ? spo2 : 255, have_pulse ? pulse : 255,
+                         worn ? payload[7] / 10.0f : -1.0f,
+                         worn && payload_len >= 12 ? payload[11] : -1, OXYII_SENSOR_POLL_MS);
 #endif
     Log::logf(CAT_OXI, LOG_DEBUG, "OxyII: SpO2=%d HR=%d valid=%d\n",
               spo2, pulse, valid);
