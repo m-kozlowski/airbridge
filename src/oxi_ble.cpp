@@ -446,10 +446,12 @@ static void plx_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t
     uint16_t pr_raw = data[3] | (data[4] << 8);
     int16_t spo2 = parse_sfloat(spo2_raw);
     int16_t pr = parse_sfloat(pr_raw);
-    const bool valid = spo2 > 0 && spo2 <= 100 && pr > 0 && pr < 500;
+    const bool has_oxygen = spo2 > 0 && spo2 <= 100;
+    const bool has_pulse = pr > 0 && pr < 500;
+    const bool valid = has_oxygen && has_pulse;
     const float pi = OxiBleMeasurement::plx_pi(data, len, chr->getUUID() == PLX_SPOT_UUID);
 #if AB_STORAGE_HAS_SDCARD
-    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), valid ? spo2 : 255, valid ? pr : 255, pi);
+    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), has_oxygen ? spo2 : 255, has_pulse ? pr : 255, pi);
 #endif
     feed_ble_sample(valid ? spo2 : -1, valid ? pr : -1, valid, pi);
 }
@@ -900,9 +902,11 @@ static void drain_sensor_input() {
         budget -= size;
         if (pc60fw_active) {
             pc60fw_frames.append(chunk, size, [](uint8_t oxygen, uint16_t pulse, float pi) {
-                const bool valid = oxygen && oxygen <= 100 && pulse && pulse <= 511;
+                const bool has_oxygen = oxygen && oxygen <= 100;
+                const bool has_pulse = pulse && pulse <= 511;
+                const bool valid = has_oxygen && has_pulse;
 #if AB_STORAGE_HAS_SDCARD
-                OxiLive::observe(pClient->getPeerAddress().getVal(), valid ? oxygen : 255, valid ? pulse : 255, pi);
+                OxiLive::observe(pClient->getPeerAddress().getVal(), has_oxygen ? oxygen : 255, has_pulse ? pulse : 255, pi);
 #endif
                 feed_ble_sample(valid ? oxygen : -1, valid ? pulse : -1, valid, pi);
             });

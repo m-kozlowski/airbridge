@@ -75,10 +75,13 @@ static void udp_task(void *param) {
         int16_t spo2 = parse_sfloat(spo2_raw);
         int16_t hr = parse_sfloat(hr_raw);
 
-        if (spo2 >= 0 && spo2 <= 100 && hr >= 0 && hr <= 500) {
+        const bool has_oxygen = spo2 >= 0 && spo2 <= 100;
+        const bool has_pulse = hr >= 0 && hr <= 500;
 #if AB_STORAGE_HAS_SDCARD
-            OxiLive::observe(nullptr, spo2, hr);
+        if (has_oxygen || has_pulse || spo2 < 0 || hr < 0)
+            OxiLive::observe(nullptr, has_oxygen ? spo2 : 255, has_pulse ? hr : 255);
 #endif
+        if (has_oxygen && has_pulse) {
             if (OxiArbiter::active_source() == OXI_SRC_NONE) {
                 char address[INET_ADDRSTRLEN];
                 if (inet_ntop(AF_INET, &remote.sin_addr, address, sizeof(address)))
@@ -87,9 +90,6 @@ static void udp_task(void *param) {
             Log::logf(CAT_OXI, LOG_DEBUG, "UDP SpO2=%d HR=%d\n", spo2, hr);
             OxiArbiter::feed(OXI_SRC_UDP, spo2, hr, true);
         } else if (spo2 < 0 || hr < 0) {
-#if AB_STORAGE_HAS_SDCARD
-            OxiLive::observe(nullptr, 255, 255);
-#endif
             Log::logf(CAT_OXI, LOG_DEBUG, "UDP invalid (raw=%04X,%04X)\n", spo2_raw, hr_raw);
             OxiArbiter::feed(OXI_SRC_UDP, -1, -1, false);
         } else {
