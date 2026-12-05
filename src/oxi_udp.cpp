@@ -77,7 +77,7 @@ static void udp_task(void *param) {
 
         if (spo2 >= 0 && spo2 <= 100 && hr >= 0 && hr <= 500) {
 #if AB_STORAGE_HAS_SDCARD
-            OxiLive::observe(nullptr, spo2, hr, true);
+            OxiLive::observe(nullptr, spo2, hr);
 #endif
             if (OxiArbiter::active_source() == OXI_SRC_NONE) {
                 char address[INET_ADDRSTRLEN];
@@ -88,7 +88,7 @@ static void udp_task(void *param) {
             OxiArbiter::feed(OXI_SRC_UDP, spo2, hr, true);
         } else if (spo2 < 0 || hr < 0) {
 #if AB_STORAGE_HAS_SDCARD
-            OxiLive::observe(nullptr, -1, -1, false);
+            OxiLive::observe(nullptr, 255, 255);
 #endif
             Log::logf(CAT_OXI, LOG_DEBUG, "UDP invalid (raw=%04X,%04X)\n", spo2_raw, hr_raw);
             OxiArbiter::feed(OXI_SRC_UDP, -1, -1, false);

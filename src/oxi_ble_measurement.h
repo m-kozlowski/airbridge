@@ -4,7 +4,38 @@
 #include <cstdint>
 
 namespace OxiBleMeasurement {
-constexpr uint16_t ViatomPollMs = 2000;
+struct ViatomReading {
+    uint8_t oxygen, pulse, motion;
+    float pi;
+    bool worn, charging;
+    bool valid() const { return oxygen != 255 && pulse != 255 && !charging; }
+};
+
+struct ViatomLive {
+    static constexpr uint16_t PollMs = 1000;
+    uint32_t deadline = 0, last_contact = 0;
+    bool armed = false, worn = false;
+
+    bool take_poll(uint32_t now) {
+        if (armed && int32_t(now - deadline) < 0) return false;
+        // Keep phase through ordinary jitter. After a stall, skip missed polls.
+        deadline = (armed && now - deadline < PollMs / 2 ? deadline : now) + PollMs;
+        armed = true;
+        return true;
+    }
+    bool room_for_history(uint32_t now) const { return int32_t(deadline - now) > PollMs / 2; }
+
+    ViatomReading read(const uint8_t *p, uint32_t now) {
+        const unsigned pulse = p[1] | uint16_t(p[2]) << 8;
+        const uint8_t oxygen = p[0] > 0 && p[0] <= 100 ? p[0] : 255;
+        const uint8_t hr = pulse > 0 && pulse < 250 ? pulse : 255;
+        const bool charging = p[8] == 1 || p[8] == 2;
+        const bool contact = (p[11] & 1) || oxygen != 255 || hr != 255;
+        if (contact && !charging) last_contact = now;
+        worn = !charging && (contact || (worn && now - last_contact < 3000));
+        return {oxygen, hr, p[9], p[10] == 255 ? -1.0f : p[10] / 10.0f, worn, charging};
+    }
+};
 
 inline float plx_pi(const uint8_t *p, size_t n, bool spot) {
     if (!p || n < 7 || !(p[0] & (spot ? 0x08 : 0x10))) return -1;

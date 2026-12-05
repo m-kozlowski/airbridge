@@ -1,7 +1,6 @@
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "o2ring_history.h"
-#include "oxi_ble_measurement.h"
 #include "air10_clock.h"
 #include "crc.h"
 #include "debug_log.h"
@@ -19,7 +18,8 @@ std::string peer, serial, source, observation, clock_path, final_path, part_path
 enum class Clock { Probe, NeedInfo, Saving, Done } clock_step;
 Command pending = None;
 bool probed, charging, remote_open, has_partial;
-uint32_t sent, last_live;
+uint32_t sent;
+OxiBleMeasurement::ViatomLive viatom;
 uint32_t input_revision;
 constexpr size_t Capacity = 8 + 16 * (UINT8_MAX + 1); // Envelope plus a padded 255-entry OxyII list.
 uint8_t live_rx[64];
@@ -210,16 +210,18 @@ bool reply(Command cmd, uint32_t now, Sample sample) {
         return false;
     }
     switch (cmd) {
-    case Live:
+    case Live: {
         if (n < 12) return false;
-        charging = p[8] == 1 || p[8] == 2;
-        history.contact((p[11] & 1) != 0, charging, now);
-        sample(p, charging);
+        const auto reading = viatom.read(p, now);
+        charging = reading.charging;
+        history.contact(reading.worn, charging, now);
+        sample(reading);
         if (!probed) {
             probed = true;
             clock_step = charging || rx == live_rx ? Clock::Done : Clock::NeedInfo;
         }
         break;
+    }
     case Info: {
         bool initial = clock_step == Clock::NeedInfo;
         if (!info(p, n, initial, now)) {
@@ -253,6 +255,7 @@ void begin(const char *address, bool byte_addressed) {
     source.erase(std::remove(source.begin(), source.end(), ':'), source.end());
     rx = static_cast<uint8_t *>(aircannect::Memory::alloc_large(Capacity));
     if (!rx) rx = live_rx;
+    viatom = {};
     clock_step = Clock::Probe;
     history.byte_addressed = byte_addressed;
     modern = {};
@@ -479,10 +482,8 @@ bool poll(uint32_t now, Send send, Sample sample) {
         if (bad || !reply(cmd, now, sample)) return false;
     }
 
-    if (!probed || now - last_live >= OxiBleMeasurement::ViatomPollMs) {
-        last_live = now;
-        return send_command(send, Live, now);
-    }
+    if (viatom.take_poll(now)) return send_command(send, Live, now);
+    if (!probed || !viatom.room_for_history(now)) return true;
     if (clock_step == Clock::NeedInfo) return send_command(send, Info, now);
     if (!observation.empty() || history.step == Step::Stat || history.step == Step::Write ||
         history.step == Step::Publish) {

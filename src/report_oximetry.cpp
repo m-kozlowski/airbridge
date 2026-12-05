@@ -7,7 +7,6 @@
 #include "edf_catalog.h"
 #include "oxi_sources.h"
 #include "oximetry_csv.h"
-#include "oxi_ble_measurement.h"
 #include "ring_bin_layout.h"
 #include "crc.h"
 #include "sd_oxi_intent.h"
@@ -106,7 +105,7 @@ bool csv_row(char *line, Row &r) {
 
 uint16_t live_hold(const char *source, std::string_view header, char *prefix_rows) {
     if (!strcmp(source, "udp")) return DefaultHold;
-    constexpr auto slow = OxiBleMeasurement::ViatomPollMs;
+    constexpr uint16_t slow = 2000; // Older Viatom CSVs sampled every two seconds.
     const auto pos = header.find(" PollMs=");
     if (pos != header.npos) {
         const auto field = header.substr(pos + 8);

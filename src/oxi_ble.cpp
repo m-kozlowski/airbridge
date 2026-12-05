@@ -448,7 +448,7 @@ static void plx_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t
     int16_t pr = parse_sfloat(pr_raw);
     const bool valid = spo2 > 0 && spo2 <= 100 && pr > 0 && pr < 500;
 #if AB_STORAGE_HAS_SDCARD
-    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), spo2, pr, valid,
+    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), valid ? spo2 : 255, valid ? pr : 255,
                      OxiBleMeasurement::plx_pi(data, len, chr->getUUID() == PLX_SPOT_UUID));
 #endif
     if (valid) {
@@ -480,7 +480,7 @@ static void nonin_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size
     OxiBleMeasurement::Nonin s;
     if (!OxiBleMeasurement::df19(data, len, s)) return;
 #if AB_STORAGE_HAS_SDCARD
-    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), s.oxygen, s.pulse, s.valid, s.pi);
+    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), s.valid ? s.oxygen : 255, s.valid ? s.pulse : 255, s.pi);
 #endif
     const bool valid = s.valid && s.oxygen > 0 && s.pulse > 0;
     feed_ble_sample(valid ? s.oxygen : -1, valid ? s.pulse : -1, valid);
@@ -642,15 +642,14 @@ static void history_notify_cb(NimBLERemoteCharacteristic *, uint8_t *p, size_t n
 }
 #endif
 
-static void feed_viatom_live(const uint8_t *p, bool charging) {
-    const int pulse = p[1] | uint16_t(p[2]) << 8;
-    const bool valid = !charging && p[0] > 0 && p[0] <= 100 && pulse > 0 && pulse < 250;
+static OxiBleMeasurement::ViatomLive viatom_live;
+static void feed_viatom_live(const OxiBleMeasurement::ViatomReading &r) {
 #if AB_STORAGE_HAS_SDCARD
-    if (!charging && (p[11] & 1))
-        OxiLive::observe(pClient->getPeerAddress().getVal(), p[0], pulse, valid,
-                         p[10] == 0xff ? -1.0f : p[10] / 10.0f, p[9], OxiBleMeasurement::ViatomPollMs);
+    if (r.worn)
+        OxiLive::observe(pClient->getPeerAddress().getVal(), r.oxygen, r.pulse, r.pi, r.motion,
+                         OxiBleMeasurement::ViatomLive::PollMs);
 #endif
-    feed_ble_sample(valid ? p[0] : -1, valid ? pulse : -1, valid);
+    feed_ble_sample(r.valid() ? r.oxygen : -1, r.valid() ? r.pulse : -1, r.valid());
 }
 
 static void viatom_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
@@ -666,12 +665,13 @@ static void viatom_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, siz
     // Read replies contain at least 12 payload bytes. A SetTIME ACK does not.
     if (len >= 19 && data[0] == 0x55 && data[1] == 0 && data[2] == 0xFF &&
         (data[5] | ((uint16_t)data[6] << 8)) >= 12) {
-        if (data[15] == 1 || data[15] == 2) {
+        const auto reading = viatom_live.read(data + 7, millis());
+        if (reading.charging) {
             charging_requested.store(true);
             return;
         }
         if (!viatom_initial_probe.exchange(true)) viatom_time_pending.store(true);
-        feed_viatom_live(data + 7, false);
+        feed_viatom_live(reading);
     }
 }
 
@@ -865,7 +865,7 @@ static void oxyii_process_frame(uint8_t *frame, size_t frame_len) {
         if (charging) charging_requested.store(true);
     }
     if (!charging && payload_len >= 10)
-        OxiLive::observe(pClient->getPeerAddress().getVal(), spo2, pulse, valid,
+        OxiLive::observe(pClient->getPeerAddress().getVal(), valid ? spo2 : 255, valid ? pulse : 255,
                          measured ? payload[7] / 10.0f : -1.0f,
                          measured && payload_len >= 12 ? payload[11] : -1, OXYII_SENSOR_POLL_MS);
 #endif
@@ -899,7 +899,7 @@ static void drain_sensor_input() {
             pc60fw_frames.append(chunk, size, [](uint8_t oxygen, uint16_t pulse, float pi) {
                 const bool valid = oxygen && oxygen <= 100 && pulse && pulse <= 511;
 #if AB_STORAGE_HAS_SDCARD
-                OxiLive::observe(pClient->getPeerAddress().getVal(), oxygen, pulse, valid, pi);
+                OxiLive::observe(pClient->getPeerAddress().getVal(), valid ? oxygen : 255, valid ? pulse : 255, pi);
 #endif
                 feed_ble_sample(valid ? oxygen : -1, valid ? pulse : -1, valid);
             });
@@ -1321,6 +1321,7 @@ static bool subscribe_services(NimBLEClient *cl, const char *name) {
                 notify = history_notify_cb;
             }
 #endif
+            viatom_live = {};
             if (viatomRead && viatomRead->canNotify() && viatomRead->subscribe(true, notify)) {
                 Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed Viatom read\n");
                 viatom_initial_probe.store(false);
@@ -2030,7 +2031,6 @@ void OxiBle::task(void *param) {
         }
         update_observer(state == OXI_OBSERVING && scanner->isScanning());
 
-        // Viatom: poll sensor readings every 2s while streaming
 #if AB_STORAGE_HAS_SDCARD
         if (history_link && state == OXI_STREAMING) {
             portENTER_CRITICAL(&known_mux);
@@ -2042,25 +2042,22 @@ void OxiBle::task(void *param) {
         if (history_link && state == OXI_STREAMING && viatom_write_chr && pClient->isConnected()) {
             if (!O2Ring::poll(millis(), [](O2Ring::Command c, uint16_t b, const uint8_t *p, size_t n) {
                     return viatom_send(c, b, p, n);
-                }, [](const uint8_t *p, bool charging) {
-                    if (!viatom_initial_probe.exchange(true) && !charging)
+                }, [](const OxiBleMeasurement::ViatomReading &reading) {
+                    if (!viatom_initial_probe.exchange(true) && !reading.charging)
                         known_set_charging(history_peer, false);
-                    if (charging) charging_requested.store(true);
-                    feed_viatom_live(p, charging);
+                    if (reading.charging) charging_requested.store(true);
+                    feed_viatom_live(reading);
                 })) pClient->disconnect();
         } else
 #endif
         if (state == OXI_STREAMING && viatom_write_chr && pClient->isConnected()) {
-            static uint32_t last_viatom_poll = 0;
             if (viatom_time_pending.exchange(false) && !charging_requested.load()) {
                 const auto addr = pClient->getPeerAddress().toString();
                 bool charging_ended = known_set_charging(addr.c_str(), false);
                 Log::logf(CAT_OXI, LOG_INFO, "Sensor subscribed addr=%s name=\"%s\"%s\n",
                           addr.c_str(), connected_name, charging_ended ? "; charging ended" : "");
                 set_viatom_datetime();
-                last_viatom_poll = millis();
-            } else if (millis() - last_viatom_poll >= OxiBleMeasurement::ViatomPollMs) {
-                last_viatom_poll = millis();
+            } else if (viatom_live.take_poll(millis())) {
                 // CMD_READ_SENSORS packet: AA 17 E8 00 00 00 00 CRC
                 uint8_t cmd[] = {0xAA, 0x17, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x00};
                 cmd[7] = crc8_ccitt(cmd, 7);

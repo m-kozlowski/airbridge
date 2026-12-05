@@ -28,7 +28,7 @@ struct Sample {
     uint8_t oxygen, peer[6];
     bool ble;
     int64_t epoch_ms() const { return int64_t(utc) * 1000 + ms; }
-    bool measured() const { return oxygen != 255 || pi >= 0 || motion >= 0; }
+    bool measured() const { return oxygen != 255 || pulse != 255 || pi >= 0 || motion >= 0; }
 };
 
 struct Segment {
@@ -377,7 +377,7 @@ void init() {
     Log::logf(CAT_OXI, LOG_WARN, "Live CSV capture unavailable: out of memory\n");
 }
 
-void observe(const uint8_t *peer, int oxygen, int pulse, bool valid, float pi, int16_t motion,
+void observe(const uint8_t *peer, uint8_t oxygen, uint16_t pulse, float pi, int16_t motion,
              uint16_t poll_ms) {
     auto q = input[peer != nullptr];
     if (!q || !mounted() || !local_access_allowed()) return;
@@ -387,8 +387,8 @@ void observe(const uint8_t *peer, int oxygen, int pulse, bool valid, float pi, i
     s.utc = wall.seconds;
     s.ms = wall.milliseconds;
     s.media = mount_revision();
-    s.oxygen = valid ? oxygen : 255;
-    s.pulse = valid ? pulse : 255;
+    s.oxygen = oxygen;
+    s.pulse = pulse;
     s.pi = pi;
     s.motion = motion;
     s.poll_ms = poll_ms;

@@ -1,11 +1,12 @@
 #pragma once
 #include "o2ring_import.h"
+#include "oxi_ble_measurement.h"
 #include "oximetry_csv.h"
 
 namespace O2Ring {
 using OximetryCsv::Root;
 using Send = bool (*)(Command, uint16_t, const uint8_t *, size_t);
-using Sample = void (*)(const uint8_t *, bool charging);
+using Sample = void (*)(const OxiBleMeasurement::ViatomReading &);
 
 void begin(const char *address, bool byte_addressed = false);
 void end();
