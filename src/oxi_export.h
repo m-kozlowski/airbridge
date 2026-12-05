@@ -62,7 +62,7 @@ struct File {
             return size == o.size && modified == o.modified && prefix == o.prefix;
         }
     } stamp;
-    uint16_t ring_number = 0; // Last four serial digits plus one; zero means unknown.
+    uint16_t ring_number = 0; // SleepHQ BIN name suffix plus one; zero means unknown.
 };
 
 inline bool revision(const Session &sd, const std::string &dir, uint64_t &out) {

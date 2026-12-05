@@ -3,6 +3,7 @@
 #include "sleephq_oximetry.h"
 #include "sleephq_oximetry_journal.h"
 #include "oxi_day_registry.h"
+#include "oxi_sources.h"
 
 namespace SleepHqOximetry {
 namespace {
@@ -101,13 +102,8 @@ struct Receipts {
     std::string relative(const Original &o) const { return std::string(o.source) + "/" + std::string(day(o)); }
     File file(const Candidate &c) const {
         const auto path = relative(c) + "/" + c.name;
-        File f{OximetryCsv::source_day(c.source,day(c)) + "/" + c.name, path, account + "/ox/" + path, c.stamp.size, c.stamp};
-        if (!c.live && !strcmp(strrchr(c.name, '.'), ".bin")) {
-            const size_t n = strlen(c.serial);
-            if (n >= 4 && strspn(c.serial + n - 4, "0123456789") == 4)
-                f.ring_number = uint16_t(atoi(c.serial + n - 4) + 1);
-        }
-        return f;
+        return {OximetryCsv::source_day(c.source,day(c)) + "/" + c.name, path, account + "/ox/" + path,
+                c.stamp.size, c.stamp};
     }
     const Day *lookup(const Original &o) {
         for (const auto &d : cache) if (d.f.matches(o)) return &d;
@@ -330,7 +326,9 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                     }
                 }
                 if (c.pending()) {
-                    const auto f = receipts.file(c);
+                    auto f = receipts.file(c);
+                    if (!count_only && !c.live && !strcmp(strrchr(c.name, '.'), ".bin"))
+                        f.ring_number = OxiSources::ring_number(c.device, c.serial);
                     if (stop() || !visit(f) || stale() || (!count_only && !receipts.acknowledge(f))) return false;
                     if (count_only && c.remember && !work->counted.mark(sd,own,true,c.confirmed,stop)) return false;
                     c.confirmed = true;

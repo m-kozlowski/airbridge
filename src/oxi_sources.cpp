@@ -3,6 +3,7 @@
 #include "oximetry_csv.h"
 #include <algorithm>
 #include <mutex>
+#include <string_view>
 
 namespace OxiSources {
 namespace {
@@ -78,6 +79,40 @@ void forget_known(const char *address) {
 void clear_known() {
     std::lock_guard<std::mutex> lock(mutex);
     for (auto &e : entries) e.forget();
+}
+
+uint16_t ring_number(const char *device, const char *serial) {
+    auto four_digits = [](std::string_view digits) -> uint16_t {
+        if (digits.size() != 4) return 0;
+        unsigned n = 0;
+        for (char c : digits) {
+            if (c < '0' || c > '9') return 0;
+            n = n * 10 + unsigned(c - '0');
+        }
+        return uint16_t(n + 1);
+    };
+    const std::string_view sn(serial);
+    if (sn.size() >= 4) {
+        const auto number = four_digits(sn.substr(sn.size() - 4));
+        if (number) return number;
+    }
+    std::lock_guard<std::mutex> lock(mutex);
+    for (const auto &e : entries) {
+        if (!e.known || strcmp(e.id, device)) continue;
+        const std::string_view name(e.name);
+        const auto sep = name.rfind(' ');
+        if (sep == name.npos) return 0;
+        const auto model = name.substr(0, sep);
+        auto tail = name.substr(sep + 1);
+        if (model == "O2Ring S" || model == "O2Ring-S") {
+            // O2Ring S A00513 advertises ring number 0513.
+            if (tail.size() == 6 && tail[0] == 'A' && tail[1] >= '0' && tail[1] <= '9')
+                tail.remove_prefix(2);
+        } else if (model != "O2Ring" && model != "O2" && model != "O2M" &&
+                   model != "Checkme O2" && model != "Checkme O2 Max") return 0;
+        return four_digits(tail);
+    }
+    return 0;
 }
 
 void snapshot(Snapshot &out) {

@@ -10,6 +10,8 @@ constexpr size_t Limit = 16;
 struct Choice { char id[39], name[39]; };
 struct Snapshot { Choice choices[Limit]; size_t count; };
 void snapshot(Snapshot &out);
+// Four digits plus one, or zero when neither the serial nor the saved peer name supplies them.
+uint16_t ring_number(const char *device, const char *serial);
 
 void set_known(const char *address, const char *name);
 void forget_known(const char *address);
