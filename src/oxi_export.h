@@ -7,6 +7,8 @@
 #include "oxi_export_changes.h"
 #include "export_records.h"
 
+#include <optional>
+
 namespace OxiExport {
 using SdStorage::Session;
 using SdStorage::Reader;
@@ -229,7 +231,11 @@ class SmbMonthReceipts {
         File::Stamp stamp;
         uint16_t size;
     };
+    // 128 entries fit the 117964-byte export overlap budget. The next
+    // doubling would add 10 KiB with only 2709 bytes of measured headroom.
+    static constexpr size_t MaxEntries = 128;
     OxiArchive::Items<Entry> entries;
+    std::optional<ExportRecords::Batch> daily;
     std::string month;
     uint32_t revision = SdStorage::files_revision(SdStorage::FileScope::Export);
     uint32_t mount = SdStorage::mount_revision();
@@ -244,13 +250,17 @@ public:
             !address(path.c_str(), where)) return Read::Error;
         if (month != where.month) {
             entries.clear();
+            daily.reset();
             StorageMonths::Owned<Table> work;
             if (!work.value) return Read::Error;
             if (month.empty()) {
                 if (!prepare(sd,path.c_str(),*work.value)) return Read::Error;
                 revision = SdStorage::files_revision(SdStorage::FileScope::Export);
             }
+            bool overflow = false;
+            const auto reset = [&] { entries.count = 0; overflow = false; };
             const auto add = [&](const Table::Row &row) {
+                if (overflow) return true;
                 std::string_view key(row.key);
                 if (key.size() < 15 || key[8] != '/' || key.substr(key.size()-5) != ".done") return true;
                 const auto file = key.substr(9,key.size()-14);
@@ -261,14 +271,20 @@ public:
                 file.copy(entry.name,sizeof(entry.name)-1);
                 entry.size = row.size;
                 if (row.size == sizeof(entry.stamp)) memcpy(&entry.stamp,row.data,row.size);
-                return entries.push(entry);
+                if (entries.count == MaxEntries || !entries.push(entry)) {
+                    entries.clear();
+                    overflow = true;
+                }
+                return true;
             };
-            if (!collect_month(sd,where.month,*work.value,[&] { entries.count=0; },add)) return Read::Error;
+            if (!collect_month(sd,where.month,*work.value,reset,add)) return Read::Error;
+            if (overflow) daily.emplace(sd);
             if (entries.count > 1)
                 std::sort(entries.p, entries.p + entries.count,
                     [](const Entry &a, const Entry &b) { return strcmp(a.name,b.name) < 0; });
             month = where.month;
         }
+        if (daily) return OxiExport::read(sd,path,stamp,&*daily);
         if (!entries.count) return Read::Missing;
         auto *end = entries.p + entries.count;
         const auto *entry = std::lower_bound(entries.p, end, name.c_str(),
@@ -293,7 +309,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
     progress->release_changes();
     ExportRecords::Batch receipts(sd);
     SmbMonthReceipts month;
-    auto walk_day=[&](const Day &day,uint64_t rev) {
+    auto walk_day=[&](const Day &day) {
         const std::string source=day.source;
         char number[9]; snprintf(number,sizeof(number),"%08u",unsigned(day.date));
         const std::string date=number, dir=OximetryCsv::source_day(source,date);
@@ -326,10 +342,6 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             if (!visit(f) || (!check_only && !save(sd,path,f.stamp,&receipts))) return false;
         }
         if (!complete || unsent) progress->pending_smb(day);
-        if (!check_only && complete && rev) {
-            uint64_t now;
-            if (!revision(sd,dir,now) || now!=rev || !save(sd,state+".done",rev,&receipts)) return false;
-        }
         return check_only || receipts.finish();
     };
     if (!progress->full) {
@@ -341,9 +353,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
         for (unsigned i=0; i<progress->count; ++i) {
             const auto &day=progress->days[i];
             if (pending_from && day.date >= pending_from) continue;
-            char date[9]; snprintf(date,sizeof(date),"%08u",unsigned(day.date));
-            uint64_t rev;
-            if (!revision(sd,OximetryCsv::source_day(day.source,date),rev) || !walk_day(day,rev)) return false;
+            if (!walk_day(day)) return false;
         }
     }
     if (progress->full || pending_from) {
@@ -352,9 +362,9 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
         for (size_t s=0; s<sources.count; ++s) {
             const auto source=sources.p[s].text;
             const std::string base=std::string(OximetryCsv::Root)+"/"+source;
-            if (stop() || !recording_days_with_revisions(base,"",nullptr,[&](const char *date,uint32_t revision) {
+            if (stop() || !recording_days_with_revisions(base,"",nullptr,[&](const char *date,uint32_t) {
                 Day day{};strcpy(day.source,source);day.date=strtoul(date,nullptr,10);
-                return walk_day(day,revision);
+                return walk_day(day);
             }, &sd, pending_from)) return false;
         }
     }
