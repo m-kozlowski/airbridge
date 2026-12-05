@@ -2194,7 +2194,21 @@ function decodeReportRanges(response, buffer, ranges, bytes, full) {
   return parts;
 }
 
-async function reportArtifactRanges(dataset, artifact, document, signal, requested) {
+// A viewport can release its series while the next viewport still needs a GET.
+function reportRangeTransfer(owner, needed, batch) {
+  if (!needed || !owner || !reportController) return {signal:owner};
+  const controller = new AbortController();
+  const abort = () => controller.abort();
+  const release = () => owner.removeEventListener('abort',abort);
+  owner.addEventListener('abort',abort,{once:true});
+  return {signal:AbortSignal.any([controller.signal,reportController.signal]), release,
+    replaceView(view) {
+      if (view && needed(view,batch)) release();
+      else abort();
+    }};
+}
+
+async function reportArtifactRanges(dataset, artifact, document, owner, requested, needed) {
   if (!/^[a-f0-9]{64}$/.test(artifact.digest) || !Number.isInteger(artifact.bytes) || artifact.bytes <= 0)
     throw new Error('Invalid artifact identity');
   for (const {first,last} of requested) {
@@ -2208,13 +2222,13 @@ async function reportArtifactRanges(dataset, artifact, document, signal, request
     cache.refresh();
     const missing = reportMissingRanges(ranges,parts);
     if (!missing.length) break;
-    if (signal?.aborted) throw new DOMException('Aborted','AbortError');
+    if (owner?.aborted) throw new DOMException('Aborted','AbortError');
     if (lastStatus.report_available === false) throw new Error('report_range_not_cached');
     const prior = [...reportBinary.flights.values()].find(flight => flight.prefix === prefix && !flight.signal?.aborted
       && missing.some(gap => flight.ranges.some(part => part.first <= gap.last && part.last >= gap.first)));
     if (prior) {
       try { parts.push(...await prior.promise); }
-      catch (error) { if (error.name !== 'AbortError' || signal?.aborted) throw error; }
+      catch (error) { if (error.name !== 'AbortError' || owner?.aborted) throw error; }
       continue;
     }
     const batch = []; let budget = 256*1024;
@@ -2225,6 +2239,8 @@ async function reportArtifactRanges(dataset, artifact, document, signal, request
     }
     const full = batch.length === 1 && batch[0].first === 0 && batch[0].last === artifact.bytes-1;
     const key = prefix+batch.map(range => range.first+'-'+range.last).join(',');
+    const transfer = reportRangeTransfer(owner,needed,batch);
+    const signal = transfer.signal;
     const flight = (async () => {
       const headers = full ? {} : {Range:'bytes='+batch.map(range => range.first+'-'+range.last).join(',')};
       const url='/api/report/artifact?day='+encodeURIComponent(artifact.day)
@@ -2245,9 +2261,12 @@ async function reportArtifactRanges(dataset, artifact, document, signal, request
       for (const part of fetched) await reportStoreBinary(prefix+part.first+'-'+part.last,part.buffer);
       return fetched;
     })();
-    reportBinary.flights.set(key,{prefix,ranges:batch,promise:flight,signal});
+    reportBinary.flights.set(key,{prefix,ranges:batch,promise:flight,...transfer});
     try { parts.push(...await flight); }
-    finally { if (reportBinary.flights.get(key)?.promise === flight) reportBinary.flights.delete(key); }
+    finally {
+      transfer.release?.();
+      if (reportBinary.flights.get(key)?.promise === flight) reportBinary.flights.delete(key);
+    }
   }
   return requested.map(({first,last}) => {
     const whole = parts.find(part => part.first <= first && part.last >= last);
@@ -2261,9 +2280,9 @@ async function reportArtifactRanges(dataset, artifact, document, signal, request
   });
 }
 
-async function reportArtifactBytes(dataset, artifact, document, signal, first = null, last = null) {
+async function reportArtifactBytes(dataset, artifact, document, signal, first = null, last = null, needed = null) {
   const buffers = await reportArtifactRanges(dataset,artifact,document,signal,
-    [{first:first ?? 0,last:first === null ? artifact.bytes-1 : last}]);
+    [{first:first ?? 0,last:first === null ? artifact.bytes-1 : last}],needed);
   return buffers[0];
 }
 
@@ -2325,7 +2344,8 @@ async function reportArtifactTracks(manifest, artifact, signal) {
   const cached=reportTrackHeaders.get(artifact);
   if (cached) return cached;
   const first = await reportArtifactBytes(manifest.dataset,artifact,false,signal,0,
-    artifact.bytes <= 128*1024 ? artifact.bytes-1 : Math.min(artifact.bytes,4672)-1);
+    artifact.bytes <= 128*1024 ? artifact.bytes-1 : Math.min(artifact.bytes,4672)-1,
+    () => reportPlot.summary?.artifact_manifest === manifest && !reportPlot.hiddenSessions.has(artifact.session));
   const tracks=decodeReportMetadata(first,artifact.bytes);
   reportTrackHeaders.set(artifact,tracks);
   return tracks;
@@ -2345,9 +2365,9 @@ function reportPyramidPrefix(track, sample) {
   return track.levels.reduce((sum,l)=>sum+cells(sample/l.factor)*l.width,0);
 }
 
-async function reportArtifactTrackBlocks(manifest, artifact, tracks, visible, range, px, signal) {
+function reportTrackRead(manifest, tracks, visible, range, px) {
   const axis=tracks[0], records=axis.samples/axis.spr;
-  if (!records || !visible.length || range[0]>=axis.origin+records*axis.recordMs || range[1]<=axis.origin) return [];
+  if (!records || !visible.length || range[0]>=axis.origin+records*axis.recordMs || range[1]<=axis.origin) return null;
   const empty = new Set(manifest.summary?.partial === false
     ? (manifest.summary.channels || []).filter(channel=>channel.count===0).map(channel=>channel.id) : []);
   const plans=visible.filter(track=>!empty.has(track.id)).map(track=>{
@@ -2356,14 +2376,27 @@ async function reportArtifactTrackBlocks(manifest, artifact, tracks, visible, ra
     const last=Math.min(level.count,Math.ceil((range[1]-track.origin)/step)+1);
     return {track,level,step,first,last};
   }).filter(plan=>plan.first<plan.last);
-  if (!plans.length) return [];
+  if (!plans.length) return null;
   const closure=(track,level,i)=>Math.min(track.samples,(i+1)*level.factor);
   const rec=(track,end)=>Math.floor((end-1)/track.spr);
   const firstRecord=Math.min(...plans.map(p=>rec(p.track,closure(p.track,p.level,p.first))));
   const endRecord=Math.max(...plans.map(p=>rec(p.track,closure(p.track,p.level,p.last-1))))+1;
   const before=record=>tracks.reduce((sum,t)=>sum+reportPyramidPrefix(t,record*t.spr),0);
   const header=tracks[0].levels[0].offset, base=before(firstRecord);
-  const bytes=new DataView(await reportArtifactBytes(manifest.dataset,artifact,false,signal,header+base,header+before(endRecord)-1));
+  return {plans,closure,rec,before,base,first:header+base,last:header+before(endRecord)-1};
+}
+
+async function reportArtifactTrackBlocks(manifest, artifact, tracks, visible, range, px, signal) {
+  const read = reportTrackRead(manifest,tracks,visible,range,px);
+  if (!read) return [];
+  const {plans,closure,rec,before,base,first,last} = read;
+  const needed = (view,batch) => {
+    if (reportPlot.summary?.artifact_manifest !== manifest || reportPlot.hiddenSessions.has(artifact.session)) return false;
+    const coarse = visible.filter(t=>reportTrackVisible(t) && !reportExactTrack(t,view,px));
+    const next = reportTrackRead(manifest,tracks,coarse,view,px);
+    return next && batch.some(part=>part.first <= next.last && part.last >= next.first);
+  };
+  const bytes=new DataView(await reportArtifactBytes(manifest.dataset,artifact,false,signal,first,last,needed));
   for (const p of plans) {
     const {track,level,first,last}=p, levels=track.levels, points=[];
     let priorRecord=-1, start=0;
@@ -2392,6 +2425,12 @@ async function reportArtifactTrackBlocks(manifest, artifact, tracks, visible, ra
       end_ms:Math.min(track.origin+last*p.step,track.origin+track.samples*track.step),points};
   }
   return plans;
+}
+
+function reportExactTrack(track, view, px) {
+  const span = view[1]-view[0], full = reportPlot.full;
+  return full && span < full[1]-full[0] && span/track.step <= Math.min(4096,px*2)
+    && view[1]>track.origin && view[0]<track.origin+track.samples*track.step;
 }
 
 async function reportArtifactSeries(request, px, signal, publish) {
@@ -2434,9 +2473,7 @@ async function reportArtifactSeries(request, px, signal, publish) {
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
     const visible = tracks.filter(track => wanted(track.id) && visibleAtStart.has(track.id));
     const coarse = visible.filter(track=>{
-      if (!reportPlot.full || request.view[1]-request.view[0]>=reportPlot.full[1]-reportPlot.full[0] ||
-          (request.view[1]-request.view[0])/track.step>Math.min(4096,px*2) ||
-          request.view[1]<=track.origin || request.view[0]>=track.origin+track.samples*track.step) return true;
+      if (!reportExactTrack(track,request.view,px)) return true;
       const id=reportSignalIds.indexOf(track.id);
       exact.set(artifact.session+':'+id,track);
       mask|=1<<id;
@@ -2485,7 +2522,8 @@ async function reportArtifactSeries(request, px, signal, publish) {
     try {
       for (const group of manifest.event_groups || []) {
         if (reportPlot.hiddenSessions.has(group.session)) continue;
-        const events = JSON.parse(new TextDecoder().decode(await reportArtifactBytes(manifest.dataset,group,true,signal)));
+        const events = JSON.parse(new TextDecoder().decode(await reportArtifactBytes(manifest.dataset,group,true,signal,null,null,
+          () => reportPlot.summary?.artifact_manifest === manifest && !reportPlot.hiddenSessions.has(group.session))));
         data.events.push(...events.events);
       }
     } catch(e) {
@@ -3394,7 +3432,7 @@ function chooseReportOximetry(device) {
   uiText(document.getElementById('reportSeriesNote'), full || emptySessions ? '' : uiMessage('report.noChartData'));
   reportPlot.serial++;
   reportPlot.series = reportPlot.fullSeries = null;
-  reportPlot.flight?.controller?.abort();
+  cancelReportSeries();
   presentReportOximetry();
   if (full) scheduleReportDraw(true);
   else { presentReportChannels({channels:[]}); uiText(document.getElementById('reportCursor'),''); }
@@ -4242,7 +4280,7 @@ function toggleReportSession(id, selectAll) {
   reportPlot.serial++;
   // Reject in-flight display results; immutable per-session bytes remain reusable.
   reportPlot.fullSeries = reportPlot.series = reportPlot.cursor = reportPlot.pending = null;
-  reportPlot.flight?.controller?.abort();
+  cancelReportSeries();
   renderReportSessions(id);
   reportPlot.selectedStats = null;
   if (reportPlot.oxi) reportPlot.oxi.subsetChannels = null;
@@ -4266,7 +4304,7 @@ function clearReportPlots() {
   reportPlot.oxi = null;
   reportPlot.resizeObserver?.disconnect(); reportPlot.resizeObserver = null;
   reportPlot.prefetch?.abort();
-  reportPlot.flight?.controller?.abort();
+  cancelReportSeries();
   reportPlot.serial++;
   reportPlot.history = reportPlot.historyMetric = null; reportPlot.historyPending = false;
   clearReportHistory();
@@ -4302,6 +4340,11 @@ function suspendReport() {
   document.getElementById('reportResult').setAttribute('aria-busy', 'false');
 }
 
+function cancelReportSeries(view = null) {
+  for (const flight of reportBinary.flights.values()) flight.replaceView?.(view);
+  reportPlot.flight?.controller?.abort();
+}
+
 function setReportViewport(from, to) {
   if (!reportPlot.full || !Number.isFinite(from) || !Number.isFinite(to)) return;
   const [first,last] = reportPlot.full;
@@ -4311,7 +4354,7 @@ function setReportViewport(from, to) {
   reportPlot.view = [from,from+width];
   reportPlot.redraw = true;
   reportPlot.serial++;
-  reportPlot.flight?.controller?.abort();
+  cancelReportSeries(reportPlot.view);
   reportPlot.prefetch?.abort();
 }
 
