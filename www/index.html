@@ -128,7 +128,6 @@ input::file-selector-button{font:inherit}
 #p-report .btn-row{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
 .report-header{margin-bottom:10px}
 #reportRefresh{margin-inline-start:auto}
-#reportLatest .report-last-icon{display:none}
 .report-heading{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
 #p-report .report-heading h3{margin:0;font-size:18px}
 .report-mode{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
@@ -164,8 +163,6 @@ input::file-selector-button{font:inherit}
 #reportAvailability{display:block;min-height:1.5em;margin:4px 0 0}
 @media(max-width:600px){
   .report-controls{gap:4px}
-  #reportLatest .report-last-icon{display:inline}
-  #reportLatest span[data-i18n]{display:none}
   #reportLatest{min-width:32px}
   #reportSourceChoice{min-width:0}
   .report-controls .btn,.report-controls select{min-height:36px;padding:4px;font-size:12px}
@@ -202,9 +199,12 @@ input::file-selector-button{font:inherit}
 .report-metric[data-metric=usage] svg{grid-area:unit;justify-self:start}
 .report-metric-delta,.report-metric-coverage{grid-area:delta;justify-self:end;font-size:11px;font-variant-numeric:tabular-nums;white-space:nowrap}
 .report-history{margin-bottom:16px;border-bottom:1px solid var(--border);padding-bottom:12px}
-.report-history svg{display:block;width:100%;height:auto;max-height:180px;color:var(--text-dim)}
+.report-history svg{display:block;width:100%;height:160px;color:var(--text-dim)}
 .report-history-head{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;font-size:12px;margin-bottom:6px}
-.report-history circle[data-day]{cursor:pointer}
+.report-history circle[data-day]{cursor:pointer;stroke:transparent;stroke-width:12px}
+.report-history circle[data-day]:is(:focus-visible,:hover){fill:var(--text)}
+.report-trend-grid{stroke:var(--plot-grid);stroke-dasharray:2 4}
+#reportHistoryPoint:not(:empty) ~ #reportHistoryBaseline{display:none}
 .report-trend-action{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:8px;font-size:13px;font-variant-numeric:tabular-nums}
 .report-events{display:flex;align-items:baseline;flex-wrap:wrap;gap:4px 12px;margin:8px 0;font-size:12px;color:var(--text-dim);font-variant-numeric:tabular-nums}
 .report-events span{white-space:nowrap}
@@ -219,9 +219,8 @@ input::file-selector-button{font:inherit}
 .report-stat-source{margin-left:8px;color:var(--text-dim);font-size:10px}
 .report-session-slot{min-height:calc(1lh + 12px);font-size:13px}
 .report-sessions{display:grid;gap:4px;max-width:28rem;font-variant-numeric:tabular-nums}
-.report-sessions>div{display:flex;align-items:center;justify-content:space-between;gap:12px}
-.report-sessions label{display:flex;align-items:center;gap:8px}
-.report-sessions .btn{padding:3px 8px}
+.report-all-sessions,.report-sessions label{display:flex;align-items:center;gap:8px}
+.report-all-sessions{padding-block:5px}
 .report-chart-picker{font-size:13px;color:var(--text-dim)}
 .report-chart-picker summary{cursor:pointer;padding:6px 0}
 .report-fold{border:0;background:transparent;padding:4px 0;color:inherit;font:inherit;cursor:pointer}
@@ -719,7 +718,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               </div>
             </div>
           </div>
-          <button class="btn" id="reportLatest" onclick="loadReport(true)" title="" data-i18n-title="report.latest" data-i18n-aria-label="report.latest"><span class="report-last-icon" aria-hidden="true">⇥</span><span data-i18n="common.latest"></span></button>
+          <button class="btn" id="reportLatest" onclick="loadReport(true)" title="" data-i18n-title="report.latest" data-i18n-aria-label="report.latest"><span aria-hidden="true">⇥</span></button>
           <button class="btn" id="reportChartButton" aria-haspopup="dialog" onclick="document.getElementById('reportChartDialog').showModal()" data-i18n="report.charts" hidden></button>
           <div class="row" id="reportSourceRow" hidden><label for="reportSourceChoice" data-i18n="common.source"></label><select id="reportSourceChoice" onchange="loadReport(true)"><option value="">EDF</option><option value="device">AirSense</option></select></div>
           <div class="row" id="reportOxiChoice" hidden><label for="reportOxiSource" data-i18n="report.oximetrySource"></label><select id="reportOxiSource" onchange="chooseReportOximetry(this.value)" disabled><option value="">--</option></select></div>
@@ -742,9 +741,9 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
             <div class="report-metrics" id="reportMetrics"></div>
             <div class="report-events" role="group" data-i18n-aria-label="report.totals"><span data-i18n="report.events"></span><div id="reportTotals"></div></div>
             <div class="report-history" id="reportHistory" hidden>
-              <div class="report-history-head"><b id="reportHistoryTitle"></b><span id="reportHistoryBaseline"></span></div>
+              <div class="report-history-head"><b id="reportHistoryTitle"></b><span><span id="reportHistoryPoint"></span><span id="reportHistoryBaseline"></span></span></div>
               <p class="report-note" id="reportHistoryNote" role="status"></p>
-              <svg id="reportHistoryChart" role="img" aria-labelledby="reportHistoryTitle"></svg>
+              <svg id="reportHistoryChart" role="group" aria-labelledby="reportHistoryTitle"></svg>
               <div class="report-trend-action" id="reportTrendAction" hidden>
                 <select id="reportTrendDay" data-i18n-aria-label="report.selectNight"></select>
                 <button class="btn" id="reportTrendOpen" type="button" onclick="switchReportView(true,reportPlot.periodTrend.day)" data-i18n="report.openNight" disabled></button>
@@ -763,6 +762,13 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <div id="reportIntervals"></div>
         </div>
         <div class="report-plots" id="reportChartsCard" hidden>
+          <div class="report-session-slot"><details class="report-chart-picker" id="reportSessionDetails" hidden><summary id="reportSessionCount"></summary>
+            <label class="report-all-sessions"><input id="reportAllSessions" type="checkbox" onchange="toggleReportSession(null,this.checked)"><span data-i18n="report.allSessions"></span></label>
+            <div class="report-sessions" id="reportSessions"></div>
+          </details></div>
+          <div class="report-inline-status"><span id="reportOxiNote" role="status"></span><button class="btn" id="reportOxiRetry" hidden onclick="retryReportOximetry()" data-i18n="report.retry"></button></div>
+          <p class="report-note" id="reportSeriesNote" role="status"></p>
+          <button class="btn" id="reportChartRetry" hidden onclick="scheduleReportDraw(true)" data-i18n="report.retry"></button>
           <div class="report-chart-toolbar">
             <span id="reportCursor" aria-live="off"></span>
             <fieldset class="report-chart-actions" id="reportZoom">
@@ -771,13 +777,6 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               <button class="btn" data-i18n-aria-label="report.zoomIn" onclick="zoomReportViewport(0.5)">+</button><button class="btn" data-i18n-aria-label="report.zoomOut" onclick="zoomReportViewport(2)">-</button><button class="btn" onclick="resetReportViewport()" title="" data-i18n-title="report.resetZoom"><span data-i18n="common.reset"></span></button>
             </fieldset>
           </div>
-          <div class="report-session-slot"><details class="report-chart-picker" id="reportSessionDetails" hidden><summary id="reportSessionCount"></summary>
-            <button class="btn" id="reportAllSessions" onclick="toggleReportSession(null,'all')" data-i18n="report.allSessions"></button>
-            <div class="report-sessions" id="reportSessions"></div>
-          </details></div>
-          <div class="report-inline-status"><span id="reportOxiNote" role="status"></span><button class="btn" id="reportOxiRetry" hidden onclick="retryReportOximetry()" data-i18n="report.retry"></button></div>
-          <p class="report-note" id="reportSeriesNote" role="status"></p>
-          <button class="btn" id="reportChartRetry" hidden onclick="scheduleReportDraw(true)" data-i18n="report.retry"></button>
           <div class="report-chart-stack" id="reportChartStack">
           <div class="chart-card" id="reportEventCard"><div class="report-chart-head"><button class="report-fold" id="reportEventsFold" aria-expanded="true" onclick="toggleReportFold('Events')" data-i18n="report.events"></button><span id="reportEventsNote" role="status"></span><button class="btn" id="reportEventsRetry" hidden onclick="scheduleReportDraw(true,true,new Set(['Events']))" data-i18n="report.retry"></button></div><canvas id="reportEventStrip" height="124" aria-label="" data-i18n-aria-label="report.respiratoryEvents" tabindex="0"></canvas></div>
           <div id="reportPlots"></div>
@@ -2754,7 +2753,14 @@ function renderReportAvailability() {
 
 function switchReportView(night, targetDay) {
   const select = document.getElementById('reportView');
-  if ((select.value === 'day') === night) return;
+  if ((select.value === 'day') === night) {
+    if (night && targetDay!=null && targetDay!==reportPlot.summary?.day) {
+      document.getElementById('reportDay').value=reportDate(targetDay);
+      document.getElementById('reportNightMode').focus();
+      loadReport();
+    }
+    return;
+  }
   const date=document.getElementById('reportDay');
   if (night) {
     select.dataset.period = select.value;
@@ -3507,10 +3513,9 @@ const reportEventRows=['csr','ca','oa','ua','h','rera'];
 const reportEventColors={oa:'cyan',ca:'magenta',ua:'violet',h:'orange',rera:'slate',
   csr:'green',csr_start:'green',csr_end:'green'};
 
-function reportScopedSummary() {
-  const s=reportPlot.summary;
-  if (!reportPlot.subset || !reportPlot.hiddenSessions.size) return s;
-  const sessions=reportSessions().filter(x=>!reportPlot.hiddenSessions.has(x.id));
+function reportScopedSummary(s=reportPlot.summary, hidden=reportPlot.subset ? reportPlot.hiddenSessions : null, channels=reportPlot.selectedStats) {
+  if (!hidden?.size) return s;
+  const sessions=s.sessions.filter(x=>!hidden.has(x.id));
   const sum=read=>sessions.length && sessions.every(x=>Number.isFinite(read(x)))
     ? sessions.reduce((n,x)=>n+read(x),0) : null;
   const hasTime=sessions.some(x=>x.used_seconds>0);
@@ -3524,13 +3529,13 @@ function reportScopedSummary() {
     && (sessions.length===1 || leak.every(x=>x.leak_scale));
   return {...s,used_seconds,counts,ahi:rate(reportAhiEvents),rdi:rate(Object.keys(counts)),
     csr_seconds:hasTime ? sum(x=>x.csr_seconds) : null,
-    leak_high_seconds:leakKnown ? leak.reduce((n,x)=>n+x.leak_high_seconds,0) : null,channels:reportPlot.selectedStats};
+    leak_high_seconds:leakKnown ? leak.reduce((n,x)=>n+x.leak_high_seconds,0) : null,channels};
 }
 
 function setReportScope(subset) {
   if (!reportPlot.summary || subset===reportPlot.subset) return;
   reportPlot.subset=subset;
-  if (subset) { reportPlot.historyMetric=null; renderReportHistory(); }
+  saveSessionPrefs();
   renderReportSummaryNumbers();
   presentReportOximetry();
   loadSelectedReportStats();
@@ -3591,6 +3596,20 @@ function selectedReportChannels(labels,totals) {
   });
 }
 
+async function readSessionHistograms(summary,manifest,hidden,signal) {
+  const totals=new Map();
+  const groups=new Map(manifest.event_groups.map(g=>[g.session,g.histogram]));
+  for (const session of summary.sessions) {
+    if (!reportHasChart(session) || hidden.has(session.id)) continue;
+    const hist=groups.get(session.id);
+    if (!hist) throw Error('report_histogram_missing');
+    const bytes=await reportArtifactBytes(manifest.dataset,hist,true,signal);
+    signal.throwIfAborted();
+    addReportHistogram(totals,bytes);
+  }
+  return selectedReportChannels(summary.channels,totals);
+}
+
 async function loadSelectedReportStats() {
   reportPlot.statsRead?.abort();
   const note=document.getElementById('reportStatsNote'), retry=document.getElementById('reportStatsRetry');
@@ -3601,17 +3620,9 @@ async function loadSelectedReportStats() {
   const signal=AbortSignal.any([controller.signal,reportController.signal]), manifest=s.artifact_manifest;
   uiText(note,uiMessage('common.loading'));
   try {
-    const totals=new Map();
-    const groups=new Map(manifest.event_groups.map(g=>[g.session,g.histogram]));
-    for (const session of reportSessions()) {
-      if (!reportHasChart(session) || reportPlot.hiddenSessions.has(session.id)) continue;
-      const hist=groups.get(session.id);
-      if (!hist) throw Error('report_histogram_missing');
-      const bytes=await reportArtifactBytes(manifest.dataset,hist,true,signal);
-      if (signal.aborted) return;
-      addReportHistogram(totals,bytes);
-    }
-    reportPlot.selectedStats=selectedReportChannels(s.channels,totals);
+    const channels=await readSessionHistograms(s,manifest,reportPlot.hiddenSessions,signal);
+    if (signal.aborted) return;
+    reportPlot.selectedStats=channels;
     renderReportSummaryNumbers();
     presentReportOximetry();
     uiText(note,'');
@@ -3680,17 +3691,75 @@ function reportAhiMix(counts) {
   return pie;
 }
 
+function reportMetricValue(metric,data) {
+  return metric.field ? data?.[metric.field] : data?.channels?.find(c=>c.id===metric.channel)?.mean;
+}
+
+function reportMetricTrend(metric,data) {
+  const history=reportPlot.history, trend=history?.metrics.find(m=>m.id===metric.id);
+  if (!trend || !reportPlot.subset || data.view!=='day') return trend;
+  const points=trend.points.map((value,i)=>{
+    const day=history.first_day+i;
+    if (day===data.day) return reportMetricValue(metric,data) ?? null;
+    const overrides=reportPlot.selectionHistory;
+    return overrides?.has(day) ? reportMetricValue(metric,overrides.get(day)) ?? null : value;
+  });
+  const reference=points.slice(-8,-1).filter(Number.isFinite);
+  const baseline=reference.length ? reference.reduce((a,b)=>a+b)/reference.length : null;
+  const current=points.at(-1);
+  return {points,baseline,baseline_count:reference.length,
+    delta:Number.isFinite(current) && baseline!==null ? current-baseline : null};
+}
+
+// Only nights with their own saved subset need a published session breakdown.
+async function loadSelectionHistory() {
+  const history=reportPlot.history, dataset=reportPlot.summary?.artifact_manifest?.dataset;
+  if (!dataset || !history || !reportPlot.subset || reportPlot.selectionHistory) return;
+  const overrides=new Map(), signal=reportController.signal;
+  reportPlot.selectionHistory=overrides;
+  const pending=[];
+  for (let i=0;i<Math.min(13,history.metrics[0]?.points.length-1);i++) {
+    const day=history.first_day+i;
+    const prefs=readSessionPrefs(dataset,day);
+    if (!prefs?.subset || !prefs.hidden.length) continue;
+    overrides.set(day,null); pending.push({day,hidden:new Set(prefs.hidden)});
+  }
+  for (const {day,hidden} of pending) {
+    if (signal.aborted || reportPlot.selectionHistory!==overrides) return;
+    try {
+      let manifest=await reportCachedBinary('tile2-day:'+dataset+':'+day);
+      if (lastStatus.report_available===true) {
+        if (signal.aborted || reportPlot.selectionHistory!==overrides) return;
+        const index=await edfReportRequest('historySelection','action=days&publications=night&day='+day,reportGeneration,signal);
+        const row=index.days?.find(d=>d.day===day);
+        if (index.dataset!==dataset || !row?.publication || row.stale) continue;
+        if (manifest?.identity!==row.identity) {
+          const bytes=await reportArtifactBytes(dataset,row.publication,true,signal);
+          manifest=JSON.parse(new TextDecoder().decode(bytes));
+          if (manifest.identity!==row.identity) continue;
+        }
+      }
+      if (manifest?.dataset!==dataset || manifest.day!==day || manifest.histogram_format!==2) continue;
+      const summary=manifest.summary, ids=new Set(summary.sessions.filter(s=>hidden.has(s.prefix)).map(s=>s.id));
+      overrides.set(day,reportScopedSummary(summary,ids,null));
+      const channels=ids.size ? await readSessionHistograms(summary,manifest,ids,signal) : summary.channels;
+      overrides.set(day,reportScopedSummary(summary,ids,channels));
+    } catch { /* Leave gaps for unavailable metrics. */ }
+  }
+  if (pending.length && !signal.aborted && reportPlot.selectionHistory===overrides) renderReportSummaryNumbers();
+}
+
 function renderReportMetrics(data) {
   const focused = document.activeElement?.dataset.metric;
   const fragment = document.createDocumentFragment();
   for (const metric of reportMetrics) {
     const format = value => !Number.isFinite(value) ? '--'
       : metric.id === 'usage' ? (value < 0 ? '-' : '') + reportDuration(Math.round(Math.abs(value)/60)*60,true) : uiNumber(value, metric.digits, metric.digits);
-    const value = metric.field ? data[metric.field] : data.channels?.find(c => c.id === metric.channel)?.mean;
+    const value = reportMetricValue(metric,data);
     const period=data.view==='period';
-    const trend=reportPlot.history?.metrics.find(m=>m.id===metric.id);
+    const trend=reportMetricTrend(metric,data);
     const measured=trend?.points.reduce((n,value)=>n+Number.isFinite(value),0) ?? 0;
-    const interactive=period ? measured>0 : data.view==='day' && !reportPlot.subset;
+    const interactive=period ? measured>0 : data.view==='day';
     const tile = document.createElement(interactive ? 'button' : 'div'); tile.className = 'report-metric';
     tile.dataset.metric = metric.id;
     tile.dataset.reportFocus = 'metric:'+metric.id;
@@ -3735,8 +3804,8 @@ function renderReportMetrics(data) {
 function drawReportHistory(svg, metric, trend, expanded) {
   svg.replaceChildren();
   const selectable=expanded && reportPlot.summary?.view==='period';
-  if (expanded) svg.onclick=null;
-  const width = expanded ? 600 : 56, height = expanded ? 160 : 24;
+  if (expanded) { svg.onclick=svg.onpointermove=svg.onpointerleave=null; uiText(document.getElementById('reportHistoryPoint'),''); }
+  const width = expanded ? (svg.clientWidth || 600) : 56, height = expanded ? 160 : 24;
   const left = expanded ? 58 : 2, right = expanded ? 18 : 2, top = expanded ? 12 : 2, bottom = expanded ? 24 : 2;
   svg.setAttribute('viewBox',`0 0 ${width} ${height}`);
   const points = trend?.points || [], values = points.filter(Number.isFinite);
@@ -3751,13 +3820,25 @@ function drawReportHistory(svg, metric, trend, expanded) {
     if (text !== undefined) el.textContent = text;
     svg.append(el); return el;
   };
+  if (expanded) {
+    const slots=Math.max(1,Math.floor((width-left-right)/46));
+    const intervals=Math.min(last,slots);
+    for (let tick=0;tick<=intervals;tick++) {
+      const i=Math.round(tick*last/intervals);
+      node('line',{x1:x(i),x2:x(i),y1:top,y2:height-bottom,class:'report-trend-grid'});
+      node('text',{x:x(i),y:height-3,'text-anchor':i===last?'end':'middle',fill:'currentColor','font-size':11},
+        uiDate((reportPlot.history.first_day+i)*86400000,{month:'2-digit',day:'2-digit'}));
+    }
+    for (const v of new Set([low,(low+high)/2,high]))
+      node('line',{x1:left,x2:width-right,y1:y(v),y2:y(v),class:'report-trend-grid'});
+  }
   let path = '', previous = false;
   points.forEach((value,i) => {
     if (!Number.isFinite(value)) { previous = false; return; }
     path += `${previous ? 'L' : 'M'}${x(i)} ${y(value)} `; previous = true;
   });
   node('path',{d:path,fill:'none',stroke:metric.color,'stroke-width':1.5});
-  const choices=selectable ? new Map() : null;
+  const choices=expanded ? new Map() : null;
   points.forEach((value,i) => {
     if (!Number.isFinite(value)) return;
     if (!expanded && points.length>30 && (Number.isFinite(points[i-1]) || Number.isFinite(points[i+1]))) return;
@@ -3768,19 +3849,37 @@ function drawReportHistory(svg, metric, trend, expanded) {
       metric.id==='usage' ? reportDurationMessage(value) : {items:[{number:value,min:metric.digits,max:metric.digits},metric.unit],separator:' '}],separator:' · '}});
     title.textContent=uiValue(caption);
     dot.append(title);
-    if (selectable) {
+    if (expanded) {
       dot.dataset.day=day;
+      dot.setAttribute('role','link');
+      dot.setAttribute('tabindex',selectable ? '-1' : '0');
+      uiText(dot,caption,'aria-label');
+      const display=()=>uiText(document.getElementById('reportHistoryPoint'),caption);
+      const clear=()=>uiText(document.getElementById('reportHistoryPoint'),'');
+      dot.onfocus=display; dot.onblur=clear;
+      dot.onclick=e=>{ e.stopPropagation(); switchReportView(true,day); };
+      dot.onkeydown=e=>{
+        if (e.key==='Enter' || e.key===' ') { e.preventDefault(); switchReportView(true,day); }
+      };
       choices.set(day,{dot,caption});
     }
   });
   if (!expanded) return;
   if (Number.isFinite(trend.baseline)) node('line',{x1:left,x2:width-right,y1:y(trend.baseline),y2:y(trend.baseline),stroke:'currentColor','stroke-dasharray':'3 4'});
   for (const value of new Set([low,high])) node('text',{x:left-6,y:y(value)+4,'text-anchor':'end',fill:'currentColor','font-size':11},metric.id === 'usage' ? reportDuration(value) : reportNumber(value));
-  for (const i of new Set([0,Math.floor((points.length-1)/2),points.length-1])) node('text',{x:x(i),y:height-3,'text-anchor':i === 0 ? 'start' : i === last ? 'end' : 'middle',fill:'currentColor','font-size':11},uiDate((reportPlot.history.first_day+i)*86400000,{month:'2-digit',day:'2-digit'}));
+  let hoverDay=null;
+  svg.onpointermove=e=>{
+    const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
+    const day=reportPlot.history.first_day+Math.round((p.x-left)/(width-left-right)*last);
+    if (day!==hoverDay) {
+      hoverDay=day;
+      uiText(document.getElementById('reportHistoryPoint'),choices.get(day)?.caption || '');
+    }
+  };
+  svg.onpointerleave=()=>{ hoverDay=null; uiText(document.getElementById('reportHistoryPoint'),''); };
   if (!selectable) return;
   const choose=renderReportTrendPicker(choices);
   svg.onclick=e=>{
-    if (e.target.dataset.day) { choose(Number(e.target.dataset.day)); return; }
     const p=new DOMPoint(e.clientX,e.clientY).matrixTransform(svg.getScreenCTM().inverse());
     if (p.y>=top && p.y<=height-bottom)
       choose(reportPlot.history.first_day+Math.round((p.x-left)/(width-left-right)*last));
@@ -3813,7 +3912,7 @@ function renderReportTrendPicker(choices) {
 function clearReportHistory() {
   document.getElementById('reportHistory').hidden=true;
   const svg=document.getElementById('reportHistoryChart'), picker=document.getElementById('reportTrendDay');
-  svg.onclick=picker.onchange=null;
+  svg.onclick=svg.onpointermove=svg.onpointerleave=picker.onchange=null;
   svg.replaceChildren(); picker.replaceChildren();
 }
 
@@ -3821,9 +3920,8 @@ function loadReportHistory(day, generation) {
   const epoch = reportDataEpoch;
   edfReportRequest('history','action=history&day='+day,generation,reportController.signal).then(result=>{
     if (generation !== reportGeneration || reportDataEpoch !== epoch || day !== result.day) return;
-    reportPlot.history = result.history;
+    reportPlot.history = result.history; reportPlot.selectionHistory=null;
     renderReportSummaryNumbers();
-    renderReportHistory();
   }).catch(error=>{
     if (generation === reportGeneration && error.name !== 'AbortError')
       uiText(document.getElementById('reportHistoryNote'),uiError(error));
@@ -3835,7 +3933,7 @@ function renderReportHistory() {
   if (!metric) { clearReportHistory(); return; }
   document.getElementById('reportHistory').hidden=false;
   document.getElementById('reportTrendAction').hidden=true;
-  const trend = reportPlot.history?.metrics.find(m => m.id === metric.id);
+  const trend = reportMetricTrend(metric,reportScopedSummary());
   const title=uiMessage(reportPlot.summary?.view==='period' ? 'report.periodTrend' : 'report.historyTitle',
     {metric:metric.labelKey ? uiMessage(metric.labelKey) : metric.label});
   uiText(document.getElementById('reportHistoryTitle'),title);
@@ -3845,13 +3943,13 @@ function renderReportHistory() {
 }
 
 async function showReportHistory(id) {
-  if (reportLoading || reportPlot.subset || !reportPlot.summary || !reportPlot.history) return;
+  if (reportLoading || !reportPlot.summary || !reportPlot.history) return;
   reportPlot.historyMetric = reportPlot.historyMetric === id ? null : id;
   if (reportPlot.summary.view==='period') {
     reportPlot.periodTrend.metric=reportPlot.historyMetric;
     reportPlot.periodTrend.day=null;
   }
-  renderReportMetrics(reportPlot.summary); renderReportHistory();
+  renderReportMetrics(reportScopedSummary()); renderReportHistory();
 }
 
 function renderEdfReport(data) {
@@ -3859,13 +3957,14 @@ function renderEdfReport(data) {
   const prior = reportPlot.summary;
   const sameNight = data.view === 'day' && prior?.view === 'day' && data.day === prior.day &&
     data.artifact_manifest?.dataset && data.artifact_manifest.dataset === prior.artifact_manifest?.dataset;
-  const hidden = sameNight ? new Set(reportSessions().filter(s=>reportPlot.hiddenSessions.has(s.id)).map(s=>s.prefix)) : null;
+  const prefs=data.view==='day' && readSessionPrefs(data.artifact_manifest?.dataset,data.day);
+  const hidden = sameNight ? new Set(reportSessions().filter(s=>reportPlot.hiddenSessions.has(s.id)).map(s=>s.prefix)) : new Set(prefs?.hidden);
   const view = sameNight && reportPlot.view && reportPlot.full &&
     reportPlot.view.some((v,i)=>v!==reportPlot.full[i]) ? [...reportPlot.view] : null;
   const archive = sameNight && currentReportArchive(data.archiveIndex) && currentReportArchive(reportPlot.oxi) &&
     data.archiveIndex.archive === reportPlot.oxi.version ? reportPlot.oxi : null;
   const preferred = sameNight ? reportPlot.oxi?.device : null;
-  const subset=sameNight && reportPlot.subset;
+  const subset=sameNight ? reportPlot.subset : prefs?.subset;
   clearReportPlots();
   reportPlot.restoreView = view;
   reportPlot.preferredOxi = preferred;
@@ -3899,7 +3998,7 @@ function renderEdfReport(data) {
   uiText(document.getElementById('reportNote'), !day && !data.present ? uiMessage('report.noEdf')
     : data.stale ? uiMessage('report.stale') : data.partial ? uiMessage('report.incomplete') : '');
   document.getElementById('reportGrid').hidden = true;
-  if (hidden) for (const s of reportSessions()) if (hidden.has(s.prefix)) reportPlot.hiddenSessions.add(s.id);
+  for (const s of reportSessions()) if (hidden.has(s.prefix)) reportPlot.hiddenSessions.add(s.id);
   document.getElementById('reportScope').hidden=!day;
   document.getElementById('reportSubset').disabled=!reportSessions().length;
   renderReportSummaryNumbers();
@@ -3976,10 +4075,12 @@ function renderReportNightLinks(data,nights) {
 }
 
 function renderReportSummaryNumbers() {
+  if (reportPlot.subset) loadSelectionHistory();
   const data=reportScopedSummary();
   document.getElementById('reportWholeNight').setAttribute('aria-pressed',String(!reportPlot.subset));
   document.getElementById('reportSubset').setAttribute('aria-pressed',String(reportPlot.subset));
   renderReportMetrics(data);
+  if (reportPlot.historyMetric) renderReportHistory();
   const counts=[...reportAhiEvents,'rera'].map(k=>[k.toUpperCase(),{number:data.counts?.[k] ?? null},reportEventColors[k]]);
   const stats=[['RDI',{items:[{number:data.rdi ?? null},'/h'],separator:' '}], ['CSR',reportDurationMessage(data.csr_seconds)],
     ['Leak > ' + (data.leak_threshold ?? '--') + ' L/min',reportDurationMessage(data.leak_high_seconds)]];
@@ -4012,20 +4113,44 @@ function renderReportStats(channels) {
   document.getElementById('reportStats').replaceChildren(statistics);
 }
 
-function renderReportSessions(focusId = null, action = 'toggle') {
+function sessionPrefsKey(dataset,day) {
+  return 'airbridge.report.sessions:'+dataset+':'+day;
+}
+
+function readSessionPrefs(dataset,day) {
+  if (!dataset) return null;
+  try {
+    const prefs=JSON.parse(localStorage.getItem(sessionPrefsKey(dataset,day)));
+    return Array.isArray(prefs?.hidden) ? prefs : null;
+  } catch { return null; }
+}
+
+function saveSessionPrefs() {
+  const s=reportPlot.summary, dataset=s?.artifact_manifest?.dataset;
+  if (!dataset || s.view!=='day') return;
+  const key=sessionPrefsKey(dataset,s.day);
+  const hidden=s.sessions.filter(row=>reportPlot.hiddenSessions.has(row.id)).map(row=>row.prefix);
+  try {
+    if (hidden.length || reportPlot.subset) localStorage.setItem(key,JSON.stringify({hidden,subset:reportPlot.subset}));
+    else localStorage.removeItem(key);
+  } catch { /* Preferences still apply to the open night. */ }
+}
+
+function renderReportSessions(focusId = null) {
   const sessions = document.getElementById('reportSessions'); sessions.replaceChildren();
   const rows = reportSessions();
   document.getElementById('reportSessionDetails').hidden = !rows.length;
   uiText(document.getElementById('reportSessionCount'),uiMessage('report.sessionsVisible',{
     shown:rows.filter(s=>!reportPlot.hiddenSessions.has(s.id)).length,total:rows.length}));
-  for (const [at,session] of rows.entries()) {
-    const row=document.createElement('div'), label=document.createElement('label');
-    const check=document.createElement('input'), text=document.createElement('span'), only=document.createElement('button');
+  const all=document.getElementById('reportAllSessions');
+  const selectable=rows.filter(selectableReportSession), shown=selectable.filter(s=>!reportPlot.hiddenSessions.has(s.id)).length;
+  all.checked=shown>0 && shown===selectable.length; all.indeterminate=shown>0 && !all.checked;
+  all.disabled=!selectable.length;
+  for (const session of rows) {
+    const label=document.createElement('label');
+    const check=document.createElement('input'), text=document.createElement('span');
     check.type='checkbox';
-    text.id='reportSessionLabel-'+at;
-    only.setAttribute('aria-describedby',text.id);
     check.dataset.reportFocus='session:'+session.prefix;
-    only.dataset.reportFocus='only:'+session.prefix;
     if (reportHasChart(session)) {
       uiText(text, uiMessage('report.session', {start:reportTime(session.start_ms).slice(11,16),
         end:reportTime(session.end_ms).slice(11,16), duration:reportDurationMessage((session.end_ms-session.start_ms)/1000)}));
@@ -4037,13 +4162,10 @@ function renderReportSessions(focusId = null, action = 'toggle') {
       uiText(text, uiMessage(session.used_seconds===0 ? 'report.sessionNoSamples' : 'common.value',{value}));
     }
     check.checked = !reportPlot.hiddenSessions.has(session.id);
-    only.disabled = check.disabled = !selectableReportSession(session);
+    check.disabled = !selectableReportSession(session);
     check.addEventListener('change', () => toggleReportSession(session.id));
-    only.className='btn';
-    uiText(only,uiMessage('report.onlySession'));
-    only.addEventListener('click',()=>toggleReportSession(session.id,'only'));
-    label.append(check,text); row.append(label,only); sessions.append(row);
-    if (session.id === focusId) (action === 'only' ? only : check).focus();
+    label.append(check,text); sessions.append(label);
+    if (session.id === focusId) check.focus();
   }
 }
 
@@ -4051,16 +4173,17 @@ function selectableReportSession(session) {
   return Number.isInteger(session.id) && session.id >= 0 && session.id < 8192;
 }
 
-function toggleReportSession(id, action = 'toggle') {
+function toggleReportSession(id, selectAll) {
   if (reportLoading) return;
   const wasEmpty = !reportSessionRange();
-  if (action === 'all' || action === 'only') {
+  if (id===null) {
     reportPlot.hiddenSessions.clear();
-    if (action === 'only') for (const session of reportSessions()) {
-      if (session.id !== id && selectableReportSession(session)) reportPlot.hiddenSessions.add(session.id);
+    if (!selectAll) for (const session of reportSessions()) {
+      if (selectableReportSession(session)) reportPlot.hiddenSessions.add(session.id);
     }
   } else if (reportPlot.hiddenSessions.has(id)) reportPlot.hiddenSessions.delete(id);
   else reportPlot.hiddenSessions.add(id);
+  saveSessionPrefs();
   const full = reportSessionRange();
   document.getElementById('reportZoom').disabled = !full;
   if (full && (wasEmpty || full[0] !== reportPlot.full[0] || full[1] !== reportPlot.full[1])) {
@@ -4072,7 +4195,7 @@ function toggleReportSession(id, action = 'toggle') {
   // Reject in-flight display results; immutable per-session bytes remain reusable.
   reportPlot.fullSeries = reportPlot.series = reportPlot.cursor = reportPlot.pending = null;
   reportPlot.flight?.controller?.abort();
-  renderReportSessions(id,action);
+  renderReportSessions(id);
   reportPlot.selectedStats = null;
   if (reportPlot.oxi) reportPlot.oxi.subsetChannels = null;
   if (reportPlot.subset) renderReportSummaryNumbers();
@@ -4082,6 +4205,7 @@ function toggleReportSession(id, action = 'toggle') {
 }
 
 function clearReportPlots() {
+  reportPlot.selectionHistory=null;
   reportPlot.statsRead?.abort(); reportPlot.selectedStats = null;
   uiText(document.getElementById('reportStatsNote'),'');
   document.getElementById('reportStatsRetry').hidden=true;
@@ -4515,6 +4639,7 @@ function drawReportEventMarkers(ctx, events, view, x, pad, height, numeric) {
   const laneHeight = height / reportEventRows.length;
   ctx.save();
   ctx.lineWidth = 1;
+  let labelEnd=-Infinity;
   for (const event of events || []) {
     const type = String(event.type).toLowerCase(), color = chartPalette[reportEventColors[type]];
     const time = event.time_ms, duration = event.duration_ms || 0;
@@ -4531,6 +4656,11 @@ function drawReportEventMarkers(ctx, events, view, x, pad, height, numeric) {
     if (time < view[1]) {
       ctx.strokeStyle = color;
       ctx.beginPath(); ctx.moveTo(end,top); ctx.lineTo(end,top+h); ctx.stroke();
+      if (numeric && end>=labelEnd) {
+        const letter=type.startsWith('csr') ? 'CSR' : type[0].toUpperCase();
+        ctx.fillStyle=color; ctx.fillText(letter,end+2,top+9);
+        labelEnd=end+ctx.measureText(letter).width+4;
+      }
     }
   }
   ctx.restore();
@@ -4889,7 +5019,7 @@ function bindReportPlot(canvas) {
   });
 }
 
-window.addEventListener('resize', () => { if (reportPlot.view) scheduleReportDraw(); });
+window.addEventListener('resize', () => { if (reportPlot.historyMetric) renderReportHistory(); if (reportPlot.view) scheduleReportDraw(); });
 window.addEventListener('pagehide', suspendReport);
 window.addEventListener('pageshow', e => {
   if (e.persisted && document.getElementById('p-report').classList.contains('active')) loadReport();
