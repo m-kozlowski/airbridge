@@ -19,7 +19,7 @@
 namespace OxiLive {
 namespace {
 using namespace SdStorage;
-constexpr uint32_t FlushMs = 15000, GapMs = 120000, DayMs = 86400000;
+constexpr uint32_t RetryMs = 1000, FlushMs = 15000, GapMs = 120000, DayMs = 86400000;
 struct Sample {
     uint32_t utc, tick, media;
     float pi;
@@ -62,6 +62,7 @@ struct Chunk {
     size_t count;
     uint32_t offset;
     bool &created;
+    uint32_t &unconfirmed_end;
     bool ok = false;
     std::atomic<bool> done{false};
 
@@ -73,7 +74,8 @@ struct Chunk {
         if (!f) return false;
         created = true;
         // A failed flush may have left part of this very chunk on disk.
-        if (f.size() < offset || f.size() > offset + count || !f.seek(offset)) return false;
+        if (f.size() < offset || f.size() > std::max(offset, unconfirmed_end) || !f.seek(offset)) return false;
+        unconfirmed_end = offset + count;
         if (!write_exact(f, reinterpret_cast<const uint8_t *>(bytes), count)) return false;
         f.flush();
         return !f.getWriteError() && f.size() == offset + count;
@@ -90,13 +92,20 @@ struct Chunk {
                 !w.open(sd, part.c_str()))
                 return false;
             created = true;
-        } else if (!w.open(sd, part.c_str(), offset, true))
-            return false;
+        } else {
+            const bool retry_prefix = unconfirmed_end || !offset;
+            if (retry_prefix) {
+                Reader part_file;
+                if (!part_file.open(sd, part.c_str()) || part_file.size() > unconfirmed_end) return false;
+            }
+            if (!w.open(sd, part.c_str(), offset, retry_prefix)) return false;
+        }
+        unconfirmed_end = offset + count;
         return w.write(reinterpret_cast<const uint8_t *>(bytes), count) && w.finish(offset + count);
     }
 };
 std::atomic<Chunk *> pending{nullptr};
-enum class Result { Idle, More, Busy, Error };
+enum class Result { Idle, More, Busy, Retry, Error };
 Result submit(Chunk &chunk) {
     if (!recorder.load()) {
         Session sd;
@@ -122,6 +131,7 @@ struct Recording {
     char *buf = nullptr;
     size_t used = 0;
     uint32_t committed = 0, first = 0, last = 0, dirty = 0;
+    uint32_t unconfirmed_end = 0, retry_at = 0;
     int64_t last_utc = 0, offset = 0, night = 0;
     uint16_t poll_ms = 0;
     bool paired = false, created = false;
@@ -133,9 +143,10 @@ struct Recording {
     }
     Result flush() {
         if (!used) return Result::Idle;
-        Chunk chunk{part, final, buf, used, committed, created};
+        Chunk chunk{part, final, buf, used, committed, created, unconfirmed_end};
         auto result = submit(chunk);
         if (result != Result::Idle) return result;
+        unconfirmed_end = 0;
         committed += used;
         used = 0;
         return Result::Idle;
@@ -147,7 +158,7 @@ struct Recording {
             // Do not hand a rename to drain() if a new EDF segment starts.
             Session sd;
             if (!sd.begin(Access::LiveOximetry)) return Result::Busy;
-            Chunk publish{part, final, nullptr, 0, committed, created};
+            Chunk publish{part, final, nullptr, 0, committed, created, unconfirmed_end};
             const bool ok = media == mount_revision() && publish.background(sd);
             const bool error = !ok && sd.valid();
             sd.end();
@@ -159,6 +170,17 @@ struct Recording {
         }
         clear();
         return Result::Idle;
+    }
+    Result store(uint32_t now, bool closing) {
+        if (retry_at && int32_t(now - retry_at) < 0) return Result::Retry;
+        const auto result = closing ? finish() : flush();
+        if (result == Result::Error) {
+            if (!retry_at) Log::logf(CAT_OXI, LOG_WARN, "Retrying live CSV write: %s\n", part.c_str());
+            retry_at = (now + RetryMs) | 1u;
+            return Result::Retry;
+        }
+        if (result == Result::Idle) retry_at = 0;
+        return result;
     }
     bool start(const Sample &s, int64_t day, int64_t delta, bool edf, uint32_t now) {
         char source[18] = "udp", addr[18]{}, date[12], id[48];
@@ -201,7 +223,7 @@ Result append(const Sample &s, uint32_t now, const Segment &axis) {
     if (f.buf && (memcmp(f.peer, s.peer, sizeof(s.peer)) || !s.utc || s.epoch_ms() < f.last_utc ||
                   s.tick - f.first >= DayMs || s.tick - f.last >= GapMs || f.night != night ||
                   f.offset != offset || f.segment != axis.id || f.poll_ms != s.poll_ms)) {
-        auto result = f.finish();
+        const auto result = f.store(now, true);
         if (result != Result::Idle) return result;
     }
     if (!s.utc || (!f.buf && !s.measured())) return Result::Idle;
@@ -211,7 +233,7 @@ Result append(const Sample &s, uint32_t now, const Segment &axis) {
     const auto n = OximetryCsv::format_row(row, s.utc, s.ms, offset, s.oxygen, s.pulse, s.motion, s.pi);
     if (!n) return Result::Error;
     if (f.used + n > WRITE_CHUNK_BYTES) {
-        auto result = f.flush();
+        const auto result = f.store(now, false);
         if (result != Result::Idle) return result;
     }
     if (!f.used) f.dirty = now;
@@ -222,7 +244,7 @@ Result append(const Sample &s, uint32_t now, const Segment &axis) {
     return Result::Idle;
 }
 
-QueueHandle_t input;
+QueueHandle_t input[2]{}; // UDP and BLE keep independent FIFO order across SD retries.
 std::atomic<unsigned> lost{};
 bool recovered = false;
 uint32_t next_recovery = 0;
@@ -240,8 +262,36 @@ Result step(uint32_t now) {
     }
     if (!mounted() || !local_access_allowed()) return Result::Busy;
     if (!recorder.load() && !AirSenseState::live_oximetry_allowed()) return Result::Busy;
-    Sample s;
-    const bool queued = xQueuePeek(input, &s, 0);
+    const uint32_t segment = segment_at(now).id;
+    bool consumed = false, queued = false;
+    Result waiting = Result::Idle;
+    for (unsigned i = 0; i < 2; ++i) {
+        auto &f = files[i];
+        Sample s;
+        const bool available = xQueuePeek(input[i], &s, 0);
+        queued |= available;
+
+        Result result = Result::Idle;
+        if (f.buf && !available && (now - f.last >= GapMs || now - f.first >= DayMs || segment != f.segment))
+            result = f.store(now, true);
+        else if (f.used && (f.retry_at || !f.committed || now - f.dirty >= (f.segment ? 60000u : FlushMs)))
+            result = f.store(now, false);
+        if (result == Result::Busy) return result;
+        if (!available) continue;
+
+        if (s.media == media) {
+            result = append(s, now, segment_at(s.tick));
+            if (result != Result::Idle) {
+                if (result == Result::Busy) return result;
+                waiting = result;
+                continue;
+            }
+        } else {
+            ++lost;
+        }
+        xQueueReceive(input[i], &s, 0);
+        consumed = true;
+    }
     if (!queued && (!recovered || awaiting_publish) && !recorder.load() && int32_t(now - next_recovery) >= 0 &&
         AirSenseState::local_background_allowed()) {
         if (recover_partials(!recovered)) {
@@ -249,25 +299,7 @@ Result step(uint32_t now) {
             awaiting_publish = false;
         } else next_recovery = now + 5000;
     }
-    const uint32_t segment = segment_at(now).id;
-    for (auto &f : files) {
-        if (!f.buf) continue;
-        Result result = Result::Idle;
-        if (!queued && (now - f.last >= GapMs || now - f.first >= DayMs || segment != f.segment))
-            result = f.finish();
-        else if (f.used && (!f.committed || now - f.dirty >= (f.segment ? 60000u : FlushMs)))
-            result = f.flush();
-        if (result != Result::Idle) return result;
-    }
-    if (!queued) return Result::Idle;
-    if (s.media == media) {
-        auto result = append(s, now, segment_at(s.tick));
-        if (result != Result::Idle) return result;
-    } else {
-        ++lost;
-    }
-    xQueueReceive(input, &s, 0);
-    return Result::More;
+    return consumed ? Result::More : waiting;
 }
 
 void task(void *) {
@@ -277,13 +309,12 @@ void task(void *) {
         auto result = step(now);
         if ((result == Result::Error || lost.load()) && (!last_warning || now - last_warning >= 60000)) {
             if (result == Result::Error)
-                Log::logf(CAT_OXI, LOG_WARN, "Live CSV write failed; retaining pending data\n");
+                Log::logf(CAT_OXI, LOG_WARN, "Live CSV row could not be buffered; retaining sample\n");
             if (auto n = lost.exchange(0)) Log::logf(CAT_OXI, LOG_WARN, "Live CSV samples lost: %u\n", n);
             last_warning = now;
         }
-        if (result == Result::Idle) {
-            Sample next;
-            xQueuePeek(input, &next, pdMS_TO_TICKS(500));
+        if (result == Result::Idle || result == Result::Retry) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
         } else if (result != Result::More) {
             vTaskDelay(pdMS_TO_TICKS(result == Result::Busy ? 100 : 1000));
         }
@@ -329,21 +360,27 @@ bool open_partial(const char *path) {
 }
 
 void init() {
-    if (input) return;
-    input = xQueueCreate(32, sizeof(Sample));
-    if (input &&
+    if (input[0]) return;
+    for (auto &q : input) {
+        q = xQueueCreateWithCaps(32, sizeof(Sample), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!q) q = xQueueCreateWithCaps(32, sizeof(Sample), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    }
+    if (input[0] && input[1] &&
         (xTaskCreatePinnedToCoreWithCaps(task, "oxi_csv", 6144, nullptr, 1, &worker, tskNO_AFFINITY,
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS ||
          xTaskCreate(task, "oxi_csv", 6144, nullptr, 1, &worker) == pdPASS))
         return;
-    if (input) vQueueDelete(input);
-    input = nullptr;
+    for (auto &q : input) {
+        if (q) vQueueDeleteWithCaps(q);
+        q = nullptr;
+    }
     Log::logf(CAT_OXI, LOG_WARN, "Live CSV capture unavailable: out of memory\n");
 }
 
 void observe(const uint8_t *peer, int oxygen, int pulse, bool valid, float pi, int16_t motion,
              uint16_t poll_ms) {
-    if (!input || !mounted() || !local_access_allowed()) return;
+    auto q = input[peer != nullptr];
+    if (!q || !mounted() || !local_access_allowed()) return;
     Sample s{};
     s.tick = millis();
     const auto wall = WiFiSetup::wall_time_at(s.tick);
@@ -357,7 +394,8 @@ void observe(const uint8_t *peer, int oxygen, int pulse, bool valid, float pi, i
     s.poll_ms = poll_ms;
     s.ble = peer != nullptr;
     if (peer) memcpy(s.peer, peer, sizeof(s.peer));
-    if (!xQueueSend(input, &s, 0)) ++lost;
+    if (!xQueueSend(q, &s, 0)) ++lost;
+    else if (worker) xTaskNotifyGive(worker);
 }
 }
 #endif
