@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -117,7 +118,7 @@ bool commit(const Entry &entry);
 // Recorder maintenance only, after the full current DATALOG audit.
 bool retire_absent(uint32_t ordinal, uint32_t generation);
 // Enumerate a single already-loaded generation. The callback only copies RAM.
-using EntryVisitor = bool (*)(uint32_t, const Entry &);
+using EntryVisitor = std::function<bool(uint32_t, const Entry &)>;
 bool visit_loaded(uint32_t generation, EntryVisitor visit);
 bool read(uint32_t index, Entry &entry);
 struct MonthSpan {

@@ -8,6 +8,7 @@
 
 #if AB_STORAGE_HAS_SDCARD
 
+#include <algorithm>
 #include <Arduino.h>
 #include <FS.h>
 #include <WiFi.h>
@@ -1770,6 +1771,35 @@ static void finish_month(const ExportRecords::MonthProof &proof, uint32_t end, b
         })) proof.save(storage, smb, account);
 }
 
+// Catalog ordinals can move when a session is retired. Group by the same
+// therapy date as sync_day, even if sessions are not adjacent in the catalog.
+static bool count_root_dates(uint32_t generation, uint32_t &count, Backlog &shq) {
+    if (count < 2) return true;
+    auto *dates = static_cast<uint32_t *>(aircannect::Memory::alloc_large(
+        count * sizeof(uint32_t), count <= 128));
+    if (!dates) {
+        copy_text(shq.error, sizeof(shq.error), "backlog_alloc");
+        return false;
+    }
+    auto *next = dates;
+    const auto *end = dates + count;
+    const bool ok = EdfCatalog::visit_loaded(generation, [&next, end](uint32_t i, const EdfCatalog::Entry &entry) {
+        const auto &row = backlog_entries[i];
+        if ((row.flags & WAITING) || row.shq == SleepHqSync::PendingFiles::None) return true;
+        if (next == end) return false;
+        *next++ = strtoul(entry.therapy_day, nullptr, 10);
+        return true;
+    }) && next == end;
+    if (ok) {
+        std::sort(dates, next);
+        count = std::unique(dates, next) - dates;
+    } else {
+        copy_text(shq.error, sizeof(shq.error), "catalog_read");
+    }
+    aircannect::Memory::free(dates);
+    return ok;
+}
+
 static void refresh_backlog() {
     static WorkProgress progress;
     const auto &config = Config::get();
@@ -1973,6 +2003,7 @@ static void refresh_backlog() {
             roots_catalog_generation = catalog.generation;
         }
     }
+    if (shq.known) shq.known = count_root_dates(catalog.generation, shq_root_sets, shq);
     if (shq.known && shq_root_sets) {
         if (identification_crc < 0) {
             SdStorage::Reader root;
