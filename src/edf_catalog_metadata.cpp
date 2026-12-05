@@ -30,7 +30,14 @@ struct Row {
     SessionMetadata value;
     uint8_t scanned = 0;
     bool numeric_start = false, catalog_closed = false;
+    uint8_t io_backoff = 0;
     uint32_t retry_at = 0;
+
+    void checked(uint8_t bit) {
+        scanned |= bit;
+        io_backoff = 0;
+        retry_at = 0;
+    }
 };
 
 struct LivePublication {
@@ -118,6 +125,7 @@ static void clear_files(Row &row) {
     row.scanned = 0;
     row.numeric_start = false;
     row.retry_at = 0;
+    row.io_backoff = 0;
 }
 
 static void set_entry(Row &row, const Entry &entry, bool reset) {
@@ -142,6 +150,13 @@ static bool read_fixed(void *context, uint64_t offset, uint8_t *out, size_t size
     return ok;
 }
 
+static Row retry_io(Row row) {
+    constexpr uint32_t delays_ms[] = {1000, 60000, 300000, 1800000, 3600000};
+    row.retry_at = millis() + delays_ms[row.io_backoff];
+    if (row.io_backoff + 1u < sizeof(delays_ms) / sizeof(delays_ms[0])) ++row.io_backoff;
+    return row;
+}
+
 static Row inspect_file(const SdStorage::Session &session, Row row) {
     uint8_t slot = 0;
     while (slot < SESSION_FILE_COUNT && (row.scanned & (1u << slot))) ++slot;
@@ -157,11 +172,11 @@ static Row inspect_file(const SdStorage::Session &session, Row row) {
             strcat(path, ".part");
             partial = true;
             if (!file.open(session, path) && file.missing()) {
-                row.scanned |= bit;
+                row.checked(bit);
                 return row;
             }
         }
-        if (!file) { row.retry_at = millis() + 1000; return row; }
+        if (!file) return retry_io(row);
     }
     const Row before = row;
     row.value.files_mask |= bit;
@@ -191,10 +206,9 @@ static Row inspect_file(const SdStorage::Session &session, Row row) {
                         layout.start_seconds + static_cast<int64_t>(duration));
             }
         }
-        if (input.failed) { Row retry = before; retry.retry_at = millis() + 1000; return retry; }
+        if (input.failed) return retry_io(before);
     }
-    row.scanned |= bit;
-    row.retry_at = 0;
+    row.checked(bit);
     return row;
 }
 
@@ -336,9 +350,8 @@ void publish_session(const SessionMetadata &session) {
             for (uint32_t i = 0; i < row_count; ++i) {
                 if (strcmp(rows[i].value.file_prefix, session.file_prefix)) continue;
                 rows[i].value = session;
-                rows[i].scanned = ALL_FILES;
+                rows[i].checked(ALL_FILES);
                 rows[i].numeric_start = true;
-                rows[i].retry_at = 0;
                 signal_alignment();
                 break;
             }
@@ -385,7 +398,8 @@ void refresh_metadata() {
     if (!read_str) {
         for (uint32_t i = row_count; i; --i) {
             if (rows[i - 1].scanned != ALL_FILES &&
-                (!rows[i - 1].retry_at || int32_t(millis() - rows[i - 1].retry_at) >= 0)) {
+                ((!rows[i - 1].retry_at && !rows[i - 1].io_backoff) ||
+                 int32_t(millis() - rows[i - 1].retry_at) >= 0)) {
                 selected = i - 1;
                 break;
             }
