@@ -1,4 +1,5 @@
 #include "sleephq_sync.h"
+#include "sleephq_oximetry_journal.h"
 #include "sd_storage.h"
 #include <FS.h>
 
@@ -992,12 +993,14 @@ Run::~Run() {
     }
 }
 
-bool Run::sync_csv(SdStorage::Session &storage, const char *path, uint64_t size,
+bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint16_t ring_number, uint64_t size,
                    const char *journal, int64_t modified, uint32_t prefix,
                    BackgroundOperationControl &operation, Progress &progress,
                    ProgressCallback callback, void *context, char *error, size_t error_size) {
     const char *name = strrchr(path, '/') + 1;
-    const std::string directory = "." + std::string(path, name - path);
+    const char *extension = strrchr(name, '.');
+    const bool original = extension && !strcmp(extension, ".bin");
+    const std::string directory = original ? "./" : "." + std::string(path, name - path);
     memcpy(progress.current_day, name - 9, 8);
     progress.current_day[8] = 0;
     copy_cstr(progress.file, sizeof(progress.file), path);
@@ -1014,23 +1017,26 @@ bool Run::sync_csv(SdStorage::Session &storage, const char *path, uint64_t size,
     };
     if (!team_id_ && !request([&] { return client_.resolve_team_id(team_id_, &operation); })) return false;
 
-    struct Saved { uint64_t bytes; int64_t modified; uint32_t prefix, team, id, reserved; };
-    Saved previous{};
+    SleepHqOximetry::Journal previous{};
     size_t saved_size = 0;
     const auto saved = ExportRecords::read(storage, journal, reinterpret_cast<uint8_t *>(&previous), sizeof(previous), saved_size);
     if (saved != ExportRecords::State::Missing &&
         (saved != ExportRecords::State::Ready || saved_size != sizeof(previous))) {
         set_error(error, error_size, "oximetry_journal_read"); return false;
     }
-    const bool resume = previous.id && previous.team == team_id_ && previous.bytes == size &&
-                        previous.modified == modified && previous.prefix == prefix;
+    const bool resume = previous.team == team_id_ && previous.matches(size, modified, prefix);
     aircannect::SleepHqImportInfo info{};
     if (!resume) {
         if (!request([&] { return client_.create_import(team_id_, info, &operation, true); })) return false;
-        previous = {size, modified, prefix, team_id_, info.id, 0};
+        previous = {size, modified, prefix, team_id_, info.id, ring_number};
         if (!ExportRecords::write(storage, journal, reinterpret_cast<const uint8_t *>(&previous), sizeof(previous))) {
             set_error(error, error_size, "oximetry_journal_write"); return false;
         }
+    }
+    char upload_name[20];
+    if (original && previous.ring_number && previous.ring_number <= 10000) {
+        snprintf(upload_name, sizeof(upload_name), "%.14s-%04u", name, unsigned(previous.ring_number - 1));
+        name = upload_name;
     }
     progress.import_id = previous.id;
     struct Match { const char *name, *path; uint64_t size; bool found; };

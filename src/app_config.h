@@ -74,6 +74,7 @@ struct AirBridgeConfig {
     String      sleephq_team_id;
     String      sleephq_device_id;
     String      sleephq_oximetry_source;
+    bool        sleephq_prefer_bin;
 };
 
 namespace Config {

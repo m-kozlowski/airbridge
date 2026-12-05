@@ -10,7 +10,7 @@ Using an AirSense 11? See [AirCANnect](https://github.com/m-kozlowski/aircannect
 
 - **Web UI** - configure therapy settings, view sleep reports, live pressure/flow waveforms, and manage oximeters.
 - **SD recording and export** - records therapy in Air10 EDF format and synchronizes files to SMB and SleepHQ on [SD-capable hardware](docs/hardware.md#what-needs-sd).
-- **Oximetry** - feeds SpO2/pulse into AirSense for native SAD.edf recording. BLE (Nonin 3150, O2Ring, O2Ring-S, Checkme O2, WS20A, generic PLX/HR sensors) and UDP for integrating unsupported devices.
+- **Oximetry** - feeds SpO2/pulse into AirSense for native SAD.edf recording. BLE (Nonin 3150, O2Ring, O2Ring-S, Checkme O2 / O2 Max, POD-1W, S5W, WS20A, generic PLX/HR sensors) and UDP for integrating unsupported devices.
 - **ResMed firmware** - upload and flash firmware over WiFi; keep images and save firmware dumps on SD-capable hardware.
 - **TCP-UART bridge** - send commands to AirSense over WiFi.
 

@@ -261,7 +261,11 @@ class Batch {
             if (strncmp(row.key,s.day,8) || !row.present) return true;
             const char *key=short_key(row.key);
             const auto len=strlen(key);
-            if (len<5 || strcmp(key+len-5,".done")) return true;
+            if (len<5 || strcmp(key+len-5,".done")) {
+                // In-flight imports exceed the receipt slots; read them from the bank on demand.
+                if (len>7 && !strcmp(key+len-7,".import")) s.overflow=true;
+                return true;
+            }
             if (s.count==6 || len>=sizeof(Receipt::key) || row.size>sizeof(Receipt::data)) {
                 s.overflow=true; return true;
             }

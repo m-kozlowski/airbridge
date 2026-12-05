@@ -1,6 +1,8 @@
 #include "oxi_ble.h"
 #include "oxi_ble_policy.h"
 #include "oxi_ble_measurement.h"
+#include "oxi_pc60fw.h"
+#include "oxi_oxyii_session.h"
 #include "oxi_arbiter.h"
 #include "wifi_setup.h"
 #include "uart_arbiter.h"
@@ -51,6 +53,9 @@ static const NimBLEUUID VIATOM_WRITE_UUID("8B00ACE7-EB0B-49B0-BBE9-9AEE0A26E1A3"
 static const NimBLEUUID OXYII_SERVICE_UUID("E8FB0001-A14B-98F9-831B-4E2941D01248");
 static const NimBLEUUID OXYII_WRITE_UUID("E8FB0002-A14B-98F9-831B-4E2941D01248");
 static const NimBLEUUID OXYII_NOTIFY_UUID("E8FB0003-A14B-98F9-831B-4E2941D01248");
+
+static const NimBLEUUID PC60FW_SERVICE_UUID("6E400001-B5A3-F393-E0A9-E50E24DCCA9E");
+static const NimBLEUUID PC60FW_NOTIFY_UUID("6E400003-B5A3-F393-E0A9-E50E24DCCA9E");
 
 // ACCARE WS20A proprietary
 static const NimBLEUUID WS20A_NOTIFY_SERVICE_UUID((uint16_t)0xFFE0);
@@ -184,6 +189,21 @@ static bool autoconnect_key(const char *addr, char key[15]) {
     return true;
 }
 
+#if AB_STORAGE_HAS_SDCARD
+// The export checkpoint survives reboot; reloading the same peers must reproduce its key.
+static void publish_recordings_policy() {
+    auto crc = crc32_ieee_initial();
+    portENTER_CRITICAL(&known_mux);
+    for (int i = 0; i < known_count; ++i) {
+        const auto &device = known_devices[i];
+        if (device.recordings)
+            crc = crc32_ieee_update(crc, reinterpret_cast<const uint8_t *>(device.addr), strlen(device.addr));
+    }
+    recordings_policy_revision.store(crc32_ieee_finish(crc));
+    portEXIT_CRITICAL(&known_mux);
+}
+#endif
+
 static void known_load() {
     Preferences p;
     if (!open_optional_preferences(p, "oxi_known")) return;
@@ -212,10 +232,12 @@ static void known_load() {
         portEXIT_CRITICAL(&known_mux);
 #if AB_STORAGE_HAS_SDCARD
         OxiSources::set_known(device.addr, device.name);
-        if (device.recordings) ++recordings_policy_revision;
 #endif
     }
     p.end();
+#if AB_STORAGE_HAS_SDCARD
+    publish_recordings_policy();
+#endif
     Log::logf(CAT_OXI, LOG_DEBUG, "Loaded %d known devices\n", known_count);
 }
 
@@ -350,7 +372,7 @@ static bool known_remove(const char *addr) {
         known_save();
 #if AB_STORAGE_HAS_SDCARD
         OxiSources::forget_known(addr);
-        if (downloads) ++recordings_policy_revision;
+        if (downloads) publish_recordings_policy();
 #endif
         Preferences p;
         char key[15];
@@ -383,7 +405,7 @@ static void known_clear() {
     portEXIT_CRITICAL(&known_mux);
 #if AB_STORAGE_HAS_SDCARD
     OxiSources::clear_known();
-    ++recordings_policy_revision;
+    publish_recordings_policy();
 #endif
     xSemaphoreGive(known_store_mutex);
     status_revision.fetch_add(1);
@@ -664,12 +686,38 @@ static void viatom_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, siz
 #define OXYII_RESPONSE_TIMEOUT_MS    1500
 #define OXYII_FILE_TIMEOUT_MS        6000
 #define OXYII_RX_BUF_LEN             640
-#define OXYII_TX_BUF_LEN             32
+#define OXYII_TX_BUF_LEN             40
 
-static const uint8_t oxyii_lepucloud_md5[16] = {
-    0xC2, 0xA7, 0xCF, 0x50, 0xDA, 0xFE, 0xD8, 0x85,
-    0xA8, 0xF8, 0xF7, 0xEA, 0xC4, 0x43, 0x35, 0xF3,
-};
+static OxyiiSession::Cipher oxyii_cipher;
+static Pc60fw::Frames pc60fw_frames;
+static bool pc60fw_active = false;
+
+// Only one sensor is connected. Copy notifications here for decoding on the BLE task.
+static portMUX_TYPE sensor_rx_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t sensor_bytes[OXYII_RX_BUF_LEN];
+static size_t sensor_used = 0;
+static bool sensor_gap = false;
+
+static void reset_sensor_input() {
+    portENTER_CRITICAL(&sensor_rx_mux);
+    sensor_used = 0;
+    sensor_gap = false;
+    portEXIT_CRITICAL(&sensor_rx_mux);
+    pc60fw_frames.reset();
+}
+
+static void sensor_notify_cb(NimBLERemoteCharacteristic *, uint8_t *data, size_t len, bool) {
+    portENTER_CRITICAL(&sensor_rx_mux);
+    if (len > sizeof(sensor_bytes) - sensor_used) {
+        sensor_used = 0;
+        sensor_gap = true;
+    }
+    if (len <= sizeof(sensor_bytes)) {
+        memcpy(sensor_bytes + sensor_used, data, len);
+        sensor_used += len;
+    }
+    portEXIT_CRITICAL(&sensor_rx_mux);
+}
 
 static NimBLERemoteCharacteristic *oxyii_write_chr = nullptr;
 static uint8_t oxyii_rx_buf[OXYII_RX_BUF_LEN];
@@ -726,6 +774,7 @@ static void oxyii_reset() {
     oxyii_clear_pending();
     oxyii_last_poll_ms = 0;
     oxyii_sequence = 0;
+    oxyii_cipher = {};
     oxyii_need_auth = false;
     oxyii_need_setup = false;
     oxyii_need_time_sync = false;
@@ -752,7 +801,24 @@ static void oxyii_process_frame(uint8_t *frame, size_t frame_len) {
     }
 
     uint8_t pending_cmd = oxyii_pending_cmd;
+    if (cmd == OXYII_CMD_AUTH) {
+        if (frame[3] != 1 || frame[4] != 0) return;
+        if (!oxyii_cipher.accept(frame + 7, payload_len, pending_cmd == cmd)) {
+            oxyii_log_problem(cmd, "unexpected authentication response");
+            pClient->disconnect();
+        } else if (pending_cmd == cmd) oxyii_clear_pending();
+        return;
+    }
     if (pending_cmd != cmd) return;
+    if (oxyii_cipher.active && frame[3] != 1) return;
+    bool data_reply = cmd == OXYII_CMD_LIVE_SAMPLES;
+#if AB_STORAGE_HAS_SDCARD
+    data_reply |= O2Ring::Oxyii::file_command(cmd) && cmd != O2Ring::Oxyii::Close;
+#endif
+    if (oxyii_cipher.active && data_reply && !oxyii_cipher.decode(frame + 7, payload_len)) {
+        oxyii_log_problem(cmd, "invalid encrypted reply");
+        return;
+    }
 #if AB_STORAGE_HAS_SDCARD
     if (history_link && O2Ring::Oxyii::file_command(cmd)) {
         const uint32_t sent = oxyii_pending_ms;
@@ -812,65 +878,82 @@ static void oxyii_process_frame(uint8_t *frame, size_t frame_len) {
     }
 }
 
-static void oxyii_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
-    if (!data || len == 0) return;
-
-    if (data[0] == 0xA5) oxyii_reset_rx();
-    if (oxyii_rx_len == 0 && data[0] != 0xA5) return;
-    if (oxyii_rx_len + len > sizeof(oxyii_rx_buf)) {
-        Log::logf(CAT_OXI, LOG_DEBUG, "OxyII RX buffer overflow\n");
-        oxyii_reset_rx();
-        return;
-    }
-
-    memcpy(oxyii_rx_buf + oxyii_rx_len, data, len);
-    oxyii_rx_len += len;
-
-    if (oxyii_rx_want == 0 && oxyii_rx_len >= 7) {
-        size_t payload_len = oxyii_rx_buf[5] | ((size_t)oxyii_rx_buf[6] << 8);
-        oxyii_rx_want = payload_len + 8;
-        if (oxyii_rx_want > sizeof(oxyii_rx_buf)) {
-            Log::logf(CAT_OXI, LOG_DEBUG, "OxyII RX too large: %u\n",
-                      (unsigned)oxyii_rx_want);
+static void drain_sensor_input() {
+    uint8_t chunk[128];
+    for (size_t budget = sizeof(sensor_bytes); budget; ) {
+        portENTER_CRITICAL(&sensor_rx_mux);
+        const size_t size = std::min(sensor_used, std::min(sizeof(chunk), budget));
+        const bool gap = sensor_gap;
+        sensor_gap = false;
+        memcpy(chunk, sensor_bytes, size);
+        sensor_used -= size;
+        if (sensor_used) memmove(sensor_bytes, sensor_bytes + size, sensor_used);
+        portEXIT_CRITICAL(&sensor_rx_mux);
+        if (gap) {
+            pc60fw_frames.reset();
             oxyii_reset_rx();
-            return;
+        }
+        if (!size) return;
+        budget -= size;
+        if (pc60fw_active) {
+            pc60fw_frames.append(chunk, size, [](uint8_t oxygen, uint16_t pulse, float pi) {
+                const bool valid = oxygen && oxygen <= 100 && pulse && pulse <= 511;
+#if AB_STORAGE_HAS_SDCARD
+                OxiLive::observe(pClient->getPeerAddress().getVal(), oxygen, pulse, valid, pi);
+#endif
+                feed_ble_sample(valid ? oxygen : -1, valid ? pulse : -1, valid);
+            });
+        } else {
+            for (size_t i = 0; i < size; ++i) {
+                if (!oxyii_rx_len && chunk[i] != 0xa5) continue;
+                oxyii_rx_buf[oxyii_rx_len++] = chunk[i];
+                if (oxyii_rx_len == 7) {
+                    oxyii_rx_want = 8U + oxyii_rx_buf[5] + (size_t(oxyii_rx_buf[6]) << 8);
+                    if (oxyii_rx_want > sizeof(oxyii_rx_buf)) oxyii_reset_rx();
+                }
+                if (oxyii_rx_len && oxyii_rx_len == oxyii_rx_want) {
+                    oxyii_process_frame(oxyii_rx_buf, oxyii_rx_want);
+                    oxyii_reset_rx();
+                }
+            }
         }
     }
-
-    if (oxyii_rx_want == 0 || oxyii_rx_len < oxyii_rx_want) return;
-    oxyii_process_frame(oxyii_rx_buf, oxyii_rx_want);
-    oxyii_reset_rx();
 }
 
 static bool oxyii_write_frame(uint8_t cmd, const uint8_t *payload, size_t payload_len) {
     if (!oxyii_write_chr || payload_len > 0xFFFF) return false;
 
-    size_t frame_len = payload_len + 8;
+    const bool encrypt = oxyii_cipher.active && cmd != OXYII_CMD_AUTH;
+    const size_t wire_len = encrypt ? payload_len + 16 - payload_len % 16 : payload_len;
+    size_t frame_len = wire_len + 8;
     if (frame_len > OXYII_TX_BUF_LEN) return false;
 
     uint8_t frame[OXYII_TX_BUF_LEN] = {};
     frame[0] = 0xA5;
     frame[1] = cmd;
     frame[2] = (uint8_t)~cmd;
-    frame[4] = oxyii_sequence++;
-    frame[5] = payload_len & 0xFF;
-    frame[6] = (payload_len >> 8) & 0xFF;
+    frame[4] = oxyii_sequence;
+    frame[5] = wire_len & 0xff;
+    frame[6] = wire_len >> 8;
     if (payload && payload_len > 0) memcpy(frame + 7, payload, payload_len);
+    if (encrypt) {
+        memset(frame + 7 + payload_len, wire_len - payload_len, wire_len - payload_len);
+        if (!oxyii_cipher.crypt(frame + 7, wire_len, true)) return false;
+    }
     frame[frame_len - 1] = crc8_ccitt(frame, frame_len - 1);
     return oxyii_write_chr->writeValue(frame, frame_len, false);
 }
 
 static bool oxyii_send_command(uint8_t cmd, const uint8_t *payload, size_t payload_len,
-                               uint32_t now_ms, bool expect_reply = true) {
+                               uint32_t now_ms) {
 #if AB_STORAGE_HAS_SDCARD
-    if (history_link && expect_reply) O2Ring::Oxyii::expect(cmd, oxyii_sequence);
+    if (history_link) O2Ring::Oxyii::expect(cmd, oxyii_sequence);
 #endif
     if (!oxyii_write_frame(cmd, payload, payload_len)) return false;
 
-    if (expect_reply) {
-        oxyii_pending_cmd = cmd;
-        oxyii_pending_ms = now_ms;
-    }
+    ++oxyii_sequence;
+    oxyii_pending_cmd = cmd;
+    oxyii_pending_ms = now_ms;
     Log::logf(CAT_OXI, LOG_DEBUG, "OxyII TX cmd=%s payload_len=%u\n",
               oxyii_command_name(cmd), (unsigned)payload_len);
     return true;
@@ -881,7 +964,7 @@ static bool oxyii_send_auth(uint32_t now_ms) {
     if (seconds < 1704067200) return false;
 
     uint8_t session_key[16] = {};
-    for (size_t i = 0; i < 8; i++) session_key[i] = oxyii_lepucloud_md5[i * 2];
+    for (size_t i = 0; i < 8; i++) session_key[i] = OxyiiSession::Mask[i * 2];
     session_key[8] = '0';
     session_key[9] = '0';
     session_key[10] = '0';
@@ -895,9 +978,9 @@ static bool oxyii_send_auth(uint32_t now_ms) {
 
     uint8_t payload[16];
     for (size_t i = 0; i < sizeof(payload); i++) {
-        payload[i] = session_key[i] ^ oxyii_lepucloud_md5[i];
+        payload[i] = session_key[i] ^ OxyiiSession::Mask[i];
     }
-    return oxyii_send_command(OXYII_CMD_AUTH, payload, sizeof(payload), now_ms, false);
+    return oxyii_send_command(OXYII_CMD_AUTH, payload, sizeof(payload), now_ms);
 }
 
 static bool oxyii_sync_datetime(uint32_t now_ms) {
@@ -924,7 +1007,7 @@ static bool oxyii_sync_datetime(uint32_t now_ms) {
 static void oxyii_poll(uint32_t now_ms) {
     if (!oxyii_write_chr || !pClient || !pClient->isConnected()) return;
 
-    uint32_t timeout = OXYII_RESPONSE_TIMEOUT_MS;
+    uint32_t timeout = oxyii_pending_cmd == OXYII_CMD_AUTH ? 1000 : OXYII_RESPONSE_TIMEOUT_MS;
 #if AB_STORAGE_HAS_SDCARD
     if (history_link) {
         size_t length;
@@ -939,7 +1022,7 @@ static void oxyii_poll(uint32_t now_ms) {
 #endif
     if (oxyii_pending_cmd != OXYII_NO_PENDING_CMD &&
         now_ms - oxyii_pending_ms >= timeout) {
-        oxyii_log_problem(oxyii_pending_cmd, "response timeout");
+        if (oxyii_pending_cmd != OXYII_CMD_AUTH) oxyii_log_problem(oxyii_pending_cmd, "response timeout");
 #if AB_STORAGE_HAS_SDCARD
         if (history_link && O2Ring::Oxyii::file_command(oxyii_pending_cmd) &&
             oxyii_pending_cmd != O2Ring::Oxyii::Identity) {
@@ -1027,6 +1110,7 @@ static bool has_oxyii_manufacturer(const NimBLEAdvertisedDevice *dev) {
 }
 
 static bool has_oximeter_name(const char *name) {
+    if (Pc60fw::model(name)) return true;
     static const char *const prefixes[] = {
         "Nonin", "O2 ", "O2Ring", "O2M", "S8-AW", "T8520_", "CheckMe",
         "CheckO2", "SleepU", "SleepO2", "WearO2", "KidsO2", "BabyO2",
@@ -1119,7 +1203,7 @@ class OxiClientCB : public NimBLEClientCallbacks {
                   "BLE disconnected addr=%s reason=0x%X\n",
                   client->getPeerAddress().toString().c_str(), reason);
         viatom_write_chr = nullptr;
-        oxyii_reset();
+        oxyii_write_chr = nullptr;
         ws20a_write_chr = nullptr;
         ws20a_rx_len = 0;
         OxiArbiter::release_source(OXI_SRC_BLE);
@@ -1155,6 +1239,8 @@ static OxiClientCB clientCB;
 
 
 static bool subscribe_services(NimBLEClient *cl, const char *name) {
+    pc60fw_active = false;
+    reset_sensor_input();
     bool got_spo2 = false;
     bool got_hr = false;
 
@@ -1196,7 +1282,7 @@ static bool subscribe_services(NimBLEClient *cl, const char *name) {
                 oxyii_reset();
                 oxyii_write_chr = oxyiiWrite;
                 oxyii_need_auth = true;
-                auto notify = oxyii_notify_cb;
+                auto notify = sensor_notify_cb;
 #if AB_STORAGE_HAS_SDCARD
                 history_link = O2Ring::oxyii_model(name);
                 if (history_link) {
@@ -1246,6 +1332,12 @@ static bool subscribe_services(NimBLEClient *cl, const char *name) {
         }
     }
 
+    if (!got_spo2 && Pc60fw::model(name)) {
+        auto *uart = cl->getService(PC60FW_SERVICE_UUID);
+        auto *tx = uart ? uart->getCharacteristic(PC60FW_NOTIFY_UUID) : nullptr;
+        if (tx && tx->canNotify() && tx->subscribe(true, sensor_notify_cb))
+            pc60fw_active = got_spo2 = got_hr = true;
+    }
     if (!got_spo2) {
         NimBLERemoteService *wsNotifySvc = cl->getService(WS20A_NOTIFY_SERVICE_UUID);
         NimBLERemoteService *wsWriteSvc = cl->getService(WS20A_WRITE_SERVICE_UUID);
@@ -1976,6 +2068,9 @@ void OxiBle::task(void *param) {
             }
         }
 
+        if (oxyii_cipher.active && !oxyii_write_chr) oxyii_cipher = {};
+        if (state == OXI_STREAMING && (pc60fw_active || oxyii_write_chr) && pClient->isConnected())
+            drain_sensor_input();
         if (state == OXI_STREAMING && oxyii_write_chr && pClient->isConnected()) {
             oxyii_poll(millis());
         }
@@ -2110,7 +2205,7 @@ static bool set_known_option(const char *addr, bool enabled, bool recordings) {
             if (!enabled && !recordings) known_devices[index].holdoff = {};
             portEXIT_CRITICAL(&known_mux);
 #if AB_STORAGE_HAS_SDCARD
-            if (recordings) ++recordings_policy_revision;
+            if (recordings) publish_recordings_policy();
 #endif
             status_revision.fetch_add(1);
         }

@@ -21,7 +21,7 @@ Command pending = None;
 bool probed, charging, remote_open, has_partial;
 uint32_t sent, last_live;
 uint32_t input_revision;
-constexpr size_t Capacity = 4096;
+constexpr size_t Capacity = 8 + 16 * (UINT8_MAX + 1); // Envelope plus a padded 255-entry OxyII list.
 uint8_t live_rx[64];
 uint8_t *rx;
 portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
@@ -452,7 +452,10 @@ void notify(const uint8_t *data, size_t n) {
             bad_frame = want && (want > cap || used > want);
         }
         if (bad_frame || (want && want == used)) {
-            const bool wrong_reply = expected_opcode &&
+            // A late key offer must reach the BLE worker even after the plaintext timeout.
+            const bool auth = !bad_frame && used >= 8 && rx[0] == 0xa5 && rx[1] == 0xff &&
+                              rx[2] == 0 && rx[3] == 1 && rx[4] == 0;
+            const bool wrong_reply = expected_opcode && !auth &&
                 (bad_frame || rx[0] != 0xa5 || rx[1] != expected_opcode || rx[2] != uint8_t(~rx[1]) ||
                  (Oxyii::file_command(rx[1]) && (rx[3] != 1 || rx[4] != expected_seq)));
             if (wrong_reply) {

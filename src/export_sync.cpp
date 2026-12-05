@@ -1273,6 +1273,7 @@ static bool snapshot_sleephq_config(SleepHqSync::Config &out,
               config.sleephq_team_id.c_str());
     copy_text(out.device_id, sizeof(out.device_id),
               config.sleephq_device_id.c_str());
+    out.prefer_bin = config.sleephq_prefer_bin;
     copy_text(out.oximetry_source, sizeof(out.oximetry_source), config.sleephq_oximetry_source.c_str());
     return true;
 }
@@ -1348,8 +1349,8 @@ static void sleephq_failed(const char *error, const SleepHqSync::Progress &progr
 static time_t ox_deadline = 0;
 
 template<class Visit>
-static bool selected_csv(const std::string &account, const char *preference, const char *from,
-                         const char *to, bool count_only, Visit visit, RunContext &run,
+static bool selected_oximetry(const std::string &account, const char *preference, const char *from,
+                         const char *to, bool prefer_bin, bool count_only, Visit visit, RunContext &run,
                          char *error = nullptr, size_t error_size = 0) {
     if (!*preference) {
         if (count_only) ox_deadline = 0;
@@ -1357,9 +1358,11 @@ static bool selected_csv(const std::string &account, const char *preference, con
     }
     time_t deadline;
     bool ready;
+    const auto policy = OxiBle::recordings_revision();
     const auto ok = SleepHqOximetry::sync(storage, account, preference, from, to, count_only, visit,
-        [&] { return run_aborted(&run) && !resume_export_storage(run.request, run); },
-        OxiBle::recordings_enabled, time(nullptr), deadline, ready);
+        [&] { return (prefer_bin && OxiBle::recordings_revision() != policy) ||
+                     (run_aborted(&run) && !resume_export_storage(run.request, run)); },
+        OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy);
     if (!ready && error) copy_text(error, error_size, "catalog_not_ready");
     if (ok && count_only) ox_deadline = deadline;
     return ok;
@@ -1368,10 +1371,10 @@ static bool selected_csv(const std::string &account, const char *preference, con
 static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sync,
                          const Request &request, RunContext &run, SleepHqSync::Progress &progress,
                          char *error, size_t error_size) {
-    return selected_csv(ox_account(false, SleepHqSync::account_hash(config)),
-        config.oximetry_source, request.from_day, request.to_day, false, [&](const OxiExport::File &f) {
+    return selected_oximetry(ox_account(false, SleepHqSync::account_hash(config)),
+        config.oximetry_source, request.from_day, request.to_day, config.prefer_bin, false, [&](const OxiExport::File &f) {
             const auto journal = f.receipt + ".import";
-            return storage.ensure_parent(journal.c_str(), false) && sync.sync_csv(storage, f.local.c_str(), f.size,
+            return storage.ensure_parent(journal.c_str(), false) && sync.sync_oximetry_file(storage, f.local.c_str(), f.ring_number, f.size,
                 journal.c_str(), f.stamp.modified, f.stamp.prefix, run.operation, progress,
                 publish_sleephq_progress, &run, error, error_size);
         }, run, error, error_size);
@@ -1698,14 +1701,14 @@ struct OximetryQueue {
 };
 static OximetryQueue ox_queue;
 
-static void count_oximetry(Backlog &b, Engine engine, uint32_t account, const char *preference,
+static void count_oximetry(Backlog &b, Engine engine, uint32_t account, const char *preference, bool prefer_bin,
                            RunContext &run) {
     const bool smb = engine == Engine::Smb;
     uint32_t count = 0;
     auto pending = [&](const OxiExport::File &) { ++count; return true; };
     b.known = smb ? walk_smb_recordings(account, true, [](const OxiExport::File &) { return true; },
                                         run, b.error, sizeof(b.error), count) :
-                    selected_csv(ox_account(false, account), preference, "", "", true, pending, run);
+                    selected_oximetry(ox_account(false, account), preference, "", "", prefer_bin, true, pending, run);
     ox_queue.pending[size_t(engine)] = b.known ? count : 0;
     if (!b.known) copy_text(b.error, sizeof(b.error), "oximetry_inventory");
     b.files += count;
@@ -2018,12 +2021,12 @@ static void refresh_backlog() {
     if (smb.known) smb.files += roots_pending;
     if (smb.known) {
         run.sd_phase = "smb_oximetry";
-        count_oximetry(smb, Engine::Smb, endpoint_hash(smb_config), "auto", run);
+        count_oximetry(smb, Engine::Smb, endpoint_hash(smb_config), "auto", false, run);
     }
     if (shq.known) {
         run.sd_phase = "sleephq_oximetry";
         count_oximetry(shq, Engine::SleepHq, SleepHqSync::account_hash(shq_config),
-                       shq_config.oximetry_source, run);
+                       shq_config.oximetry_source, shq_config.prefer_bin, run);
     }
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);

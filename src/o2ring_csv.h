@@ -44,7 +44,7 @@ struct Recording {
             interval = 1;
             return true;
         }
-        if (p[0] != 3 || p[1] || size <= 40 || size != SdStorage::get_le32(p + 9) || (size - 40) % 5)
+        if ((p[0] != 3 && p[0] != 5) || p[1] || size <= 40 || size != SdStorage::get_le32(p + 9) || (size - 40) % 5)
             return false;
         char stamp[16];
         if (snprintf(stamp, sizeof(stamp), "%04u%02u%02u%02u%02u%02u",

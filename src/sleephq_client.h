@@ -22,6 +22,7 @@ struct SleepHqConfig {
     char client_secret[AC_SLEEPHQ_SECRET_MAX] = {};
     char team_id[AC_SLEEPHQ_ID_MAX] = {};
     char device_id[AC_SLEEPHQ_ID_MAX] = {};
+    bool prefer_bin = false;
     char oximetry_source[39] = {}; // Includes stable "ring:<serial>" IDs.
 };
 

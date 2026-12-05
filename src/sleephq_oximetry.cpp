@@ -1,6 +1,7 @@
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "sleephq_oximetry.h"
+#include "sleephq_oximetry_journal.h"
 #include "oxi_day_registry.h"
 
 namespace SleepHqOximetry {
@@ -43,7 +44,7 @@ struct Folder {
 struct Candidate : Original {
     File::Stamp stamp{};
     uint32_t index;
-    bool published = false, confirmed = false, blocked = false, remember = false;
+    bool resume = false, published = false, confirmed = false, blocked = false, remember = false;
     bool pending() const { return published && !confirmed && !blocked; }
     bool suppressed_by(const Candidate &other, bool counted = false) const {
         return other.published && (other.confirmed || counted || (live && !other.live)) && overlaps(*this, other);
@@ -93,12 +94,20 @@ struct Receipts {
         uint64_t revision = 0;
         bool clean = false;
     } cache[4];
+    bool prefer_bin;
+    const Downloads &downloads;
     unsigned slot = 0;
 
     std::string relative(const Original &o) const { return std::string(o.source) + "/" + std::string(day(o)); }
     File file(const Candidate &c) const {
         const auto path = relative(c) + "/" + c.name;
-        return {OximetryCsv::source_day(c.source,day(c)) + "/" + c.name, path, account + "/ox/" + path, c.stamp.size, c.stamp};
+        File f{OximetryCsv::source_day(c.source,day(c)) + "/" + c.name, path, account + "/ox/" + path, c.stamp.size, c.stamp};
+        if (!c.live && !strcmp(strrchr(c.name, '.'), ".bin")) {
+            const size_t n = strlen(c.serial);
+            if (n >= 4 && strspn(c.serial + n - 4, "0123456789") == 4)
+                f.ring_number = uint16_t(atoi(c.serial + n - 4) + 1);
+        }
+        return f;
     }
     const Day *lookup(const Original &o) {
         for (const auto &d : cache) if (d.f.matches(o)) return &d;
@@ -115,7 +124,7 @@ struct Receipts {
         d = {Folder(o), rev, !force && rev && receipt == OxiExport::Read::Ok && saved == rev};
         return &d;
     }
-    bool inspect(Candidate &c) {
+    bool inspect_file(Candidate &c, OxiExport::Kind kind, bool previous_format) {
         using namespace OxiExport;
         const auto *d = lookup(c);
         if (!d) return false;
@@ -123,6 +132,12 @@ struct Receipts {
         File::Stamp saved{};
         const auto receipt = read(sd, f.receipt + ".done", saved, &records);
         if (receipt == Read::Error) return false;
+        Journal prior{};
+        if (previous_format && !(d->clean && receipt == Read::Ok)) {
+            const auto journal = read(sd, f.receipt + ".import", prior, &records);
+            if (journal == Read::Error) return false;
+            if (journal == Read::Missing && receipt == Read::Missing) return true;
+        }
         if (d->clean && receipt == Read::Ok) {
             c.published = c.confirmed = true;
             return true;
@@ -130,20 +145,34 @@ struct Receipts {
         bool exists = false;
         if (!sd.run([&](fs::FS &fs) { exists = fs.exists(f.local.c_str()); return true; })) return false;
         if (!exists) return true;
-        if (!OxiExport::inspect(sd, c.source, c.name, Kind::Csv, true, f, c.published)) return false;
+        if (!OxiExport::inspect(sd, c.source, c.name, kind, true, f, c.published)) return false;
+        if (kind == Kind::Bin) {
+            uint64_t revision;
+            if (!OxiExport::revision(sd, f.local, revision) || revision > UINT32_MAX) return false;
+            f.stamp.prefix = uint32_t(revision);
+        }
         c.stamp = f.stamp;
+        c.resume = prior.matches(c.stamp.size, c.stamp.modified, c.stamp.prefix);
         c.confirmed = c.published && receipt == Read::Ok && saved == c.stamp;
         return true;
     }
-    bool known_clean(const Original &o, bool &clean) {
-        const auto *d = lookup(o);
-        if (!d) return false;
-        clean = d->clean;
-        if (!clean) return true;
-        File::Stamp stamp;
-        const auto receipt = OxiExport::read(sd, account + "/ox/" + relative(o) + "/" + o.name + ".done", stamp, &records);
-        clean = receipt == OxiExport::Read::Ok;
-        return receipt != OxiExport::Read::Error;
+    bool inspect(Candidate &c) {
+        using OxiExport::Kind;
+        if (c.live) return inspect_file(c, Kind::Csv, false);
+
+        // A receipt for either representation covers the same original.
+        char *extension = strrchr(c.name, '.') + 1;
+        if (!prefer_bin) strcpy(extension, "bin");
+        if (!inspect_file(c, prefer_bin ? Kind::Csv : Kind::Bin, true)) return false;
+        if (c.confirmed || (c.resume && c.published)) return true;
+        strcpy(extension, prefer_bin ? "bin" : "csv");
+        c.published = false;
+        if (!inspect_file(c, prefer_bin ? Kind::Bin : Kind::Csv, false)) return false;
+        if (prefer_bin && !c.published && !downloads(c.device)) {
+            strcpy(extension, "csv");
+            return inspect_file(c, Kind::Csv, false);
+        }
+        return true;
     }
     bool finish(const Day &d) const {
         if (!d.revision || d.clean) return true;
@@ -165,7 +194,7 @@ static_assert(sizeof(CatalogWork) < 17*1024);
 bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry::Identity id,
                   std::string_view pref, const char *from, const char *to, bool count_only,
                   const Visit &visit, const Stop &stop, const Stop &stale,
-                  const Downloads &downloads, time_t now, time_t &deadline) {
+                  const Downloads &downloads, time_t now, time_t &deadline, bool prefer_bin, uint32_t download_policy) {
     using Catalog = OxiDayRegistry::ExportCatalog;
     using Lookup = Catalog::Lookup;
     using namespace OxiDayRegistry::V6;
@@ -182,6 +211,11 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         policy=crc32_ieee_update(policy,reinterpret_cast<const uint8_t *>(text.data()),text.size());
         const uint8_t delimiter=0;
         policy=crc32_ieee_update(policy,&delimiter,1);
+    }
+    if (prefer_bin) {
+        const uint8_t format = 1;
+        policy = crc32_ieee_update(policy, &format, 1);
+        policy = crc32_ieee_update(policy, reinterpret_cast<const uint8_t *>(&download_policy), sizeof(download_policy));
     }
     progress.begin(sd,account,crc32_ieee_finish(policy));
     if (!progress.full && !progress.count) return !stop();
@@ -231,7 +265,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     }
     strlcpy(progress.checkpoint.device,selected,sizeof(progress.checkpoint.device));
     ExportRecords::Batch records(sd);
-    Receipts receipts{sd,account,progress,records,{}};
+    Receipts receipts{sd,account,progress,records,{},prefer_bin,downloads};
     Receipts::Day folder;
     bool complete = true;
     auto finish = [&] {
@@ -268,6 +302,9 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
             const auto *d = receipts.lookup(c);
             if (!d || !receipts.inspect(c)) return false;
             folder = *d;
+            // A late BIN changes the registry, and disabling downloads changes the policy key.
+            // Neither case needs a permanent pending entry for the live CSV.
+            if (prefer_bin && c.live && downloads(c.device)) continue;
             if (c.pending()) {
                 UtcIndex::Cursor cursor{};
                 const auto own = key.refs.address / 3;
@@ -309,7 +346,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
 
 bool sync(const SdStorage::Session &sd, const std::string &account, std::string_view preference,
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
-          const Downloads &downloads, time_t now, time_t &deadline, bool &ready) {
+          const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin, uint32_t download_policy) {
     const auto archive = ReportOximetry::export_identity();
     ready = archive.id != 0;
     if (!ready) return false;
@@ -320,7 +357,7 @@ bool sync(const SdStorage::Session &sd, const std::string &account, std::string_
                files != SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
     };
     const auto interrupted = [&] { return stop() || stale(); };
-    return sync_catalog(sd,account,archive,preference,from,to,count_only,visit,interrupted,stale,downloads,now,deadline);
+    return sync_catalog(sd,account,archive,preference,from,to,count_only,visit,interrupted,stale,downloads,now,deadline,prefer_bin,download_policy);
 }
 }
 #endif

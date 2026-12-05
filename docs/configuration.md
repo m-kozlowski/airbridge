@@ -131,6 +131,7 @@ is inactive.
 | `sleephq_team_id` | *(empty)* | Optional numeric team ID; current team is resolved when empty |
 | `sleephq_device_id` | *(empty)* | Optional SleepHQ device ID for CPAP imports |
 | `sleephq_oximetry_source` | *(empty)* | Empty disables oximetry uploads; `auto` includes all devices; `udp` or a device ID selects just that source. Independent of the local report selection. |
+| `sleephq_prefer_bin` | false | By default SleepHQ receives CSV. When enabled it receives original BIN recordings where available. Devices with history downloads enabled wait for their original; live-only devices and UDP still send CSV. |
 
 ### Oximetry
 
@@ -145,7 +146,7 @@ is inactive.
 
 BLE oximeters are managed from the **Oximetry** tab. For UDP oximetry, see [udp_oximetry.md](udp_oximetry.md).
 
-**History** (off by default, per O2Ring or O2Ring-S) saves stored recordings to the SD
+**History** (off by default, per O2Ring, O2Ring-S or Checkme O2 Max) saves stored recordings to the SD
 card after the ring is removed or placed on charge. It does not affect live
 readings.
 
