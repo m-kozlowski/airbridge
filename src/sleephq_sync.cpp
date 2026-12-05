@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <new>
 #include <memory>
+#include <algorithm>
 
 #include "crc.h"
 #include "export_records.h"
@@ -86,7 +87,7 @@ struct FileSpec {
     char local_path[128];
     char remote_path[64];
     char name[80];
-    bool required;
+    bool optional_crc;
 };
 
 struct FileReader {
@@ -340,7 +341,6 @@ static bool build_file_spec(size_t index, const Journal &journal,
                   "/Identification.tgt");
         copy_cstr(file.name, sizeof(file.name), "Identification.tgt");
         copy_cstr(file.remote_path, sizeof(file.remote_path), "./");
-        file.required = true;
         return true;
     }
     if (index == 1) {
@@ -348,14 +348,13 @@ static bool build_file_spec(size_t index, const Journal &journal,
                   "/Identification.crc");
         copy_cstr(file.name, sizeof(file.name), "Identification.crc");
         copy_cstr(file.remote_path, sizeof(file.remote_path), "./");
-        file.required = true;
+        file.optional_crc = true;
         return true;
     }
     if (index == 2) {
         copy_cstr(file.local_path, sizeof(file.local_path), "/STR.edf");
         copy_cstr(file.name, sizeof(file.name), "STR.edf");
         copy_cstr(file.remote_path, sizeof(file.remote_path), "./");
-        file.required = (journal.flags & EdfCatalog::ENTRY_STR_READY) != 0;
         return true;
     }
     if (index >= FILE_COUNT) return false;
@@ -374,7 +373,7 @@ static bool build_file_spec(size_t index, const Journal &journal,
     const int remote_length = snprintf(
         file.remote_path, sizeof(file.remote_path), "./DATALOG/%s/",
         journal.therapy_day);
-    file.required = true;
+    file.optional_crc = session_index & 1u;
     return path_length > 0 &&
            static_cast<size_t>(path_length) < sizeof(file.local_path) &&
            name_length > 0 &&
@@ -513,6 +512,7 @@ struct DayFile {
     uint64_t size = 0;
     uint32_t source_epoch = 0;
     bool root = false;
+    bool optional_crc = false, missing = false;
     bool present = false;
     bool available = false;
     bool seen = false;
@@ -663,7 +663,12 @@ static bool hash_file(SdStorage::Session &storage, const char *day, DayFile &fil
     copy_cstr(progress.file, sizeof(progress.file), path);
     SdStorage::Reader reader;
     if (!reader.open(storage, path)) {
-        snprintf(error, error_size, "local_missing:%s", path);
+        if (file.optional_crc && reader.missing() && storage.valid()) {
+            file.missing = true;
+            return true;
+        }
+        if (reader.missing()) snprintf(error, error_size, "local_missing:%s", path);
+        else set_error(error, error_size, "source_read_failed");
         return false;
     }
     file.size = reader.size();
@@ -743,6 +748,7 @@ static bool snapshot_day(SdStorage::Session &storage, const char *day,
             DayFile file;
             copy_cstr(file.name, sizeof(file.name), spec.name);
             file.root = index < 3;
+            file.optional_crc = spec.optional_crc;
             file.source_epoch = entry.finalized_epoch;
             if (!snapshot.files.append(file)) {
                 set_error(error, error_size, "day_inventory_alloc");
@@ -1176,7 +1182,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     if (work.phase == Phase::Hash) {
         const bool unfinished = state.phase != 0;
         auto hash_one = [&](size_t i) {
-            if (snapshot.files.items[i].hash[0]) return true;
+            if (snapshot.files.items[i].hash[0] || snapshot.files.items[i].missing) return true;
             checkpoint(progress, WorkStage::Hash, "hash", i + 1);
             if (!hash_file(storage, day, snapshot.files.items[i], operation, progress,
                            error, error_size, &day_->hash))
@@ -1189,7 +1195,10 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         if (partial && !hash_one(partial - snapshot.files.items)) return false;
         for (size_t i = 0; i < snapshot.files.count; ++i)
             if (!hash_one(i)) return false;
-        work.fingerprint = manifest_fingerprint(snapshot.files);
+        auto &files = snapshot.files;
+        files.count = std::remove_if(files.items, files.items + files.count,
+            [](const DayFile &file) { return file.missing; }) - files.items;
+        work.fingerprint = manifest_fingerprint(files);
         const bool rejected = state.result == ProcessResult::Rejected;
         work.changed_submission = rejected || (state.phase == 2 && state.fingerprint != work.fingerprint);
         // A known rejection needs a new processing attempt, even if only catalog flags changed.
@@ -1277,10 +1286,14 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             set_error(error, error_size, client_.last_error());
             return false;
         }
+        size_t details = 0;
         bool complete = !state.import_id && !work.changed_submission;
         for (size_t i = 0; complete && i < snapshot.files.count; ++i) {
             const auto &file = snapshot.files.items[i];
-            complete = file.root || file.present;
+            if (!file.root) {
+                ++details;
+                complete = file.present;
+            }
         }
         // A processed detail file cannot confirm a later revision of STR.
         for (uint32_t i = 0; complete && i < snapshot.count; ++i) {
@@ -1294,7 +1307,6 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         if (complete) {
             state.team_id = team_id_;
-            const size_t details = snapshot.files.count - 3;
             progress.files_seen += details;
             progress.files_skipped += details;
         }

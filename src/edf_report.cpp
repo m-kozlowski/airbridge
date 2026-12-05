@@ -2211,7 +2211,6 @@ bool build_session(const SdStorage::Session &session, const Job &job,
         return a.time_ms < b.time_ms;
     });
     out.chart_partial = out.header.partial;
-    out.header.partial |= entry.key.checksums != 31;
     if (!pack_session(work)) return note_issue(job, "histogram_count");
     work.finished = true;
     return true;
@@ -2520,6 +2519,8 @@ bool publication_key(const Request &request, uint8_t (&key)[32]) {
         const auto &entry = index[i];
         if (((it - begin) & 15u) == 15u) yield_report_cpu();
         // A partial period cannot confirm a complete one after a repair/remount.
+        // Earlier manifests marked complete EDF sets partial when a sidecar was absent.
+        if (entry.key.present == 31 && entry.key.checksums != 31) identity.print("/edf-complete");
         if (entry.unreadable_file) identity.print("/unreadable:%u", unsigned(entry.unreadable_file));
         identity.print("/%u:%s:%s:%u:%u:%u:%u", unsigned(i), entry.entry.therapy_day,
             entry.entry.file_prefix, entry.entry.flags, entry.entry.str_digest,
@@ -3240,7 +3241,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     bool partial = calendar_only;
     for (size_t i = first_row; !partial && i < last_row; ++i) {
         const auto &key = index[day_order[i]].key;
-        if (key.present != 31 || key.checksums != 31) { partial = true; break; }
+        if (key.present != 31) { partial = true; break; }
     }
     job.body.print(",\"partial\":%s,\"days\":[", partial ? "true" : "false");
     const auto index_reference = [&](const Request &request, uint16_t period, const char *prefix,

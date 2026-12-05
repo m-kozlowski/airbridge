@@ -602,30 +602,33 @@ static void recover_identification_files() {
     constexpr const char *TARGET_BAK = "/Identification.tgt.bak";
     constexpr const char *CRC_BAK = "/Identification.crc.bak";
 
-    const bool complete = storage->exists(TARGET) && storage->exists(CRC);
-    const bool backup_complete = storage->exists(TARGET_BAK) &&
-                                 storage->exists(CRC_BAK);
-    if (!complete && backup_complete) {
-        if (storage->exists(TARGET)) SdStorage::remove_file(TARGET);
-        if (storage->exists(CRC)) SdStorage::remove_file(CRC);
-        if (!storage->rename(TARGET_BAK, TARGET) ||
-            !storage->rename(CRC_BAK, CRC)) {
+    const bool target = storage->exists(TARGET);
+    const bool crc = storage->exists(CRC);
+    const bool backup_target = storage->exists(TARGET_BAK);
+    const bool backup_crc = storage->exists(CRC_BAK);
+    bool recovered = true;
+    if (backup_target && !(target && crc)) {
+        // The backup can itself be an imported target without a sidecar.
+        // Before the second backup rename, the old CRC still has its final name.
+        if ((target && !SdStorage::remove_file(TARGET)) ||
+            (backup_crc && crc && !SdStorage::remove_file(CRC)) ||
+            (backup_crc && !storage->rename(CRC_BAK, CRC)) ||
+            !storage->rename(TARGET_BAK, TARGET)) {
             status_error("Identification recovery failed");
+            recovered = false;
         }
-    } else if (complete) {
-        if (storage->exists(TARGET_BAK)) SdStorage::remove_file(TARGET_BAK);
-        if (storage->exists(CRC_BAK)) SdStorage::remove_file(CRC_BAK);
     } else {
-        if (storage->exists(TARGET)) SdStorage::remove_file(TARGET);
-        if (storage->exists(CRC)) SdStorage::remove_file(CRC);
-        if (storage->exists(TARGET_BAK)) SdStorage::remove_file(TARGET_BAK);
-        if (storage->exists(CRC_BAK)) SdStorage::remove_file(CRC_BAK);
+        if (backup_target) SdStorage::remove_file(TARGET_BAK);
+        if (backup_crc) SdStorage::remove_file(CRC_BAK);
+        if (!target && crc) SdStorage::remove_file(CRC);
     }
-    if (storage->exists(TARGET_PART)) SdStorage::remove_file(TARGET_PART);
-    if (storage->exists(CRC_PART)) SdStorage::remove_file(CRC_PART);
+    if (recovered) {
+        if (storage->exists(TARGET_PART)) SdStorage::remove_file(TARGET_PART);
+        if (storage->exists(CRC_PART)) SdStorage::remove_file(CRC_PART);
+    }
 
     // SD lookups may wait for an interrupt; publish only the result under lock.
-    const bool identification_ready = storage->exists(TARGET) && storage->exists(CRC);
+    const bool identification_ready = recovered && storage->exists(TARGET);
     portENTER_CRITICAL(&status_mux);
     status.identification_ready = identification_ready;
     portEXIT_CRITICAL(&status_mux);
@@ -666,36 +669,17 @@ static bool publish_identification_pair() {
     constexpr const char *TARGET_BAK = "/Identification.tgt.bak";
     constexpr const char *CRC_BAK = "/Identification.crc.bak";
 
-    const bool had_pair = storage->exists(TARGET) && storage->exists(CRC);
+    const bool had_target = storage->exists(TARGET);
+    const bool had_crc = storage->exists(CRC);
     if (!SdStorage::remove_file(TARGET_BAK) || !SdStorage::remove_file(CRC_BAK)) return false;
-    if (had_pair) {
-        if (!storage->rename(TARGET, TARGET_BAK)) return false;
-        if (!storage->rename(CRC, CRC_BAK)) {
-            (void)storage->rename(TARGET_BAK, TARGET);
-            return false;
-        }
-    }
-
-    if (!storage->rename(TARGET_PART, TARGET)) {
-        if (had_pair) {
-            (void)storage->rename(TARGET_BAK, TARGET);
-            (void)storage->rename(CRC_BAK, CRC);
-        }
+    if (had_target && !storage->rename(TARGET, TARGET_BAK)) return false;
+    if ((had_crc && !storage->rename(CRC, CRC_BAK)) ||
+        !storage->rename(TARGET_PART, TARGET) || !storage->rename(CRC_PART, CRC)) {
+        recover_identification_files();
         return false;
     }
-    if (!storage->rename(CRC_PART, CRC)) {
-        SdStorage::remove_file(TARGET);
-        if (had_pair) {
-            (void)storage->rename(TARGET_BAK, TARGET);
-            (void)storage->rename(CRC_BAK, CRC);
-        }
-        return false;
-    }
-
-    if (had_pair) {
-        SdStorage::remove_file(TARGET_BAK);
-        SdStorage::remove_file(CRC_BAK);
-    }
+    if (had_target) SdStorage::remove_file(TARGET_BAK);
+    if (had_crc) SdStorage::remove_file(CRC_BAK);
     return true;
 }
 
@@ -1638,6 +1622,7 @@ static bool session_files_complete_at(const char *directory,
         snprintf(path, sizeof(path), "%s/%s_%s.edf",
                  directory, file_prefix, suffix);
         if (!storage->exists(path)) return false;
+        if (!closing) continue;
         snprintf(path, sizeof(path), "%s/%s_%s.crc",
                  directory, file_prefix, suffix);
         if (!storage->exists(path)) return false;

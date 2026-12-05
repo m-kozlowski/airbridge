@@ -775,12 +775,10 @@ static bool read_root_state(const SmbConfig &config, const char *path,
         out.confirmed = false;
         if (!state_marker_path(config, path + 1, out.directory, sizeof(out.directory),
                                out.path, sizeof(out.path))) return false;
-        if (!storage.run([&](fs::FS &fs) { out.exists = fs.exists(path); return true; }))
-            return false;
-        if (!out.exists) return true;
-
         SdStorage::Reader input;
-        if (!input.open(storage, path)) {
+        out.exists = input.open(storage, path);
+        if (!out.exists) {
+            if (input.missing() && source.token.valid()) return true;
             snprintf(error, error_size, "local_open:%s", path);
             return false;
         }
@@ -820,8 +818,8 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
                           const RootFileState *root, uint8_t *buffer,
                           size_t buffer_size, RunContext &run,
                           char *error, size_t error_size, const SmbConfig *config = nullptr,
-                          const char *archive_path = nullptr) {
-    note_seen();
+                          const char *archive_path = nullptr, bool optional_crc = false) {
+    bool counted = false;
     if (root && !root->source.valid()) {
         copy_text(error, error_size, "source_changed");
         return false;
@@ -846,8 +844,13 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
         advance_export(run, 0, "file_inventory", local_path);
         SdStorage::Reader input;
         if (!input.open(storage, local_path)) {
+            if (optional_crc && input.missing() && source.token.valid()) return true;
             snprintf(error, error_size, "local_open:%s", local_path);
             return false;
+        }
+        if (!counted) {
+            note_seen();
+            counted = true;
         }
         const uint64_t local_size = input.size();
         source.size = local_size;
@@ -968,7 +971,7 @@ static bool sync_session_files(StorageSmbClient &client,
                  entry.therapy_day, entry.file_prefix, suffix);
         ++run.progress_step;
         if (!sync_smb_file(client, path, nullptr, buffer, buffer_size,
-                           run, error, error_size)) return false;
+                           run, error, error_size, nullptr, nullptr, true)) return false;
     }
     return true;
 }
