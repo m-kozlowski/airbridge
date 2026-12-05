@@ -271,14 +271,16 @@ input::file-selector-button{font:inherit}
 .report-plot-cursor{position:absolute;top:0;bottom:0;border-left:1px dashed var(--cursor);transform:translateX(-.5px)}
 .report-plot-selection{position:absolute;top:0;bottom:0;box-sizing:border-box;background:var(--selection);border:1px solid var(--cyan)}
 .report-plots .chart-card{margin:8px 0;padding:10px 16px}
-.report-chart-legend{display:flex;flex-wrap:wrap;gap:4px 14px;font-size:11px}
+.report-chart-legend{display:flex;align-items:center;flex-wrap:wrap;gap:4px 10px;margin-inline-start:auto;font-size:11px;color:var(--text-dim)}
+.report-legend-signal{display:inline-flex;align-items:center;gap:4px;color:var(--text)}
+.report-legend-signal::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--signal)}
 .report-chart-legend span{white-space:nowrap}
 #reportSeriesNote{margin:4px 0}
 #reportSeriesNote{display:block;min-height:18px}
 .report-chart-head,.report-chart-toolbar{display:flex;align-items:baseline;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;font-variant-numeric:tabular-nums}
-.report-chart-head{margin-bottom:4px}
-.report-chart-value{margin-left:auto;color:var(--text);white-space:nowrap}
-.report-chart-toolbar{color:var(--text-dim)}
+.report-chart-head{justify-content:flex-start;margin-bottom:4px}
+.report-chart-value{color:var(--text);font-variant-numeric:tabular-nums}
+.report-chart-toolbar{justify-content:flex-end;color:var(--text-dim)}
 .report-chart-actions{display:flex;align-items:center;gap:8px;border:0;padding:0;min-width:0}
 #reportChartsCard[data-empty] #reportEventStrip,#reportChartsCard[data-empty] .report-plot-overlay{visibility:hidden}
 .report-chart-actions .btn{padding:8px 12px;min-width:36px;transition-property:color,background-color,border-color,opacity}
@@ -770,7 +772,6 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <p class="report-note" id="reportSeriesNote" role="status"></p>
           <button class="btn" id="reportChartRetry" hidden onclick="scheduleReportDraw(true)" data-i18n="report.retry"></button>
           <div class="report-chart-toolbar">
-            <span id="reportCursor" aria-live="off"></span>
             <fieldset class="report-chart-actions" id="reportZoom">
               <button class="btn" id="reportPanLeft" disabled data-i18n-aria-label="report.panEarlier" data-i18n-title="report.panEarlier" onclick="panReportViewport(-1)">&larr;</button>
               <button class="btn" id="reportPanRight" disabled data-i18n-aria-label="report.panLater" data-i18n-title="report.panLater" onclick="panReportViewport(1)">&rarr;</button>
@@ -778,7 +779,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
             </fieldset>
           </div>
           <div class="report-chart-stack" id="reportChartStack">
-          <div class="chart-card" id="reportEventCard"><div class="report-chart-head"><button class="report-fold" id="reportEventsFold" aria-expanded="true" onclick="toggleReportFold('Events')" data-i18n="report.events"></button><span id="reportEventsNote" role="status"></span><button class="btn" id="reportEventsRetry" hidden onclick="scheduleReportDraw(true,true,new Set(['Events']))" data-i18n="report.retry"></button></div><canvas id="reportEventStrip" height="124" aria-label="" data-i18n-aria-label="report.respiratoryEvents" tabindex="0"></canvas></div>
+          <div class="chart-card" id="reportEventCard"><div class="report-chart-head"><button class="report-fold" id="reportEventsFold" aria-expanded="true" onclick="toggleReportFold('Events')" data-i18n="report.events"></button><span id="reportCursor" aria-live="off"></span><div class="report-chart-legend" id="reportEventLegend"></div><span id="reportEventsNote" role="status"></span><button class="btn" id="reportEventsRetry" hidden onclick="scheduleReportDraw(true,true,new Set(['Events']))" data-i18n="report.retry"></button></div><canvas id="reportEventStrip" height="124" aria-label="" data-i18n-aria-label="report.respiratoryEvents" tabindex="0"></canvas></div>
           <div id="reportPlots"></div>
           </div>
         </div>
@@ -4375,7 +4376,19 @@ async function drainReportSeries() {
   }
 }
 
+function reportLegendSignal(label,color) {
+  const entry=document.createElement('span');
+  entry.className='report-legend-signal';
+  entry.textContent=label;
+  entry.style.cssText='--signal:'+color;
+  return entry;
+}
+
 function presentReportChannels(data) {
+    const eventLegend=document.getElementById('reportEventLegend');
+    if (!eventLegend.children.length) {
+      for (const type of reportEventRows) eventLegend.append(reportLegendSignal(type.toUpperCase(),'var(--'+reportEventColors[type]+')'));
+    }
     const plots = document.getElementById('reportPlots');
     const channels = [...(data.channels || [])];
     if (channels.some(channel => channel.id === 'MinVent')) {
@@ -4397,23 +4410,22 @@ function presentReportChannels(data) {
         const card = document.createElement('div'); card.className = 'chart-card';
         const head = document.createElement('div'); head.className = 'report-chart-head';
         const channel = group[0];
-        const title = document.createElement('button'), label = group.length > 1 ? 'Pressure' : channel.label;
+        const title = document.createElement('button'), label = reportPressureIds.includes(channel.id) ? 'Pressure' : channel.label;
         const key = reportPressureIds.includes(channel.id) ? 'pressure' : channel.id;
         title.className='report-fold'; title.dataset.reportFocus='fold:'+key;
-        uiText(title, channel.unit ? label + ' (' + channel.unit + ')' : label);
+        uiText(title,label);
         const value = document.createElement('span'); value.className = 'report-chart-value';
         head.append(title,value);
-        const members = group.map(member => ({id:member.id,title:null,value:null}));
-        if (group.length > 1) {
-          const legend = document.createElement('div'); legend.className = 'report-chart-legend';
-          members.forEach((member,i) => {
-            member.title = document.createElement('span'); member.title.textContent = group[i].label;
-            member.title.style.color = reportChannelColor(member.id);
-            member.value = document.createElement('span'); member.value.className = 'report-chart-value';
-            member.title.append(member.value); legend.append(member.title);
-          });
-          head.append(legend);
+        const legend=document.createElement('div'); legend.className='report-chart-legend';
+        const members=group.map(member=>{
+          const entry=reportLegendSignal(member.label,'var(--'+reportChannelToken(member.id)+')');
+          legend.append(entry);
+          return {id:member.id,title:entry};
+        });
+        if (channel.unit) {
+          const unit=document.createElement('span'); unit.textContent=channel.unit; legend.append(unit);
         }
+        head.append(legend);
         const canvas = document.createElement('canvas'); canvas.height = 220;
         const markers=document.createElement('label'), checkbox=document.createElement('input'), caption=document.createElement('span');
         checkbox.type='checkbox'; checkbox.checked=!reportPlot.noMarkers.has(key);
@@ -4568,11 +4580,14 @@ function renderReportChannelOptions() {
   });
 }
 
-function reportChannelColor(id) {
-  const token = {flow:'blue',press:'cyan',pressure:'cyan',eprpress:'orange',maskpress:'green',
+function reportChannelToken(id) {
+  return {flow:'blue',press:'cyan',pressure:'cyan',eprpress:'orange',maskpress:'green',
     leak:'orange',minvent:'green',resprate:'cyan',tidvol:'slate',spo2:'green',pulse:'red',
     flowlim:'yellow',snore:'pink'}[String(id).toLowerCase()] || 'cyan';
-  return chartPalette[token];
+}
+
+function reportChannelColor(id) {
+  return chartPalette[reportChannelToken(id)];
 }
 
 function reportBucket(bucket) {
@@ -4638,8 +4653,8 @@ function reportAxes(channels, view) {
 function drawReportEventMarkers(ctx, events, view, x, pad, height, numeric) {
   const laneHeight = height / reportEventRows.length;
   ctx.save();
-  ctx.lineWidth = 1;
-  let labelEnd=-Infinity;
+  ctx.lineWidth = numeric ? 1 : 2;
+  const labelSlots=numeric ? new Set() : null;
   for (const event of events || []) {
     const type = String(event.type).toLowerCase(), color = chartPalette[reportEventColors[type]];
     const time = event.time_ms, duration = event.duration_ms || 0;
@@ -4656,10 +4671,12 @@ function drawReportEventMarkers(ctx, events, view, x, pad, height, numeric) {
     if (time < view[1]) {
       ctx.strokeStyle = color;
       ctx.beginPath(); ctx.moveTo(end,top); ctx.lineTo(end,top+h); ctx.stroke();
-      if (numeric && end>=labelEnd) {
+      const slot=Math.floor(end/12);
+      if (numeric && !labelSlots.has(slot)) {
         const letter=type.startsWith('csr') ? 'CSR' : type[0].toUpperCase();
-        ctx.fillStyle=color; ctx.fillText(letter,end+2,top+9);
-        labelEnd=end+ctx.measureText(letter).width+4;
+        ctx.save(); ctx.translate(end+3,top+3); ctx.rotate(Math.PI/2);
+        ctx.font='bold 9px sans-serif'; ctx.fillStyle=color; ctx.fillText(letter,0,0); ctx.restore();
+        labelSlots.add(slot);
       }
     }
   }
@@ -4678,7 +4695,7 @@ function prepareReportCanvas(canvas) {
   return {ctx,W,H};
 }
 
-function drawArtifactSegment(ctx, segment, x, y, flowMidline = false) {
+function drawArtifactSegment(ctx, segment, x, y, channelId) {
   const points = segment.points;
   if (segment.raw) {
     let first = -1, minimum = 0, maximum = 0, last = 0, pixel = null;
@@ -4728,9 +4745,21 @@ function drawArtifactSegment(ctx, segment, x, y, flowMidline = false) {
     if (pixel !== null) bar(pixel+0.5,low,high);
     pixel = null;
   };
-  ctx.globalAlpha = 0.55; ctx.beginPath();
+  const pressure=reportPressureIds.includes(channelId);
+  let contiguous=false;
+  ctx.globalAlpha = pressure ? 1 : 0.55; ctx.beginPath();
   for (let i = 0; i < points.length; i++) {
-    if (!complete(i)) { flush(); continue; }
+    if (!complete(i)) { flush(); contiguous=false; continue; }
+    if (pressure) {
+      const t=segment.from_ms+i*segment.step_ms, left=x(t), right=x(Math.min(t+segment.step_ms,segment.end_ms ?? Infinity));
+      const [min,max]=points[i], mid=y((min+max)/2);
+      if (max>min) {
+        ctx.globalAlpha=.35; ctx.fillRect(left,y(max),right-left,y(min)-y(max)); ctx.globalAlpha=1;
+      }
+      if (contiguous) ctx.lineTo(left,mid); else ctx.moveTo(left,mid);
+      ctx.lineTo(right,mid); contiguous=true;
+      continue;
+    }
     const at = Math.floor(xx(i));
     if (at !== pixel) { flush(); pixel = at; low = points[i][0]; high = points[i][1]; }
     else { low = Math.min(low,points[i][0]); high = Math.max(high,points[i][1]); }
@@ -4743,7 +4772,7 @@ function drawArtifactSegment(ctx, segment, x, y, flowMidline = false) {
     if (reportBucket(points[i]) && !complete(i)) bar(xx(i),points[i][0],points[i][1]);
   }
   ctx.stroke(); ctx.globalAlpha = 1;
-  if (flowMidline) {
+  if (channelId==='Flow') {
     let connected = false;
     ctx.beginPath();
     for (let i = 0; i < points.length; i++) {
@@ -4805,8 +4834,16 @@ function drawEdfChart(canvas, channel, data, color) {
     ctx.beginPath(); ctx.moveTo(pad.l,yy); ctx.lineTo(W-pad.r,yy); ctx.stroke();
     ctx.fillText(reportNumber(v),pad.l-4,yy+3);
   }
+  const ticks=reportTimeTicks(view,gw);
   if (!members.length) {
-    ctx.textBaseline = 'middle';
+    ctx.fillStyle=chartPalette['plot-grid']; ctx.globalAlpha=.32;
+    const lane=gh/reportEventRows.length;
+    for (let i=0;i<reportEventRows.length;i+=2) ctx.fillRect(pad.l,pad.t+i*lane,gw,lane);
+    ctx.globalAlpha=1; ctx.strokeStyle=chartPalette['plot-grid']; ctx.setLineDash([2,4]); ctx.beginPath();
+    for (const {time} of ticks) {
+      const at=x(time); ctx.moveTo(at,pad.t); ctx.lineTo(at,H-pad.b);
+    }
+    ctx.stroke(); ctx.fillStyle=chartPalette['plot-text']; ctx.textBaseline = 'middle';
     reportEventRows.forEach((type,i) => {
       ctx.fillText(type.toUpperCase(),pad.l-4,pad.t+(i+.5)*gh/reportEventRows.length);
     });
@@ -4818,14 +4855,14 @@ function drawEdfChart(canvas, channel, data, color) {
   for (const member of members) if (data) {
     const memberColor = members.length > 1 ? reportChannelColor(member.id) : color;
     ctx.strokeStyle = memberColor; ctx.fillStyle = memberColor; ctx.lineWidth = 1.2;
-    for (const segment of member.segments || []) drawArtifactSegment(ctx,segment,x,y,member.id === 'Flow');
+    for (const segment of member.segments || []) drawArtifactSegment(ctx,segment,x,y,member.id);
   }
   if (!firstChannel || !reportPlot.noMarkers.has(firstChannel.unit==='cmH2O'?'pressure':firstChannel.id))
     drawReportEventMarkers(ctx,data?.events,view,x,pad,gh,members.length > 0);
   ctx.restore(); ctx.fillStyle = chartPalette['plot-text']; ctx.strokeStyle = chartPalette['plot-zero'];
   ctx.textAlign = 'center';
   let lastLabelRight = -Infinity;
-  for (const {time,label} of reportTimeTicks(view,gw)) {
+  for (const {time,label} of ticks) {
     const at = x(time), half = ctx.measureText(label).width/2;
     ctx.beginPath(); ctx.moveTo(at,H-pad.b); ctx.lineTo(at,H-pad.b+4); ctx.stroke();
     if (at-half < 0 || at+half > W || at-half < lastLabelRight+8) continue;
@@ -4851,15 +4888,12 @@ function drawReportPlots() {
     const members = row.channels || [{id:row.channel,title:row.title,value:row.value}];
     const shown = members.filter(member => !reportPlot.hiddenChannels.has(member.id));
     if (row.card) row.card.hidden = reportPlot.hiddenCharts.has(row.key);
-    for (const member of members) if (member.title) {
-      member.title.hidden = !shown.includes(member);
-      member.title.style.color = reportChannelColor(member.id);
-    }
+    for (const member of members) if (member.title) member.title.hidden = !shown.includes(member);
     if (row.card?.hidden || row.canvas.parentElement?.hidden) return;
     if (!shown.length) {row.canvas.getContext('2d').clearRect(0,0,row.canvas.width,row.canvas.height);return;}
     const channels = shown.map(member => data?.channels?.find(c => c.id === member.id) || {id:member.id});
     drawEdfChart(row.canvas,channels,data,reportChannelColor(shown[0].id));
-    row.title.style.color = members.length > 1 ? '' : reportChannelColor(shown[0].id);
+
   });
   drawReportInteraction(data);
 }
@@ -4888,13 +4922,13 @@ function drawReportInteraction(data = reportPlotData()) {
     update(row.canvas);
     const shown = row.channels.filter(member => !reportPlot.hiddenChannels.has(member.id));
     const channels = shown.map(member => data?.channels?.find(c => c.id === member.id));
-    shown.forEach((member,i) => {
-      const bucket = cursor === null ? null : reportArtifactValue(channels[i],cursor);
-      const low = reportBucket(bucket) ? reportNumber(bucket[0]) : '--';
-      const high = reportBucket(bucket) ? reportNumber(bucket[1]) : '--';
-      const text = cursor === null ? '' : low === high ? low : low + '..' + high;
-      (member.value || row.value).textContent = text ? (row.channels.length > 1 ? ' ' : '') + text : '';
-    });
+    row.value.textContent = cursor === null ? '' : channels.map((channel,i)=>{
+      const bucket=reportArtifactValue(channel,cursor);
+      const low=reportBucket(bucket) ? reportNumber(bucket[0]) : '--';
+      const high=reportBucket(bucket) ? reportNumber(bucket[1]) : '--';
+      const label=row.channels.length>1 ? (channel?.label || shown[i].id)+' ' : '';
+      return label+(low===high ? low : low+'–'+high);
+    }).join(' · ');
   });
   document.getElementById('reportCursor').textContent = cursor === null ? '' : reportTime(cursor).slice(11);
 }
