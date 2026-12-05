@@ -773,7 +773,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <p class="report-note" id="reportSeriesNote" role="status"></p>
           <button class="btn" id="reportChartRetry" hidden onclick="scheduleReportDraw(true)" data-i18n="report.retry"></button>
           <div class="report-chart-stack" id="reportChartStack">
-          <div class="chart-card" id="reportEventCard"><div class="report-chart-head"><button class="report-fold" id="reportEventsFold" aria-expanded="true" onclick="toggleReportFold('Events')" data-i18n="report.events"></button><span id="reportEventsNote" role="status"></span><button class="btn" id="reportEventsRetry" hidden onclick="scheduleReportDraw(true,true,new Set(['Events']))" data-i18n="report.retry"></button></div><canvas id="reportEventStrip" height="76" aria-label="" data-i18n-aria-label="report.respiratoryEvents" tabindex="0"></canvas></div>
+          <div class="chart-card" id="reportEventCard"><div class="report-chart-head"><button class="report-fold" id="reportEventsFold" aria-expanded="true" onclick="toggleReportFold('Events')" data-i18n="report.events"></button><span id="reportEventsNote" role="status"></span><button class="btn" id="reportEventsRetry" hidden onclick="scheduleReportDraw(true,true,new Set(['Events']))" data-i18n="report.retry"></button></div><canvas id="reportEventStrip" height="124" aria-label="" data-i18n-aria-label="report.respiratoryEvents" tabindex="0"></canvas></div>
           <div id="reportPlots"></div>
           </div>
         </div>
@@ -3497,8 +3497,9 @@ function presentReportOximetry() {
 }
 
 const reportAhiEvents=['oa','ca','ua','h'];
+const reportEventRows=['csr','ca','oa','ua','h','rera'];
 const reportEventColors={oa:'cyan',ca:'magenta',ua:'violet',h:'orange',rera:'slate',
-  csr:'violet',csr_start:'violet',csr_end:'violet'};
+  csr:'green',csr_start:'green',csr_end:'green'};
 
 function reportScopedSummary() {
   const s=reportPlot.summary;
@@ -4503,37 +4504,27 @@ function reportAxes(channels, view) {
   return axes;
 }
 
-function drawReportEventMarkers(ctx, events, view, x, pad, height, suppressLabels) {
-  const markers = (events || []).filter(event => {
-    const type = String(event.type).toLowerCase();
-    return chartPalette[reportEventColors[type]] && Number.isFinite(event.time_ms) && (event.duration_ms > 0
-      ? (type === 'csr' ? event.time_ms > view[0] : event.time_ms >= view[0]) && event.time_ms-event.duration_ms < view[1]
-      : event.time_ms >= view[0] && event.time_ms < view[1]);
-  }).sort((a,b) => a.time_ms-b.time_ms);
-  const lanes = [-Infinity,-Infinity,-Infinity];
+function drawReportEventMarkers(ctx, events, view, x, pad, height, numeric) {
+  const laneHeight = height / reportEventRows.length;
   ctx.save();
-  ctx.lineWidth = 1; ctx.font = '9px sans-serif'; ctx.textAlign = 'left';
-  for (const event of markers) {
+  ctx.lineWidth = 1;
+  for (const event of events || []) {
     const type = String(event.type).toLowerCase(), color = chartPalette[reportEventColors[type]];
-    const end = x(Math.min(view[1],event.time_ms)), start = x(Math.max(view[0],event.time_ms - (event.duration_ms || 0)));
-    // EVE marks publication/end; show the preceding duration only when resolved.
+    const time = event.time_ms, duration = event.duration_ms || 0;
+    if (!color || !Number.isFinite(time) || time < view[0] || time-duration >= view[1] ||
+        (type === 'csr' && duration > 0 && time === view[0])) continue;
+    const lane = reportEventRows.indexOf(type.startsWith('csr_') ? 'csr' : type);
+    const top = numeric ? pad.t : pad.t + lane*laneHeight + 1;
+    const h = numeric ? height : laneHeight - 2;
+    const end = x(Math.min(view[1],time)), start = x(Math.max(view[0],time-duration));
     if (end-start >= 4) {
-      ctx.save(); ctx.globalAlpha *= .13; ctx.fillStyle = color;
-      ctx.fillRect(start,pad.t,end-start,height); ctx.restore();
+      ctx.save(); ctx.globalAlpha *= numeric ? .13 : .55; ctx.fillStyle = color;
+      ctx.fillRect(start,top,end-start,h); ctx.restore();
     }
-    const inView = event.time_ms >= view[0] && event.time_ms < view[1];
-    if (inView) {
+    if (time < view[1]) {
       ctx.strokeStyle = color;
-      ctx.beginPath(); ctx.moveTo(end,pad.t); ctx.lineTo(end,pad.t+height); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(end,top); ctx.lineTo(end,top+h); ctx.stroke();
     }
-    if (suppressLabels) continue;
-    const labelX = type === 'csr' ? start : end;
-    const lane = lanes.findIndex(last => labelX-last >= 30);
-    if (lane < 0) continue; // Keep every marker even when all label lanes are full.
-    if (!inView && type !== 'csr') continue;
-    lanes[lane] = labelX;
-    ctx.fillStyle = color;
-    ctx.fillText(type === 'csr_start' ? 'CSR+' : type === 'csr_end' ? 'CSR-' : type.toUpperCase(),labelX+3,pad.t+10+lane*12);
   }
   ctx.restore();
 }
@@ -4676,6 +4667,13 @@ function drawEdfChart(canvas, channel, data, color) {
     ctx.setLineDash(v === 0 ? [] : [2,4]);
     ctx.beginPath(); ctx.moveTo(pad.l,yy); ctx.lineTo(W-pad.r,yy); ctx.stroke();
     ctx.fillText(reportNumber(v),pad.l-4,yy+3);
+  }
+  if (!members.length) {
+    ctx.textBaseline = 'middle';
+    reportEventRows.forEach((type,i) => {
+      ctx.fillText(type.toUpperCase(),pad.l-4,pad.t+(i+.5)*gh/reportEventRows.length);
+    });
+    ctx.textBaseline = 'alphabetic';
   }
   ctx.setLineDash([]);
   ctx.textAlign = 'left'; ctx.fillStyle = color;
