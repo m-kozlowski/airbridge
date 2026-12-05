@@ -23,34 +23,16 @@ using Digest = StorageBanks::Digest;
 
 namespace {
 constexpr size_t PATH_BYTES = 192;
-constexpr size_t REFERENCE_BYTES = 116;
 
 bool named_path(const char *prefix, const char *suffix, char (&out)[PATH_BYTES]) {
     const int count = snprintf(out, sizeof(out), "%s.%s", prefix, suffix);
     return count > 0 && size_t(count) < sizeof(out);
 }
-bool reference_path(const char *prefix, const uint8_t key[32], char (&out)[PATH_BYTES]) {
-    char text[65];
-    return aircannect::hex_encode(key, 32, text, sizeof(text), aircannect::HexCase::Lower) &&
-        snprintf(out, sizeof(out), "%s.%s.ref", prefix, text) < int(sizeof(out));
-}
-bool content_path(const char *prefix, const uint8_t hash[32], char (&out)[PATH_BYTES], bool document = false) {
+bool document_path(const char *prefix, const uint8_t hash[32], char (&out)[PATH_BYTES]) {
     char text[65];
     const char *end = strrchr(prefix, '/');
     if (!end || !aircannect::hex_encode(hash, 32, text, sizeof(text), aircannect::HexCase::Lower)) return false;
-    return snprintf(out, sizeof(out), "%.*s/%.*s%s%s.%s", int(end - prefix), prefix,
-        document ? 2 : 0, text, document ? "/" : "", text, document ? "abp" : "abt") < int(sizeof(out));
-}
-
-void reference_bytes(const uint8_t key[32], const Publication &publication,
-                     uint8_t (&bytes)[REFERENCE_BYTES]) {
-    memset(bytes, 0, sizeof(bytes));
-    memcpy(bytes, "ABAREF01", 8);
-    SdStorage::put_le32(bytes + 8, publication.bytes);
-    memcpy(bytes + 12, key, 32);
-    memcpy(bytes + 44, publication.digest, 32);
-    memcpy(bytes + 76, publication.source, 32);
-    SdStorage::put_le32(bytes + 112, crc32_ieee(bytes, 112));
+    return snprintf(out, sizeof(out), "%.*s/%.2s/%s.abp", int(end - prefix), prefix, text, text) < int(sizeof(out));
 }
 }  // namespace
 
@@ -87,7 +69,7 @@ void encode_row(const DayRecord &row, uint8_t *out) {
 }
 bool decode_row(const uint8_t *in, DayRecord &row) {
     if (in[3] || in[0] < DayRecord::DocumentRow || in[0] > DayRecord::TileRow ||
-        in[1] > DayRecord::CheckpointSad || (in[2] & ~(DayRecord::Refused | DayRecord::Retired)) ||
+        in[1] > DayRecord::Sad || (in[2] & ~(DayRecord::Refused | DayRecord::Retired)) ||
         crc32_ieee(in, 124) != SdStorage::get_le32(in + 124)) return false;
     row.kind = in[0]; row.tag = in[1]; row.flags = in[2];
     row.alias = SdStorage::get_le32(in + 4); row.bytes = SdStorage::get_le32(in + 8);
@@ -134,8 +116,7 @@ bool row_identity(const char *prefix, bool document, DayRecord &row) {
     if (!document) return !*tail && row.tag >= DayRecord::Brp && row.tag <= DayRecord::Sad;
     if (!strcmp(tail, ".events")) row.tag = DayRecord::Events;
     else if (!strcmp(tail, ".histograms")) row.tag = DayRecord::Histograms;
-    else if (!strcmp(tail, ".checkpoint") && row.tag >= DayRecord::Brp && row.tag <= DayRecord::Sad)
-        row.tag += DayRecord::CheckpointBrp - DayRecord::Brp;
+    else return false;
     return true;
 }
 bool same_name(const DayRecord &a, const DayRecord &b) {
@@ -341,9 +322,9 @@ bool day_record_prefix(const char *directory, const DayRecord &row, char (&out)[
     case DayRecord::Period: snprintf(out, sizeof(out), "%s/period-%lu%s", directory, static_cast<unsigned long>(row.clock), row.flags & DayRecord::Refused ? ".refused" : ""); return strlen(out) < sizeof(out) - 1;
     case DayRecord::Events: suffix = ".events"; break;
     case DayRecord::Histograms: suffix = ".histograms"; break;
-    case DayRecord::Brp: case DayRecord::CheckpointBrp: suffix = "_BRP"; break;
-    case DayRecord::Pld: case DayRecord::CheckpointPld: suffix = "_PLD"; break;
-    case DayRecord::Sad: case DayRecord::CheckpointSad: suffix = "_SAD"; break;
+    case DayRecord::Brp: suffix = "_BRP"; break;
+    case DayRecord::Pld: suffix = "_PLD"; break;
+    case DayRecord::Sad: suffix = "_SAD"; break;
     default: return false;
     }
     const bool document = row.tag == DayRecord::Events || row.tag == DayRecord::Histograms;
@@ -354,7 +335,6 @@ bool day_record_prefix(const char *directory, const DayRecord &row, char (&out)[
     if (row.name_generation) used += snprintf(out + used, sizeof(out) - used, ".g%lu", static_cast<unsigned long>(row.name_generation));
     if (used >= sizeof(out)) return false;
     if (document) used += snprintf(out + used, sizeof(out) - used, "%s", suffix);
-    else if (row.tag >= DayRecord::CheckpointBrp) used += snprintf(out + used, sizeof(out) - used, ".checkpoint");
     return used < sizeof(out);
 }
 
@@ -422,7 +402,7 @@ bool day_prune(const SdStorage::Session &session, const char *prefix, DayVisitor
 
 Lookup resolve_content(const SdStorage::Session &session, const char *prefix,
                        const uint8_t digest[32], bool document, char (&out)[192]) {
-    if (!day_prefix(prefix)) return content_path(prefix, digest, out, document) ? Lookup::Ready : Lookup::Invalid;
+    if (!day_prefix(prefix)) return Lookup::Invalid;
     auto *block = static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
     if (!block) return Lookup::Failed;
     std::unique_ptr<uint8_t, decltype(&aircannect::Memory::free)> buffer(block, aircannect::Memory::free);
@@ -432,50 +412,32 @@ Lookup resolve_content(const SdStorage::Session &session, const char *prefix,
     return alias_path(prefix, search.found[0].alias, document, out) ? Lookup::Ready : Lookup::Invalid;
 }
 
-Lookup lookup_reference(const SdStorage::Session &session, const char *prefix,
+static Lookup lookup_reference(const SdStorage::Session &session, const char *prefix,
                         const uint8_t key[32], Publication &out) {
     out = {};
-    if (day_prefix(prefix)) {
-        auto *block = static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
-        if (!block) return Lookup::Failed;
-        std::unique_ptr<uint8_t, decltype(&aircannect::Memory::free)> buffer(block, aircannect::Memory::free);
-        DayRecord identity;
-        if (!row_identity(prefix, false, identity)) return Lookup::Invalid;
-        DaySearch search; search.identity = &identity; search.key = key;
-        const auto state = find_day(session, prefix, search, block);
-        if (state != Lookup::Ready) return state;
-        out.bytes = search.found[0].bytes; out.alias = search.found[0].alias;
-        memcpy(out.digest, search.found[0].digest, 32); memcpy(out.source, search.found[0].source, 32);
-        return Lookup::Ready;
-    }
-    char path[PATH_BYTES];
-    if (!reference_path(prefix, key, path)) return Lookup::Failed;
-    uint8_t bytes[REFERENCE_BYTES];
-    SdStorage::Reader reader;
-    if (!reader.open(session, path)) return reader.missing() ? Lookup::Missing : Lookup::Failed;
-    if (reader.size() != sizeof(bytes)) return Lookup::Invalid;
-    if (!reader.read_at(0, bytes, sizeof(bytes))) return Lookup::Failed;
-    if (memcmp(bytes, "ABAREF01", 8) || memcmp(bytes + 12, key, 32) ||
-        SdStorage::get_le32(bytes + 108) ||
-        crc32_ieee(bytes, 112) != SdStorage::get_le32(bytes + 112)) return Lookup::Invalid;
-    out.bytes = SdStorage::get_le32(bytes + 8);
-    memcpy(out.digest, bytes + 44, 32);
-    memcpy(out.source, bytes + 76, 32);
+    if (!day_prefix(prefix)) return Lookup::Invalid;
+    auto *block = static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
+    if (!block) return Lookup::Failed;
+    std::unique_ptr<uint8_t, decltype(&aircannect::Memory::free)> buffer(block, aircannect::Memory::free);
+    DayRecord identity;
+    if (!row_identity(prefix, false, identity)) return Lookup::Invalid;
+    DaySearch search; search.identity = &identity; search.key = key;
+    const auto state = find_day(session, prefix, search, block);
+    if (state != Lookup::Ready) return state;
+    out.bytes = search.found[0].bytes; out.alias = search.found[0].alias;
+    memcpy(out.digest, search.found[0].digest, 32); memcpy(out.source, search.found[0].source, 32);
     return Lookup::Ready;
 }
 
-Lookup validate_content(const SdStorage::Session &session, const char *prefix, const Publication &out, bool old_gc) {
+Lookup validate_content(const SdStorage::Session &session, const char *prefix, const Publication &out) {
     char path[PATH_BYTES];
     uint8_t bytes[HEADER_BYTES];
     SdStorage::Reader reader;
-    if (!(day_prefix(prefix) ? alias_path(prefix, out.alias, false, path) : content_path(prefix, out.digest, path))) return Lookup::Failed;
+    if (!alias_path(prefix, out.alias, false, path)) return Lookup::Failed;
     if (!reader.open(session, path)) return reader.missing() ? Lookup::Missing : Lookup::Failed;
     if (reader.size() != out.bytes || out.bytes < HEADER_BYTES) return Lookup::Invalid;
     if (!reader.read_at(0, bytes, HEADER_BYTES)) return Lookup::Failed;
     if (SdStorage::get_le32(bytes + 12) != out.bytes) return Lookup::Invalid;
-    // Collector-only identification of displaced pre-upgrade bodies.
-    if (old_gc && !memcmp(bytes, "ABTILE01", 8) && SdStorage::get_le16(bytes + 8) == 1)
-        return memcmp(bytes + 20, out.source, 32) ? Lookup::Invalid : Lookup::Ready;
     if (memcmp(bytes, "ABTILE02", 8) || SdStorage::get_le16(bytes + 8) != VERSION ||
         out.bytes < HEADER_BYTES + SOURCE_HASH_BYTES) return Lookup::Invalid;
     if (!reader.read_at(out.bytes - SOURCE_HASH_BYTES, bytes, SOURCE_HASH_BYTES)) return Lookup::Failed;
@@ -494,10 +456,6 @@ struct DocumentScratch {
     alignas(DaySearchWork) uint8_t block[SdStorage::READ_CHUNK_BYTES];
 };
 static_assert(sizeof(DocumentScratch) <= 4608, "bounded document scratch fallback");
-
-bool document_path(const char *prefix, const uint8_t hash[32], char (&out)[PATH_BYTES]) {
-    return content_path(prefix, hash, out, true);
-}
 
 bool document_content(const SdStorage::Session &session, const char *prefix,
                       const Document &document, aircannect::LargeTextBuffer &out,
@@ -675,7 +633,7 @@ Lookup day_document_candidate(const SdStorage::Session &session, const char *pre
 // Lives in the producer's inactive tile-output workspace during a checkpoint
 // or final publication. It retains progress, never another history-sized table.
 struct DayCommit : DayPrune::Work {
-    enum Mode { Checkpoint, DocumentCommit, Alias, Reference } mode;
+    enum Mode { DocumentCommit, Alias, Reference } mode;
     enum Stage { Validate, Select, Candidate, Verify, Body, Table, Complete } stage = Validate;
     DayRecord row;
     uint32_t previous = 0, probe = 0, body_offset = 0;
@@ -742,7 +700,7 @@ struct DayCommit : DayPrune::Work {
                 return false;
             }
             if (previous == UINT32_MAX) return false;
-            row.generation = mode == Checkpoint || mode == DocumentCommit ? previous + 1 : 1;
+            row.generation = mode == DocumentCommit ? previous + 1 : 1;
             stage = Candidate; return false;
         }
         auto &path = io.path;
@@ -854,14 +812,22 @@ static bool commit_document(const SdStorage::Session &session,
 // in a shard. Recover that one peer from the temporary's actual bytes before
 // reusing/removing its name; inspecting its directory alone cannot find it.
 bool clear_document_part(const SdStorage::Session &session, const char *part,
-                         uint8_t *block, size_t capacity) {
+                         uint8_t *block, size_t capacity, bool *unreadable) {
+    if (unreadable) *unreadable = false;
     if (!block || capacity < PATH_BYTES) return false;
     SdStorage::Reader reader;
-    if (!reader.open(session, part)) return reader.missing();
+    if (!reader.open(session, part)) {
+        if (unreadable) *unreadable = !reader.missing();
+        return reader.missing();
+    }
     Digest content;
     for (uint64_t left = reader.size(); left;) {
         const size_t bytes = std::min<uint64_t>(left, capacity);
-        if (reader.read(block, bytes) != bytes || !content.add(block, bytes)) return false;
+        if (reader.read(block, bytes) != bytes) {
+            if (unreadable) *unreadable = true;
+            return false;
+        }
+        if (!content.add(block, bytes)) return false;
         left -= bytes;
     }
     uint8_t hash[32];
@@ -1014,8 +980,8 @@ struct Producer::Work {
         bool enabled = Log::get_cat_level(CAT_REPORT) >= LOG_DEBUG, reported = false;
     } timing;
     enum class Phase : uint8_t {
-        Records, Seal, VerifyPart, PublishContent, VerifyExisting,
-        RemovePart, Reference, PublishReference, Done
+        Records, Seal, PublishContent, VerifyExisting,
+        RemovePart, Reference, Done
     };
     SdStorage::Session session;
     bool (*cancelled)(void *);
@@ -1138,90 +1104,44 @@ struct Producer::Work {
     }
     bool publish() {
         Log::ScopedMicros measured(timing.publish, timing.enabled && phase != Phase::VerifyExisting);
-        char final[PATH_BYTES], reference[PATH_BYTES];
+        char final[PATH_BYTES];
         const auto move_part = [&](const char *destination) {
             return session.mutate(part_path, destination, [&](fs::FS &fs) {
                 return fs.rename(part_path, destination);
             });
         };
-        if (day_prefix(prefix)) {
-            DayRecord row;
-            if (!row_identity(prefix, false, row)) return fail("artifact_path");
-            row.bytes = publication.bytes; row.generation = 1;
-            memcpy(row.key, key, 32); memcpy(row.digest, publication.digest, 32); memcpy(row.source, publication.source, 32);
-            if (phase == Phase::PublishContent) {
-                if (!commit_active) start_commit(DayCommit::Alias, row);
-                if (!commit_step(prefix, nullptr, "artifact_alias")) return false;
-                publication.alias = day_commit.row.alias;
-                const bool exists = day_commit.exists;
-                // An unreferenced candidate is selected only after its full SHA matches.
-                const bool verified_orphan = exists && !day_commit.mapped;
-                end_commit();
-                if (!alias_path(prefix, publication.alias, false, final)) return fail("artifact_path");
-                if (!exists && !move_part(final)) return fail("artifact_publish");
-                verification.reset(); verified = 0;
-                phase = verified_orphan ? Phase::RemovePart : Phase::VerifyExisting;
-                return true;
-            }
-            if (!alias_path(prefix, publication.alias, false, final)) return fail("artifact_path");
-            if (phase == Phase::VerifyExisting) {
-                if (!verify(final)) return false;
-                phase = Phase::RemovePart; return true;
-            }
-            if (phase == Phase::RemovePart) {
-                if (!session.mutate(part_path, [&](fs::FS &fs) { return !fs.exists(part_path) || SdStorage::remove_file(part_path); })) return fail("artifact_remove_part");
-                phase = Phase::Reference; return true;
-            }
-            row.alias = publication.alias;
-            if (!commit_active) start_commit(DayCommit::Reference, row);
-            if (!commit_step(prefix, nullptr, "reference_publish")) return false;
-            end_commit();
-            published = true; phase = Phase::Done; return true;
-        }
-        if (!content_path(prefix, publication.digest, final) || !reference_path(prefix, key, reference)) return fail("artifact_path");
-        bool exists = false;
+        DayRecord row;
+        if (!row_identity(prefix, false, row)) return fail("artifact_path");
+        row.bytes = publication.bytes; row.generation = 1;
+        memcpy(row.key, key, 32); memcpy(row.digest, publication.digest, 32); memcpy(row.source, publication.source, 32);
         if (phase == Phase::PublishContent) {
-            if (!session.run([&](fs::FS &fs) { exists = fs.exists(final); return true; })) return fail("artifact_stat");
-            if (exists) {
-                verification.reset(); verified = 0;
-                phase = Phase::VerifyExisting;
-            } else {
-                if (!move_part(final)) return fail("artifact_publish");
-                phase = Phase::Reference;
-            }
+            if (!commit_active) start_commit(DayCommit::Alias, row);
+            if (!commit_step(prefix, nullptr, "artifact_alias")) return false;
+            publication.alias = day_commit.row.alias;
+            const bool exists = day_commit.exists;
+            // An unreferenced candidate is selected only after its full SHA matches.
+            const bool verified_orphan = exists && !day_commit.mapped;
+            end_commit();
+            if (!alias_path(prefix, publication.alias, false, final)) return fail("artifact_path");
+            if (!exists && !move_part(final)) return fail("artifact_publish");
+            verification.reset(); verified = 0;
+            phase = verified_orphan ? Phase::RemovePart : Phase::VerifyExisting;
             return true;
         }
+        if (!alias_path(prefix, publication.alias, false, final)) return fail("artifact_path");
         if (phase == Phase::VerifyExisting) {
             if (!verify(final)) return false;
-            phase = Phase::RemovePart;
-            return true;
+            phase = Phase::RemovePart; return true;
         }
         if (phase == Phase::RemovePart) {
             if (!session.mutate(part_path, [&](fs::FS &fs) { return !fs.exists(part_path) || SdStorage::remove_file(part_path); })) return fail("artifact_remove_part");
-            phase = Phase::Reference;
-            return true;
+            phase = Phase::Reference; return true;
         }
-        uint8_t ref[REFERENCE_BYTES];
-        reference_bytes(key, publication, ref);
-        if (phase == Phase::Reference) {
-            if (!writer.open(session, part_path) || !writer.write(ref, sizeof(ref)) || !writer.finish(sizeof(ref))) return fail("reference_write");
-            phase = Phase::PublishReference;
-            return true;
-        }
-        // Publish the reference last, without unlinking any old valid generation.
-        if (!session.run([&](fs::FS &fs) { exists = fs.exists(reference); return true; })) return fail("reference_stat");
-        if (exists) {
-            if (!reader.open(session, reference) || reader.size() != sizeof(ref) ||
-                !reader.read_at(0, input, sizeof(ref)) || memcmp(input, ref, sizeof(ref))) return fail("reference_conflict");
-            reader.close();
-        } else {
-            bool moved = false;
-            session.mutate(part_path, reference, [&](fs::FS &fs) { moved = fs.rename(part_path, reference); return moved; });
-            if (!moved) return fail("reference_publish");
-        }
-        published = true;
-        phase = Phase::Done;
-        return true;
+        row.alias = publication.alias;
+        if (!commit_active) start_commit(DayCommit::Reference, row);
+        if (!commit_step(prefix, nullptr, "reference_publish")) return false;
+        end_commit();
+        published = true; phase = Phase::Done; return true;
     }
     void log_timing() {
         if (!timing.enabled || timing.reported) return;
@@ -1282,7 +1202,7 @@ uint64_t Producer::progress() const {
     const auto &w = *work_;
     const uint64_t position = w.phase == Work::Phase::Records
         ? uint64_t(w.written_records) << 28 | uint64_t(w.record_channel) << 20 | w.record_sample
-        : w.phase == Work::Phase::VerifyExisting || w.phase == Work::Phase::VerifyPart ? w.verified : w.made;
+        : w.phase == Work::Phase::VerifyExisting ? w.verified : w.made;
     return uint64_t(w.phase) << 60 | position;
 }
 
@@ -1296,7 +1216,7 @@ bool Producer::begin(const char *prefix, const uint8_t key[32], const ReportEdf:
     if (!std::isfinite(header.record_seconds) || header.record_seconds <= 0 ||
         header.record_seconds > 86400 || header.start_seconds < 0 ||
         header.start_seconds > 9007199254740991ll / 1000000) return w.fail("artifact_axis");
-    if (!prefix || strlen(prefix) >= sizeof(w.prefix) || !tracks ||
+    if (!prefix || !day_prefix(prefix) || strlen(prefix) >= sizeof(w.prefix) || !tracks ||
         !count || count > MAX_TRACKS) return w.fail("artifact_tracks");
     snprintf(w.prefix, sizeof(w.prefix), "%s", prefix);
     memcpy(w.key, key, 32);
@@ -1413,13 +1333,9 @@ bool Producer::finish(Publication &out) {
                 !w.writer.finish(w.made) || !w.content.snapshot(w.publication.digest)) return w.fail("artifact_finish");
             w.writer_open = false;
             w.publication.bytes = w.metadata.bytes;
-            w.phase = day_prefix(w.prefix) ? Work::Phase::PublishContent : Work::Phase::VerifyPart;
-            break;
-        }
-        case Work::Phase::VerifyPart:
-            if (!w.verify(w.part_path)) return false;
             w.phase = Work::Phase::PublishContent;
             break;
+        }
         default:
             if (!w.publish()) return false;
             break;

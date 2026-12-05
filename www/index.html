@@ -1958,11 +1958,33 @@ async function reportDatabase() {
   if (reportBinary.opening) return reportBinary.opening;
   reportBinary.opening = new Promise(resolve => {
     try {
-      const request = indexedDB.open('airbridge-report-artifacts-v1',1);
-      request.onupgradeneeded = () => {
-        const store = request.result.createObjectStore('entries',{keyPath:'key'});
-        store.createIndex('updated','updated');
-        request.result.createObjectStore('accounting');
+      const request = indexedDB.open('airbridge-report-artifacts-v1',2);
+      request.onupgradeneeded = event => {
+        if (!event.oldVersion) {
+          const store = request.result.createObjectStore('entries',{keyPath:'key'});
+          store.createIndex('updated','updated');
+          request.result.createObjectStore('accounting');
+          return;
+        }
+        const entries=request.transaction.objectStore('entries'), accounting=request.transaction.objectStore('accounting');
+        const size=accounting.get('size');
+        size.onsuccess=()=>{
+          const totals=size.result || {bytes:0,count:0};
+          const cursor=entries.openKeyCursor();
+          cursor.onsuccess=()=>{
+            const row=cursor.result;
+            if (!row) { accounting.put(totals,'size'); return; }
+            const key=row.primaryKey;
+            if (key==='current-index' || key.startsWith('day:') || /^period:[^:]+:[^:]+$/.test(key)) {
+              const old=entries.get(key);
+              old.onsuccess=()=>{
+                totals.bytes=Math.max(0,totals.bytes-old.result.bytes);
+                totals.count=Math.max(0,totals.count-1);
+                entries.delete(key); row.continue();
+              };
+            } else row.continue();
+          };
+        };
       };
       request.onsuccess = () => {
         reportBinary.db = request.result;
@@ -2063,8 +2085,7 @@ async function reportCachedArtifactParts(prefix, bytes, ranges) {
   const extent = key => {
     if (!key.startsWith(prefix)) return null;
     const suffix = key.slice(prefix.length), match = /^(\d+)-(\d+)$/.exec(suffix);
-    const range = suffix === 'all' ? {first:0,last:bytes-1}
-      : match ? {first:Number(match[1]),last:Number(match[2])} : null;
+    const range = match ? {first:Number(match[1]),last:Number(match[2])} : null;
     return range && Number.isSafeInteger(range.first) && Number.isSafeInteger(range.last)
       && range.first >= 0 && range.last >= range.first && range.last < bytes ? range : null;
   };
@@ -2084,7 +2105,7 @@ async function reportCachedArtifactParts(prefix, bytes, ranges) {
   if (!reportMissingRanges(ranges,parts).length) return cache;
   const db = await reportDatabase();
   if (!db) return cache;
-  // Discover legacy and merged extents by key, without loading unrelated tiles.
+  // Discover cached extents by key, without loading unrelated tiles.
   const keys = await new Promise(resolve => {
     const found = [];
     try {
@@ -3005,7 +3026,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
     const cached=await reportCachedBinary(key);
     if (signal.aborted || generation!==reportGeneration || epoch!==reportDataEpoch) throw new DOMException('Aborted','AbortError');
     if (offline) {
-      const saved=cached?.summary ?? await reportCachedBinary(base);
+      const saved=cached?.summary;
       if (!matches(saved)) throw new Error('report_period_not_cached');
       return {...saved,stale:true};
     }
@@ -7731,6 +7752,7 @@ async function startUI() {
 window.addEventListener('languagechange', () => applyUiLanguage(lastStatus.ui_language));
 applyUiLanguage('auto');
 renderThemePicker();
+reportDatabase();
 initSSE();
 </script>
 </body>

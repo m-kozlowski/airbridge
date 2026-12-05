@@ -31,7 +31,7 @@ enum class Lookup : uint8_t { Missing, Ready, Invalid, Failed };
 struct DayRecord {
     enum Kind : uint8_t { DocumentRow = 1, TileRow = 2 };
     enum Tag : uint8_t { Generic = 0, Day, Period, Events, Histograms,
-        Brp, Pld, Sad, CheckpointBrp, CheckpointPld, CheckpointSad };
+        Brp, Pld, Sad };
     enum Flag : uint8_t { Refused = 1, Retired = 2 };
     uint8_t kind = 0, tag = 0, flags = 0, reserved = 0;
     uint32_t alias = 0, bytes = 0, generation = 0;
@@ -106,9 +106,7 @@ Lookup lookup(const SdStorage::Session &session, const char *prefix,
               const uint8_t fingerprint[32], Publication &out);
 // GC may reuse content validation within one unchanged sweep. A reference
 // alone is not a validated publication: its referenced content must also pass.
-Lookup lookup_reference(const SdStorage::Session &session, const char *prefix,
-                        const uint8_t fingerprint[32], Publication &out);
-Lookup validate_content(const SdStorage::Session &session, const char *prefix, const Publication &publication, bool old_gc = false);
+Lookup validate_content(const SdStorage::Session &session, const char *prefix, const Publication &publication);
 bool fingerprint(const uint8_t *bytes, size_t length, uint8_t out[32]);
 
 struct Document {
@@ -133,7 +131,7 @@ bool document_read(const SdStorage::Session &session, const char *prefix,
 // Takes the exact temporary path (including an SFN left by interrupted rename)
 // and caller-owned read scratch. Missing temporary is already complete.
 bool clear_document_part(const SdStorage::Session &session, const char *part,
-                         uint8_t *block, size_t capacity);
+                         uint8_t *block, size_t capacity, bool *unreadable = nullptr);
 bool document_publish(const SdStorage::Session &session, const char *prefix,
                       const uint8_t key[32], const uint8_t *data, size_t length,
                       Document &out);
