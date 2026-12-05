@@ -86,6 +86,7 @@ enum class RegistryTurn { Done, Failed, Parked };
 RegistryTurn rebuild_days(const SdStorage::Session &sd);
 // One entry per original, not per chart block. Endpoints compare UTC ranges
 // even when a change of Air10 clock splits the EDF axis within a recording.
+uint16_t recorded_ring_number(const char *source, uint32_t binding);
 struct Original {
     char source[33]{}, name[41]{}, device[39]{}, serial[33]{};
     int64_t start = 0, end = 0;

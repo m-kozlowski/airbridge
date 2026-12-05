@@ -1374,7 +1374,7 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
     return selected_oximetry(ox_account(false, SleepHqSync::account_hash(config)),
         config.oximetry_source, request.from_day, request.to_day, config.prefer_bin, false, [&](const OxiExport::File &f) {
             const auto journal = f.receipt + ".import";
-            return storage.ensure_parent(journal.c_str(), false) && sync.sync_oximetry_file(storage, f.local.c_str(), f.ring_number, f.size,
+            return storage.ensure_parent(journal.c_str(), false) && sync.sync_oximetry_file(storage, f.local.c_str(), f.ring_number, f.csv_local_start, f.size,
                 journal.c_str(), f.stamp.modified, f.stamp.prefix, run.operation, progress,
                 publish_sleephq_progress, &run, error, error_size);
         }, run, error, error_size);

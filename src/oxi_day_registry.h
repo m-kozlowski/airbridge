@@ -128,6 +128,7 @@ private:
 
 struct SourceUsage {
     char source[33]{};
+    uint16_t ring_number = 0;
     uint32_t binding = 0, recordings = 0, newest_count = 0;
     int64_t newest = 0;
 };

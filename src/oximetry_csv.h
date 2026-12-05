@@ -21,6 +21,20 @@ inline std::string source_day(std::string_view source, std::string_view day) {
 inline constexpr char Columns[] =
     "Time,Oxygen Level,Pulse Rate,Motion,O2 Reminder,PR Reminder,UTC,PI\r\n";
 
+inline bool clock_offset(std::string_view header, int64_t &offset) {
+    constexpr std::string_view tag = " OffsetSeconds=";
+    const auto at = header.find(tag);
+    if (at == header.npos) return false;
+    const auto text = header.substr(at + tag.size());
+    const auto end = text.data() + text.size();
+    int64_t value;
+    const auto parsed = std::from_chars(text.data(), end, value);
+    if (parsed.ec != std::errc{} || (parsed.ptr != end && *parsed.ptr != ' ') ||
+        value < -3155760000LL || value > 3155760000LL) return false;
+    offset = value;
+    return true;
+}
+
 // Live PollMs and ring Interval occur before the variable-length axis list.
 inline uint16_t period_field(std::string_view header, size_t value) {
     const auto text = header.substr(value);

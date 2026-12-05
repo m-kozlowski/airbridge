@@ -25,7 +25,7 @@ uint32_t ring_files = 0, live_files = 0, ring_clocks = 0, ring_samples = 0;
 std::mutex identity_mutex;
 Identity published;
 struct RegistryRoot : OxiDayRegistry::V6::Root { OxiExport::Changes export_changes; };
-Items<OxiDayRegistry::SourceUsage> sealed_sources; // Only ring_csv reads or replaces this list.
+Items<OxiDayRegistry::SourceUsage> sealed_sources; // Published with the archive identity.
 std::unique_ptr<RegistryRoot, decltype(&aircannect::Memory::free)> report_directory(nullptr, aircannect::Memory::free);
 struct RepairRequest {
     uint64_t archive = 0;
@@ -122,10 +122,7 @@ bool live_file_parts(const char *source, const std::string &path, const LiveFile
         strncmp(eol + 2, OximetryCsv::Columns, sizeof(OximetryCsv::Columns) - 1))
         return true;
     Part part;
-    const auto parsed = std::from_chars(buf + signature.size(), eol, part.offset);
-    if (parsed.ec != std::errc{} || parsed.ptr == eol || *parsed.ptr != ' ' ||
-        part.offset < -3155760000LL || part.offset > 3155760000LL)
-        return true;
+    if (!OximetryCsv::clock_offset({buf, size_t(eol - buf)}, part.offset)) return true;
     strlcpy(part.path, path.c_str(), sizeof(part.path));
     strlcpy(part.source, source, sizeof(part.source));
     part.size = size;
@@ -205,9 +202,12 @@ struct Identities {
         return archive_peer.link(r.source, r.peer) && serial_peer.link(r.serial, r.peer) &&
                peer_serial.link(r.peer, r.serial);
     }
+    const char *serial_for(const char *serial, const char *peer) const {
+        return *serial ? serial : peer_serial.lookup(peer);
+    }
     template<class Key> void resolve(Key &r) const {
         const auto peer = *r.peer ? r.peer : archive_peer.lookup(r.source);
-        const auto serial = *r.serial ? r.serial : peer_serial.lookup(peer);
+        const auto serial = serial_for(r.serial, peer);
         const auto bound = serial_peer.lookup(serial);
         const auto match =
             *serial ? (*bound && !strcmp(peer_serial.lookup(bound), serial) ? bound : "") : peer;
@@ -1025,6 +1025,15 @@ Identity export_identity() {
         published_live == files_revision(FileScope::LiveOximetry) ? archive : Identity{};
 }
 
+uint16_t recorded_ring_number(const char *source, uint32_t binding) {
+    std::lock_guard<std::mutex> lock(identity_mutex);
+    for (size_t i = 0; i < sealed_sources.count; ++i) {
+        const auto &u = sealed_sources.p[i];
+        if (u.binding == binding && !strcmp(u.source, source)) return u.ring_number;
+    }
+    return 0;
+}
+
 uint32_t revision() { return identity().version; }
 
 RegistryTurn rebuild_days(const SdStorage::Session &sd) {
@@ -1042,18 +1051,22 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
     if (result == RegistryTurn::Done) {
         ring_files = s.files[0]; live_files = s.files[1]; ring_clocks = s.catalog.revision; ring_samples = s.samples;
         ring_zone = std::move(s.zone);
-        if (s.cold || s.append.recount || last_sealed.sequence != s.append.current.version ||
-            s.append.repairing.kind == OxiDayRegistry::V6::Kind::Recordings) {
-            sealed_sources.swap(s.append.usage);
+        const bool update_sources = s.cold || s.append.recount || last_sealed.sequence != s.append.current.version ||
+                                    s.append.repairing.kind == OxiDayRegistry::V6::Kind::Recordings;
+        if (update_sources) {
             OxiSources::ArchiveUpdate choices;
-            for (size_t i = 0; i < sealed_sources.count; ++i) {
-                const auto &u = sealed_sources.p[i];
+            for (size_t i = 0; i < s.append.usage.count; ++i) {
+                auto &u = s.append.usage.p[i];
                 const auto *b = u.binding ? &s.append.bindings.p[u.binding-1] : nullptr;
+                const char *peer = !b ? u.source : *b->peer ? b->peer : s.aliases.archive_peer.lookup(b->source);
+                const char *serial = s.aliases.serial_for(b ? b->serial : "", peer);
+                u.ring_number = OxiSources::serial_number(serial);
                 choices.recording(b ? b->device : u.source, b ? b->serial : "", u.newest);
             }
         }
         {
             std::lock_guard<std::mutex> state(identity_mutex);
+            if (update_sources) sealed_sources.swap(s.append.usage);
             published_epoch = s.epoch;
             published_rings = ring_files; published_live = live_files;
             published_samples = ring_samples;

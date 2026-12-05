@@ -45,6 +45,7 @@ struct Folder {
 struct Candidate : Original {
     File::Stamp stamp{};
     uint32_t index, period_ms = 0;
+    int64_t clock_offset = INT64_MIN;
     bool counterpart = false;
     bool resume = false, published = false, confirmed = false, blocked = false, remember = false;
     bool pending() const { return published && !confirmed && !blocked; }
@@ -146,9 +147,10 @@ struct Receipts {
         if (receipt == Read::Error) return false;
         Journal prior{};
         if (previous_format && !(d->clean && receipt == Read::Ok)) {
-            const auto journal = read(sd, f.receipt + ".import", prior, &records);
-            if (journal == Read::Error) return false;
-            if (journal == Read::Missing && receipt == Read::Missing) return true;
+            bool old_directory;
+            const auto journal = prior.read(sd, (f.receipt + ".import").c_str(), old_directory, &records);
+            if (journal != ExportRecords::State::Ready && journal != ExportRecords::State::Missing) return false;
+            if (journal == ExportRecords::State::Missing && receipt == Read::Missing) return true;
         }
         if (d->clean && receipt == Read::Ok) {
             c.published = c.confirmed = true;
@@ -158,7 +160,8 @@ struct Receipts {
         if (!sd.run([&](fs::FS &fs) { exists = fs.exists(f.local.c_str()); return true; })) return false;
         if (!exists) return true;
         c.period_ms = 0;
-        if (!OxiExport::inspect(sd, c.source, c.name, kind, true, f, c.published, &c.period_ms)) return false;
+        c.clock_offset = INT64_MIN;
+        if (!OxiExport::inspect(sd, c.source, c.name, kind, true, f, c.published, &c.period_ms, &c.clock_offset)) return false;
         if (kind == Kind::Bin) {
             uint64_t revision;
             if (!OxiExport::revision(sd, f.local, revision) || revision > UINT32_MAX) return false;
@@ -338,8 +341,11 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                 if (c.pending() && !prefer_bin && c.wait_for_noon(downloads, now, deadline)) c.blocked = true;
                 if (c.pending()) {
                     auto f = receipts.file(c);
-                    if (!count_only && !c.live && !strcmp(strrchr(c.name, '.'), ".bin"))
-                        f.ring_number = OxiSources::ring_number(c.device, c.serial);
+                    if (!count_only && strcmp(c.device, "udp")) {
+                        f.ring_number = ReportOximetry::recorded_ring_number(c.source, key.identity_key);
+                        if (!f.ring_number) f.ring_number = OxiSources::advertised_number(c.device);
+                        if (c.clock_offset != INT64_MIN) f.csv_local_start = c.start / 1000 + c.clock_offset;
+                    }
                     if (stop() || !visit(f) || stale() || (!count_only && !receipts.acknowledge(f))) return false;
                     if (count_only && c.remember && !work->counted.mark(sd,own,true,c.confirmed,stop)) return false;
                     c.confirmed = true;

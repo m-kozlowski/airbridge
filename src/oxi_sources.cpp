@@ -81,21 +81,17 @@ void clear_known() {
     for (auto &e : entries) e.forget();
 }
 
-uint16_t ring_number(const char *device, const char *serial) {
-    auto four_digits = [](std::string_view digits) -> uint16_t {
-        if (digits.size() != 4) return 0;
-        unsigned n = 0;
-        for (char c : digits) {
-            if (c < '0' || c > '9') return 0;
-            n = n * 10 + unsigned(c - '0');
-        }
-        return uint16_t(n + 1);
-    };
-    const std::string_view sn(serial);
-    if (sn.size() >= 4) {
-        const auto number = four_digits(sn.substr(sn.size() - 4));
-        if (number) return number;
+uint16_t serial_number(std::string_view serial) {
+    if (serial.size() < 4) return 0;
+    unsigned number = 0;
+    for (char c : serial.substr(serial.size() - 4)) {
+        if (c < '0' || c > '9') return 0;
+        number = number * 10 + unsigned(c - '0');
     }
+    return uint16_t(number + 1);
+}
+
+uint16_t advertised_number(const char *device) {
     std::lock_guard<std::mutex> lock(mutex);
     for (const auto &e : entries) {
         if (!e.known || strcmp(e.id, device)) continue;
@@ -110,7 +106,7 @@ uint16_t ring_number(const char *device, const char *serial) {
                 tail.remove_prefix(2);
         } else if (model != "O2Ring" && model != "O2" && model != "O2M" &&
                    model != "Checkme O2" && model != "Checkme O2 Max") return 0;
-        return four_digits(tail);
+        return tail.size() == 4 ? serial_number(tail) : 0;
     }
     return 0;
 }

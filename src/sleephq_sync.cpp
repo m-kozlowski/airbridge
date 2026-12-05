@@ -993,14 +993,13 @@ Run::~Run() {
     }
 }
 
-bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint16_t ring_number, uint64_t size,
+bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint16_t ring_number, int64_t csv_local_start, uint64_t size,
                    const char *journal, int64_t modified, uint32_t prefix,
                    BackgroundOperationControl &operation, Progress &progress,
                    ProgressCallback callback, void *context, char *error, size_t error_size) {
     const char *name = strrchr(path, '/') + 1;
     const char *extension = strrchr(name, '.');
     const bool original = extension && !strcmp(extension, ".bin");
-    const std::string directory = original ? "./" : "." + std::string(path, name - path);
     memcpy(progress.current_day, name - 9, 8);
     progress.current_day[8] = 0;
     copy_cstr(progress.file, sizeof(progress.file), path);
@@ -1018,25 +1017,37 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     if (!team_id_ && !request([&] { return client_.resolve_team_id(team_id_, &operation); })) return false;
 
     SleepHqOximetry::Journal previous{};
-    size_t saved_size = 0;
-    const auto saved = ExportRecords::read(storage, journal, reinterpret_cast<uint8_t *>(&previous), sizeof(previous), saved_size);
-    if (saved != ExportRecords::State::Missing &&
-        (saved != ExportRecords::State::Ready || saved_size != sizeof(previous))) {
+    bool old_directory;
+    const auto saved = previous.read(storage, journal, old_directory);
+    if (saved != ExportRecords::State::Missing && saved != ExportRecords::State::Ready) {
         set_error(error, error_size, "oximetry_journal_read"); return false;
     }
     const bool resume = previous.team == team_id_ && previous.matches(size, modified, prefix);
     aircannect::SleepHqImportInfo info{};
     if (!resume) {
         if (!request([&] { return client_.create_import(team_id_, info, &operation, true); })) return false;
-        previous = {size, modified, prefix, team_id_, info.id, ring_number};
+        previous = {size, modified, prefix, team_id_, info.id, ring_number, csv_local_start};
         if (!ExportRecords::write(storage, journal, reinterpret_cast<const uint8_t *>(&previous), sizeof(previous))) {
             set_error(error, error_size, "oximetry_journal_write"); return false;
         }
     }
-    char upload_name[20];
-    if (original && previous.ring_number && previous.ring_number <= 10000) {
-        snprintf(upload_name, sizeof(upload_name), "%.14s-%04u", name, unsigned(previous.ring_number - 1));
-        name = upload_name;
+    // A CSV already in flight before root uploads keeps its original SD directory.
+    const std::string directory = resume && old_directory && !original ? "." + std::string(path, name - path) : "./";
+    char upload_name[sizeof("O2Ring 0000_YYYYMMDDhhmmss.csv")];
+    if (previous.ring_number && previous.ring_number <= 10000) {
+        const auto number = unsigned(previous.ring_number - 1);
+        if (original) {
+            snprintf(upload_name, sizeof(upload_name), "%.14s-%04u", name, number);
+            name = upload_name;
+        } else if (previous.csv_local_start) {
+            const time_t wall = previous.csv_local_start;
+            tm local{};
+            char stamp[15];
+            if (gmtime_r(&wall, &local) && strftime(stamp, sizeof(stamp), "%Y%m%d%H%M%S", &local) == 14) {
+                snprintf(upload_name, sizeof(upload_name), "O2Ring %04u_%s.csv", number, stamp);
+                name = upload_name;
+            }
+        }
     }
     progress.import_id = previous.id;
     struct Match { const char *name, *path; uint64_t size; bool found; };
