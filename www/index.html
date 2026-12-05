@@ -126,16 +126,18 @@ input::file-selector-button{font:inherit}
 .clinical-section .clinical-value select,.clinical-section .clinical-value input[type=number]{width:var(--field-width);min-width:0;max-width:100%;font-variant-numeric:tabular-nums}
 #p-report .row{gap:12px;flex-wrap:wrap}
 #p-report .btn-row{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap}
-.report-heading{display:flex;align-items:center;gap:16px;flex-wrap:wrap;margin-bottom:12px}
-#p-report .report-heading h3{margin:0}
+.report-header{margin-bottom:10px}
+#reportRefresh{margin-inline-start:auto}
+.report-heading{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px}
+#p-report .report-heading h3{margin:0;font-size:18px}
 .report-mode{display:inline-flex;border:1px solid var(--border);border-radius:6px;overflow:hidden}
 .report-mode button{padding:7px 14px;border:0;border-bottom:2px solid transparent;background:var(--bg);color:var(--text-dim);font:inherit;font-size:13px;cursor:pointer}
 .report-mode button[aria-pressed=true]{border-color:var(--accent);color:var(--text);background:var(--card)}
-.report-controls{display:flex;align-items:flex-end;gap:8px 16px;flex-wrap:wrap}
-#p-report .report-controls .row{display:flex;flex-direction:column;align-items:flex-start;gap:5px;padding:0;border:0}
-#p-report .report-controls label{font-size:12px;color:var(--text-dim)}
-#reportOxiSource{width:12rem;max-width:100%}
-#p-report .report-controls .btn-row{align-self:flex-end;margin-top:0}
+.report-controls{display:flex;align-items:center;gap:4px 8px;flex-wrap:wrap}
+#p-report .report-controls .row{padding:0;border:0}
+.report-controls label{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+#reportOxiChoice:has(select:disabled){display:none}
+#reportOxiSource{max-width:100%}
 .report-date-controls{display:flex;gap:4px}
 .report-date-controls .btn{padding:7px 9px}
 .report-night-list{margin-top:18px}
@@ -157,21 +159,20 @@ input::file-selector-button{font:inherit}
 .report-note:empty{display:none}
 .report-inline-status{display:flex;align-items:center;gap:8px;color:var(--text-dim);font-size:12px}
 .report-inline-status:has(span:empty):has(button[hidden]){display:none}
-#reportAvailability{display:block;min-height:1.5em;margin:4px 0 0}
+#reportAvailability:not(:empty){margin:4px 0}
 @media(max-width:600px){
-  #p-report .report-controls{display:grid;grid-template-columns:minmax(5.25rem,.62fr) minmax(0,1.38fr);gap:8px}
-  #p-report .report-controls .row,#p-report .report-controls .row select{min-width:0;width:100%;max-width:100%}
-  #reportDayRow,#reportPeriodRow,#p-report .report-controls .btn-row{grid-column:1/-1}
-  #p-report .report-controls .btn-row{justify-content:flex-start}
-  .report-heading button,.report-controls button,.report-controls select,.report-trend-action :is(select,button){min-height:44px}
-  .report-date-controls button{min-width:44px}
+  .report-controls{gap:4px}
+  .report-controls .btn,.report-controls select{min-height:36px;padding:4px;font-size:12px}
+  .report-date-controls{gap:2px}
+  .report-date-controls .btn{min-width:24px}
+  .report-heading button,.report-trend-action :is(select,button){min-height:36px}
 }
 #reportGrid .stat{gap:12px;align-items:baseline}
 .report-result-head{display:flex;align-items:center;gap:6px 12px;flex-wrap:wrap;margin-bottom:8px}
 .report-result-head h3{margin:0}
 .report-result-caption{display:flex;align-items:baseline;flex-wrap:wrap;gap:3px 10px;margin-right:auto}
 #reportResult:has(#reportStatsCard:not([hidden])){padding:6px 0 0;border:0;background:transparent}
-#reportResult:has(#reportStatsCard:not([hidden])) #reportTitle{color:var(--text);font-size:14px;font-weight:600;text-transform:none;letter-spacing:0}
+#reportResult:has(#reportStatsCard:not([hidden])) #reportTitle,#reportIntervalTitle{color:var(--text-dim);font-size:13px;font-weight:600;text-transform:none;letter-spacing:0}
 .report-selection{font-size:12px;color:var(--text-dim);font-variant-numeric:tabular-nums}
 .report-load-state{display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text-dim)}
 .report-load-state .spinner{flex:none;margin:0;width:14px;height:14px;border-width:2px}
@@ -273,8 +274,6 @@ input::file-selector-button{font:inherit}
 .report-chart-head{margin-bottom:4px}
 .report-chart-value{margin-left:auto;color:var(--text);white-space:nowrap}
 .report-chart-toolbar{color:var(--text-dim)}
-.report-chart-toolbar h3{margin:0}
-.report-chart-heading{display:flex;align-items:baseline;gap:12px}
 .report-chart-actions{display:flex;align-items:center;gap:8px;border:0;padding:0;min-width:0}
 #reportChartsCard[data-empty] #reportEventStrip,#reportChartsCard[data-empty] .report-plot-overlay{visibility:hidden}
 .report-chart-actions .btn{padding:8px 12px;min-width:36px;transition-property:color,background-color,border-color,opacity}
@@ -694,12 +693,13 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 
       <!-- SLEEP REPORT -->
       <div class="pane" id="p-report">
-        <div class="card">
+        <div class="report-header">
           <div class="report-heading"><h3 data-i18n="nav.report"></h3>
             <div class="report-mode" role="group" data-i18n-aria-label="report.view">
               <button id="reportNightMode" aria-pressed="true" onclick="switchReportView(true)" data-i18n="report.night"></button>
               <button id="reportPeriodMode" aria-pressed="false" onclick="switchReportView(false)" data-i18n="report.period"></button>
             </div>
+            <button class="btn" id="reportRefresh" onclick="loadReport(false,true)"><span data-i18n="common.refresh"></span></button>
           </div>
           <div class="report-controls">
           <div class="row" id="reportPeriodRow" hidden><label for="reportView" data-i18n="report.period"></label><select id="reportView" onchange="loadReport()"><option value="day" hidden data-i18n="report.day"></option><option value="1" data-i18n="report.days7"></option><option value="2" data-i18n="report.days30"></option><option value="3" data-i18n="report.days90"></option><option value="4" data-i18n="report.days180"></option><option value="5" data-i18n="report.days365"></option></select></div>
@@ -713,10 +713,10 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               </div>
             </div>
           </div>
+          <button class="btn" id="reportLatest" onclick="loadReport(true)" title="" data-i18n-title="report.latest"><span data-i18n="common.latest"></span></button>
+          <button class="btn" id="reportChartButton" aria-haspopup="dialog" onclick="document.getElementById('reportChartDialog').showModal()" data-i18n="report.charts" hidden></button>
           <div class="row" id="reportSourceRow" hidden><label for="reportSourceChoice" data-i18n="common.source"></label><select id="reportSourceChoice" onchange="loadReport(true)"><option value="">EDF</option><option value="device">AirSense</option></select></div>
           <div class="row" id="reportOxiChoice" hidden><label for="reportOxiSource" data-i18n="report.oximetrySource"></label><select id="reportOxiSource" onchange="chooseReportOximetry(this.value)" disabled><option value="">--</option></select></div>
-          <button class="btn" id="reportChartButton" aria-haspopup="dialog" onclick="document.getElementById('reportChartDialog').showModal()" data-i18n="report.charts" hidden></button>
-          <div class="btn-row"><button class="btn" id="reportLatest" onclick="loadReport(true)" title="" data-i18n-title="report.latest"><span data-i18n="common.latest"></span></button><button class="btn btn-accent" id="reportRefresh" onclick="loadReport(false,true)"><span data-i18n="common.refresh"></span></button></div>
           </div>
           <div class="msg" id="reportMsg" role="status"></div>
           <p class="report-note" id="reportAvailability" role="status"></p>
@@ -756,9 +756,9 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <h3 id="reportIntervalTitle"><span data-i18n="report.maskIntervals"></span></h3>
           <div id="reportIntervals"></div>
         </div>
-        <div class="card report-plots" id="reportChartsCard" hidden>
+        <div class="report-plots" id="reportChartsCard" hidden>
           <div class="report-chart-toolbar">
-            <div class="report-chart-heading"><h3><span data-i18n="report.charts"></span></h3><span id="reportCursor" aria-live="off"></span></div>
+            <span id="reportCursor" aria-live="off"></span>
             <fieldset class="report-chart-actions" id="reportZoom">
               <button class="btn" id="reportPanLeft" disabled data-i18n-aria-label="report.panEarlier" data-i18n-title="report.panEarlier" onclick="panReportViewport(-1)">&larr;</button>
               <button class="btn" id="reportPanRight" disabled data-i18n-aria-label="report.panLater" data-i18n-title="report.panLater" onclick="panReportViewport(1)">&rarr;</button>
@@ -3887,9 +3887,7 @@ function renderEdfReport(data) {
   uiText(document.getElementById('reportDateButton'), selectedDate ? uiMessage('common.value',
     {value:{date:Date.parse(selectedDate + 'T00:00:00Z'), options:{dateStyle:'medium'}}}) : uiMessage(reportCalendar.days.length ? 'report.latest' : 'report.noRecordings'));
   uiText(document.getElementById('reportTitle'), uiMessage(day ? 'report.nightSummary' : 'report.statistics'));
-  uiText(document.getElementById('reportSelection'), day
-    ? data.day > 0 ? uiMessage('common.value', {value:{date:data.day * 86400000, options:{dateStyle:'medium'}}}) : selectedDate
-    : data.first_day > 0 && data.last_day > 0 ? uiMessage('report.dateRange',
+  uiText(document.getElementById('reportSelection'), !day && data.first_day > 0 && data.last_day > 0 ? uiMessage('report.dateRange',
       {from:{date:data.first_day * 86400000, options:{dateStyle:'medium'}}, to:{date:data.last_day * 86400000, options:{dateStyle:'medium'}}}) : '');
   uiText(document.getElementById('reportNote'), !day && !data.present ? uiMessage('report.noEdf')
     : data.stale ? uiMessage('report.stale') : data.partial ? uiMessage('report.incomplete') : '');
