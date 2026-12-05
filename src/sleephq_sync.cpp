@@ -1017,8 +1017,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     if (!team_id_ && !request([&] { return client_.resolve_team_id(team_id_, &operation); })) return false;
 
     SleepHqOximetry::Journal previous{};
-    bool old_directory;
-    const auto saved = previous.read(storage, journal, old_directory);
+    const auto saved = previous.read(storage, journal);
     if (saved != ExportRecords::State::Missing && saved != ExportRecords::State::Ready) {
         set_error(error, error_size, "oximetry_journal_read"); return false;
     }
@@ -1031,8 +1030,6 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
             set_error(error, error_size, "oximetry_journal_write"); return false;
         }
     }
-    // A CSV already in flight before root uploads keeps its original SD directory.
-    const std::string directory = resume && old_directory && !original ? "." + std::string(path, name - path) : "./";
     char upload_name[sizeof("O2Ring 0000_YYYYMMDDhhmmss.csv")];
     if (previous.ring_number && previous.ring_number <= 10000) {
         const auto number = unsigned(previous.ring_number - 1);
@@ -1050,8 +1047,8 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         }
     }
     progress.import_id = previous.id;
-    struct Match { const char *name, *path; uint64_t size; bool found; };
-    Match match{name, directory.c_str(), size, false};
+    struct Match { const char *name; uint64_t size; bool found; };
+    Match match{name, size, false};
     if (resume) {
         bool more = true;
         for (uint32_t page = 1; more && !match.found; ++page) {
@@ -1059,7 +1056,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
             if (!request([&] { return client_.list_import_files(previous.id, page,
                 [](void *ctx, const aircannect::SleepHqRemoteFile &f) {
                     auto &m = *static_cast<Match *>(ctx);
-                    m.found |= !strcmp(m.name, f.name) && !strcmp(m.path, f.path) && m.size == f.size;
+                    m.found |= !strcmp(m.name, f.name) && !strcmp("./", f.path) && m.size == f.size;
                     return true;
                 }, &match, count, more, &operation); })) return false;
         }
@@ -1082,7 +1079,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         }
         copy_cstr(reader.path, sizeof(reader.path), path);
         if (!reader.open()) { set_error(error, error_size, "source_changed"); return false; }
-        SleepHqUploadRequest upload{previous.id, name, directory.c_str(), nullptr, size, FileReader::read,
+        SleepHqUploadRequest upload{previous.id, name, "./", nullptr, size, FileReader::read,
                                     FileReader::reset, &reader, &operation};
         SleepHqUploadResult result;
         if (!request([&] { return client_.upload_file(upload, result); })) return false;

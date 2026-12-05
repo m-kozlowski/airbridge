@@ -147,8 +147,7 @@ struct Receipts {
         if (receipt == Read::Error) return false;
         Journal prior{};
         if (previous_format && !(d->clean && receipt == Read::Ok)) {
-            bool old_directory;
-            const auto journal = prior.read(sd, (f.receipt + ".import").c_str(), old_directory, &records);
+            const auto journal = prior.read(sd, (f.receipt + ".import").c_str(), &records);
             if (journal != ExportRecords::State::Ready && journal != ExportRecords::State::Missing) return false;
             if (journal == ExportRecords::State::Missing && receipt == Read::Missing) return true;
         }
