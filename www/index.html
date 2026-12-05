@@ -224,10 +224,11 @@ input::file-selector-button{font:inherit}
 .report-channel-options button{flex:none;white-space:nowrap}
 .report-channel-options{display:grid;gap:4px;margin:8px 0;max-width:30rem}
 .report-channel-options>div{display:flex;align-items:center;gap:6px}
-.report-channel-options>div>button:first-child{flex:1;text-align:start}
-.report-channel-options .report-members{padding-inline-start:1rem;flex-wrap:wrap}
+#reportChartDialog label{flex:1;margin:0;padding:5px 0}
+#reportChartDialog{max-height:85dvh}
+#reportChartDialog .btn-row{position:sticky;bottom:0;background:var(--surface);padding-block:6px}
+.report-channel-options .report-members{padding-inline-start:1.5rem;display:grid;gap:0}
 .report-channel-options .btn{padding:4px 9px;font-weight:500}
-.report-channel-options .btn[aria-pressed=true]{background:var(--accent-dim);border-color:var(--accent)}
 .report-channel-options .btn[aria-pressed=false]{color:var(--text-dim)}
 .report-interval{display:flex;align-items:baseline;gap:6px 16px;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--border)}
 .report-interval:last-child{border-bottom:none}
@@ -714,6 +715,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           </div>
           <div class="row" id="reportSourceRow" hidden><label for="reportSourceChoice" data-i18n="common.source"></label><select id="reportSourceChoice" onchange="loadReport(true)"><option value="">EDF</option><option value="device">AirSense</option></select></div>
           <div class="row" id="reportOxiChoice" hidden><label for="reportOxiSource" data-i18n="report.oximetrySource"></label><select id="reportOxiSource" onchange="chooseReportOximetry(this.value)" disabled><option value="">--</option></select></div>
+          <button class="btn" id="reportChartButton" aria-haspopup="dialog" onclick="document.getElementById('reportChartDialog').showModal()" data-i18n="report.charts" hidden></button>
           <div class="btn-row"><button class="btn" id="reportLatest" onclick="loadReport(true)" title="" data-i18n-title="report.latest"><span data-i18n="common.latest"></span></button><button class="btn btn-accent" id="reportRefresh" onclick="loadReport(false,true)"><span data-i18n="common.refresh"></span></button></div>
           </div>
           <div class="msg" id="reportMsg" role="status"></div>
@@ -770,13 +772,21 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <div class="report-inline-status"><span id="reportOxiNote" role="status"></span><button class="btn" id="reportOxiRetry" hidden onclick="retryReportOximetry()" data-i18n="report.retry"></button></div>
           <p class="report-note" id="reportSeriesNote" role="status"></p>
           <button class="btn" id="reportChartRetry" hidden onclick="scheduleReportDraw(true)" data-i18n="report.retry"></button>
-          <details class="report-chart-picker"><summary data-i18n="report.chooseCharts"></summary><div class="report-channel-options" id="reportChannelOptions"></div></details>
           <div class="report-chart-stack" id="reportChartStack">
           <div class="chart-card" id="reportEventCard"><div class="report-chart-head"><button class="report-fold" id="reportEventsFold" aria-expanded="true" onclick="toggleReportFold('Events')" data-i18n="report.events"></button><span id="reportEventsNote" role="status"></span><button class="btn" id="reportEventsRetry" hidden onclick="scheduleReportDraw(true,true,new Set(['Events']))" data-i18n="report.retry"></button></div><canvas id="reportEventStrip" height="76" aria-label="" data-i18n-aria-label="report.respiratoryEvents" tabindex="0"></canvas></div>
           <div id="reportPlots"></div>
           </div>
         </div>
       </div>
+
+      <dialog id="reportChartDialog" class="firmware-dialog" aria-labelledby="reportChartTitle">
+        <h3 id="reportChartTitle" data-i18n="report.charts"></h3>
+        <div class="report-channel-options" id="reportChannelOptions"></div>
+        <form method="dialog" class="btn-row">
+          <button type="button" class="btn" onclick="resetReportChannelOptions()" data-i18n="common.reset"></button>
+          <button class="btn" data-i18n="ota.closeNotes"></button>
+        </form>
+      </dialog>
 
       <!-- CLINICAL -->
       <div class="pane" id="p-clinical">
@@ -2482,9 +2492,9 @@ async function reportArtifactSeries(request, px, signal, publish) {
 const reportChartKeys = ['Events','Flow','pressure','Leak','FlowLim','Snore','MinVent','RespRate','TidVol',
   'SpO2','Pulse','Movement','PI','TgtVent','Ti','IERatio','AlvMinVent'];
 const reportPressureIds = ['Press','EprPress','MaskPress'];
-function readReportChartPrefs() {
+function readReportChartPrefs(defaults = false) {
   let saved;
-  try { saved=JSON.parse(localStorage.getItem('airbridge.report.charts.v1')); } catch {}
+  try { if (!defaults) saved=JSON.parse(localStorage.getItem('airbridge.report.charts.v1')); } catch {}
   const keys=(name,allowed,initial=[])=>new Set((Array.isArray(saved?.[name]) ? saved[name] : initial).filter(k=>allowed.includes(k)));
   return {order:[...new Set([...keys('order',reportChartKeys),...reportChartKeys])],
     hiddenCharts:keys('hiddenCharts',reportChartKeys,['TgtVent','Ti','IERatio','AlvMinVent']),
@@ -2697,6 +2707,7 @@ function renderReportAvailability() {
   const source = reportSource();
   const night = document.getElementById('reportView').value === 'day';
   const edfPeriod=!night && source==='edf';
+  document.getElementById('reportChartButton').hidden = source !== 'edf' || !night;
   document.getElementById('reportOxiChoice').hidden = source !== 'edf' || !night;
   document.getElementById('reportPeriodRow').hidden = night;
   document.getElementById('reportNightMode').setAttribute('aria-pressed',String(night));
@@ -4384,20 +4395,25 @@ function toggleReportFold(key) {
   saveReportChartPrefs(); applyReportChartLayout(); requestMissingReportTracks(key);
 }
 
+function resetReportChannelOptions() {
+  const {order,hiddenCharts,hiddenChannels}=readReportChartPrefs(true);
+  Object.assign(reportPlot,{order,hiddenCharts,hiddenChannels});
+  saveReportChartPrefs(); applyReportChartLayout(); renderReportChannelOptions();
+  scheduleReportDraw(true);
+}
+
 function renderReportChannelOptions() {
   const options=document.getElementById('reportChannelOptions'); options.replaceChildren();
   const rows=[{key:'Events',label:t('report.events')},...reportPlot.rows]
     .sort((a,b)=>reportPlot.order.indexOf(a.key)-reportPlot.order.indexOf(b.key));
   function toggle(parent,set,id,label,key) {
-    const button=document.createElement('button'); button.className='btn';
-    button.dataset.reportFocus='channel:'+id;
-    uiText(button,label); button.setAttribute('aria-pressed',String(!set.has(id)));
-    button.addEventListener('click',()=>{
-      if (!set.delete(id)) set.add(id);
-      button.setAttribute('aria-pressed',String(!set.has(id)));
+    const line=document.createElement('label'), box=document.createElement('input');
+    box.type='checkbox'; box.checked=!set.has(id); box.dataset.reportFocus='channel:'+id;
+    line.append(box,document.createTextNode(label)); parent.append(line);
+    box.addEventListener('change',()=>{
+      if (box.checked) set.delete(id); else set.add(id);
       saveReportChartPrefs(); applyReportChartLayout(); requestMissingReportTracks(key);
     });
-    parent.append(button);
   }
   rows.forEach(({key,label,channels},index)=>{
     const item=document.createElement('div'); options.append(item);
