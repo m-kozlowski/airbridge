@@ -957,6 +957,7 @@ bool evictable(const Job &job) {
     return job.state == JobState::Complete && !job.readers && !remaining_delivery_ms(job, millis());
 }
 bool reclaim_result() {
+    if (ReportArtifact::DayTables::reclaim_downloads()) return true;
     // Called by Memory in any allocating task, including error serialization
     // with this mutex already held. Do not wait or touch SD here.
     if (!mutex || xSemaphoreTake(mutex, 0) != pdTRUE) return false;
@@ -5207,14 +5208,15 @@ struct DayCleanup {
                     reader = __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) != 0;
                     if (reader || artifact_cleanup.rescan || artifact_cleanup.files != SdStorage::files_revision(SdStorage::FileScope::Reports)) return false;
                     if (orphan && !deletion_inventory_current()) return false;
-                    return SdStorage::remove_file(path);
+                    if (!SdStorage::remove_file(path)) return false;
+                    if (orphan && (!strcmp(file.name, "daytab0.bin") || !strcmp(file.name, "daytab1.bin")))
+                        ReportArtifact::DayTables::discard();
+                    return true;
                 });
                 if (!ok) {
                     if (reader) CleanupTrace::stopped("artifact_reader");
                     return Lookup::Failed;
                 }
-                if (orphan && (!strcmp(file.name, "daytab0.bin") || !strcmp(file.name, "daytab1.bin")))
-                    ReportArtifact::DayTables::discard();
                 ++removed; removed_bytes += file.bytes;
             }
             advance(bodies ? Done : RemoveBodies);
@@ -6791,8 +6793,9 @@ bool resolve_artifact(const SdStorage::Session &session, StorageBrowser::Request
     if (!aircannect::hex_decode(operation.selection, 64, digest, sizeof(digest), decoded)) return false;
     char path[192], prefix[96];
     const int length_written = snprintf(prefix, sizeof(prefix), "%s/day", operation.path);
-    if (length_written <= 0 || size_t(length_written) >= sizeof(prefix) ||
-        ReportArtifact::resolve_content(session, prefix, digest, document, path) != ReportArtifact::Lookup::Ready)
+    if (length_written <= 0 || size_t(length_written) >= sizeof(prefix)) return false;
+    ReportArtifact::DayTables::Scope rows(nullptr, prefix);
+    if (ReportArtifact::resolve_content(session, prefix, digest, document, path) != ReportArtifact::Lookup::Ready)
         return false;
     if (!document) {
         check = [](SdStorage::Reader &file) {

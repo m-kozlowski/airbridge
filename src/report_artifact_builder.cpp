@@ -10,6 +10,7 @@
 #include <FS.h>
 #include <mbedtls/sha256.h>
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -154,16 +155,31 @@ struct DayTables::State {
 };
 
 namespace {
-// StorageBrowser also resolves aliases on its own task. Only the day
-// producer may borrow its job's rows, even while that other reader runs.
+DayTables downloads;
 thread_local DayTables::State *active_tables;
-uint32_t bank_writes;
+std::atomic<uint32_t> bank_writes{0};
+std::atomic_flag download_in_use = ATOMIC_FLAG_INIT;
 }  // namespace
-void DayTables::discard() { ++bank_writes; }
-DayTables::~DayTables() {
-    if (state) { state->~State(); aircannect::Memory::free(state); }
+void DayTables::discard() { bank_writes.fetch_add(2); }
+DayTables::~DayTables() { clear(); }
+void DayTables::clear() {
+    if (state) { state->~State(); aircannect::Memory::free(state); state = nullptr; }
 }
-DayTables::Scope::Scope(DayTables *tables) : previous(active_tables) {
+bool DayTables::reclaim_downloads() {
+    if (download_in_use.test_and_set()) return false;
+    const bool reclaimed = downloads.state != nullptr;
+    downloads.clear();
+    download_in_use.clear();
+    return reclaimed;
+}
+DayTables::Scope::Scope(DayTables *tables, const char *download_prefix) : previous(active_tables) {
+    const auto writes = bank_writes.load();
+    if (download_prefix) {
+        // A competing download uses the ordinary bank walk. Neither reader
+        // waits for the other while it has a directory read lease.
+        borrowed = !(writes & 1) && !download_in_use.test_and_set();
+        tables = borrowed ? &downloads : nullptr;
+    }
     if (tables && !tables->state) {
         if (void *memory = aircannect::Memory::alloc_large(sizeof(State), false))
             tables->state = new (memory) State;
@@ -174,13 +190,17 @@ DayTables::Scope::Scope(DayTables *tables) : previous(active_tables) {
     const auto card = SdStorage::card_epoch();
     const auto mount = SdStorage::mount_revision();
     const auto files = SdStorage::files_revision(SdStorage::FileScope::Reports);
-    if (s.card != card || s.mount != mount || s.files != files || s.writes != bank_writes) {
+    const auto day = download_prefix ? table_day(download_prefix) : s.day;
+    if (s.card != card || s.mount != mount || s.files != files || s.writes != writes || s.day != day) {
         for (auto &slot : s.slots) slot.clear();
-        s.card = card; s.mount = mount; s.files = files; s.writes = bank_writes;
-        s.day = 0;
+        s.card = card; s.mount = mount; s.files = files; s.writes = writes;
+        s.day = download_prefix ? day : 0;
     }
 }
-DayTables::Scope::~Scope() { active_tables = previous; }
+DayTables::Scope::~Scope() {
+    active_tables = previous;
+    if (borrowed) download_in_use.clear();
+}
 
 namespace {
 struct DayBankTraits {
@@ -220,10 +240,12 @@ struct DayBankTraits {
             s->complete = bank.state == Lookup::Ready;
         }
     }
-    static void before_write(const char *prefix, unsigned slot) {
-        ++bank_writes;
+    // The single report writer changes which bank is usable when it
+    // truncates the target or finishes its footer.
+    static void writing(const char *prefix, unsigned slot) {
+        const auto revision = ++bank_writes;
         if (active_tables) {
-            active_tables->writes = bank_writes;
+            active_tables->writes = revision;
             if (auto *s = saved(prefix, slot)) s->clear();
         }
     }

@@ -435,9 +435,14 @@ struct Rewrite : Walk<Traits, Io, Cached, BufferRows>, AppendRows<typename Trait
         }
         auto &path = io.path;
         if (!Traits::path(prefix, unsigned(source ^ 1), path)) return false;
+        auto write_boundary = [&](uint64_t at, const uint8_t *data, size_t size, bool finish) {
+            if constexpr (BufferRows) Traits::writing(prefix, source ^ 1);
+            const bool ok = output.put(session, path, at, data, size, cancelled, context, finish);
+            if constexpr (BufferRows) Traits::writing(prefix, source ^ 1);
+            return ok;
+        };
         if (phase == Header) {
-            if constexpr (BufferRows) Traits::before_write(prefix, source ^ 1);
-            if (!output.put(session, path, 0, header, sizeof(header), cancelled, context)) return false;
+            if (!write_boundary(0, header, sizeof(header), false)) return false;
             whole.reset();
             if (!whole.add(header, sizeof(header))) return false;
             offset = written = pending_input = 0; phase = Copy; return false;
@@ -470,7 +475,7 @@ struct Rewrite : Walk<Traits, Io, Cached, BufferRows>, AppendRows<typename Trait
             uint8_t hash[32];
             if (!whole.snapshot(hash)) return false;
             const uint64_t bytes = HEADER_BYTES + uint64_t(written) * ROW_BYTES;
-            if (!output.put(session, path, bytes, hash, sizeof(hash), cancelled, context, true)) return false;
+            if (!write_boundary(bytes, hash, sizeof(hash), true)) return false;
             rows.reset(); whole.reset(); offset = 0; validated_header = false;
             walk_phase = unsigned(source ^ 1); banks[source ^ 1] = {};
             phase = Check; return false;
