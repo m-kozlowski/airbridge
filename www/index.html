@@ -2194,17 +2194,24 @@ function decodeReportRanges(response, buffer, ranges, bytes, full) {
   return parts;
 }
 
+function forwardAbort(parent, controller) {
+  const abort = () => controller.abort(parent.reason);
+  if (parent?.aborted) abort();
+  else parent?.addEventListener('abort',abort,{once:true});
+  return () => parent?.removeEventListener('abort',abort);
+}
+
 // A viewport can release its series while the next viewport still needs a GET.
 function reportRangeTransfer(owner, needed, batch) {
   if (!needed || !owner || !reportController) return {signal:owner};
   const controller = new AbortController();
-  const abort = () => controller.abort();
-  const release = () => owner.removeEventListener('abort',abort);
-  owner.addEventListener('abort',abort,{once:true});
-  return {signal:AbortSignal.any([controller.signal,reportController.signal]), release,
+  const detachOwner = forwardAbort(owner,controller);
+  const detachNight = forwardAbort(reportController.signal,controller);
+  return {signal:controller.signal,
+    release() { detachOwner(); detachNight(); },
     replaceView(view) {
-      if (view && needed(view,batch)) release();
-      else abort();
+      if (view && needed(view,batch)) detachOwner();
+      else controller.abort();
     }};
 }
 
@@ -2690,7 +2697,8 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
       cancelJob(read.job);
       finish(combined.reason || new DOMException('Report request cancelled', 'AbortError'));
     };
-    const combined = AbortSignal.any([signal, controller.signal]);
+    const detach = forwardAbort(signal,controller);
+    const combined = controller.signal;
     combined.addEventListener('abort', abort, {once:true});
     reportReads[slot] = read;
 
@@ -2703,6 +2711,7 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
     function finish(error, data) {
       if (done) return;
       done = true;
+      detach();
       combined.removeEventListener('abort', abort);
       if (reportReads[slot] === read) delete reportReads[slot];
       if (error) reject(error); else resolve(data);
@@ -2740,10 +2749,12 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
     async function attempt() {
       if (read.busy || combined.aborted || generation !== reportGeneration) return;
       read.busy = true;
+      const attemptController = new AbortController();
+      const detachRequest = forwardAbort(combined,attemptController);
+      const detachTimeout = forwardAbort(AbortSignal.timeout(15000),attemptController);
       try {
         const snapshot = reportJobs;
-        const requestSignal = AbortSignal.any([combined, AbortSignal.timeout(15000)]);
-        const r = await api('/api/report?source=edf&' + (read.job ? 'job=' + encodeURIComponent(read.job) : query) + scope, {signal:requestSignal});
+        const r = await api('/api/report?source=edf&' + (read.job ? 'job=' + encodeURIComponent(read.job) : query) + scope, {signal:attemptController.signal});
         if (!r) throw new Error('request_cancelled');
         const data = await r.json();
         if (combined.aborted || generation !== reportGeneration) {
@@ -2763,7 +2774,7 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
           return;
         }
       } catch(e) { finish(e); return; }
-      finally { read.busy = false; }
+      finally { detachRequest(); detachTimeout(); read.busy = false; }
       // Completion can be pushed before the HTTP 202/body reaches the browser.
       observe();
     }
@@ -3703,7 +3714,8 @@ async function loadSelectedReportStats() {
   const s=reportPlot.summary;
   if (!reportPlot.subset || !reportPlot.hiddenSessions.size || reportPlot.selectedStats || !s) return;
   const controller=new AbortController(); reportPlot.statsRead=controller;
-  const signal=AbortSignal.any([controller.signal,reportController.signal]), manifest=s.artifact_manifest;
+  const detach = forwardAbort(reportController.signal,controller);
+  const signal=controller.signal, manifest=s.artifact_manifest;
   uiText(note,uiMessage('common.loading'));
   try {
     const channels=await readSessionHistograms(s,manifest,reportPlot.hiddenSessions,signal);
@@ -3714,7 +3726,7 @@ async function loadSelectedReportStats() {
     uiText(note,'');
   } catch(e) {
     if (!signal.aborted) { uiText(note,uiMessage('report.statsFailed')); retry.hidden=false; }
-  }
+  } finally { detach(); }
 }
 
 function reportOxiPlots(channels, view, px) {
@@ -4423,9 +4435,11 @@ async function drainReportSeries() {
   const allHidden = !reportSessionRange();
   document.getElementById('reportChartRetry').hidden = true;
   const note = document.getElementById('reportSeriesNote'); uiText(note, uiMessage(allHidden ? 'report.noSessions' : 'report.chartLoading'));
+  request.controller = new AbortController();
+  const night = reportController.signal;
+  const detach = forwardAbort(night,request.controller);
+  const signal = request.controller.signal;
   try {
-    request.controller = new AbortController();
-    const signal = AbortSignal.any([reportController.signal,request.controller.signal]);
     // All plot cards share this box geometry, including before channels mount.
     const plotStyle = getComputedStyle(document.getElementById('reportEventCard'));
     const inset = ['paddingLeft','paddingRight','borderLeftWidth','borderRightWidth']
@@ -4452,7 +4466,7 @@ async function drainReportSeries() {
       reportPlot.historyPending = false;
       loadReportHistory(reportPlot.summary.day,request.generation);
     }
-    if (!request.retry && !data.channels.some(c=>c.error) && data.channels.some(c=>c.segments.length)) reportPlot.afterDraw = {request,signal};
+    if (!request.retry && !data.channels.some(c=>c.error) && data.channels.some(c=>c.segments.length)) reportPlot.afterDraw = {request,signal:night};
   } catch(e) {
     if (request.generation === reportGeneration && request.serial === reportPlot.serial && e.name !== 'AbortError') {
       reportPlot.pending = null;
@@ -4460,6 +4474,7 @@ async function drainReportSeries() {
       document.getElementById('reportChartRetry').hidden = false;
     }
   } finally {
+    detach();
     if (reportPlot.flight === request) reportPlot.flight = null;
     if (reportPlot.pendingOxi) scheduleReportDraw();
     drainReportSeries();
@@ -4557,44 +4572,47 @@ function presentReportChannels(data) {
 async function prefetchReportPublications(request, parent) {
   reportPlot.prefetch?.abort();
   const controller = new AbortController(); reportPlot.prefetch = controller;
-  const signal = AbortSignal.any([parent,controller.signal]);
-  const dataset = reportPlot.summary.artifact_manifest.dataset;
-  const current = reportPlot.summary.artifact_manifest;
-  // Adjacent blocks precede other days, using the visible LOD rather than a
-  // widened viewport which could silently select a different resolution.
-  for (const artifact of current.artifacts) {
-    if (reportPlot.hiddenSessions.has(artifact.session)) continue;
-    if (signal.aborted || reportPlot.gesture || reportLoading) return;
-    const all = await reportArtifactTracks(current,artifact,signal);
-    const tracks = all.filter(track => reportTrackVisible(track)
-        && (!reportPlot.oxi?.device || !['SpO2','Pulse'].includes(track.id)));
-    const width=request.view[1]-request.view[0], axis=reportPlot.full;
-    for (const range of [[Math.max(axis[0],request.view[0]-width),request.view[0]],
-      [request.view[1],Math.min(axis[1],request.view[1]+width)]]) {
-      if (range[1]>range[0]) await reportArtifactTrackBlocks(current,artifact,all,tracks,range,request.px || 800,signal);
+  const detach = forwardAbort(parent,controller);
+  try {
+    const signal = controller.signal;
+    const dataset = reportPlot.summary.artifact_manifest.dataset;
+    const current = reportPlot.summary.artifact_manifest;
+    // Adjacent blocks precede other days, using the visible LOD rather than a
+    // widened viewport which could silently select a different resolution.
+    for (const artifact of current.artifacts) {
+      if (reportPlot.hiddenSessions.has(artifact.session)) continue;
+      if (signal.aborted || reportPlot.gesture || reportLoading) return;
+      const all = await reportArtifactTracks(current,artifact,signal);
+      const tracks = all.filter(track => reportTrackVisible(track)
+          && (!reportPlot.oxi?.device || !['SpO2','Pulse'].includes(track.id)));
+      const width=request.view[1]-request.view[0], axis=reportPlot.full;
+      for (const range of [[Math.max(axis[0],request.view[0]-width),request.view[0]],
+        [request.view[1],Math.min(axis[1],request.view[1]+width)]]) {
+        if (range[1]>range[0]) await reportArtifactTrackBlocks(current,artifact,all,tracks,range,request.px || 800,signal);
+      }
     }
-  }
-  const day = reportPlot.summary.day;
-  const days = [...reportCalendar.days].filter(d => d.publication && !d.stale && d.day !== day);
-  const previous = days.filter(d => d.day < day).at(-1), next = days.find(d => d.day > day);
-  const selected = [...new Set([previous,next,...days.slice(-14).reverse()].filter(Boolean))];
-  for (const item of selected) {
-    if (signal.aborted || request.generation !== reportGeneration || request.serial !== reportPlot.serial
-        || reportPlot.gesture || reportLoading || lastStatus.report_available !== true) return;
-    const buffer = await reportArtifactBytes(dataset,item.publication,true,signal);
-    const manifest = JSON.parse(new TextDecoder().decode(buffer));
-    if (manifest.dataset !== dataset) return;
-    await reportStoreBinary('tile2-day:'+dataset+':'+manifest.day,manifest);
-    for (const group of manifest.event_groups || []) await reportArtifactBytes(dataset,group,true,signal);
-    const sessions = manifest.summary.sessions.filter(s => Number.isFinite(s.start_ms) && Number.isFinite(s.end_ms));
-    if (!sessions.length) continue;
-    const range = [Math.min(...sessions.map(s => s.start_ms)),Math.max(...sessions.map(s => s.end_ms))];
-    for (const artifact of manifest.artifacts) {
-      if (signal.aborted || reportPlot.gesture) return;
-      const all=await reportArtifactTracks(manifest,artifact,signal);
-      await reportArtifactTrackBlocks(manifest,artifact,all,all.filter(reportTrackVisible),range,800,signal);
+    const day = reportPlot.summary.day;
+    const days = [...reportCalendar.days].filter(d => d.publication && !d.stale && d.day !== day);
+    const previous = days.filter(d => d.day < day).at(-1), next = days.find(d => d.day > day);
+    const selected = [...new Set([previous,next,...days.slice(-14).reverse()].filter(Boolean))];
+    for (const item of selected) {
+      if (signal.aborted || request.generation !== reportGeneration || request.serial !== reportPlot.serial
+          || reportPlot.gesture || reportLoading || lastStatus.report_available !== true) return;
+      const buffer = await reportArtifactBytes(dataset,item.publication,true,signal);
+      const manifest = JSON.parse(new TextDecoder().decode(buffer));
+      if (manifest.dataset !== dataset) return;
+      await reportStoreBinary('tile2-day:'+dataset+':'+manifest.day,manifest);
+      for (const group of manifest.event_groups || []) await reportArtifactBytes(dataset,group,true,signal);
+      const sessions = manifest.summary.sessions.filter(s => Number.isFinite(s.start_ms) && Number.isFinite(s.end_ms));
+      if (!sessions.length) continue;
+      const range = [Math.min(...sessions.map(s => s.start_ms)),Math.max(...sessions.map(s => s.end_ms))];
+      for (const artifact of manifest.artifacts) {
+        if (signal.aborted || reportPlot.gesture) return;
+        const all=await reportArtifactTracks(manifest,artifact,signal);
+        await reportArtifactTrackBlocks(manifest,artifact,all,all.filter(reportTrackVisible),range,800,signal);
+      }
     }
-  }
+  } finally { detach(); }
 }
 
 function applyReportChartLayout() {
@@ -5249,7 +5267,8 @@ function wakeClinicalRequests() {
 
 async function settingsRequest(options, endpoint = '/api/settings', query = '') {
   const controller = new AbortController();
-  const signal = options?.signal ? AbortSignal.any([options.signal, controller.signal]) : controller.signal;
+  const detach = forwardAbort(options?.signal,controller);
+  const signal = controller.signal;
   const timer = setTimeout(() => controller.abort(new Error('settings_timeout')), 35000);
   let wake = null;
   const changed = () => { if (wake) { const resolve = wake; wake = null; resolve(); } };
@@ -5282,6 +5301,7 @@ async function settingsRequest(options, endpoint = '/api/settings', query = '') 
     return data;
   } finally {
     clearTimeout(timer);
+    detach();
     signal.removeEventListener('abort', changed);
     clinicalWaiters.delete(changed);
   }
