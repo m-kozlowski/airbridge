@@ -58,6 +58,9 @@ jobs:
             platformio=="$PLATFORMIO_VERSION"
 
       - name: Build firmware artifacts
+        env:
+          OTA_MIGRATE_FROM: ${{ vars.OTA_MIGRATE_FROM }}
+          OTA_MIGRATE_TO: ${{ vars.OTA_MIGRATE_TO }}
         run: |
           .ci-venv/bin/python python/tools/build_release.py \
             --pio .ci-venv/bin/pio \

@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <string_view>
 #include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <esp_freertos_hooks.h>
@@ -202,8 +203,41 @@ std::shared_ptr<ReleaseNotes> fetch_release_notes(const char *manifest_url,
     return notes;
 }
 
-void check_task(void *argument) {
-    uint32_t generation = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(argument));
+bool fetch_manifest(const char *url, uint32_t &generation, OtaRelease::Manifest &manifest,
+                    char error[OtaRelease::ERROR_MAX], char (*migration)[OtaRelease::URL_MAX] = nullptr) {
+    uint8_t *buffer = nullptr;
+    size_t length = 0;
+    OtaUrl::Error transport_error;
+    bool ok = OtaUrl::fetch(url, buffer, MANIFEST_MAX_BYTES, length, transport_error,
+                            operation_allowed, &generation);
+    if (ok) {
+        ok = OtaRelease::parse_manifest(reinterpret_cast<char *>(buffer), length,
+                                        AB_OTA_RELEASE_TARGET, manifest, error, url, migration);
+    } else {
+        snprintf(error, OtaRelease::ERROR_MAX, "%s",
+                 transport_error.code[0] ? transport_error.code : "manifest_fetch_failed");
+    }
+    heap_caps_free(buffer);
+    return ok;
+}
+
+std::string_view url_for_log(std::string_view url) {
+    url = url.substr(0, url.find_first_of("?#"));
+    const size_t authority = url.find("://") + 3;
+    const size_t path = url.find('/', authority);
+    const size_t at = url.rfind('@', path);
+    return at == url.npos ? url : url.substr(at + 1);
+}
+
+bool usable_destination(const char *url, uint32_t &generation) {
+    std::unique_ptr<OtaRelease::Manifest> probe(new(std::nothrow) OtaRelease::Manifest);
+    char error[OtaRelease::ERROR_MAX];
+    if (!probe || !fetch_manifest(url, generation, *probe, error)) return false;
+    char resolved[OtaRelease::URL_MAX];
+    return OtaRelease::resolve_artifact_url(url, probe->artifact.url, resolved, sizeof(resolved));
+}
+
+void check_release(uint32_t generation) {
     char url[sizeof(work_url)] = {};
     if (lock()) {
         snprintf(url, sizeof(url), "%s", work_url);
@@ -211,28 +245,25 @@ void check_task(void *argument) {
     }
     if (!operation_allowed(&generation)) {
         finish_check(generation, nullptr, nullptr, false, nullptr);
-        vTaskDelete(nullptr);
         return;
     }
 
-    uint8_t *buffer = nullptr;
-    size_t length = 0;
-    OtaUrl::Error transport_error;
     if (!OxiBle::release_memory(BLE_PAUSE_TIMEOUT_MS)) {
         finish_check(generation, nullptr, nullptr, false, "ble_memory_busy");
-        vTaskDelete(nullptr);
         return;
     }
 
-    bool fetched = OtaUrl::fetch(url, buffer, MANIFEST_MAX_BYTES, length,
-                                transport_error,
-                                operation_allowed, &generation);
     OtaRelease::Manifest manifest;
     char manifest_error[OtaRelease::ERROR_MAX] = {};
-    bool parsed = fetched && OtaRelease::parse_manifest(
-        (char *)buffer, length, AB_OTA_RELEASE_TARGET,
-        manifest, manifest_error);
-    heap_caps_free(buffer);
+    char migration[OtaRelease::URL_MAX] = {};
+    bool parsed = fetch_manifest(url, generation, manifest, manifest_error, &migration);
+    OtaRelease::Artifact resolved = manifest.artifact;
+    const char *invalid = parsed ? nullptr : manifest_error;
+    if (parsed && !OtaRelease::resolve_artifact_url(
+            url, manifest.artifact.url, resolved.url, sizeof(resolved.url))) {
+        invalid = "artifact_url_invalid";
+    }
+    const bool migrate = !invalid && migration[0] && usable_destination(migration, generation);
 
     bool newer = false;
     const bool comparable = parsed && OtaRelease::is_newer(airbridge_version(), manifest.version, newer);
@@ -246,38 +277,40 @@ void check_task(void *argument) {
         notes.reset();
         restored = OxiBle::restore_memory(BLE_PAUSE_TIMEOUT_MS);
     }
-    if (!fetched || !restored) {
+    if (!restored) {
         notes.reset();
         finish_check(generation, nullptr, nullptr, false,
-                     !restored ? "ble_restore_failed" :
-                     transport_error.code[0] ? transport_error.code
-                                             : "manifest_fetch_failed");
-        vTaskDelete(nullptr);
+                     "ble_restore_failed");
         return;
     }
 
-    if (!parsed) {
-        notes.reset();
-        finish_check(generation, nullptr, nullptr, false, manifest_error);
-        vTaskDelete(nullptr);
+    if (invalid) {
+        finish_check(generation, parsed ? &manifest : nullptr, nullptr, false, invalid);
         return;
     }
-
-    OtaRelease::Artifact resolved = manifest.artifact;
-    if (!OtaRelease::resolve_artifact_url(
-            url, manifest.artifact.url, resolved.url, sizeof(resolved.url))) {
-        notes.reset();
-        finish_check(generation, &manifest, nullptr, false,
-                     "artifact_url_invalid");
-        vTaskDelete(nullptr);
-        return;
+    if (migrate) {
+        Config::Guard guard;
+        if (operation_allowed(&generation) && Config::get().update_url == url) {
+            if (Config::migrate_update_url(url, migration)) {
+                config_changed();
+                const auto from = url_for_log(url);
+                const auto to = url_for_log(migration);
+                Log::logf(CAT_OTA, LOG_INFO, "update URL migrated from=%.*s to=%.*s\n",
+                          static_cast<int>(from.size()), from.data(),
+                          static_cast<int>(to.size()), to.data());
+            } else {
+                Log::logf(CAT_OTA, LOG_WARN, "could not save migrated update URL\n");
+            }
+        }
     }
-
-    const esp_partition_t *partition = esp_ota_get_next_update_partition(nullptr);
-    bool installable = partition && resolved.image_size <= partition->size;
-    finish_check(generation, &manifest, &resolved, available,
-                 !installable ? "artifact_too_large" : nullptr,
+    const auto *partition = esp_ota_get_next_update_partition(nullptr);
+    const bool fits = partition && resolved.image_size <= partition->size;
+    finish_check(generation, &manifest, &resolved, available, fits ? nullptr : "artifact_too_large",
                  comparable, std::move(notes));
+}
+
+void check_task(void *argument) {
+    check_release(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(argument)));
     vTaskDelete(nullptr);
 }
 
@@ -537,6 +570,7 @@ std::shared_ptr<const ReleaseNotes> release_notes(uint32_t id) {
 }
 
 void init() {
+    Config::Guard guard;
     auto &cfg = Config::get();
     esp_ota_mark_app_valid_cancel_rollback();
     if (!mutex) mutex = xSemaphoreCreateRecursiveMutex();
@@ -644,6 +678,7 @@ void handle() {
 }
 
 bool request_check(const char **error) {
+    Config::Guard guard;
     auto &cfg = Config::get();
     if (error) *error = nullptr;
     if (!mutex || !lock()) {
@@ -711,6 +746,7 @@ bool request_install(const char **error, const char *url) {
 }
 
 void config_changed() {
+    Config::Guard guard;
     auto &cfg = Config::get();
     if (!lock()) return;
     // Keep the worker's lease until it exits; invalidation cancels its fetch.

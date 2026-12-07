@@ -146,6 +146,7 @@ def write_release_manifest(
     output_dir: pathlib.Path,
     version: str,
     targets: dict[str, dict[str, object]],
+    migrate_url: list[str] | None = None,
 ) -> pathlib.Path:
     manifest = {
         "schema": MANIFEST_SCHEMA,
@@ -154,6 +155,8 @@ def write_release_manifest(
         "release_notes_url": f"airbridge-{filename_component(version)}-RELEASE_NOTES.md",
         "targets": targets,
     }
+    if migrate_url:
+        manifest["migrate_url"] = {"from": migrate_url[0], "to": migrate_url[1]}
     path = output_dir / MANIFEST_FILENAME
     path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     return path
@@ -181,7 +184,18 @@ def parse_args() -> argparse.Namespace:
         "--output", type=pathlib.Path, default=PROJECT_DIR / "dist",
         help="artifact output directory",
     )
-    return parser.parse_args()
+    parser.add_argument("--migrate-url", nargs="+", metavar="URL",
+                        help="TO or FROM TO; omitted FROM matches any source")
+    args = parser.parse_args()
+    if args.migrate_url:
+        if len(args.migrate_url) == 1:
+            args.migrate_url.insert(0, "*")
+        elif len(args.migrate_url) != 2:
+            parser.error("--migrate-url expects TO or FROM TO")
+    elif new := os.getenv("OTA_MIGRATE_TO"):
+        args.migrate_url = [os.getenv("OTA_MIGRATE_FROM") or "*", new]
+
+    return args
 
 
 def main() -> None:
@@ -203,7 +217,7 @@ def main() -> None:
             firmware_path, initial_image_path, output_dir, environment_name, version
         )
 
-    write_release_manifest(output_dir, version, targets)
+    write_release_manifest(output_dir, version, targets, args.migrate_url)
     write_checksums(output_dir)
     print(
         f"packaged {version} ({commit[:12]}) for "

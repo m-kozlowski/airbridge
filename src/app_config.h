@@ -85,6 +85,7 @@ namespace Config {
     void init();
     void load();
     bool save(const char **error = nullptr);
+    bool migrate_update_url(const char *from, const char *to);
     uint32_t revision(Section section = Section::All);
     void reset_defaults();
 
@@ -101,12 +102,8 @@ namespace Config {
 
     class Guard {
     public:
-#if AB_WIREGUARD_ENABLED
         Guard();
         ~Guard();
-#else
-        Guard() = default;
-#endif
         Guard(const Guard &) = delete;
         Guard &operator=(const Guard &) = delete;
     };

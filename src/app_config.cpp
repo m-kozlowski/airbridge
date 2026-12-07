@@ -10,9 +10,9 @@
 #include <initializer_list>
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
+#include <freertos/semphr.h>
 #if AB_WIREGUARD_ENABLED
 #include "string_util.h"
-#include <freertos/semphr.h>
 #endif
 
 #define CFG_DEFAULT_TCP_PORT    23
@@ -130,11 +130,8 @@ static const KVEntry kv_table[] = {
 #endif
 };
 
-#if AB_WIREGUARD_ENABLED
 static StaticSemaphore_t config_mutex_storage;
 static SemaphoreHandle_t config_mutex = nullptr;
-static aircannect::WireguardConfig saved_wireguard, published_wireguard;
-static uint32_t wireguard_revision = 0;
 
 Config::Guard::Guard() {
     if (config_mutex) xSemaphoreTakeRecursive(config_mutex, portMAX_DELAY);
@@ -143,6 +140,10 @@ Config::Guard::Guard() {
 Config::Guard::~Guard() {
     if (config_mutex) xSemaphoreGiveRecursive(config_mutex);
 }
+
+#if AB_WIREGUARD_ENABLED
+static aircannect::WireguardConfig saved_wireguard, published_wireguard;
+static uint32_t wireguard_revision = 0;
 
 static void publish_wireguard() {
     auto parsed = cfg.wireguard;
@@ -195,9 +196,7 @@ static void apply_defaults() {
 }
 
 void Config::init() {
-#if AB_WIREGUARD_ENABLED
     config_mutex = xSemaphoreCreateRecursiveMutexStatic(&config_mutex_storage);
-#endif
     apply_defaults();
     prefs.begin("airbridge", false);
 }
@@ -381,6 +380,19 @@ static bool store_onboarding_marker() {
     if (!onboarding_stored)
         onboarding_stored = prefs.putBool("onboard", onboarding_done) == 1;
     return onboarding_stored;
+}
+
+bool Config::migrate_update_url(const char *from, const char *to) {
+    Guard guard;
+    if (cfg.update_url != from) return false;
+    String replacement(to);
+    if (!replacement.length() || replacement.length() != strlen(to) ||
+        !store_onboarding_marker() ||
+        prefs.putString("update_url", to) != replacement.length()) return false;
+    cfg.update_url = std::move(replacement);
+    __atomic_add_fetch(&section_revisions[static_cast<size_t>(Section::Updates)], 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&config_revision, 1, __ATOMIC_RELEASE);
+    return true;
 }
 
 bool Config::save(const char **reason) {

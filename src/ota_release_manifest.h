@@ -22,7 +22,9 @@ struct Manifest {
 };
 
 bool parse_manifest(char *json, size_t json_len, const char *target,
-                    Manifest &manifest, char error[ERROR_MAX]);
+                    Manifest &manifest, char error[ERROR_MAX],
+                    const char *configured_url = nullptr,
+                    char (*migration_url)[URL_MAX] = nullptr);
 
 bool is_newer(const char *current_version, const char *release_version,
               bool &newer);

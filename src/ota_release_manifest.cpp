@@ -205,13 +205,20 @@ bool join_url(char *output, size_t capacity, const char *prefix,
 }  // namespace
 
 bool parse_manifest(char *json, size_t json_len, const char *target,
-                    Manifest &manifest, char error[ERROR_MAX]) {
+                    Manifest &manifest, char error[ERROR_MAX],
+                    const char *configured_url,
+                    char (*migration_url)[URL_MAX]) {
     manifest = {};
+    if (migration_url) (*migration_url)[0] = 0;
     if (error) error[0] = '\0';
     if (!json || json_len == 0 || !target || !*target || !error) return false;
 
     aircannect::JsonAllocator allocator;
     JsonDocument filter(&allocator);
+    if (migration_url) {
+        filter["migrate_url"]["from"] = true;
+        filter["migrate_url"]["to"] = true;
+    }
     filter["schema"] = true;
     filter["product"] = true;
     filter["version"] = true;
@@ -285,6 +292,19 @@ bool parse_manifest(char *json, size_t json_len, const char *target,
         !(notes_url[0] == '/' && notes_url[1] == '/')) {
         snprintf(manifest.release_notes_url, sizeof(manifest.release_notes_url),
                  "%s", notes_url);
+    }
+
+    if (configured_url && migration_url) {
+        JsonString from = root["migrate_url"]["from"].as<JsonString>();
+        JsonString to = root["migrate_url"]["to"].as<JsonString>();
+        const char *url = to.c_str();
+        if (!from.isNull() && from.size() == strlen(from.c_str()) &&
+            (strcmp(from.c_str(), "*") == 0 || strcmp(from.c_str(), configured_url) == 0) &&
+            !to.isNull() && to.size() < URL_MAX && to.size() == strlen(url) &&
+            valid_url_text(url) && absolute_http_url(url) && strcmp(configured_url, url) != 0 &&
+            !(strncasecmp(configured_url, "https://", 8) == 0 && strncasecmp(url, "http://", 7) == 0)) {
+            memcpy(*migration_url, url, to.size() + 1);
+        }
     }
 
     snprintf(manifest.version, sizeof(manifest.version), "%s", version);
