@@ -215,23 +215,32 @@ struct Recording {
     }
 } files[2]; // One UDP stream and one connected BLE peripheral.
 
+std::atomic<unsigned> lost{};
+
 Result append(const Sample &s, uint32_t now, const Segment &axis) {
     auto &f = files[s.ble];
     const auto zone = OximetryCsv::timezone_offset(s.utc);
     const auto offset = axis.paired ? axis.offset : zone;
     const int64_t night = (int64_t(s.utc) + zone - 43200) / 86400;
-    if (f.buf && (memcmp(f.peer, s.peer, sizeof(s.peer)) || !s.utc || s.epoch_ms() < f.last_utc ||
-                  s.tick - f.first >= DayMs || s.tick - f.last >= GapMs || f.night != night ||
-                  f.offset != offset || f.segment != axis.id || f.poll_ms != s.poll_ms)) {
+    const bool split = f.buf && (memcmp(f.peer, s.peer, sizeof(s.peer)) || !s.utc || s.epoch_ms() < f.last_utc ||
+                                 s.tick - f.first >= DayMs || s.tick - f.last >= GapMs || f.night != night ||
+                                 f.offset != offset || f.segment != axis.id || f.poll_ms != s.poll_ms);
+    if (!s.utc || ((!f.buf || split) && !s.measured()))
+        return split ? f.store(now, true) : Result::Idle;
+
+    char row[112];
+    const auto n = OximetryCsv::format_row(row, s.utc, s.ms, offset, s.oxygen, s.pulse, s.motion, s.pi);
+    if (!n) {
+        ++lost;
+        return Result::Idle;
+    }
+
+    if (split) {
         const auto result = f.store(now, true);
         if (result != Result::Idle) return result;
     }
-    if (!s.utc || (!f.buf && !s.measured())) return Result::Idle;
     if (!f.buf && !f.start(s, night, offset, axis.paired, now)) return Result::Error;
     f.segment = axis.id;
-    char row[112];
-    const auto n = OximetryCsv::format_row(row, s.utc, s.ms, offset, s.oxygen, s.pulse, s.motion, s.pi);
-    if (!n) return Result::Error;
     if (f.used + n > WRITE_CHUNK_BYTES) {
         const auto result = f.store(now, false);
         if (result != Result::Idle) return result;
@@ -245,7 +254,6 @@ Result append(const Sample &s, uint32_t now, const Segment &axis) {
 }
 
 QueueHandle_t input[2]{}; // UDP and BLE keep independent FIFO order across SD retries.
-std::atomic<unsigned> lost{};
 bool recovered = false;
 uint32_t next_recovery = 0;
 
