@@ -348,6 +348,7 @@ public:
     bool read_at(uint64_t offset, uint8_t *data, size_t length);
     size_t read(uint8_t *data, size_t length);
     void close();
+    uint64_t position() const { return offset_; }
     uint64_t size() const { return size_; }
     int64_t modified() const { return modified_; }
     explicit operator bool() const { return handle_ != 0; }

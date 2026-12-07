@@ -143,7 +143,7 @@ public:
     uint32_t started_ms = millis();
     const char *failure = nullptr;
     log_level_t failure_level = LOG_WARN;
-    char failure_path[256] = {};
+    char failure_context[256] = {};
     ZipEntry *entries = nullptr;
     size_t entry_count = 0, entry_capacity = 0;
     size_t selected_count = 0;
@@ -182,13 +182,14 @@ public:
     }
 
     void report(log_level_t level, const char *result) const {
-        Log::logf(CAT_STORAGE, level, "%s %s made=%u out=%u ms=%u path=%s\n",
+        Log::logf(CAT_STORAGE, level, "%s %s made=%u out=%u ms=%u %s%s\n",
             kind_name(request.kind), result, unsigned(produced.load()),
             unsigned(consumed.load()), unsigned(uint32_t(millis() - started_ms)),
-            *failure_path ? failure_path : request.path);
+            *failure_context ? "" : "path=", *failure_context ? failure_context : request.path);
     }
 
-    bool fail(const char *reason, const char *path = nullptr) {
+    bool fail(const char *reason, const char *path = nullptr, uint64_t offset = 0,
+              size_t expected = 0, size_t actual = 0) {
         if (!failure) {
             failure = reason;
             if (cancelled.load()) {
@@ -198,7 +199,12 @@ public:
                 failure = "storage_revoked";
                 failure_level = LOG_DEBUG;
             }
-            if (path) snprintf(failure_path, sizeof(failure_path), "%s", path);
+            const size_t prefix = expected && failure_level == LOG_WARN
+                ? snprintf(failure_context, sizeof(failure_context), "offset=%llu expected=%u read=%u path=",
+                           (unsigned long long)offset, unsigned(expected), unsigned(actual))
+                : snprintf(failure_context, sizeof(failure_context), "path=");
+            const size_t room = sizeof(failure_context) - prefix;
+            snprintf(failure_context + prefix, room, "%.*s", int(room - 1), path ? path : request.path);
         }
         return false;
     }
@@ -593,7 +599,10 @@ bool copy_file(Job &job, uint32_t *checksum = nullptr,
             SdStorage::put_le16(block + 3, uint16_t(~count));
             if (!job.emit(block, sizeof(block))) return false;
         }
-        if (!job.checkpoint() || file.read(buffer, count) != count) return job.fail("file_read_failed", path);
+        if (!job.checkpoint()) return false;
+        const auto offset = file.position();
+        if (count && !file.read_at(offset, buffer, count))
+            return job.fail("file_read_failed", path, offset, count, file.position() - offset);
         if (!job.emit(buffer, count)) return false;
         if (checksum) crc = crc32_ieee_update(crc, buffer, count);
         remaining -= count;
