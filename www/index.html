@@ -1982,7 +1982,7 @@ async function timeAction(action) {
 }
 
 let reportGeneration = 0;
-let reportController = null, reportJobs = null, reportPublishedSource = null;
+let reportController = null, reportJobs = null, reportPublishedSource = null, reportPublishedAvailable = null;
 let reportDataRevision = null, reportArtifactRevision = null, reportDataEpoch = 0, reportLoading = false, reportDirty = false, reportRefreshQueued = false;
 const reportReads = {};
 let reportArchiveRevision = 0, reportArchiveId = null;
@@ -2655,7 +2655,13 @@ function applyReportStatus(d) {
     // A selected night can ask its owner directly using the displayed calendar.
     reportCalendar.publicationsChanged = true;
   }
+  const availableAgain = reportPublishedAvailable === false && d.report_available === true;
+  if (d.report_available !== undefined) reportPublishedAvailable = d.report_available;
   renderReportAvailability();
+  if (availableAgain && !changed) {
+    if (reportPlot.flight) reportPlot.flight.retryWhenAvailable = true;
+    else retryFailedReportTracks();
+  }
   if (changed && document.getElementById('p-report').classList.contains('active')) loadReport();
 }
 
@@ -4466,6 +4472,7 @@ async function drainReportSeries() {
     uiText(note, allHidden ? uiMessage('report.noSessions') : uiMessage('common.value', {value:{items:
       [data.partial ? uiMessage('report.chartPartial') : null, data.events_truncated ? uiMessage('report.chartZoom') : null].filter(Boolean), separator:' '}}));
     presentReportChannels(data);
+    if (request.retryWhenAvailable) retryFailedReportTracks();
     if (reportPlot.historyPending) {
       reportPlot.historyPending = false;
       loadReportHistory(reportPlot.summary.day,request.generation);
@@ -4631,6 +4638,18 @@ function applyReportChartLayout() {
     row.canvas.parentElement.hidden=reportPlot.folded.has(row.key);
     row.title.setAttribute('aria-expanded',String(!row.canvas.parentElement.hidden));
   }
+}
+
+function retryFailedReportTracks() {
+  const {series,view,summary} = reportPlot;
+  if (reportLoading || reportDirty || document.hidden || !document.getElementById('p-report').classList.contains('active') ||
+      reportSource() !== 'edf' || lastStatus.report_available !== true || summary?.view !== 'day' || summary.stale ||
+      !view || !series?.complete || series.from_ms !== view[0] || series.to_ms !== view[1] ||
+      series.excluded !== reportPlot.excluded) return;
+  const failed = new Set(series.channels.filter(c=>c.error && reportTrackVisible(c)).map(c=>c.id));
+  if (series.eventError && reportTrackVisible({id:'Events'})) failed.add('Events');
+  if (series.oxiError && reportPlot.oxi?.device && reportOxiFields.some(([id])=>reportTrackVisible({id}))) failed.add('archive');
+  if (failed.size) scheduleReportDraw(true,true,failed);
 }
 
 function requestMissingReportTracks(key) {
