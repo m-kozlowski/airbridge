@@ -646,7 +646,7 @@ static void feed_viatom_live(const OxiBleMeasurement::ViatomReading &r) {
 #if AB_STORAGE_HAS_SDCARD
     if (r.worn)
         OxiLive::observe(pClient->getPeerAddress().getVal(), r.oxygen, r.pulse, r.pi, r.motion,
-                         OxiBleMeasurement::ViatomLive::PollMs);
+                         OxiBleMeasurement::LivePoll::PollMs);
 #endif
     feed_ble_sample(r.valid() ? r.oxygen : -1, r.valid() ? r.pulse : -1, r.valid(), r.worn ? r.pi : -1);
 }
@@ -681,7 +681,6 @@ static void viatom_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, siz
 #define OXYII_CMD_SET_TIME           0xC0
 #define OXYII_CMD_AUTH               0xFF
 #define OXYII_NO_PENDING_CMD         0xFE
-#define OXYII_SENSOR_POLL_MS         1000
 #define OXYII_RESPONSE_TIMEOUT_MS    1500
 #define OXYII_FILE_TIMEOUT_MS        6000
 #define OXYII_RX_BUF_LEN             640
@@ -725,7 +724,7 @@ static size_t oxyii_rx_len = 0;
 static size_t oxyii_rx_want = 0;
 static volatile uint8_t oxyii_pending_cmd = OXYII_NO_PENDING_CMD;
 static volatile uint32_t oxyii_pending_ms = 0;
-static uint32_t oxyii_last_poll_ms = 0;
+static OxiBleMeasurement::LivePoll oxyii_live_poll;
 static uint8_t oxyii_sequence = 0;
 static volatile bool oxyii_need_auth = false;
 static volatile bool oxyii_need_setup = false;
@@ -773,7 +772,7 @@ static void oxyii_reset() {
     oxyii_write_chr = nullptr;
     oxyii_reset_rx();
     oxyii_clear_pending();
-    oxyii_last_poll_ms = 0;
+    oxyii_live_poll = {};
     oxyii_sequence = 0;
     oxyii_cipher = {};
     oxyii_need_auth = false;
@@ -876,7 +875,7 @@ static void oxyii_process_frame(uint8_t *frame, size_t frame_len) {
     if (!charging && payload_len >= 10 && (!history_link || worn))
         OxiLive::observe(pClient->getPeerAddress().getVal(), have_oxygen ? spo2 : 255, have_pulse ? pulse : 255,
                          pi,
-                         worn && payload_len >= 12 ? payload[11] : -1, OXYII_SENSOR_POLL_MS);
+                         worn && payload_len >= 12 ? payload[11] : -1, OxiBleMeasurement::LivePoll::PollMs);
 #endif
     Log::logf(CAT_OXI, LOG_DEBUG, "OxyII: SpO2=%d HR=%d valid=%d\n",
               spo2, pulse, valid);
@@ -1073,7 +1072,7 @@ static void oxyii_poll(uint32_t now_ms) {
     if (history_link) {
         // History obtains the pre-set RTC and commits the file list before C0.
         oxyii_need_time_sync = false;
-        if (now_ms - oxyii_last_poll_ms < OXYII_SENSOR_POLL_MS) {
+        if (!oxyii_live_poll.due(now_ms)) {
             O2Ring::Oxyii::Request r;
             if (!O2Ring::Oxyii::next(now_ms, r)) {
                 Log::logf(CAT_OXI, LOG_WARN, "O2Ring-S recording not saved\n");
@@ -1098,11 +1097,10 @@ static void oxyii_poll(uint32_t now_ms) {
         return;
     }
 
-    if (now_ms - oxyii_last_poll_ms < OXYII_SENSOR_POLL_MS) return;
+    if (!oxyii_live_poll.take(now_ms)) return;
     if (!oxyii_send_command(OXYII_CMD_LIVE_SAMPLES, nullptr, 0, now_ms)) {
         oxyii_log_problem(OXYII_CMD_LIVE_SAMPLES, "write failed");
     }
-    oxyii_last_poll_ms = now_ms;
 }
 
 static bool has_oxyii_manufacturer(const NimBLEAdvertisedDevice *dev) {
@@ -2064,7 +2062,7 @@ void OxiBle::task(void *param) {
                 Log::logf(CAT_OXI, LOG_INFO, "Sensor subscribed addr=%s name=\"%s\"%s\n",
                           addr.c_str(), connected_name, charging_ended ? "; charging ended" : "");
                 set_viatom_datetime();
-            } else if (viatom_live.take_poll(millis())) {
+            } else if (viatom_live.poll.take(millis())) {
                 // CMD_READ_SENSORS packet: AA 17 E8 00 00 00 00 CRC
                 uint8_t cmd[] = {0xAA, 0x17, 0xE8, 0x00, 0x00, 0x00, 0x00, 0x00};
                 cmd[7] = crc8_ccitt(cmd, 7);

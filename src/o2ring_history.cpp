@@ -485,8 +485,8 @@ bool poll(uint32_t now, Send send, Sample sample) {
         if (bad || !reply(cmd, now, sample)) return false;
     }
 
-    if (viatom.take_poll(now)) return send_command(send, Live, now);
-    if (!probed || !viatom.room_for_history(now)) return true;
+    if (viatom.poll.take(now)) return send_command(send, Live, now);
+    if (!probed || !viatom.poll.room_for_history(now)) return true;
     if (clock_step == Clock::NeedInfo) return send_command(send, Info, now);
     if (!observation.empty() || history.step == Step::Stat || history.step == Step::Write ||
         history.step == Step::Publish) {

@@ -22,20 +22,26 @@ struct Wear {
     }
 };
 
-struct ViatomLive {
+struct LivePoll {
     static constexpr uint16_t PollMs = 1000;
-    Wear wear;
     uint32_t deadline = 0;
     bool armed = false;
 
-    bool take_poll(uint32_t now) {
-        if (armed && int32_t(now - deadline) < 0) return false;
+    bool due(uint32_t now) const { return !armed || int32_t(now - deadline) >= 0; }
+
+    bool take(uint32_t now) {
+        if (!due(now)) return false;
         // Keep phase through ordinary jitter. After a stall, skip missed polls.
         deadline = (armed && now - deadline < PollMs / 2 ? deadline : now) + PollMs;
         armed = true;
         return true;
     }
     bool room_for_history(uint32_t now) const { return int32_t(deadline - now) > PollMs / 2; }
+};
+
+struct ViatomLive {
+    Wear wear;
+    LivePoll poll;
 
     ViatomReading read(const uint8_t *p, uint32_t now) {
         const unsigned pulse = p[1] | uint16_t(p[2]) << 8;
