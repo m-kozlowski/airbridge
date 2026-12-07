@@ -1380,7 +1380,7 @@ function updateLiveSubscription() {
     liveEvtSrc = null;
     return;
   }
-  if (liveEvtSrc) return;
+  if (liveEvtSrc && liveEvtSrc.readyState !== EventSource.CLOSED) return;
   liveEvtSrc = new EventSource('/events/live');
   liveEvtSrc.addEventListener('live', e => {
     try { updateChartsFromPush(JSON.parse(e.data)); } catch(ex) {}
@@ -1388,6 +1388,10 @@ function updateLiveSubscription() {
   liveEvtSrc.onopen = () => backfillLive();
 }
 document.addEventListener('visibilitychange', updateLiveSubscription);
+window.addEventListener('online', () => {
+  if (evtSrc && evtSrc.readyState === EventSource.CLOSED) initSSE();
+  updateLiveSubscription();
+});
 function initSSE() {
   if (evtSrc) evtSrc.close();
   evtSrc = new EventSource('/events');
