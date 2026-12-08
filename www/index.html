@@ -750,7 +750,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <div id="reportGrid" class="status-grid"></div>
           <div id="reportStatsCard" hidden>
             <div class="report-metrics" id="reportMetrics"></div>
-            <div class="report-events" role="group" data-i18n-aria-label="report.totals"><span data-i18n="report.events"></span><div id="reportTotals"></div></div>
+            <div class="report-events" id="reportEventTotals" role="group" data-i18n-aria-label="report.totals"><span data-i18n="report.events"></span><div id="reportTotals"></div></div>
             <div class="report-history" id="reportHistory" hidden>
               <div class="report-history-head"><b id="reportHistoryTitle"></b><span><span id="reportHistoryPoint"></span><span id="reportHistoryBaseline"></span></span></div>
               <p class="report-note" id="reportHistoryNote" role="status"></p>
@@ -2591,7 +2591,7 @@ let reportDisplayedSource = null;
 const reportPlot = {summary:null, selection:null, full:null, view:null, fullSeries:null, series:null,
   history:null, historyMetric:null, historyPending:false, periodTrend:{},
   pending:null, flight:null, serial:0, cursor:null, frame:null, request:false, redraw:false, rows:[], resizeObserver:null,
-  axes:null, hiddenSessions:new Set(), excluded:'', pointers:new Map(), gesture:null,
+  axes:null, hiddenSessions:new Set(), nightOxiExceptions:new Set(), subsetOxiExceptions:new Set(), excluded:'', pointers:new Map(), gesture:null,
   subset:false, ...readReportChartPrefs(), availableChannels:[]};
 
 function reportTrackVisible(track) {
@@ -3434,6 +3434,18 @@ function configureReportOximetry(index, preferred) {
 function chooseReportOximetry(device) {
   const state = reportPlot.oxi;
   if (state) { state.device = device; state.channels = []; state.subsetChannels = null; }
+  const records=reportRecordingChoices();
+  if (records.length && !records.some(r=>recordingSelected(r.key)) &&
+      !reportSessions().some(s=>!reportPlot.hiddenSessions.has(s.id))) {
+    const exceptions=reportPlot.subset ? reportPlot.subsetOxiExceptions : reportPlot.nightOxiExceptions;
+    const key=records[0].key;
+    if (exceptions.has(key)) exceptions.delete(key); else exceptions.add(key);
+  }
+  renderReportSessions();
+  if (reportPlot.summary?.view==='day') {
+    document.getElementById('reportSubset').disabled=!reportSessions().length && !records.length;
+    renderReportSummaryNumbers();
+  }
   const old = reportPlot.full;
   const full = reportSessionRange() || (reportPlot.hiddenSessions.size ? old : null);
   reportPlot.full = full;
@@ -3464,9 +3476,8 @@ async function loadReportOxiPlots(request, px, signal) {
   if (!state?.device || !currentReportArchive(state)) return [];
   const noon=state.day*86400000+43200000;
   const night=[[noon,noon+86400000]];
-  const selected=reportSessions().filter(s=>reportHasChart(s) && !reportPlot.hiddenSessions.has(s.id))
-    .map(s=>[Math.max(noon,s.start_ms),Math.min(noon+86400000,s.end_ms)]).filter(r=>r[0]<r[1]);
-  const needSubset=reportPlot.hiddenSessions.size>0;
+  const selected=reportSignalRanges().map(([a,b])=>[Math.max(a,noon),Math.min(b,noon+86400000)])
+    .filter(([a,b])=>a<b);
   const intersects=(ranges,p)=>ranges.some(([a,b])=>a<p.end && b>p.start);
   const parts=state.parts.filter(p=>p.device===state.device && intersects(night,p));
   const blocks=[], summaries=[];
@@ -3475,7 +3486,7 @@ async function loadReportOxiPlots(request, px, signal) {
     const overlap=parts.some(q=>p!==q && p.start<q.end && q.start<p.end);
     const fine=request.view[0]<p.end && request.view[1]>p.start && (request.view[1]-request.view[0])/px<5000;
     let raw=fine || overlap || p.start<noon || p.end>noon+86400000 ||
-      (needSubset && intersects(selected,p) && !selected.some(([a,b])=>a<=p.start && b>=p.end));
+      (intersects(selected,p) && !selected.some(([a,b])=>a<=p.start && b>=p.end));
     const version=p.version || state.version;
     const prefix='oxi-block:3:'+state.dataset+':'+state.archive_id+':'+version+':'+p.id+':';
     const key=prefix+(raw?'raw':p.hold_ms>1200?'overview:'+p.hold_ms:'overview');
@@ -3495,11 +3506,10 @@ async function loadReportOxiPlots(request, px, signal) {
   if (!currentReportArchive(state) || state!==reportPlot.oxi || signal.aborted) throw new DOMException('Aborted','AbortError');
   const tracks=reportOxiTracks(blocks);
   const whole=reportOxiSelection(tracks,night,summaries);
-  const selectedParts=needSubset ? summaries.filter(p=>intersects(selected,p)) : [];
-  const subset=needSubset ? reportOxiSelection(tracks,selected,selectedParts) : null;
-  const channels=reportPlot.hiddenSessions.size ? subset : whole;
-  const plots=reportOxiPlots(channels,request.view,px);
-  for (const b of (reportPlot.hiddenSessions.size ? selectedParts : summaries)) for (const ch of plots) {
+  const selectedParts=summaries.filter(p=>intersects(selected,p));
+  const subset=reportOxiSelection(tracks,selected,selectedParts);
+  const plots=reportOxiPlots(subset,request.view,px);
+  for (const b of selectedParts) for (const ch of plots) {
     const c=reportOxiFields.findIndex(f=>f[0]===ch.id);
     const first=Math.max(0,Math.floor((request.view[0]-b.start)/b.step));
     const end=Math.min(Math.ceil((b.end-b.start)/b.step),Math.ceil((request.view[1]-b.start)/b.step));
@@ -3549,12 +3559,17 @@ function reportOxiTracks(blocks) {
   });
 }
 
-function reportOxiSelection(tracks, ranges, summaries=[]) {
+function mergeReportRanges(ranges) {
   const windows=[];
   for (const [a,b] of ranges.sort((l,r)=>l[0]-r[0])) {
     const last=windows.at(-1);
     if (last && a<=last[1]) last[1]=Math.max(last[1],b); else windows.push([a,b]);
   }
+  return windows;
+}
+
+function reportOxiSelection(tracks, ranges, summaries=[]) {
+  const windows=mergeReportRanges(ranges);
   return tracks.map((c,index)=>{
     const spans=[], hist=new Map();
     let duration=0,sum=0,w=0;
@@ -3589,7 +3604,7 @@ function presentReportOximetry() {
   const selected = reportPlot.subset && reportPlot.hiddenSessions.size>0;
   uiText(document.getElementById('reportStatsScope'),uiMessage(reportPlot.subset ? 'report.selectedSessions' : 'report.fullNight'));
   const channels = (selected ? reportPlot.selectedStats : s.channels) || [];
-  const oxygen = selected ? ox?.subsetChannels : ox?.channels;
+  const oxygen = reportPlot.subset ? ox?.subsetChannels : ox?.channels;
   renderReportStats(ox?.device ? [...channels.filter(c=>!['SpO2','Pulse'].includes(c.id)),...(oxygen || [])] : channels);
 }
 
@@ -3629,10 +3644,9 @@ function setReportScope(subset) {
   if (!reportPlot.summary || subset===reportPlot.subset) return;
   reportPlot.subset=subset;
   saveSessionPrefs();
-  renderReportSummaryNumbers();
-  presentReportOximetry();
+  if (reportPlot.oxi?.device) chooseReportOximetry(reportPlot.oxi.device);
+  else { renderReportSummaryNumbers(); presentReportOximetry(); }
   loadSelectedReportStats();
-  if (subset && reportPlot.hiddenSessions.size && reportPlot.oxi?.device && !reportPlot.oxi.subsetChannels) scheduleReportDraw(true,true,new Set(['archive']));
 }
 
 // ABHIST02 uses ascending ordinals across the channels in descriptor order.
@@ -3722,7 +3736,8 @@ async function loadSelectedReportStats() {
   const note=document.getElementById('reportStatsNote'), retry=document.getElementById('reportStatsRetry');
   uiText(note,''); retry.hidden=true;
   const s=reportPlot.summary;
-  if (!reportPlot.subset || !reportPlot.hiddenSessions.size || reportPlot.selectedStats || !s) return;
+  if (!reportPlot.subset || !reportPlot.hiddenSessions.size || reportPlot.selectedStats || !s ||
+      s.sessions.every(row=>reportPlot.hiddenSessions.has(row.id))) return;
   const controller=new AbortController(); reportPlot.statsRead=controller;
   const detach = forwardAbort(reportController.signal,controller);
   const signal=controller.signal, manifest=s.artifact_manifest;
@@ -3763,15 +3778,44 @@ function reportHasChart(s) {
   return Number.isFinite(s.start_ms) && Number.isFinite(s.end_ms) && s.end_ms>s.start_ms;
 }
 
-function reportSessionRange() {
-  const sessions = reportSessions().filter(s => reportHasChart(s) && !reportPlot.hiddenSessions.has(s.id));
-  const ranges = sessions.map(s => [s.start_ms,s.end_ms]);
-  if (reportPlot.oxi?.device && !reportPlot.hiddenSessions.size) {
-    const noon = reportPlot.summary.day*86400000+43200000;
-    for (const p of reportPlot.oxi.parts) if (p.device === reportPlot.oxi.device)
-      ranges.push([Math.max(p.start,noon),Math.min(p.end,noon+86400000)]);
+function reportRecordingChoices() {
+  const state=reportPlot.oxi;
+  if (!state?.device) return [];
+  const noon=state.day*86400000+43200000;
+  const therapy=mergeReportRanges(reportSessions().filter(reportHasChart).map(s=>[s.start_ms,s.end_ms]));
+  const records=new Map();
+  for (const p of state.parts) {
+    if (p.device!==state.device) continue;
+    const start=Math.max(p.start,noon), end=Math.min(p.end,noon+86400000);
+    if (start>=end) continue;
+    const key=JSON.stringify([p.device,p.recording]);
+    const prior=records.get(key);
+    if (prior) {
+      prior.start_ms=Math.min(prior.start_ms,start);
+      prior.end_ms=Math.max(prior.end_ms,end);
+    } else records.set(key,{key,start_ms:start,end_ms:end});
   }
-  return ranges.length ? [Math.min(...ranges.map(r=>r[0])),Math.max(...ranges.map(r=>r[1]))] : null;
+  return [...records.values()].filter(r=>!therapy.some(([a,b])=>a<=r.start_ms && r.end_ms<=b));
+}
+
+function recordingSelected(key) {
+  const exceptions=reportPlot.subset ? reportPlot.subsetOxiExceptions : reportPlot.nightOxiExceptions;
+  const defaultOn=!reportPlot.subset || !reportSessions().length;
+  return defaultOn !== exceptions.has(key);
+}
+
+function reportSignalRanges() {
+  const ranges=reportSessions().filter(s=>reportHasChart(s) && !reportPlot.hiddenSessions.has(s.id))
+    .map(s=>[s.start_ms,s.end_ms]);
+  for (const r of reportRecordingChoices()) {
+    if (recordingSelected(r.key)) ranges.push([r.start_ms,r.end_ms]);
+  }
+  return mergeReportRanges(ranges);
+}
+
+function reportSessionRange() {
+  const ranges=reportSignalRanges();
+  return ranges.length ? [ranges[0][0],ranges.at(-1)[1]] : null;
 }
 
 const reportMetrics = [
@@ -4073,6 +4117,8 @@ function renderEdfReport(data) {
     data.archiveIndex.archive === reportPlot.oxi.version ? reportPlot.oxi : null;
   const preferred = sameNight ? reportPlot.oxi?.device : null;
   const subset=sameNight ? reportPlot.subset : prefs?.subset;
+  const nightOxi=new Set(sameNight ? reportPlot.nightOxiExceptions : Array.isArray(prefs?.nightOxi) ? prefs.nightOxi : []);
+  const subsetOxi=new Set(sameNight ? reportPlot.subsetOxiExceptions : Array.isArray(prefs?.subsetOxi) ? prefs.subsetOxi : []);
   clearReportPlots();
   reportPlot.restoreView = view;
   reportPlot.preferredOxi = preferred;
@@ -4080,7 +4126,9 @@ function renderEdfReport(data) {
   reportDisplayedSource = 'edf';
   uiText(document.getElementById('reportLoadState'), '');
   reportPlot.summary = data;
-  reportPlot.subset=!!subset && reportSessions().length>0;
+  reportPlot.subset=!!subset && (reportSessions().length>0 || !!data.oximetry_only);
+  reportPlot.nightOxiExceptions=nightOxi;
+  reportPlot.subsetOxiExceptions=subsetOxi;
   reportPlot.history = data.history || null;
   const nights=data.view==='period' && Array.isArray(data.nights) ? new Map(data.nights.map(n=>[n.day,n])) : null;
   if (nights?.size) {
@@ -4183,7 +4231,13 @@ function renderReportNightLinks(data,nights) {
 }
 
 function renderReportSummaryNumbers() {
-  if (reportPlot.subset) loadSelectionHistory();
+  const onlyOxi=reportPlot.summary?.view==='day' && (reportPlot.summary.oximetry_only ||
+    (reportPlot.subset && reportSessions().length && reportSessions().every(s=>reportPlot.hiddenSessions.has(s.id)) &&
+     reportRecordingChoices().some(r=>recordingSelected(r.key))));
+  for (const id of ['reportMetrics','reportEventTotals','reportStatTotals'])
+    document.getElementById(id).style.visibility=onlyOxi ? 'hidden' : '';
+  if (onlyOxi && reportPlot.historyMetric) { reportPlot.historyMetric=null; clearReportHistory(); }
+  if (reportPlot.subset && !onlyOxi) loadSelectionHistory();
   const data=reportScopedSummary();
   document.getElementById('reportWholeNight').setAttribute('aria-pressed',String(!reportPlot.subset));
   document.getElementById('reportSubset').setAttribute('aria-pressed',String(reportPlot.subset));
@@ -4239,26 +4293,31 @@ function saveSessionPrefs() {
   const key=sessionPrefsKey(dataset,s.day);
   const hidden=s.sessions.filter(row=>reportPlot.hiddenSessions.has(row.id)).map(row=>row.prefix);
   try {
-    if (hidden.length || reportPlot.subset) localStorage.setItem(key,JSON.stringify({hidden,subset:reportPlot.subset}));
+    const prefs={hidden,subset:reportPlot.subset};
+    if (reportPlot.nightOxiExceptions.size) prefs.nightOxi=[...reportPlot.nightOxiExceptions];
+    if (reportPlot.subsetOxiExceptions.size) prefs.subsetOxi=[...reportPlot.subsetOxiExceptions];
+    if (hidden.length || prefs.subset || prefs.nightOxi || prefs.subsetOxi) localStorage.setItem(key,JSON.stringify(prefs));
     else localStorage.removeItem(key);
   } catch { /* Preferences still apply to the open night. */ }
 }
 
 function renderReportSessions(focusId = null) {
   const sessions = document.getElementById('reportSessions'); sessions.replaceChildren();
-  const rows = reportSessions();
+  const records=reportRecordingChoices();
+  const rows=[...reportSessions(),...records];
+  const checked=s=>s.key ? recordingSelected(s.key) : !reportPlot.hiddenSessions.has(s.id);
   document.getElementById('reportSessionDetails').hidden = !rows.length;
   uiText(document.getElementById('reportSessionCount'),uiMessage('report.sessionsVisible',{
-    shown:rows.filter(s=>!reportPlot.hiddenSessions.has(s.id)).length,total:rows.length}));
+    shown:rows.filter(checked).length,total:rows.length}));
   const all=document.getElementById('reportAllSessions');
-  const selectable=rows.filter(selectableReportSession), shown=selectable.filter(s=>!reportPlot.hiddenSessions.has(s.id)).length;
+  const selectable=rows.filter(s=>s.key || selectableReportSession(s)), shown=selectable.filter(checked).length;
   all.checked=shown>0 && shown===selectable.length; all.indeterminate=shown>0 && !all.checked;
-  all.disabled=!selectable.length;
+  all.disabled=!selectable.length || (records.length>0 && all.checked);
   for (const session of rows) {
     const label=document.createElement('label');
     const check=document.createElement('input'), text=document.createElement('span');
     check.type='checkbox';
-    check.dataset.reportFocus='session:'+session.prefix;
+    check.dataset.reportFocus='session:'+(session.key || session.prefix);
     if (reportHasChart(session)) {
       uiText(text, uiMessage('report.session', {start:reportTime(session.start_ms).slice(11,16),
         end:reportTime(session.end_ms).slice(11,16), duration:reportDurationMessage((session.end_ms-session.start_ms)/1000)}));
@@ -4269,11 +4328,17 @@ function renderReportSessions(focusId = null) {
       const value=clock ? clock[1]+':'+clock[2] : session.prefix;
       uiText(text, uiMessage(session.used_seconds===0 ? 'report.sessionNoSamples' : 'common.value',{value}));
     }
-    check.checked = !reportPlot.hiddenSessions.has(session.id);
-    check.disabled = !selectableReportSession(session);
-    check.addEventListener('change', () => toggleReportSession(session.id));
+    if (records.length) {
+      const source=document.createElement('span');
+      source.textContent=session.key ? 'SpO₂ · ' : 'CPAP · ';
+      label.append(source);
+    }
+    check.checked = checked(session);
+    check.disabled = (!session.key && !selectableReportSession(session)) ||
+      (records.length>0 && check.checked && shown===1);
+    check.addEventListener('change', () => toggleReportSession(session.key ?? session.id));
     label.append(check,text); sessions.append(label);
-    if (session.id === focusId) check.focus();
+    if ((session.key ?? session.id) === focusId) check.focus();
   }
 }
 
@@ -4284,7 +4349,14 @@ function selectableReportSession(session) {
 function toggleReportSession(id, selectAll) {
   if (reportLoading) return;
   const wasEmpty = !reportSessionRange();
-  if (id===null) {
+  const exceptions=reportPlot.subset ? reportPlot.subsetOxiExceptions : reportPlot.nightOxiExceptions;
+  if (typeof id==='string') {
+    if (exceptions.has(id)) exceptions.delete(id); else exceptions.add(id);
+  } else if (id===null) {
+    for (const record of reportRecordingChoices()) {
+      if (selectAll!==(!reportPlot.subset || !reportSessions().length)) exceptions.add(record.key);
+      else exceptions.delete(record.key);
+    }
     reportPlot.hiddenSessions.clear();
     if (!selectAll) for (const session of reportSessions()) {
       if (selectableReportSession(session)) reportPlot.hiddenSessions.add(session.id);
@@ -4294,7 +4366,7 @@ function toggleReportSession(id, selectAll) {
   saveSessionPrefs();
   const full = reportSessionRange();
   document.getElementById('reportZoom').disabled = !full;
-  if (full && (wasEmpty || full[0] !== reportPlot.full[0] || full[1] !== reportPlot.full[1])) {
+  if (full && (wasEmpty || !reportPlot.full || full[0] !== reportPlot.full[0] || full[1] !== reportPlot.full[1])) {
     reportPlot.full = full;
     reportPlot.view = [...full];
   }
@@ -4334,6 +4406,7 @@ function clearReportPlots() {
   reportPlot.summary = reportPlot.selection = reportPlot.full = reportPlot.view = null;
   reportPlot.fullSeries = reportPlot.series = reportPlot.pending = reportPlot.cursor = reportPlot.gesture = null;
   reportPlot.axes = null;
+  reportPlot.nightOxiExceptions.clear(); reportPlot.subsetOxiExceptions.clear();
   reportPlot.hiddenSessions.clear(); reportPlot.excluded = '';
   reportPlot.pointers.clear();
   reportPlot.rows = [];
