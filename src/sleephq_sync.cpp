@@ -512,7 +512,7 @@ struct DayFile {
     char hash[33] = {};
     uint64_t size = 0;
     uint32_t source_epoch = 0;
-    bool root = false;
+    uint8_t root_bit = 0; // Bit in the day journal, by root index in build_file_spec.
     bool optional_crc = false, missing = false;
     bool present = false;
     bool available = false;
@@ -583,6 +583,7 @@ struct DayState {
     uint32_t import_id = 0, team_id = 0, fingerprint = 0;
     uint8_t phase = 0; // 0 confirmed, 1 preparing files, 2 process submitted/unknown
     ProcessResult result = ProcessResult::None;
+    uint8_t rejected_roots = 0; // Older ABHD v1 records left byte 7 zero.
     char processed_at[32] = {};
 };
 
@@ -612,6 +613,7 @@ static JournalLoad load_day(SdStorage::Session &storage, const StatePaths &paths
     if (valid) {
         state.phase = b[5];
         state.result = result;
+        state.rejected_roots = b[7];
         state.import_id = SdStorage::get_le32(b + 8);
         state.team_id = SdStorage::get_le32(b + 12);
         state.fingerprint = SdStorage::get_le32(b + 16);
@@ -636,6 +638,7 @@ static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
     b[4] = 1;
     b[5] = state.phase;
     b[6] = uint8_t(state.result);
+    if (state.result == ProcessResult::Rejected) b[7] = state.rejected_roots;
     SdStorage::put_le32(b + 8, state.import_id);
     SdStorage::put_le32(b + 12, state.team_id);
     SdStorage::put_le32(b + 16, state.fingerprint);
@@ -646,7 +649,7 @@ static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
 }
 
 static void file_path(const char *day, const DayFile &file, char *out, size_t size) {
-    if (file.root) snprintf(out, size, "/%s", file.name);
+    if (file.root_bit) snprintf(out, size, "/%s", file.name);
     else snprintf(out, size, "/DATALOG/%s/%s", day, file.name);
 }
 
@@ -748,7 +751,7 @@ static bool snapshot_day(SdStorage::Session &storage, const char *day,
             if (!build_file_spec(index, legacy, spec)) return false;
             DayFile file;
             copy_cstr(file.name, sizeof(file.name), spec.name);
-            file.root = index < 3;
+            file.root_bit = index < 3 ? uint8_t(1u << index) : 0;
             file.optional_crc = spec.optional_crc;
             file.source_epoch = entry.finalized_epoch;
             if (!snapshot.files.append(file)) {
@@ -900,7 +903,7 @@ struct Run::DayWork {
                 auto *file = p.work.snapshot.files.find(remote.name, remote.content_hash);
                 if (file && remote.size == file->size) {
                     const char *dir = relative_remote_path(remote.path);
-                    if (file->root ? !*dir && p.work.phase != Phase::Probe : !strcasecmp(dir, p.path))
+                    if (file->root_bit ? !*dir && p.work.phase != Phase::Probe : !strcasecmp(dir, p.path))
                         file->page_match = true;
                 }
                 return true;
@@ -947,7 +950,7 @@ struct Run::DayWork {
             auto &file = fresh.files.items[i];
             const auto *old = snapshot.files.find(file.name);
             if (!reuse || !old || external_change ||
-                (file.root ? roots_changed : !same_day || old->source_epoch != file.source_epoch))
+                (file.root_bit ? roots_changed : !same_day || old->source_epoch != file.source_epoch))
                 continue;
             copy_cstr(file.hash, sizeof(file.hash), old->hash);
             file.size = old->size;
@@ -1147,6 +1150,11 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         state.result = result;
         state.fingerprint = result == ProcessResult::Rejected ?
             snapshot.catalog_fingerprint() : work.fingerprint;
+        if (result == ProcessResult::Rejected) {
+            state.rejected_roots = 0;
+            for (size_t i = 0; i < snapshot.files.count; ++i)
+                state.rejected_roots |= snapshot.files.items[i].root_bit;
+        }
         const bool saved = save_day(storage, paths, day, state);
         if (changes && saved) changes->other_entries = true;
         set_error(error, error_size, saved ? reason : "inflight_write");
@@ -1173,10 +1181,28 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             return false;
         }
         work.migrating = old == JournalLoad::Valid && !strcmp(legacy.therapy_day, day);
-        if (!repair && state.result == ProcessResult::Rejected &&
+        if (!repair && state.result == ProcessResult::Rejected && state.rejected_roots &&
             state.fingerprint == snapshot.catalog_fingerprint()) {
-            set_error(error, error_size, "import_failed");
-            return false;
+            uint8_t roots = 0;
+            if (!storage.run([&](fs::FS &) {
+                // snapshot_day puts the shared roots before the first session.
+                for (size_t i = 0; i < snapshot.files.count && snapshot.files.items[i].root_bit; ++i) {
+                    const auto &file = snapshot.files.items[i];
+                    char path[128];
+                    file_path(day, file, path, sizeof(path));
+                    SdStorage::FileInfo info;
+                    if (!SdStorage::file_info(path, info)) return false;
+                    if (info.present && !info.directory) roots |= file.root_bit;
+                }
+                return true;
+            })) {
+                set_error(error, error_size, "source_read_failed");
+                return false;
+            }
+            if (roots == state.rejected_roots) {
+                set_error(error, error_size, "import_failed");
+                return false;
+            }
         }
         bool confirmed = !repair && !work.migrating && loaded == JournalLoad::Valid &&
             state.phase == 0 && state.team_id;
@@ -1304,7 +1330,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         bool complete = !state.import_id && !work.changed_submission;
         for (size_t i = 0; complete && i < snapshot.files.count; ++i) {
             const auto &file = snapshot.files.items[i];
-            if (!file.root) {
+            if (!file.root_bit) {
                 ++details;
                 complete = file.present;
             }
@@ -1395,7 +1421,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 continue;
             }
             char remote_path[32];
-            snprintf(remote_path, sizeof(remote_path), f.root ? "./" : "./DATALOG/%s/", day);
+            snprintf(remote_path, sizeof(remote_path), f.root_bit ? "./" : "./DATALOG/%s/", day);
             progress.phase = "attach";
             publish(progress, callback, context);
             aircannect::SleepHqAttachRequest attach;
@@ -1410,7 +1436,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             // hash, including in repair, to avoid listing years of STR files.
             // After a lost acknowledgement an unprocessed object may exist
             // outside the destination. Try its hash before repeating the body.
-            const bool speculative = !f.available && (f.root || work.resuming_target);
+            const bool speculative = !f.available && (f.root_bit || work.resuming_target);
             bool attached = false;
             if (f.available || (speculative && !work.hash_rejected)) {
                 attached = network_request(progress, operation, [&] {
@@ -1436,7 +1462,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                     Run *run; SdStorage::Session *storage;
                     SdStorage::Session token;
                     bool root;
-                } yielding{this, &storage, storage, f.root};
+                } yielding{this, &storage, storage, f.root_bit != 0};
                 FileReader reader(progress);
                 reader.storage = &storage;
                 reader.size = f.size;
