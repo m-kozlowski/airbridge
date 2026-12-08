@@ -146,7 +146,7 @@ is inactive.
 
 BLE oximeters are managed from the **Oximetry** tab. For UDP oximetry, see [udp_oximetry.md](udp_oximetry.md).
 
-**History** (off by default, per O2Ring, O2Ring-S or Checkme O2 Max) saves stored recordings to the SD
+**History** (off by default, per O2Ring, O2Ring-S, Checkme O2 or Checkme O2 Max) saves stored recordings to the SD
 card after the ring is removed or placed on charge. It does not affect live
 readings.
 

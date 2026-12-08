@@ -8,7 +8,10 @@
 namespace O2Ring {
 
 inline bool model(const char *name) {
-    if (!strncmp(name, "O2M ", 4)) return strlen(name + 4) == 4 && strspn(name + 4, "0123456789") == 4;
+    if (!strncmp(name, "O2 ", 3) || !strncmp(name, "O2M ", 4)) {
+        const char *number = strchr(name, ' ') + 1;
+        return strlen(number) == 4 && strspn(number, "0123456789") == 4;
+    }
     return !strcmp(name, "O2Ring") || (!strncmp(name, "O2Ring ", 7) && name[7] >= '0' && name[7] <= '9');
 }
 
