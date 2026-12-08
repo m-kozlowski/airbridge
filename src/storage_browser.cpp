@@ -189,7 +189,7 @@ public:
     }
 
     bool fail(const char *reason, const char *path = nullptr, uint64_t offset = 0,
-              size_t expected = 0, size_t actual = 0) {
+              size_t expected = 0, size_t actual = 0, const SdStorage::Reader::ReadStatus *read = nullptr) {
         if (!failure) {
             failure = reason;
             if (cancelled.load()) {
@@ -199,10 +199,15 @@ public:
                 failure = "storage_revoked";
                 failure_level = LOG_DEBUG;
             }
-            const size_t prefix = expected && failure_level == LOG_WARN
-                ? snprintf(failure_context, sizeof(failure_context), "offset=%llu expected=%u read=%u path=",
-                           (unsigned long long)offset, unsigned(expected), unsigned(actual))
-                : snprintf(failure_context, sizeof(failure_context), "path=");
+            size_t prefix = 0;
+            if (expected && failure_level == LOG_WARN) {
+                prefix = snprintf(failure_context, sizeof(failure_context), "offset=%llu expected=%u read=%u ",
+                                  (unsigned long long)offset, unsigned(expected), unsigned(actual));
+                if (read && read->fat_result >= 0)
+                    prefix += snprintf(failure_context + prefix, sizeof(failure_context) - prefix,
+                                       "fr=%d eof=%u ", read->fat_result, unsigned(read->eof));
+            }
+            prefix += snprintf(failure_context + prefix, sizeof(failure_context) - prefix, "path=");
             const size_t room = sizeof(failure_context) - prefix;
             snprintf(failure_context + prefix, room, "%.*s", int(room - 1), path ? path : request.path);
         }
@@ -601,8 +606,9 @@ bool copy_file(Job &job, uint32_t *checksum = nullptr,
         }
         if (!job.checkpoint()) return false;
         const auto offset = file.position();
-        if (count && !file.read_at(offset, buffer, count))
-            return job.fail("file_read_failed", path, offset, count, file.position() - offset);
+        SdStorage::Reader::ReadStatus status;
+        if (count && !file.read_at(offset, buffer, count, &status))
+            return job.fail("file_read_failed", path, offset, count, file.position() - offset, &status);
         if (!job.emit(buffer, count)) return false;
         if (checksum) crc = crc32_ieee_update(crc, buffer, count);
         remaining -= count;

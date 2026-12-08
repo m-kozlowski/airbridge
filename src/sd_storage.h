@@ -342,10 +342,14 @@ public:
     bool next(Entry &entry, bool &end, DirectoryCursor *cursor = nullptr);
     // Absolute file offset through UINT32_MAX, including EOF; failure keeps offset.
     bool seek(uint64_t offset);
+    struct ReadStatus {
+        int fat_result = -1;  // No native read was attempted.
+        bool eof = false;
+    };
     // One exact offset read, at most READ_CHUNK_BYTES, in one executor step.
     // Success consumes the requested range. A short read returns false but
     // consumes its actual bytes; rejected/failed seek leaves offset unchanged.
-    bool read_at(uint64_t offset, uint8_t *data, size_t length);
+    bool read_at(uint64_t offset, uint8_t *data, size_t length, ReadStatus *status = nullptr);
     size_t read(uint8_t *data, size_t length);
     void close();
     uint64_t position() const { return offset_; }

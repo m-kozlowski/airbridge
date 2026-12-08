@@ -356,11 +356,13 @@ struct OpenFile {
     bool seek(uint32_t offset) {
         return input ? f_lseek(input, offset) == FR_OK && f_tell(input) == offset : file.seek(offset);
     }
-    size_t read(uint8_t *out, size_t size, bool &ok) {
+    size_t read(uint8_t *out, size_t size, bool &ok, Reader::ReadStatus *status = nullptr) {
         ok = true;
         if (!input) return file.read(out, size);
         UINT count = 0;
-        ok = f_read(input, out, size, &count) == FR_OK;
+        const auto result = f_read(input, out, size, &count);
+        ok = result == FR_OK;
+        if (status) *status = {int(result), f_tell(input) == f_size(input)};
         return count;
     }
     void close() {
@@ -2480,7 +2482,8 @@ bool Reader::seek(uint64_t offset) {
 #endif
 }
 
-bool Reader::read_at(uint64_t offset, uint8_t *data, size_t length) {
+bool Reader::read_at(uint64_t offset, uint8_t *data, size_t length, ReadStatus *status) {
+    if (status) *status = {};
 #if AB_STORAGE_HAS_SDCARD
     if (!handle_ || (!data && length) || length > READ_CHUNK_BYTES ||
         offset > UINT32_MAX || offset > size_ || length > size_ - offset) return false;
@@ -2496,7 +2499,7 @@ bool Reader::read_at(uint64_t offset, uint8_t *data, size_t length) {
         }
         positioned = true;
         bool ok = true;
-        if (length) count = reader->read(data, length, ok);
+        if (length) count = reader->read(data, length, ok, status);
         physical_offset_ = ok && count == length ? offset + count : UINT64_MAX;
         return ok && count == length;
     });
