@@ -2515,13 +2515,24 @@ async function reportArtifactSeries(request, px, signal, publish) {
         if (raw.day!==manifest.day || raw.identity!==manifest.identity || !Array.isArray(raw.blocks)) throw new Error('Invalid EDF window');
         await reportStoreBinary(cacheKey,raw);
       }
+      const tails = new Map();
       for (const [session,id,first,...values] of raw.blocks) {
-        const track=exact.get(session+':'+id);
-        if (!track) continue;
-        const segment={from_ms:track.origin+first*track.step, step_ms:track.step,raw:true,
-          end_ms:track.origin+(first+values.length)*track.step,
-          points:values.map(v=>v===null ? null : [v*track.scale+track.bias,v*track.scale+track.bias,1,1])};
-        channels.get(track.id).segments.push(segment);
+        const key = session+':'+id;
+        const track = exact.get(key);
+        if (!track || !values.length) continue;
+        let tail = tails.get(key);
+        if (!tail || tail.next !== first) {
+          const segment = {from_ms:track.origin+first*track.step, step_ms:track.step, raw:true, points:[]};
+          channels.get(track.id).segments.push(segment);
+          tail = {segment, next:first};
+          tails.set(key,tail);
+        }
+        for (const value of values) {
+          const scaled = value*track.scale+track.bias;
+          tail.segment.points.push(value===null ? null : [scaled,scaled,1,1]);
+        }
+        tail.next = first+values.length;
+        tail.segment.end_ms = track.origin+tail.next*track.step;
       }
     } catch (e) {
       if (signal.aborted || e.name==='AbortError') throw e;
