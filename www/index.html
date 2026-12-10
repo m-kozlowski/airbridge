@@ -921,7 +921,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <div id="storageUsage"></div>
           <div id="storageRecovery" role="status" hidden></div>
           <div class="storage-toolbar">
-            <div id="storagePath" aria-label="" data-i18n-aria-label="storage.folder">/</div>
+            <input id="storagePath" value="/" aria-label="" data-i18n-aria-label="storage.folder" onkeydown="if (event.key === 'Enter') openStoragePath(this.value)">
             <button class="btn" id="storageUp" onclick="storageUp()"><span data-i18n="storage.up"></span></button>
             <button class="btn" id="storageRefresh" onclick="loadStorage()"><span data-i18n="common.refresh"></span></button>
           </div>
@@ -1780,7 +1780,7 @@ async function setupMove(direction, skip = false) {
 // Navigation
 const tabNames = ['status','report','sync','clinical','bluetooth','console','storage','device','ota'];
 
-function showTab(id) {
+function showTab(id, folder) {
   if (setupBusy) return;
   if (id !== 'setup' && setupActive()) {
     rememberSetup('later');
@@ -1796,7 +1796,8 @@ function showTab(id) {
   });
   document.querySelectorAll('.nav-item').forEach(n => n.classList.toggle('active', n.dataset.tab === id));
   document.querySelectorAll('.bnav-item').forEach(n => n.classList.toggle('active', n.dataset.tab === id));
-  window.location.hash = id;
+  if (id === 'storage') openStoragePath(folder ?? storagePath);
+  else window.location.hash = id;
   updateLiveSubscription();
   if (id === 'status') {
     renderStatus(lastStatus);
@@ -1819,7 +1820,16 @@ function showTab(id) {
 // Wire up nav clicks
 document.querySelectorAll('.nav-item, .bnav-item, .update-notice').forEach(n => {
   n.addEventListener('click', e => { e.preventDefault(); showTab(n.dataset.tab); });
-  if (n.dataset.tab === 'storage') n.addEventListener('click', () => loadStorage());
+});
+
+window.addEventListener('hashchange', () => {
+  if (!uiStarted || setupActive()) return;
+  const hash = window.location.hash.slice(1);
+  if (hash === 'storage' || hash.startsWith('storage?')) {
+    showTab('storage', storageFolderFromHash(hash));
+  } else if (document.getElementById('p-storage').classList.contains('active')) {
+    showTab(tabNames.includes(hash) ? hash : 'status');
+  }
 });
 
 async function api(url, opts, timeoutMs = 0) {
@@ -6615,6 +6625,33 @@ async function storageUsb() {
 
 function storageChild(name) { return (storagePath === '/' ? '' : storagePath) + '/' + name; }
 
+function storageFolderFromHash(hash) {
+  return new URLSearchParams(hash.slice('storage?'.length)).get('path') || '/';
+}
+
+function storageFolderHash(path) {
+  return path === '/' ? '#storage' : '#storage?path=' + path.split('/').map(encodeURIComponent).join('/');
+}
+
+function openStoragePath(value) {
+  const path = '/' + value.split('/').filter(Boolean).join('/');
+  const hash = storageFolderHash(path);
+  if (window.location.hash !== hash) history.pushState(null, '', hash);
+  if (storageListAbort) storageListAbort.abort();
+  if (path !== storagePath) {
+    storagePath = path;
+    storageOffset = 0;
+    storageMore = false;
+    storageSelection.clear();
+    document.getElementById('storageEntries').replaceChildren();
+    uiText(document.getElementById('storagePage'), '');
+  }
+  document.getElementById('storagePath').value = path;
+  storageReloadPending = true;
+  storageControls();
+  reloadStorageIfNeeded();
+}
+
 async function loadStorage(path = storagePath, offset = storageOffset) {
   if (storageMutation || storageLoading || storageUsbRequest || (lastStatus.sd && lastStatus.sd !== 'mounted')) return;
   storageReloadPending = false;
@@ -6634,7 +6671,7 @@ async function loadStorage(path = storagePath, offset = storageOffset) {
     storageOffset = offset;
     storageMore = data.more;
     storageSelection.clear();
-    document.getElementById('storagePath').textContent = storagePath;
+    document.getElementById('storagePath').value = storagePath;
     const entries = document.getElementById('storageEntries');
     entries.replaceChildren();
     for (const entry of data.entries) {
@@ -6644,10 +6681,9 @@ async function loadStorage(path = storagePath, offset = storageOffset) {
       check.onchange = () => { if (check.checked) storageSelection.add(entry.name); else storageSelection.delete(entry.name); storageControls(); };
       const content = document.createElement('div');
       const link = document.createElement('a'); link.textContent = entry.name + (entry.directory ? '/' : '');
-      link.href = entry.directory ? '#storage' : '/api/storage/download?path=' + encodeURIComponent(storageChild(entry.name));
+      link.href = entry.directory ? storageFolderHash(storageChild(entry.name)) : '/api/storage/download?path=' + encodeURIComponent(storageChild(entry.name));
       link.onclick = event => {
         if (link.getAttribute('aria-disabled') === 'true') { event.preventDefault(); return; }
-        if (entry.directory) { event.preventDefault(); loadStorage(storageChild(entry.name), 0); }
       };
       if (!entry.directory) link.download = entry.name;
       const detail = document.createElement('small');
@@ -6685,7 +6721,7 @@ async function loadStorage(path = storagePath, offset = storageOffset) {
 
 function storageUp() {
   const slash = storagePath.lastIndexOf('/');
-  loadStorage(slash > 0 ? storagePath.slice(0, slash) : '/', 0);
+  openStoragePath(slash > 0 ? storagePath.slice(0, slash) : '/');
 }
 
 function storageDownload(kind, name = null, selected = false) {
@@ -8153,8 +8189,8 @@ async function startUI() {
   try { deferred = sessionStorage.getItem('airbridge.setup') === 'later'; } catch(e) {}
   if (window.location.pathname === '/wizard' || ht === 'setup' ||
       (status && !status.onboarding_complete && !deferred)) await startSetup();
+  else if (ht === 'storage' || ht.startsWith('storage?')) showTab('storage', storageFolderFromHash(ht));
   else showTab(tabNames.includes(ht) ? ht : 'status');
-  if (ht === 'storage' && !setupActive()) loadStorage();
 }
 window.addEventListener('languagechange', () => applyUiLanguage(lastStatus.ui_language));
 applyUiLanguage('auto');
