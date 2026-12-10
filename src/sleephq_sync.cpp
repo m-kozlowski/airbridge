@@ -507,6 +507,8 @@ using aircannect::Memory::free;
 using aircannect::SleepHqRemoteFile;
 
 // One day's inventory; large or unusual days require PSRAM, not internal heap.
+enum class FileMatch : uint8_t { Missing, NameOnly, SameSize, Exact };
+
 struct DayFile {
     char name[80] = {};
     char hash[33] = {};
@@ -518,7 +520,7 @@ struct DayFile {
     bool available = false;
     bool seen = false;
     bool counted = false;
-    bool page_match = false;
+    FileMatch page_match = FileMatch::Missing, remote_match = FileMatch::Missing;
 };
 
 struct DayFiles {
@@ -526,10 +528,9 @@ struct DayFiles {
     size_t count = 0, capacity = 0;
     ~DayFiles() { free(items); }
 
-    DayFile *find(const char *name, const char *hash = nullptr) {
+    DayFile *find(const char *name) {
         for (size_t i = 0; i < count; ++i)
-            if (!strcmp(items[i].name, name) &&
-                (!hash || !strcmp(items[i].hash, hash))) return &items[i];
+            if (!strcmp(items[i].name, name)) return &items[i];
         return nullptr;
     }
 
@@ -888,8 +889,11 @@ struct Run::DayWork {
             bool more = false;
             for (size_t i = 0; i < snapshot.files.count; ++i) {
                 auto &file = snapshot.files.items[i];
-                file.page_match = false;
-                if (remote_page == 1) file.present = false;
+                file.page_match = FileMatch::Missing;
+                if (remote_page == 1) {
+                    file.present = false;
+                    file.remote_match = FileMatch::Missing;
+                }
             }
             struct Page {
                 DayWork &work;
@@ -900,11 +904,15 @@ struct Run::DayWork {
             auto match = [](void *ctx, const SleepHqRemoteFile &remote) {
                 auto &p = *static_cast<Page *>(ctx);
                 p.progress.checkpoint_units = (uint64_t(p.work.remote_page) << 32) | ++p.received;
-                auto *file = p.work.snapshot.files.find(remote.name, remote.content_hash);
-                if (file && remote.size == file->size) {
+                auto *file = p.work.snapshot.files.find(remote.name);
+                if (file) {
                     const char *dir = relative_remote_path(remote.path);
-                    if (file->root_bit ? !*dir && p.work.phase != Phase::Probe : !strcasecmp(dir, p.path))
-                        file->page_match = true;
+                    if (file->root_bit ? !*dir && p.work.phase != Phase::Probe : !strcasecmp(dir, p.path)) {
+                        FileMatch match = FileMatch::NameOnly;
+                        if (remote.size == file->size)
+                            match = strcmp(remote.content_hash, file->hash) ? FileMatch::SameSize : FileMatch::Exact;
+                        file->page_match = std::max(file->page_match, match);
+                    }
                 }
                 return true;
             };
@@ -918,8 +926,9 @@ struct Run::DayWork {
             })) return false;
             for (size_t i = 0; i < snapshot.files.count; ++i) {
                 auto &f = snapshot.files.items[i];
-                f.present |= f.page_match;
-                if (date_search) f.available |= f.page_match;
+                f.remote_match = std::max(f.remote_match, f.page_match);
+                f.present = f.remote_match == FileMatch::Exact;
+                if (date_search) f.available |= f.present;
             }
             remote_done = !more;
             progress.checkpoint_units = (uint64_t(remote_page++) << 32) | UINT32_MAX;
@@ -1328,11 +1337,19 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         size_t details = 0;
         bool complete = !state.import_id && !work.changed_submission;
+        const char *reason = "submission_changed";
+        const char *filename = nullptr;
         for (size_t i = 0; complete && i < snapshot.files.count; ++i) {
             const auto &file = snapshot.files.items[i];
             if (!file.root_bit) {
                 ++details;
                 complete = file.present;
+                if (!complete) {
+                    filename = file.name;
+                    reason = "remote_file_missing";
+                    if (file.remote_match == FileMatch::NameOnly) reason = "remote_file_size_changed";
+                    if (file.remote_match == FileMatch::SameSize) reason = "remote_file_hash_changed";
+                }
             }
         }
         // A processed detail file cannot confirm a later revision of STR.
@@ -1344,11 +1361,21 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 return false;
             }
             complete = !changed;
+            if (changed) {
+                filename = "STR.edf";
+                reason = "str_revision_changed";
+            }
         }
         if (complete) {
             state.team_id = team_id_;
             progress.files_seen += details;
             progress.files_skipped += details;
+        } else if (state.import_id) {
+            Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Day %s resuming import=%lu\n",
+                      day, (unsigned long)state.import_id);
+        } else {
+            Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Day %s creating import reason=%s%s%s\n",
+                      day, reason, filename ? " file=" : "", filename ? filename : "");
         }
         work.advance(complete ? Phase::Confirm : Phase::Destination);
     }
