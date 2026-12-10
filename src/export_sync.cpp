@@ -187,6 +187,7 @@ struct SleepHqRetry {
     bool pending;
     bool blocked;
     bool supplement;
+    char therapy_day[9];
     Action action;
     char from_day[9];
     char to_day[9];
@@ -244,17 +245,18 @@ static ExportProgress &begin_export_progress(const Request &request) {
 static bool select_export_request(const Request &request, const EngineAdapter &engine,
                                    Request &selected) {
     if (request.kind == RequestKind::PostTherapy) {
+        if (request.engine != Engine::Count && request.engine != engine.id) return false;
         if (!(Config::get().*engine.enabled && Config::get().*engine.automatic)) return false;
     } else if (request.engine != engine.id) return false;
     selected = request;
     selected.engine = engine.id;
     if (request.kind == RequestKind::PostTherapy)
         selected.config_revision = Config::revision(engine.section);
-    // An automatic trigger cannot replace a retained SleepHQ retry.
+    // A therapy stop takes priority over backoff. Permanent errors still need manual intervention.
     return engine.id != Engine::SleepHq || selected.kind == RequestKind::Manual ||
         selected.kind == RequestKind::Retry ||
         sleephq_retry.config_revision != selected.config_revision ||
-        (!sleephq_retry.pending && !sleephq_retry.blocked);
+        (!sleephq_retry.blocked && (!sleephq_retry.pending || selected.kind == RequestKind::PostTherapy));
 }
 
 static void check_waiting_exports() {
@@ -408,7 +410,7 @@ static void set_sleephq_state(State state, const char *error = nullptr) {
 static void settle_request(const Request &request) {
     for (size_t i = 0; i < size_t(Engine::Count); ++i) {
         const auto &engine = engines[i];
-        if (request.kind != RequestKind::PostTherapy && request.engine != engine.id) continue;
+        if (request.engine != Engine::Count && request.engine != engine.id) continue;
         auto &progress = export_progress[i];
         if (progress.queued && progress.queued_ms == request.queued_ms &&
             progress.generation == request.generation) {
@@ -1170,18 +1172,25 @@ static bool run_smb(const Request &request, RunContext &run) {
     uint32_t waiting_sessions = 0;
     run.sd_phase = "sessions";
     if (success && request.kind != RequestKind::Oximetry) {
+        const bool single = request.kind == RequestKind::PostTherapy;
         uint32_t first = catalog.entries;
-        for (uint32_t i = catalog.entries; success && i > 0; i--) {
+        const uint32_t candidates = single ? unsigned(request.entry.file_prefix[0] != 0) : catalog.entries;
+        for (uint32_t i = candidates; success && i > 0; i--) {
             SmbSource checkpoint{nullptr, false};
             bool changed = false;
             if (!checkpoint.checkpoint(run, nullptr, changed, error, sizeof(error))) {
                 success = false;
                 break;
             }
-            if (skip_complete_month(i, first, true, endpoint_hash(config), catalog.generation)) continue;
-            EdfCatalog::Entry entry;
-            run.progress_step = uint64_t(catalog.entries - i + 1) << 32;
-            if (!storage.run([&](fs::FS &) { return EdfCatalog::read(i - 1, entry); })) {
+            if (!single && skip_complete_month(i, first, true, endpoint_hash(config), catalog.generation)) continue;
+            uint32_t ordinal = i - 1;
+            EdfCatalog::Entry entry = {};
+            run.progress_step = uint64_t(single ? 1 : catalog.entries - i + 1) << 32;
+            if (!storage.run([&](fs::FS &) {
+                if (!single) return EdfCatalog::read(ordinal, entry);
+                // USB may have removed the queued session; still check the shared roots.
+                return EdfCatalog::lookup(request.entry.file_prefix, &entry, &ordinal) != EdfCatalog::Lookup::Unavailable;
+            })) {
                 copy_text(error, sizeof(error), "catalog_read");
                 success = false;
                 break;
@@ -1192,10 +1201,9 @@ static bool run_smb(const Request &request, RunContext &run) {
                 continue;
             }
             if (state_marker_exists(config, entry)) continue;
-            invalidate_backlog_entry(i - 1, SMB_VALID);
+            invalidate_backlog_entry(ordinal, SMB_VALID);
             portENTER_CRITICAL(&status_mux);
-            copy_text(status.current_day, sizeof(status.current_day),
-                      entry.therapy_day);
+            copy_text(status.current_day, sizeof(status.current_day), entry.therapy_day);
             portEXIT_CRITICAL(&status_mux);
             publish_change();
             success = sync_session_files(client, entry, buffer, buffer_size,
@@ -1213,7 +1221,7 @@ static bool run_smb(const Request &request, RunContext &run) {
         }
     }
 
-    if (success) {
+    if (success && request.kind != RequestKind::PostTherapy) {
         run.sd_phase = "smb_oximetry";
         success = smb_oximetry(config, client, buffer, buffer_size, run, error, sizeof(error));
     }
@@ -1227,7 +1235,7 @@ static bool run_smb(const Request &request, RunContext &run) {
         return false;
     }
 
-    const Backlog completed = request.kind == RequestKind::Oximetry ? Backlog{} :
+    const Backlog completed = request.kind == RequestKind::Oximetry || request.kind == RequestKind::PostTherapy ? Backlog{} :
         completed_backlog(run, catalog, files_revision, waiting_sessions);
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(&status_mux);
@@ -1391,13 +1399,13 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     sleephq_status.import_status[0] = 0;
     copy_text(sleephq_status.current_day,
               sizeof(sleephq_status.current_day),
-              request.kind == RequestKind::PostTherapy
-                  ? request.entry.therapy_day : "");
+              request.entry.therapy_day);
     portEXIT_CRITICAL(&sleephq_status_mux);
     publish_change();
 
     const uint32_t config_revision = run.config_revision;
     if (request.kind == RequestKind::Manual ||
+        (request.kind == RequestKind::PostTherapy && sleephq_retry.pending) ||
         sleephq_retry.config_revision != config_revision)
         reset_sleephq_retry(config_revision);
     sleephq_retry.pending = false;
@@ -1406,6 +1414,10 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         (request.kind == RequestKind::Retry && sleephq_retry.supplement);
     copy_text(sleephq_retry.from_day, sizeof(sleephq_retry.from_day), request.from_day);
     copy_text(sleephq_retry.to_day, sizeof(sleephq_retry.to_day), request.to_day);
+    const bool single_day = request.kind == RequestKind::PostTherapy ||
+        (request.kind == RequestKind::Retry && request.entry.therapy_day[0]);
+    copy_text(sleephq_retry.therapy_day, sizeof(sleephq_retry.therapy_day),
+              single_day ? request.entry.therapy_day : "");
     publish_sleephq_retry();
     char error[96] = {};
     SleepHqSync::Config config = {};
@@ -1462,6 +1474,10 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     uint32_t failed_days = 0;
     auto continue_after_date = [&](bool ok) {
         if (ok) return true;
+        if (single_day && !strcmp(error, "day_not_found")) {
+            error[0] = 0;
+            return true;
+        }
         if (!strcmp(error, "import_still_processing")) {
             processing_pending = true;
             error[0] = 0;
@@ -1474,7 +1490,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         error[0] = 0;
         return true;
     };
-    bool success = supplement || request.action == Action::Repair || continue_after_date(step([&] {
+    bool success = single_day || supplement || request.action == Action::Repair || continue_after_date(step([&] {
         return sync.resume(storage, run.operation, progress,
             publish_sleephq_progress, &run, error, sizeof(error), &changes);
     }));
@@ -1485,9 +1501,18 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         copy_text(error, sizeof(error), "day_inventory_alloc");
         success = false;
     }
+    auto sync_date = [&](const char *day) {
+        return continue_after_date(step([&] {
+            const bool ok = sync.sync_day(storage, day, request.action == Action::Repair,
+                run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes);
+            backlog_changed |= changes.other_entries;
+            return ok;
+        }));
+    };
+    if (single_day) success = sync_date(request.entry.therapy_day);
     uint32_t selected_days = 0, waiting_sessions = 0;
     uint32_t first = catalog.entries;
-    for (uint32_t i = supplement ? 0 : catalog.entries; success && i > 0; i--) {
+    for (uint32_t i = supplement || single_day ? 0 : catalog.entries; success && i > 0; i--) {
         if (!step([&] { return !run_aborted(&run); })) {
             success = false;
             break;
@@ -1521,16 +1546,9 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         progress.checkpoint_units = 0;
         progress.phase = "day_inventory";
         advance_export(run, 0, "day_inventory");
-        success = continue_after_date(step([&] {
-            const bool ok = sync.sync_day(
-                storage, entry.therapy_day, request.action == Action::Repair, run.operation, progress,
-                publish_sleephq_progress, &run, error, sizeof(error), &changes);
-            backlog_changed |= changes.other_entries;
-            return ok;
-        }));
-        backlog_changed |= changes.other_entries;
+        success = sync_date(entry.therapy_day);
     }
-    if (success) success = step([&] {
+    if (success && !single_day) success = step([&] {
         return shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
     });
     if (backlog_changed || failed_days || processing_pending) {
@@ -1557,7 +1575,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     }
 
     // A range repair proves only its selected days, never the global queue.
-    const Backlog completed = failed_days || processing_pending || supplement || request.from_day[0] ? Backlog{} :
+    const Backlog completed = failed_days || processing_pending || supplement || single_day || request.from_day[0] ? Backlog{} :
         completed_backlog(run, catalog, files_revision, waiting_sessions);
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(&sleephq_status_mux);
@@ -2190,6 +2208,7 @@ static bool take_sleephq_retry(Request &request) {
     request.kind = RequestKind::Retry;
     request.engine = Engine::SleepHq;
     request.action = sleephq_retry.action;
+    copy_text(request.entry.therapy_day, sizeof(request.entry.therapy_day), sleephq_retry.therapy_day);
     copy_text(request.from_day, sizeof(request.from_day), sleephq_retry.from_day);
     copy_text(request.to_day, sizeof(request.to_day), sleephq_retry.to_day);
     request.config_revision = sleephq_retry.config_revision;
@@ -2306,7 +2325,7 @@ static void export_task(void *) {
             continue;
         }
 
-        const uint32_t preparation = request.kind == RequestKind::PostTherapy
+        const uint32_t preparation = request.kind == RequestKind::PostTherapy && request.engine == Engine::Count
             ? EdfReport::prepare_before_export(request.entry.therapy_day) : 0;
         const uint32_t preparation_started = millis();
         while (!request_aborted(request)) {
@@ -2433,7 +2452,12 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
     if (!request_queue || AirSenseState::rop() == 1) return false;
     Request request = {};
     request.kind = RequestKind::PostTherapy;
-    request.engine = Engine::Count; // Fan out to the enabled automatic engines.
+    // A standalone STR update has roots for SMB but no SleepHQ session day.
+    request.engine = entry.file_prefix[0] ? Engine::Count : Engine::Smb;
+    if (request.engine == Engine::Smb) {
+        if (!Config::get().smb_enabled || !Config::get().smb_auto_after_therapy) return true;
+        request.config_revision = Config::revision(Config::Section::Smb);
+    }
     request.action = Action::Sync;
     request.entry = entry;
     request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
@@ -2441,6 +2465,7 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
     request.queued_ms = millis();
     if (xQueueSend(request_queue, &request, 0) != pdTRUE) return false;
     for (const auto &engine : engines) {
+        if (request.engine != Engine::Count && request.engine != engine.id) continue;
         if (!(Config::get().*engine.enabled && Config::get().*engine.automatic)) continue;
         portENTER_CRITICAL(engine.mux);
         if (*engine.state != State::Error) *engine.state = State::Pending;

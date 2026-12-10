@@ -3740,8 +3740,11 @@ static void close_segment(uint32_t captured_ms) {
     published.closed = complete;
     if (!complete) published.end_seconds = 0;
     EdfCatalog::publish_session(published);
-    if (complete) EdfReport::session_closed(session_native_day);
-    else storage_ready = false;
+    if (complete) {
+        summary_export_entry = catalog_entry;
+        summary_export_pending = true;
+        EdfReport::session_closed(session_native_day);
+    } else storage_ready = false;
     const bool gaps = finished.raw_dropped || finished.decode_errors || finished.sequence_gaps;
     Log::logf(CAT_EDF, !complete ? LOG_ERROR : gaps ? LOG_WARN : LOG_INFO,
               "%s %s drops=%u decode=%u seq_gaps=%u\n",
@@ -4104,7 +4107,8 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         }
         if (success && summary_ready && !required && !catalog_changed && !file_changed)
             str_collected.generation_checked = true;
-        if (success && summary_ready && (catalog_changed || file_changed)) {
+        if (success && summary_ready && (catalog_changed || file_changed) &&
+            (!summary_export_pending || !summary_export_entry.file_prefix[0])) {
             summary_export_entry = latest;
             summary_export_pending = true;
         }
@@ -4171,7 +4175,7 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
             } else if (!success) trace.result = "journal_failed";
 
         }
-        if (success && pending_resolved && count) {
+        if (success && pending_resolved && count && (!summary_export_pending || !summary_export_entry.file_prefix[0])) {
             uint32_t latest = 0;
             for (uint32_t i = 1; i < count; ++i)
                 if (strcmp(entries[i].file_prefix, entries[latest].file_prefix) > 0) latest = i;
