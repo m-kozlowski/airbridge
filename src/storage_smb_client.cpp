@@ -221,6 +221,40 @@ void StorageSmbClient::set_smb_error(char *error_out,
         return;
     }
 
+    // libsmb2 maps LOGON_FAILURE and a refused TCP connection to the same errno.
+    // Read the server status before formatting (and possibly truncating) its text.
+    const uint32_t server_status = last_status();
+    switch (server_status) {
+        case SMB2_STATUS_IO_TIMEOUT:
+        case SMB2_STATUS_NETWORK_NAME_DELETED:
+        case SMB2_STATUS_REMOTE_DISCONNECT:
+        case SMB2_STATUS_CONNECTION_DISCONNECTED:
+        case SMB2_STATUS_CONNECTION_RESET:
+        case SMB2_STATUS_CONNECTION_ABORTED:
+            set_error(error_out, error_out_size, "smb_transport");
+            return;
+        case SMB2_STATUS_LOGON_FAILURE:
+        case SMB2_STATUS_ACCESS_DENIED:
+        case SMB2_STATUS_WRONG_PASSWORD:
+        case SMB2_STATUS_NO_SUCH_USER:
+        case SMB2_STATUS_ACCOUNT_RESTRICTION:
+        case SMB2_STATUS_ACCOUNT_DISABLED:
+        case SMB2_STATUS_ACCOUNT_LOCKED_OUT:
+        case SMB2_STATUS_INVALID_LOGON_HOURS:
+        case SMB2_STATUS_INVALID_WORKSTATION:
+        case SMB2_STATUS_ACCOUNT_EXPIRED:
+        case SMB2_STATUS_PASSWORD_EXPIRED:
+        case SMB2_STATUS_PASSWORD_MUST_CHANGE:
+            Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] %s: %s\n", operation, last_error());
+            set_error(error_out, error_out_size, "smb_access_denied");
+            return;
+    }
+    if (status_hint == -ECONNRESET || status_hint == -EPIPE || status_hint == -ENOTCONN ||
+        status_hint == -ENETDOWN || status_hint == -EHOSTUNREACH || status_hint == -ENETUNREACH) {
+        set_error(error_out, error_out_size, "smb_transport");
+        return;
+    }
+
     const char *err = ctx_ ? smb2_get_error(ctx_) : "";
     if (err && *err) {
         snprintf(error_out, error_out_size, "%s:%s", operation, err);

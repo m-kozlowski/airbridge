@@ -112,19 +112,17 @@ AirBridge, independently of `resmed_time`.
 
 ### Storage export
 
-SMB and SleepHQ export require SD support and a mounted card. Both are disabled
-by default. Automatic export runs in standby and also picks up newly
-available oximetry recordings.
+SMB and SleepHQ export require SD support and a mounted card.
 
 | Key | Default | Description |
 |-----|---------|-------------|
 | `smb_enabled` | false | Enable SMB export |
-| `smb_auto_after_therapy` | true | Automatically sync pending recordings at startup and export the closed session after therapy |
+| `smb_auto_after_therapy` | true | Export mode: `true` for automatic, `false` for manual |
 | `smb_endpoint` | *(empty)* | Destination in `//host/share/optional/path` form |
 | `smb_user` | *(empty)* | SMB username |
 | `smb_password` | *(empty)* | SMB password |
 | `sleephq_enabled` | false | Enable SleepHQ export |
-| `sleephq_auto_after_therapy` | true | Automatically sync pending recordings at startup and export the therapy day after therapy |
+| `sleephq_auto_after_therapy` | true | Export mode: `true` for automatic, `false` for manual |
 | `sleephq_client_id` | *(empty)* | SleepHQ API client ID |
 | `sleephq_client_secret` | *(empty)* | SleepHQ API client secret |
 | `sleephq_team_id` | *(empty)* | Optional numeric team ID; current team is resolved when empty |

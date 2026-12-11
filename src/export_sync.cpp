@@ -28,6 +28,7 @@
 #include "export_month.h"
 #include "debug_log.h"
 #include "job_progress_watch.h"
+#include "live_stream.h"
 #include "memory_manager.h"
 #include "sd_storage.h"
 #include "sleephq_sync.h"
@@ -44,6 +45,8 @@
 #include "wifi_setup.h"
 
 namespace ExportSync {
+static void validate_backlog(Backlog &, Config::Section);
+
 namespace {
 
 using aircannect::BackgroundOperationControl;
@@ -66,6 +69,7 @@ enum class RequestKind : uint8_t {
     PostTherapy,
     Manual,
     Startup,
+    IdleBackfill,
     Oximetry,
     Retry,
 };
@@ -193,6 +197,18 @@ struct SleepHqRetry {
     char to_day[9];
 };
 static SleepHqRetry sleephq_retry = {};
+// Owned by export_task. The catalog and receipts survive restart.
+struct IdleBackfill {
+    bool pending = false;
+    bool blocked = false;
+    uint8_t attempts = 0;
+    uint32_t revision = 0;
+    uint32_t delay_ms = 0;
+    uint32_t since_ms = 0;
+};
+static IdleBackfill backfill[size_t(Engine::Count)];
+static bool backfill_idle = false;
+
 // Worker-owned diagnostics survive cooperative retries without retaining I/O.
 static ExportProgress export_progress[size_t(Engine::Count)];
 static bool running_transfer = false;
@@ -252,6 +268,9 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
     selected.engine = engine.id;
     if (request.kind == RequestKind::PostTherapy)
         selected.config_revision = Config::revision(engine.section);
+    if (engine.id == Engine::Smb && selected.kind != RequestKind::Manual &&
+        backfill[size_t(Engine::Smb)].blocked &&
+        backfill[size_t(Engine::Smb)].revision == selected.config_revision) return false;
     // A therapy stop takes priority over backoff. Permanent errors still need manual intervention.
     return engine.id != Engine::SleepHq || selected.kind == RequestKind::Manual ||
         selected.kind == RequestKind::Retry ||
@@ -937,9 +956,8 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
             return false;
         }
 
-        if (!wait_stat(client, remote, remote_stat, run, error, error_size) ||
-            !remote_stat.exists || remote_stat.directory ||
-            remote_stat.size != local_size) {
+        if (!wait_stat(client, remote, remote_stat, run, error, error_size)) return false;
+        if (!remote_stat.exists || remote_stat.directory || remote_stat.size != local_size) {
             copy_text(error, error_size, "remote_verify_failed");
             return false;
         }
@@ -1286,6 +1304,11 @@ static bool snapshot_sleephq_config(SleepHqSync::Config &out,
     return true;
 }
 
+static uint32_t export_retry_delay(uint8_t attempt) {
+    constexpr uint32_t delays[] = {15 * 60 * 1000UL, 60 * 60 * 1000UL, 6 * 60 * 60 * 1000UL};
+    return delays[attempt < 3 ? attempt : 2];
+}
+
 static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt,
                                    uint8_t heap_attempt) {
     bool retryable = false;
@@ -1312,8 +1335,7 @@ static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt,
     if (!retryable) return 0;
     // Brief heap pressure gets three short retries, then normal backoff.
     if (strcmp(error, "tls_heap_guard") == 0 && heap_attempt < 3) return 10000;
-    constexpr uint32_t delays[] = {15 * 60 * 1000UL, 60 * 60 * 1000UL, 6 * 60 * 60 * 1000UL};
-    return delays[attempt < 3 ? attempt : 2];
+    return export_retry_delay(attempt);
 }
 
 static void publish_sleephq_retry(uint32_t delay_ms = 0) {
@@ -2098,6 +2120,52 @@ static void publish_run_outcome(const T &result, bool success) {
     publish_change();
 }
 
+static bool smb_transport_failure(const char *error) {
+    for (const char *prefix : {"dns_", "connect:", "poll:", "service:", "socket_"})
+        if (!strncmp(error, prefix, strlen(prefix))) return true;
+    return !strcmp(error, "smb_transport") || !strcmp(error, "operation_timeout") || !strcmp(error, "not_connected") ||
+           !strcmp(error, "host_not_resolved");
+}
+
+static void record_backfill_outcome(const Request &request, bool success, bool interrupted,
+                                    bool supplement, const char *error) {
+    auto &work = backfill[size_t(request.engine)];
+    const auto &engine = *engine_adapter(request.engine);
+    if (!(Config::get().*engine.enabled && Config::get().*engine.automatic)) return;
+    const bool full = request.action == Action::Sync && request.kind != RequestKind::PostTherapy &&
+        request.kind != RequestKind::Oximetry && !request.entry.therapy_day[0] &&
+        !supplement;
+    const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
+    if (work.revision != request.config_revision) work = {};
+    work.revision = request.config_revision;
+    if (interrupted) {
+        if (post || request.kind == RequestKind::Startup) work.pending = true;
+        return;
+    }
+    if (request.engine == Engine::Smb && !success && !strcmp(error, "smb_access_denied")) {
+        work.pending = true;
+        work.blocked = true;
+        return;
+    }
+    if (!full && !post) return;
+    work.pending = !full || !success;
+    work.blocked = false;
+    if (request.engine == Engine::Smb && !success) {
+        if (!smb_transport_failure(error)) {
+            work.pending = false;
+            return;
+        }
+        work.delay_ms = export_retry_delay(work.attempts);
+        if (work.attempts < 2) ++work.attempts;
+        Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] Backfill deferred %lus: %s\n",
+                  (unsigned long)(work.delay_ms / 1000), error);
+    } else {
+        work.delay_ms = 0;
+        work.attempts = 0;
+    }
+    work.since_ms = millis();
+}
+
 template <typename T>
 static RunResult run_logged(const Request &request,
                              bool (*run)(const Request &, RunContext &),
@@ -2113,7 +2181,8 @@ static RunResult run_logged(const Request &request,
               request.action == Action::Repair ? "repair" : request.kind == RequestKind::Retry ? "retry" :
               request.kind == RequestKind::PostTherapy ? "post_therapy" :
               request.kind == RequestKind::Oximetry ? "oximetry" :
-              request.kind == RequestKind::Startup ? "startup" : "manual",
+              request.kind == RequestKind::Startup ? "startup" :
+              request.kind == RequestKind::IdleBackfill ? "idle_backfill" : "manual",
               (unsigned long)(started - request.queued_ms));
     RunContext context = {};
     context.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
@@ -2125,6 +2194,7 @@ static RunResult run_logged(const Request &request,
     context.progress->watch.attempt();
     note_export_progress(*context.progress, "admission", "working");
     storage.set_io_observer(export_storage_wait, &context);
+    const bool supplement = request.kind == RequestKind::Retry && sleephq_retry.supplement;
     const bool success = run(request, context);
     if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG)
         Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] network with SD=%llums attempt=%lums\n",
@@ -2133,6 +2203,7 @@ static RunResult run_logged(const Request &request,
     check_export_progress(context);
     T result;
     snapshot(result);
+    record_backfill_outcome(request, success, run_interrupted(context), supplement, result.last_error);
     if (!success && !run_interrupted(context) && result.state == State::Error)
         publish_run_outcome(result, false);
     if (success && result.state != State::Disabled) {
@@ -2278,6 +2349,63 @@ static void retire_legacy_receipts() {
     }
 }
 
+static bool take_idle_backfill(Request &request) {
+    static uint32_t idle_since = 0;
+    if (!backfill[0].pending && !backfill[1].pending) return false;
+    if (!AirSenseState::device_standby() || WiFi.status() != WL_CONNECTED ||
+        !SdStorage::local_access_allowed() || !SdStorage::mounted() || OtaManager::esp_busy() ||
+        SdStorage::waiting_for_readers() || LiveStream::is_active() || busy() ||
+        __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) {
+        backfill_idle = false;
+        return false;
+    }
+    EdfReport::Status report;
+    EdfReport::get_status(report);
+    if (report.state == EdfReport::State::Building || report.state == EdfReport::State::WaitingStorage) {
+        backfill_idle = false;
+        return false;
+    }
+    const uint32_t now = millis();
+    if (!backfill_idle) idle_since = now;
+    backfill_idle = true;
+    if (uint32_t(now - idle_since) < 3000) return false;
+    for (const auto &engine : engines) {
+        auto &work = backfill[size_t(engine.id)];
+        if (!work.pending) continue;
+        if (!(Config::get().*engine.enabled && Config::get().*engine.automatic)) continue;
+        const uint32_t revision = Config::revision(engine.section);
+        if (work.revision != revision) {
+            work = {};
+            work.pending = true;
+            work.revision = revision;
+        }
+        if (work.blocked || uint32_t(now - work.since_ms) < work.delay_ms ||
+            (engine.id == Engine::SleepHq && (sleephq_retry.pending || sleephq_retry.blocked))) continue;
+        Backlog counts = engine.id == Engine::Smb ? status.backlog : sleephq_status.backlog;
+        validate_backlog(counts, engine.section);
+        if (!counts.known || counts.error[0]) {
+            request_backlog_refresh();
+            work.since_ms = now;
+            work.delay_ms = counts.error[0] ? export_retry_delay(0) : 0;
+            continue;
+        }
+        if (!counts.files) {
+            work = {};
+            continue;
+        }
+        request = {};
+        request.kind = RequestKind::IdleBackfill;
+        request.engine = engine.id;
+        request.action = Action::Sync;
+        request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
+        request.config_revision = revision;
+        request.queued_ms = now;
+        backfill_idle = false;
+        return true;
+    }
+    return false;
+}
+
 static void export_task(void *) {
     while (true) {
         const uint32_t shq_revision = Config::revision(Config::Section::SleepHq);
@@ -2304,8 +2432,9 @@ static void export_task(void *) {
         refresh_backlog();
         Request request;
         if (xQueueReceive(request_queue, &request, pdMS_TO_TICKS(1000)) != pdTRUE &&
-            !take_sleephq_retry(request) && !take_oximetry_request(request))
+            !take_sleephq_retry(request) && !take_oximetry_request(request) && !take_idle_backfill(request))
             continue;
+        backfill_idle = false;
         if (request.generation !=
             __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
             continue;
@@ -2314,7 +2443,7 @@ static void export_task(void *) {
             run_check(request);
             continue;
         }
-        while ((WiFi.status() != WL_CONNECTED ||
+        while (request.kind != RequestKind::IdleBackfill && (WiFi.status() != WL_CONNECTED ||
                 AirSenseState::rop() < 0) &&
                !request_aborted(request)) {
             refresh_backlog();
@@ -2356,8 +2485,11 @@ static void export_task(void *) {
                 note_export_progress(progress, "admission",
                     !AirSenseState::device_standby() ? "standby" : !local ? "usb" :
                     !ready ? "network" : readers ? "sd_reader_wait" : "storage_busy", !ready || !local || readers);
+                if (selected.kind == RequestKind::IdleBackfill &&
+                    (!ready || !local || readers || uxQueueMessagesWaiting(request_queue))) break;
                 if (!ready) storage.end();
                 if (!ready || !storage.begin()) {
+                    if (selected.kind == RequestKind::IdleBackfill) break;
                     vTaskDelay(pdMS_TO_TICKS(100));
                     continue;
                 }
@@ -2367,6 +2499,7 @@ static void export_task(void *) {
                 if (OtaManager::esp_busy()) {
                     __atomic_store_n(&running_transfer, false, __ATOMIC_RELEASE);
                     storage.end();
+                    if (selected.kind == RequestKind::IdleBackfill) break;
                     do {
                         vTaskDelay(pdMS_TO_TICKS(100));
                     } while (!request_aborted(selected) && OtaManager::esp_busy());
