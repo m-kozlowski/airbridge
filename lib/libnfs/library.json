@@ -1,0 +1,35 @@
+{
+  "name": "libnfs",
+  "version": "19.0.1",
+  "description": "NFS client library adapted for ESP32",
+  "keywords": "nfs, network, filesystem",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/sahlberg/libnfs.git"
+  },
+  "authors": [
+    {
+      "name": "Ronnie Sahlberg",
+      "email": "ronniesahlberg@gmail.com"
+    }
+  ],
+  "license": "LGPL-2.1",
+  "frameworks": "arduino",
+  "platforms": "espressif32",
+  "build": {
+    "srcFilter": [
+      "+<lib/*.c>",
+      "-<lib/rdma.c>",
+      "+<mount/*.c>",
+      "+<nfs/*.c>",
+      "+<nfs4/*.c>",
+      "+<nlm/*.c>",
+      "+<nsm/*.c>",
+      "+<portmap/*.c>",
+      "+<rquota/*.c>"
+    ],
+    "includeDir": "include",
+    "libArchive": false,
+    "extraScript": "library_build.py"
+  }
+}

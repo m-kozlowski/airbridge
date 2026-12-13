@@ -67,6 +67,10 @@ struct AirBridgeConfig {
     String      smb_user;
     String      smb_password;
 
+    bool        nfs_enabled;
+    bool        nfs_auto_after_therapy;
+    String      nfs_endpoint;       // nfs://host/export/optional/path
+
     bool        sleephq_enabled;
     bool        sleephq_auto_after_therapy;
     String      sleephq_client_id;
@@ -77,7 +81,7 @@ struct AirBridgeConfig {
 
 namespace Config {
     enum class Section : uint8_t {
-        All, Network, Access, Time, Oximetry, Uart, Smb, SleepHq, Updates, Logging, Vpn
+        All, Network, Access, Time, Oximetry, Uart, Smb, Nfs, SleepHq, Updates, Logging, Vpn
     };
 
     void init();

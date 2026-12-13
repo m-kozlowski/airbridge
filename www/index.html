@@ -1429,7 +1429,7 @@ function updateOxiChart(d) {
 let setupStep = 'network';
 let setupBusy = false;
 let setupWifiRead = null;
-const SETUP_STEPS = ['network', 'airsense', 'time', 'smb', 'sleephq', 'access'];
+const SETUP_STEPS = ['network', 'airsense', 'time', 'smb', 'nfs', 'sleephq', 'access'];
 
 function setupActive() {
   return document.getElementById('p-setup').classList.contains('active');
@@ -1440,7 +1440,7 @@ function rememberSetup(step) {
 }
 
 function setupSteps() {
-  return SETUP_STEPS.filter(id => configStorageSupported || (id !== 'smb' && id !== 'sleephq'));
+  return SETUP_STEPS.filter(id => configStorageSupported || !['smb', 'nfs', 'sleephq'].includes(id));
 }
 
 function setupLock(busy) {
@@ -3915,7 +3915,7 @@ function renderConfigFields(root, d) {
     // Setup completion accepts only credentials; advanced access stays in Config.
     if (root.id === 'setup-access' && !['http_user','http_pass'].includes(k)) continue;
     const categoryInfo = CFG_SECTIONS[category(k)];
-    if (!configStorageSupported && ['smb','sleephq'].includes(categoryInfo?.id)) continue;
+    if (!configStorageSupported && ['smb','nfs','sleephq'].includes(categoryInfo?.id)) continue;
     const group = categoryInfo?.id || 'other';
     if (group !== lastGroup) {
       lastGroup = group;
@@ -4219,7 +4219,7 @@ async function loadConfig(selected = configSection) {
   const container = document.getElementById('configFields');
   if (!categories.children.length) {
     for (const section of CFG_SECTIONS) {
-      if (!configStorageSupported && ['smb','sleephq'].includes(section.id)) continue;
+      if (!configStorageSupported && ['smb','nfs','sleephq'].includes(section.id)) continue;
       if (section.id === 'vpn' && lastStatus.vpn_mode === undefined) continue;
       const button = document.createElement('button');
       uiText(button, uiMessage('config.section.' + section.id, {}, section.label));
@@ -4322,7 +4322,7 @@ async function saveConfig(rootId, messageId) {
 }
 
 
-const SYNC_ENDPOINTS = {smb: 'SMB', sleephq: 'SleepHQ'};
+const SYNC_ENDPOINTS = {smb: 'SMB', nfs: 'NFS', sleephq: 'SleepHQ'};
 
 function syncStorageTimestamp(epochSeconds) {
   const date = new Date(epochSeconds * 1000);
@@ -4399,7 +4399,7 @@ function createSyncCards() {
       <div class="btn-row sync-actions">
         <button class="btn btn-accent" data-sync="start" data-i18n="sync.start"></button>
         <button class="btn" data-sync="edit" data-i18n="common.edit"></button>
-        <button class="btn" data-sync="check" data-i18n="${id === 'smb' ? 'sync.checkShare' : 'sync.checkAccount'}" aria-describedby="${id}CheckResult"></button>
+        <button class="btn" data-sync="check" data-i18n="${id === 'smb' ? 'sync.checkShare' : id === 'nfs' ? 'sync.checkNfs' : 'sync.checkAccount'}" aria-describedby="${id}CheckResult"></button>
         <span id="${id}CheckResult" data-sync="check-result" role="status" aria-live="polite" aria-atomic="true" tabindex="0"></span>
       </div>
       <details class="sync-details" data-sync="details"><summary data-i18n="sync.details"></summary>
@@ -4449,7 +4449,7 @@ function renderExports(changed = null) {
     text('file', status.file);
     text('error', status.reason);
     card.dataset.syncTone = status.tone;
-    text('endpoint', id === 'smb' ? state.endpoint || uiMessage('sync.notConfigured') :
+    text('endpoint', id !== 'sleephq' ? state.endpoint || uiMessage('sync.notConfigured') :
       uiMessage('common.value', {value:{items:['SleepHQ',
         ...(state.team_id ? [uiMessage('sync.team', {id:String(state.team_id)})] : []),
         ...(state.device_id ? [uiMessage('sync.device', {id:String(state.device_id)})] : [])], separator:' / '}}));
@@ -4750,7 +4750,7 @@ function applyExports(data) {
   const wasFresh = exportsFresh;
   if (!exportsSnapshot) exportsSnapshot = {};
   for (const [key, value] of Object.entries(data)) {
-    if (key === 'smb' || key === 'sleephq') {
+    if (key === 'smb' || key === 'nfs' || key === 'sleephq') {
       const previous = exportsSnapshot[key] || {};
       const failed = syncRequestErrors.get(key);
       const progressed = failed?.check

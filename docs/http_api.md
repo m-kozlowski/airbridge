@@ -208,7 +208,7 @@ General storage downloads do not support byte ranges or conditional GET.
 
 `GET /api/config` returns string-valued settings; sensitive values are empty
 strings. Optional `section`: `network`, `access`, `time`, `oximetry`,
-`uart`, `smb`, `sleephq`, `updates`, `logging`, and `vpn` in WireGuard-enabled
+`uart`, `smb`, `nfs`, `sleephq`, `updates`, `logging`, and `vpn` in WireGuard-enabled
 builds. Omit it for all settings.
 
 `POST /api/config` accepts a **JSON object with string values** and returns
@@ -269,8 +269,9 @@ AirSense UART. Inspect `response` text for errors even when `ok` is true.
 
 | Method and path | Parameters | Response |
 |---|---|---|
-| `GET /api/export` | None | `supported`, `smb`, `sleephq` status objects; non-SD builds return `{"supported":false}` |
+| `GET /api/export` | None | `supported`, `smb`, `nfs`, `sleephq` status objects; non-SD builds return `{"supported":false}` |
 | `POST /api/export/smb` | `action=sync` (default) or `action=check` | `202 {"ok":true,"state":"pending"}`, or `409` with `error` |
+| `POST /api/export/nfs` | `action=sync` (default) or `action=check` | `202 {"ok":true,"state":"pending"}`, or `409` with `error` |
 | `POST /api/export/sleephq` | Same | Same |
 
 Common export fields include `state`, `activity` (`phase`, `wait`, `file`),
@@ -346,7 +347,7 @@ event after reconnecting supplies the full event state; merge later updates.
 | Stream | Event | Payload |
 |---|---|---|
 | `/events` | `status` | Initial state, then changed fields; merge into existing state |
-| `/events` | `exports` | Initial export state, then patches to `smb`/`sleephq`; SD builds only |
+| `/events` | `exports` | Initial export state, then patches to `smb`/`nfs`/`sleephq`; SD builds only |
 | `/events` | `ota` | Dynamic OTA status |
 | `/events` | `wifi` | `{"revision":N}`; fetch `/api/wifi` after a change |
 | `/events/live` | `live` | `{"seq":N,"samples":[[mkp,rfl,lyk],...]}` |

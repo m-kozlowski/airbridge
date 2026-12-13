@@ -6,7 +6,7 @@
 
 namespace ExportSync {
 
-enum class Engine : uint8_t { Smb, SleepHq, Count };
+enum class Engine : uint8_t { Smb, Nfs, SleepHq, Count };
 enum class Action : uint8_t { Sync, Check, Repair };
 
 enum class State : uint8_t {
@@ -96,12 +96,13 @@ struct SleepHqStatus {
 };
 
 struct PublicationStamp {
-    uint32_t exports, smb_config, shq_config, catalog, files, network;
+    uint32_t exports, smb_config, nfs_config, shq_config, catalog, files, network;
     int system, rop;
     bool mounted, local, backlog_pending, check_pending;
 
     bool operator==(const PublicationStamp &other) const {
         return exports == other.exports && smb_config == other.smb_config &&
+            nfs_config == other.nfs_config &&
             shq_config == other.shq_config && catalog == other.catalog && files == other.files &&
             network == other.network && system == other.system && rop == other.rop &&
             mounted == other.mounted && local == other.local &&
@@ -125,9 +126,10 @@ uint32_t revision();
 PublicationStamp publication_stamp();
 bool busy();
 void get_status(Status &out);
+void get_nfs_status(Status &out);
 void get_sleephq_status(SleepHqStatus &out);
 const char *action_blocked(Engine engine, Action action);
-const char *backlog_state(const Backlog &backlog, bool smb);
+const char *backlog_state(const Backlog &backlog, Engine engine);
 const char *state_name(State state);
 const char *check_state_name(CheckState state);
 

@@ -578,6 +578,8 @@ static size_t buildStatusJson(char *out, size_t cap) {
     EdfCatalog::get_status(catalog);
     ExportSync::Status export_status;
     ExportSync::get_status(export_status);
+    ExportSync::Status nfs_export_status;
+    ExportSync::get_nfs_status(nfs_export_status);
     ExportSync::SleepHqStatus sleephq_status;
     ExportSync::get_sleephq_status(sleephq_status);
 #endif
@@ -608,6 +610,11 @@ static size_t buildStatusJson(char *out, size_t cap) {
     fixedJsonAddInt(json, "smb_files_skipped",
                     export_status.files_skipped);
     fixedJsonAddString(json, "smb_error", export_status.last_error);
+    fixedJsonAddString(json, "nfs_sync",
+                       ExportSync::state_name(nfs_export_status.state));
+    fixedJsonAddInt(json, "nfs_files_uploaded", nfs_export_status.files_uploaded);
+    fixedJsonAddInt(json, "nfs_files_skipped", nfs_export_status.files_skipped);
+    fixedJsonAddString(json, "nfs_error", nfs_export_status.last_error);
     fixedJsonAddString(json, "sleephq_sync",
                        ExportSync::state_name(sleephq_status.state));
     fixedJsonAddInt(json, "sleephq_files_uploaded",
@@ -623,6 +630,7 @@ static size_t buildStatusJson(char *out, size_t cap) {
 #else
     fixedJsonAddString(json, "edf", "unsupported");
     fixedJsonAddString(json, "smb_sync", "unsupported");
+    fixedJsonAddString(json, "nfs_sync", "unsupported");
     fixedJsonAddString(json, "sleephq_sync", "unsupported");
 #endif
     fixedJsonPut(json, '}');
@@ -1232,13 +1240,16 @@ enum ExportFields : uint8_t {
 template <typename T>
 static void appendExportStatus(String &json, const T &status, bool enabled,
                                bool configured, bool automatic, const char *endpoint,
-                               bool smb, bool full, uint8_t fields = EXPORT_ALL) {
+                               ExportSync::Engine engine, bool full,
+                               uint8_t fields = EXPORT_ALL) {
     json += '{';
     jsonAddString(json, "state", ExportSync::state_name(status.state), false);
-    if (full) {
+    if (full || (fields & EXPORT_META)) {
         jsonAddBool(json, "configured", configured);
         jsonAddBool(json, "enabled", enabled);
         jsonAddBool(json, "automatic", automatic);
+    }
+    if (full) {
         jsonAddUInt32(json, "files_seen", status.files_seen);
         jsonAddString(json, "current_day", status.current_day);
         jsonAddBool(json, "backlog_known", status.backlog.known);
@@ -1247,9 +1258,9 @@ static void appendExportStatus(String &json, const T &status, bool enabled,
                  static_cast<unsigned long long>(status.bytes_uploaded));
         json += bytes;
     }
-    if ((fields & EXPORT_META) && (smb || full)) jsonAddString(json, "endpoint", endpoint);
+    if ((fields & EXPORT_META) && (engine != ExportSync::Engine::SleepHq || full))
+        jsonAddString(json, "endpoint", endpoint);
     if (fields & EXPORT_ACTIONS) {
-        const auto engine = smb ? ExportSync::Engine::Smb : ExportSync::Engine::SleepHq;
         jsonAddString(json, "sync_blocked", ExportSync::action_blocked(engine, ExportSync::Action::Sync));
         jsonAddString(json, "check_blocked", ExportSync::action_blocked(engine, ExportSync::Action::Check));
     }
@@ -1290,7 +1301,7 @@ static void appendExportStatus(String &json, const T &status, bool enabled,
         jsonAddString(json, "check_error", status.check.error);
     }
     if (fields & EXPORT_BACKLOG) {
-        jsonAddString(json, "backlog_state", ExportSync::backlog_state(status.backlog, smb));
+        jsonAddString(json, "backlog_state", ExportSync::backlog_state(status.backlog, engine));
         jsonAddUInt32(json, "backlog_files", status.backlog.files);
         jsonAddUInt32(json, "backlog_sessions", status.backlog.sessions);
         jsonAddUInt32(json, "backlog_waiting", status.backlog.waiting_sessions);
@@ -1302,12 +1313,16 @@ struct ExportPublication {
     ExportSync::PublicationStamp stamp = {};
     bool observed = false;
     ExportSync::Status smb = {};
+    ExportSync::Status nfs = {};
     ExportSync::SleepHqStatus shq = {};
-    String endpoint, team, device;
-    const char *blocked[4] = {};
-    const char *backlog[2] = {};
+    String endpoint, nfs_endpoint, team, device;
+    bool smb_enabled = false, smb_automatic = false;
+    bool nfs_enabled = false, nfs_automatic = false;
+    bool shq_enabled = false, shq_automatic = false;
+    const char *blocked[6] = {};
+    const char *backlog[3] = {};
     uint32_t revision = 1;
-    uint8_t fields[2] = {EXPORT_ALL, EXPORT_ALL};
+    uint8_t fields[3] = {EXPORT_ALL, EXPORT_ALL, EXPORT_ALL};
 };
 
 template <typename T>
@@ -1339,14 +1354,17 @@ static uint8_t exportChanges(const T &a, const T &b) {
 #endif
 
 static String buildExportsJson(bool full = true, uint8_t smb_fields = EXPORT_ALL,
+                               uint8_t nfs_fields = EXPORT_ALL,
                                uint8_t shq_fields = EXPORT_ALL) {
 #if AB_STORAGE_HAS_SDCARD
     ExportSync::Status smb;
+    ExportSync::Status nfs;
     ExportSync::SleepHqStatus sleephq;
     ExportSync::get_status(smb);
+    ExportSync::get_nfs_status(nfs);
     ExportSync::get_sleephq_status(sleephq);
     const auto &cfg = Config::get();
-    String json = full || (smb_fields == EXPORT_ALL && shq_fields == EXPORT_ALL)
+    String json = full || (smb_fields == EXPORT_ALL && nfs_fields == EXPORT_ALL && shq_fields == EXPORT_ALL)
         ? "{\"supported\":true" : "{";
     if (full) {
         jsonAddBool(json, "sd_mounted", SdStorage::mounted());
@@ -1358,7 +1376,16 @@ static String buildExportsJson(bool full = true, uint8_t smb_fields = EXPORT_ALL
         if (json.length() > 1) json += ',';
         json += "\"smb\":";
         appendExportStatus(json, smb, cfg.smb_enabled, !cfg.smb_endpoint.isEmpty(),
-                           cfg.smb_auto_after_therapy, cfg.smb_endpoint.c_str(), true, full, smb_fields);
+                           cfg.smb_auto_after_therapy, cfg.smb_endpoint.c_str(),
+                           ExportSync::Engine::Smb, full, smb_fields);
+        json += '}';
+    }
+    if (nfs_fields) {
+        if (json.length() > 1) json += ',';
+        json += "\"nfs\":";
+        appendExportStatus(json, nfs, cfg.nfs_enabled, !cfg.nfs_endpoint.isEmpty(),
+                           cfg.nfs_auto_after_therapy, cfg.nfs_endpoint.c_str(),
+                           ExportSync::Engine::Nfs, full, nfs_fields);
         json += '}';
     }
     if (shq_fields) {
@@ -1366,7 +1393,8 @@ static String buildExportsJson(bool full = true, uint8_t smb_fields = EXPORT_ALL
         json += "\"sleephq\":";
         appendExportStatus(json, sleephq, cfg.sleephq_enabled,
                            !cfg.sleephq_client_id.isEmpty() && !cfg.sleephq_client_secret.isEmpty(),
-                           cfg.sleephq_auto_after_therapy, "SleepHQ", false, full, shq_fields);
+                           cfg.sleephq_auto_after_therapy, "SleepHQ",
+                           ExportSync::Engine::SleepHq, full, shq_fields);
         if (shq_fields & EXPORT_META) {
             jsonAddString(json, "team_id", cfg.sleephq_team_id.c_str());
             jsonAddString(json, "device_id", cfg.sleephq_device_id.c_str());
@@ -1404,42 +1432,67 @@ static void publishExports() {
     }
     const auto stamp = ExportSync::publication_stamp();
     if (!last->observed || !(stamp == last->stamp)) {
-        ExportSync::Status smb;
+        ExportSync::Status smb, nfs;
         ExportSync::SleepHqStatus shq;
         ExportSync::get_status(smb);
+        ExportSync::get_nfs_status(nfs);
         ExportSync::get_sleephq_status(shq);
-        uint8_t fields[] = {exportChanges(smb, last->smb), exportChanges(shq, last->shq)};
+        uint8_t fields[] = {exportChanges(smb, last->smb),
+                            exportChanges(nfs, last->nfs),
+                            exportChanges(shq, last->shq)};
         if (shq.files_attached != last->shq.files_attached ||
             shq.import_id != last->shq.import_id || strcmp(shq.import_status, last->shq.import_status) ||
             shq.retry_pending != last->shq.retry_pending || shq.retry_at_epoch != last->shq.retry_at_epoch)
-            fields[1] |= EXPORT_RUN;
+            fields[2] |= EXPORT_RUN;
         const auto &cfg = Config::get();
         if (last->endpoint != cfg.smb_endpoint) {
             last->endpoint = cfg.smb_endpoint;
             fields[0] |= EXPORT_META;
         }
+        if (last->nfs_endpoint != cfg.nfs_endpoint) {
+            last->nfs_endpoint = cfg.nfs_endpoint;
+            fields[1] |= EXPORT_META;
+        }
+        if (last->smb_enabled != cfg.smb_enabled || last->smb_automatic != cfg.smb_auto_after_therapy) {
+            last->smb_enabled = cfg.smb_enabled;
+            last->smb_automatic = cfg.smb_auto_after_therapy;
+            fields[0] |= EXPORT_META;
+        }
+        if (last->nfs_enabled != cfg.nfs_enabled || last->nfs_automatic != cfg.nfs_auto_after_therapy) {
+            last->nfs_enabled = cfg.nfs_enabled;
+            last->nfs_automatic = cfg.nfs_auto_after_therapy;
+            fields[1] |= EXPORT_META;
+        }
+        if (last->shq_enabled != cfg.sleephq_enabled || last->shq_automatic != cfg.sleephq_auto_after_therapy) {
+            last->shq_enabled = cfg.sleephq_enabled;
+            last->shq_automatic = cfg.sleephq_auto_after_therapy;
+            fields[2] |= EXPORT_META;
+        }
         if (last->team != cfg.sleephq_team_id || last->device != cfg.sleephq_device_id) {
             last->team = cfg.sleephq_team_id;
             last->device = cfg.sleephq_device_id;
-            fields[1] |= EXPORT_META;
+            fields[2] |= EXPORT_META;
         }
-        for (uint8_t i = 0; i < 4; ++i) {
+        for (uint8_t i = 0; i < 6; ++i) {
             const char *reason = ExportSync::action_blocked(
-                i < 2 ? ExportSync::Engine::Smb : ExportSync::Engine::SleepHq,
+                i < 2 ? ExportSync::Engine::Smb : i < 4 ? ExportSync::Engine::Nfs : ExportSync::Engine::SleepHq,
                 i % 2 ? ExportSync::Action::Check : ExportSync::Action::Sync);
             if (reason == last->blocked[i]) continue;
             last->blocked[i] = reason;
             fields[i / 2] |= EXPORT_ACTIONS;
         }
-        const char *backlog[] = {ExportSync::backlog_state(smb.backlog, true),
-                                 ExportSync::backlog_state(shq.backlog, false)};
-        for (uint8_t i = 0; i < 2; ++i) {
+        const char *backlog[] = {
+            ExportSync::backlog_state(smb.backlog, ExportSync::Engine::Smb),
+            ExportSync::backlog_state(nfs.backlog, ExportSync::Engine::Nfs),
+            ExportSync::backlog_state(shq.backlog, ExportSync::Engine::SleepHq)};
+        for (uint8_t i = 0; i < 3; ++i) {
             if (backlog[i] == last->backlog[i]) continue;
             last->backlog[i] = backlog[i];
             fields[i] |= EXPORT_BACKLOG;
         }
-        if (fields[0] || fields[1]) {
+        if (fields[0] || fields[1] || fields[2]) {
             last->smb = smb;
+            last->nfs = nfs;
             last->shq = shq;
             memcpy(last->fields, fields, sizeof(fields));
             if (!++last->revision) ++last->revision;
@@ -1449,12 +1502,13 @@ static void publishExports() {
     }
     publishState(EventTopic::Exports, last->revision, "exports", [&](bool full) {
         return buildExportsJson(false, full ? EXPORT_ALL : last->fields[0],
-                                full ? EXPORT_ALL : last->fields[1]);
+                                full ? EXPORT_ALL : last->fields[1],
+                                full ? EXPORT_ALL : last->fields[2]);
     });
 }
 #endif
 
-static void handleExportRequest(AsyncWebServerRequest *request, bool smb) {
+static void handleExportRequest(AsyncWebServerRequest *request, ExportSync::Engine engine) {
     if (!checkAuth(request)) return;
     const String action = request->hasParam("action") ? request->getParam("action")->value() : "sync";
     if (action != "sync" && action != "check") {
@@ -1463,7 +1517,7 @@ static void handleExportRequest(AsyncWebServerRequest *request, bool smb) {
     }
     const char *error = nullptr;
     const bool queued = ExportSync::request_manual(
-        smb ? ExportSync::Engine::Smb : ExportSync::Engine::SleepHq,
+        engine,
         action == "check" ? ExportSync::Action::Check : ExportSync::Action::Sync,
         nullptr, nullptr, &error);
     if (queued) {
@@ -2957,8 +3011,9 @@ void WebUI::init(uint16_t port) {
     http->on("/api/config", HTTP_GET, handleGetConfig);
     http->on("/api/config", HTTP_POST, handlePostConfig, NULL, handleJsonBody);
     http->on("/api/export", HTTP_GET, handleExportStatus);
-    http->on("/api/export/smb", HTTP_POST, [](AsyncWebServerRequest *r) { handleExportRequest(r, true); });
-    http->on("/api/export/sleephq", HTTP_POST, [](AsyncWebServerRequest *r) { handleExportRequest(r, false); });
+    http->on("/api/export/smb", HTTP_POST, [](AsyncWebServerRequest *r) { handleExportRequest(r, ExportSync::Engine::Smb); });
+    http->on("/api/export/nfs", HTTP_POST, [](AsyncWebServerRequest *r) { handleExportRequest(r, ExportSync::Engine::Nfs); });
+    http->on("/api/export/sleephq", HTTP_POST, [](AsyncWebServerRequest *r) { handleExportRequest(r, ExportSync::Engine::SleepHq); });
 #if AB_STORAGE_HAS_SDCARD
     http->on("/api/storage/usb", HTTP_POST, handleStorageUsb);
     http->on("/api/sessions", HTTP_GET, handleStorageSessions);
