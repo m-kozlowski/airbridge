@@ -112,9 +112,9 @@ AirBridge, independently of `resmed_time`.
 
 ### Storage export
 
-SMB and SleepHQ export require SD support and a mounted card. Both are disabled
-by default. Automatic export sends pending recordings after startup and therapy,
-only while therapy is inactive.
+SMB, NFS, and SleepHQ export require SD support and a mounted card. They are
+disabled by default. Automatic export sends pending recordings after startup
+and therapy, only while therapy is inactive.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -123,6 +123,9 @@ only while therapy is inactive.
 | `smb_endpoint` | *(empty)* | Destination in `//host/share/optional/path` form |
 | `smb_user` | *(empty)* | SMB username |
 | `smb_password` | *(empty)* | SMB password |
+| `nfs_enabled` | false | Enable NFS export |
+| `nfs_auto_after_therapy` | true | Automatically sync pending recordings after startup and therapy |
+| `nfs_endpoint` | *(empty)* | NFS destination in `nfs://host/export/optional/path` form |
 | `sleephq_enabled` | false | Enable SleepHQ export |
 | `sleephq_auto_after_therapy` | true | Automatically sync pending recordings after startup and therapy |
 | `sleephq_client_id` | *(empty)* | SleepHQ API client ID |
@@ -182,8 +185,9 @@ All commands are prefixed with `$`. Anything without `$` is sent to the AirSense
 | `$CONFIG key value` | Set value (not saved until SAVE) |
 | `$CONFIG SAVE` | Persist to NVS |
 | `$CONFIG RESET` | Reset all to defaults |
-| `$EXPORT STATUS` | Show SMB and SleepHQ state, progress, and last error |
+| `$EXPORT STATUS` | Show SMB, NFS, and SleepHQ state, progress, and last error |
 | `$EXPORT SMB` | Sync pending recordings to SMB |
+| `$EXPORT NFS` | Sync pending recordings to NFS |
 | `$EXPORT SLEEPHQ` | Sync pending recordings to SleepHQ |
 | `$WIFI` / `$WIFI STATUS` | Connection state, RSSI, roaming flag |
 | `$WIFI LIST` | List configured networks |

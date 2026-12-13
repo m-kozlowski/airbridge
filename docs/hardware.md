@@ -26,6 +26,7 @@ Requires SD:
 - local therapy recording in AirSense EDF format (`DATALOG`, `STR.edf`,
   `Identification`)
 - SMB export
+- NFS export
 - SleepHQ export
 - Storage browser (list, download, ZIP, rename, delete)
 
@@ -38,7 +39,7 @@ Works without SD:
 - Sleep Report
 - ResMed OTA and AirBridge OTA
 
-On builds without SD the Sync and Storage tabs are hidden and the SMB/SleepHQ
+On builds without SD the Sync and Storage tabs are hidden and the SMB/NFS/SleepHQ
 setup steps are skipped.
 
 ## AirSense 10 edge connector

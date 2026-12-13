@@ -27,6 +27,7 @@
 #include "sd_storage.h"
 #include "sleephq_sync.h"
 #include "storage_smb_client.h"
+#include "storage_nfs_client.h"
 #include "tls_memory.h"
 #include "uart_arbiter.h"
 #include "airsense_state.h"
@@ -41,6 +42,8 @@ using aircannect::BackgroundOperationTimeoutPolicy;
 using aircannect::StorageSmbClient;
 using aircannect::StorageSmbOperationResult;
 using aircannect::StorageSmbRemoteStat;
+using aircannect::StorageNfsClient;
+using aircannect::StorageNfsRemoteStat;
 
 constexpr size_t UPLOAD_BUFFER_PSRAM = 16 * 1024;
 constexpr size_t UPLOAD_BUFFER_FALLBACK = 4 * 1024;
@@ -134,6 +137,8 @@ struct SmbConfig {
 
 static Status status = {true, State::Disabled};
 static portMUX_TYPE status_mux = portMUX_INITIALIZER_UNLOCKED;
+static Status nfs_status = {true, State::Disabled};
+static portMUX_TYPE nfs_status_mux = portMUX_INITIALIZER_UNLOCKED;
 static SleepHqStatus sleephq_status = {true, State::Disabled};
 static portMUX_TYPE sleephq_status_mux = portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t request_queue = nullptr;
@@ -176,6 +181,14 @@ struct SleepHqRetry {
 static SleepHqRetry sleephq_retry = {};
 // Worker-owned diagnostics survive cooperative retries without retaining I/O.
 static ExportProgress export_progress[size_t(Engine::Count)];
+
+static Status &status_for(Engine engine) {
+    return engine == Engine::Nfs ? nfs_status : status;
+}
+
+static portMUX_TYPE *status_mux_for(Engine engine) {
+    return engine == Engine::Nfs ? &nfs_status_mux : &status_mux;
+}
 
 static void publish_activity(Engine engine, const char *phase, const char *wait,
                              const char *file = nullptr);
@@ -348,8 +361,8 @@ static void copy_text(char *dst, size_t capacity, const char *src) {
 
 static void publish_activity(Engine engine, const char *phase, const char *wait,
                              const char *file) {
-    auto &activity = engine == Engine::Smb ? status.activity : sleephq_status.activity;
-    auto *mux = engine == Engine::Smb ? &status_mux : &sleephq_status_mux;
+    Activity &activity = engine == Engine::SleepHq ? sleephq_status.activity : status_for(engine).activity;
+    auto *mux = engine == Engine::SleepHq ? &sleephq_status_mux : status_mux_for(engine);
     const bool file_phase = !strcmp(phase, "upload") || !strcmp(phase, "attach") ||
         !strcmp(phase, "hash") || !strcmp(phase, "root_inventory") ||
         !strcmp(phase, "file_inventory") || !strcmp(phase, "file_complete");
@@ -369,6 +382,16 @@ static void set_state(State state, const char *error = nullptr) {
     if (error) copy_text(status.last_error, sizeof(status.last_error), error);
     else if (state != State::Error) status.last_error[0] = 0;
     portEXIT_CRITICAL(&status_mux);
+    publish_change();
+}
+
+static void set_nfs_state(State state, const char *error = nullptr) {
+    portENTER_CRITICAL(&nfs_status_mux);
+    __atomic_store_n(&nfs_status.state, state, __ATOMIC_RELEASE);
+    if (state == State::Pending) nfs_status.activity = {};
+    if (error) copy_text(nfs_status.last_error, sizeof(nfs_status.last_error), error);
+    else if (state != State::Error) nfs_status.last_error[0] = 0;
+    portEXIT_CRITICAL(&nfs_status_mux);
     publish_change();
 }
 
@@ -641,6 +664,13 @@ static void note_seen() {
     publish_change();
 }
 
+static void note_nfs_seen() {
+    portENTER_CRITICAL(&nfs_status_mux);
+    nfs_status.files_seen++;
+    portEXIT_CRITICAL(&nfs_status_mux);
+    publish_change();
+}
+
 static void note_skipped() {
     portENTER_CRITICAL(&status_mux);
     status.files_skipped++;
@@ -653,6 +683,14 @@ static void note_uploaded(uint64_t bytes) {
     status.files_uploaded++;
     status.bytes_uploaded += bytes;
     portEXIT_CRITICAL(&status_mux);
+    publish_change();
+}
+
+static void note_nfs_uploaded(uint64_t bytes) {
+    portENTER_CRITICAL(&nfs_status_mux);
+    nfs_status.files_uploaded++;
+    nfs_status.bytes_uploaded += bytes;
+    portEXIT_CRITICAL(&nfs_status_mux);
     publish_change();
 }
 
@@ -995,6 +1033,250 @@ static bool snapshot_smb_config(SmbConfig &out,
     copy_text(out.endpoint, sizeof(out.endpoint), config.smb_endpoint.c_str());
     copy_text(out.user, sizeof(out.user), config.smb_user.c_str());
     copy_text(out.password, sizeof(out.password), config.smb_password.c_str());
+    return true;
+}
+
+static bool snapshot_nfs_config(char *endpoint, size_t endpoint_size,
+                                char *error, size_t error_size,
+                                bool require_enabled = true) {
+    const AirBridgeConfig &config = Config::get();
+    if (require_enabled && !config.nfs_enabled) return false;
+    if (config.nfs_endpoint.isEmpty()) {
+        copy_text(error, error_size, "endpoint_missing");
+        return false;
+    }
+    if (config.nfs_endpoint.length() >= endpoint_size) {
+        copy_text(error, error_size, "configuration_too_long");
+        return false;
+    }
+    copy_text(endpoint, endpoint_size, config.nfs_endpoint.c_str());
+    return true;
+}
+
+template <typename T>
+static void capture_run_outcome(RunOutcome &finished, const T &result,
+                                bool success, uint32_t epoch);
+
+static bool sync_nfs_file(StorageNfsClient &client, const char *local_path,
+                          uint8_t *buffer, size_t buffer_size, RunContext &run,
+                          char *error, size_t error_size) {
+    note_nfs_seen();
+    char remote[256];
+    if (!client.make_remote_path(local_path, remote, sizeof(remote))) {
+        copy_text(error, error_size, "remote_path_too_long");
+        return false;
+    }
+    for (;;) {
+        SmbSource source{local_path, false};
+        bool changed = false;
+        if (!source.checkpoint(run, nullptr, changed, error, error_size)) return false;
+        advance_export(run, 0, "file_inventory", local_path);
+        SdStorage::Reader input;
+        if (!input.open(storage, local_path)) {
+            snprintf(error, error_size, "local_open:%s", local_path);
+            return false;
+        }
+        const uint64_t local_size = input.size();
+        source.size = local_size;
+        StorageNfsRemoteStat remote_stat;
+        if (!client.stat(remote, remote_stat, error, error_size)) {
+            input.close();
+            return false;
+        }
+        // NFS metadata does not prove content identity: a local EDF can change
+        // without changing size, so overwrite it rather than falsely skipping.
+        char parent[256];
+        copy_text(parent, sizeof(parent), remote);
+        char *slash = strrchr(parent, '/');
+        if (slash && slash != parent) {
+            *slash = 0;
+            if (!client.ensure_directory(parent, error, error_size)) {
+                input.close();
+                return false;
+            }
+        }
+        if (!client.open_writer(remote, error, error_size)) {
+            input.close();
+            return false;
+        }
+        uint64_t sent = 0;
+        bool success = true;
+        while (sent < local_size) {
+            if (!source.checkpoint(run, &input, changed, error, error_size)) {
+                success = false;
+                break;
+            }
+            if (changed) break;
+            const size_t wanted = min(buffer_size,
+                static_cast<size_t>(local_size - sent));
+            const size_t read = input.read(buffer, wanted);
+            if (read != wanted) {
+                copy_text(error, error_size, "local_read_short");
+                success = false;
+                break;
+            }
+            size_t offset = 0;
+            while (offset < read) {
+                size_t written = 0;
+                if (!client.write(buffer + offset, read - offset, sent + offset,
+                                  written, error, error_size) || !written) {
+                    if (!error[0]) copy_text(error, error_size, "remote_write_short");
+                    success = false;
+                    break;
+                }
+                offset += written;
+            }
+            if (!success) break;
+            sent += read;
+            source.offset = sent;
+            run.operation.note_progress(millis());
+            advance_export(run, sent, "upload", local_path);
+            taskYIELD();
+        }
+        input.close();
+        if (changed && success) {
+            if (!client.close_writer(error, error_size)) return false;
+            continue;
+        }
+        if (!client.close_writer(error, error_size)) success = false;
+        if (!success) return false;
+        if (!client.stat(remote, remote_stat, error, error_size) ||
+            !remote_stat.exists || remote_stat.directory ||
+            remote_stat.size != local_size || !source.token.valid()) {
+            if (!error[0]) copy_text(error, error_size, "remote_verify_failed");
+            return false;
+        }
+        note_nfs_uploaded(sent);
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[NFS] uploaded %s bytes=%llu\n",
+                  local_path, static_cast<unsigned long long>(sent));
+        advance_export(run, UINT64_MAX, "file_complete");
+        return true;
+    }
+}
+
+static bool sync_nfs_entry(StorageNfsClient &client,
+                           const EdfCatalog::Entry &entry, uint8_t *buffer,
+                           size_t buffer_size, RunContext &run,
+                           char *error, size_t error_size) {
+    static const char *const suffixes[] = {"BRP", "PLD", "SAD", "EVE", "CSL"};
+    char path[128];
+    for (const char *suffix : suffixes) {
+        snprintf(path, sizeof(path), "/DATALOG/%s/%s_%s.edf",
+                 entry.therapy_day, entry.file_prefix, suffix);
+        ++run.progress_step;
+        if (!sync_nfs_file(client, path, buffer, buffer_size, run, error, error_size)) return false;
+        snprintf(path, sizeof(path), "/DATALOG/%s/%s_%s.crc",
+                 entry.therapy_day, entry.file_prefix, suffix);
+        ++run.progress_step;
+        if (!sync_nfs_file(client, path, buffer, buffer_size, run, error, error_size)) return false;
+    }
+    return true;
+}
+
+static bool run_nfs(const Request &request, RunContext &run) {
+    portENTER_CRITICAL(&nfs_status_mux);
+    nfs_status.files_seen = nfs_status.files_uploaded = nfs_status.files_skipped = 0;
+    nfs_status.bytes_uploaded = 0;
+    copy_text(nfs_status.current_day, sizeof(nfs_status.current_day),
+              request.kind == RequestKind::PostTherapy ? request.entry.therapy_day : "");
+    portEXIT_CRITICAL(&nfs_status_mux);
+    publish_change();
+
+    char error[96] = {};
+    char endpoint[256] = {};
+    StorageNfsClient client;
+    if (!snapshot_nfs_config(endpoint, sizeof(endpoint), error, sizeof(error))) {
+        set_nfs_state(error[0] ? State::Error : State::Disabled, error[0] ? error : nullptr);
+        return !error[0];
+    }
+    set_nfs_state(State::Working);
+    advance_export(run, 0, "catalog");
+    const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
+    EdfCatalog::Status catalog;
+    EdfCatalog::get_status(catalog);
+    if (!catalog.ready) {
+        set_nfs_state(State::Error, "catalog_not_ready");
+        return false;
+    }
+    size_t buffer_size = UPLOAD_BUFFER_PSRAM;
+    uint8_t *buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(buffer_size, false));
+    if (!buffer) {
+        buffer_size = UPLOAD_BUFFER_FALLBACK;
+        buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(buffer_size));
+    }
+    if (!buffer) {
+        set_nfs_state(State::Error, "upload_buffer_alloc");
+        return false;
+    }
+
+    run.operation.started_ms = millis();
+    run.operation.last_progress_ms = run.operation.started_ms;
+    run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
+    run.operation.timeout_policy = BackgroundOperationTimeoutPolicy::NoProgress;
+    run.operation.should_abort = run_aborted;
+    run.operation.ctx = &run;
+    bool success = client.configure(endpoint, error, sizeof(error)) &&
+                   client.connect(error, sizeof(error));
+    uint32_t waiting_sessions = 0;
+    for (uint32_t i = catalog.entries; success && i > 0; --i) {
+        SmbSource checkpoint{nullptr, false};
+        bool changed = false;
+        if (!checkpoint.checkpoint(run, nullptr, changed, error, sizeof(error))) {
+            success = false;
+            break;
+        }
+        EdfCatalog::Entry entry;
+        run.progress_step = uint64_t(catalog.entries - i + 1) << 32;
+        if (!storage.run([&](fs::FS &) { return EdfCatalog::read(i - 1, entry); })) {
+            copy_text(error, sizeof(error), "catalog_read");
+            success = false;
+            break;
+        }
+        if (!entry.recording_ready()) {
+            ++waiting_sessions;
+            continue;
+        }
+        portENTER_CRITICAL(&nfs_status_mux);
+        copy_text(nfs_status.current_day, sizeof(nfs_status.current_day), entry.therapy_day);
+        portEXIT_CRITICAL(&nfs_status_mux);
+        publish_change();
+        success = sync_nfs_entry(client, entry, buffer, buffer_size, run, error, sizeof(error));
+    }
+    static const char *const root_files[] = {"/Identification.tgt", "/Identification.crc", "/STR.edf"};
+    for (const char *path : root_files) {
+        if (!success) break;
+        ++run.progress_step;
+        bool exists = false;
+        if (!storage.run([&](fs::FS &fs) { exists = fs.exists(path); return true; })) {
+            copy_text(error, sizeof(error), "local_storage_unavailable");
+            success = false;
+            break;
+        }
+        if (!exists) continue;
+        success = sync_nfs_file(client, path, buffer, buffer_size, run, error, sizeof(error));
+    }
+    client.disconnect();
+    heap_caps_free(buffer);
+    if (!success || run_interrupted(run)) {
+        if (run_interrupted(run)) set_nfs_state(State::Idle);
+        else set_nfs_state(State::Error, error[0] ? error : "nfs_sync_failed");
+        return false;
+    }
+    const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
+    portENTER_CRITICAL(&nfs_status_mux);
+    nfs_status.last_sync_epoch = epoch;
+    nfs_status.current_day[0] = 0;
+    nfs_status.backlog = {};
+    nfs_status.backlog.known = true;
+    nfs_status.backlog.waiting_sessions = waiting_sessions;
+    nfs_status.backlog.config_revision = run.config_revision;
+    nfs_status.backlog.catalog_generation = catalog.generation;
+    nfs_status.backlog.files_revision = files_revision;
+    capture_run_outcome(nfs_status.last_run, nfs_status, true, epoch);
+    __atomic_store_n(&nfs_status.state, State::Idle, __ATOMIC_RELEASE);
+    nfs_status.last_error[0] = 0;
+    portEXIT_CRITICAL(&nfs_status_mux);
+    publish_change();
     return true;
 }
 
@@ -1437,6 +1719,21 @@ static bool check_smb(RunContext &run, char *error, size_t error_size) {
     return success;
 }
 
+static bool check_nfs(RunContext &, char *error, size_t error_size) {
+    char endpoint[256] = {};
+    StorageNfsClient client;
+    char remote[256];
+    StorageNfsRemoteStat stat;
+    const bool success = snapshot_nfs_config(endpoint, sizeof(endpoint), error,
+        error_size, false) && client.configure(endpoint, error, error_size) &&
+        client.connect(error, error_size) && client.make_remote_path("/", remote, sizeof(remote)) &&
+        client.stat(remote, stat, error, error_size) && stat.exists && stat.directory;
+    if (!success && error && error_size && !error[0])
+        copy_text(error, error_size, "directory_missing");
+    client.disconnect();
+    return success;
+}
+
 static bool check_sleephq(RunContext &run, char *error, size_t error_size) {
     SleepHqSync::Config config = {};
     if (!aircannect::TlsMemory::status().installed) {
@@ -1783,6 +2080,11 @@ const EngineAdapter engines[] = {
      [] { return !Config::get().smb_endpoint.isEmpty(); },
      &status.state, &status.check, &status_mux, set_state, check_smb,
      [](const Request &request) { return run_logged(request, run_smb, get_status); }},
+    {Engine::Nfs, Config::Section::Nfs, SYNC_CHECK_ACTIONS,
+     &AirBridgeConfig::nfs_enabled, &AirBridgeConfig::nfs_auto_after_therapy,
+     [] { return !Config::get().nfs_endpoint.isEmpty(); },
+     &nfs_status.state, &nfs_status.check, &nfs_status_mux, set_nfs_state, check_nfs,
+     [](const Request &request) { return run_logged(request, run_nfs, get_nfs_status); }},
     {Engine::SleepHq, Config::Section::SleepHq,
      SYNC_CHECK_ACTIONS | (1u << unsigned(Action::Repair)),
      &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy,
@@ -2067,7 +2369,8 @@ uint32_t revision() {
 
 PublicationStamp publication_stamp() {
     return {revision(), Config::revision(Config::Section::Smb),
-        Config::revision(Config::Section::SleepHq), EdfCatalog::revision(), SdStorage::files_revision(SdStorage::FileScope::Export),
+        Config::revision(Config::Section::Nfs), Config::revision(Config::Section::SleepHq),
+        EdfCatalog::revision(), SdStorage::files_revision(SdStorage::FileScope::Export),
         WiFiSetup::revision(), Arbiter::get_state(), AirSenseState::rop(),
         SdStorage::mounted(), SdStorage::local_access_allowed(),
         __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE),
@@ -2099,6 +2402,17 @@ void get_status(Status &out) {
     validate_backlog(out.backlog, Config::Section::Smb);
 }
 
+void get_nfs_status(Status &out) {
+    portENTER_CRITICAL(&nfs_status_mux);
+    out = nfs_status;
+    portEXIT_CRITICAL(&nfs_status_mux);
+    out.state = configured_state(out.state, Config::get().nfs_enabled);
+    out.has_files = out.state == State::Working || out.last_sync_epoch ||
+        out.files_seen || out.files_uploaded || out.files_skipped;
+    if (out.check.config_revision != Config::revision(Config::Section::Nfs)) out.check = {};
+    validate_backlog(out.backlog, Config::Section::Nfs);
+}
+
 void get_sleephq_status(SleepHqStatus &out) {
     portENTER_CRITICAL(&sleephq_status_mux);
     out = sleephq_status;
@@ -2126,11 +2440,12 @@ const char *action_blocked(Engine id, Action action) {
     return nullptr;
 }
 
-const char *backlog_state(const Backlog &backlog, bool smb) {
+const char *backlog_state(const Backlog &backlog, Engine engine) {
     const auto &cfg = Config::get();
-    if (smb ? cfg.smb_endpoint.isEmpty() :
-        cfg.sleephq_client_id.isEmpty() || cfg.sleephq_client_secret.isEmpty())
-        return "unconfigured";
+    if (engine == Engine::Smb && cfg.smb_endpoint.isEmpty()) return "unconfigured";
+    if (engine == Engine::Nfs && cfg.nfs_endpoint.isEmpty()) return "unconfigured";
+    if (engine == Engine::SleepHq &&
+        (cfg.sleephq_client_id.isEmpty() || cfg.sleephq_client_secret.isEmpty())) return "unconfigured";
     if (!backlog.known) return backlog.error[0] ? "error" : "unknown";
     return !backlog.files && backlog.sessions ? "confirming" : "ready";
 }
@@ -2142,7 +2457,7 @@ const char *backlog_state(const Backlog &backlog, bool smb) {
 namespace ExportSync {
 
 const char *action_blocked(Engine, Action) { return "unsupported"; }
-const char *backlog_state(const Backlog &, bool) { return "unsupported"; }
+const char *backlog_state(const Backlog &, Engine) { return "unsupported"; }
 
 const char *state_name(State) { return "unsupported"; }
 void init() {}
@@ -2162,6 +2477,11 @@ void get_status(Status &out) {
     out.state = State::Unsupported;
 }
 
+void get_nfs_status(Status &out) {
+    out = {};
+    out.state = State::Unsupported;
+}
+
 void get_sleephq_status(SleepHqStatus &out) {
     out = {};
     out.state = State::Unsupported;
@@ -2174,6 +2494,7 @@ void get_sleephq_status(SleepHqStatus &out) {
 const char *ExportSync::engine_name(Engine engine) {
     switch (engine) {
         case Engine::Smb: return "SMB";
+        case Engine::Nfs: return "NFS";
         case Engine::SleepHq: return "SLEEPHQ";
         case Engine::Count: break;
     }

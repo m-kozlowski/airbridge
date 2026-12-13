@@ -391,6 +391,19 @@ void dispatch_command(const char *line, String &response) {
             if (export_status.last_error[0])
                 response += " error=" + String(export_status.last_error);
             response += "\n";
+            ExportSync::Status nfs_status;
+            ExportSync::get_nfs_status(nfs_status);
+            response += "nfs state=" + String(ExportSync::state_name(nfs_status.state));
+            response += " files=" + String(nfs_status.files_uploaded);
+            response += "/" + String(nfs_status.files_seen);
+            response += " skipped=" + String(nfs_status.files_skipped);
+            response += " bytes=" + String(
+                static_cast<unsigned long long>(nfs_status.bytes_uploaded));
+            if (nfs_status.current_day[0])
+                response += " day=" + String(nfs_status.current_day);
+            if (nfs_status.last_error[0])
+                response += " error=" + String(nfs_status.last_error);
+            response += "\n";
             ExportSync::SleepHqStatus sleephq_status;
             ExportSync::get_sleephq_status(sleephq_status);
             response += "sleephq state=" + String(ExportSync::state_name(
