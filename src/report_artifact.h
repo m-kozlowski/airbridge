@@ -47,10 +47,13 @@ struct Track {
     Level levels[MAX_LEVELS];
 };
 
-struct Metadata {
+struct Header {
     uint16_t track_count = 0;
     uint32_t header_bytes = 0, bytes = 0;
     uint8_t source[32] = {};
+};
+
+struct Metadata : Header {
     Track tracks[MAX_TRACKS];
 };
 
@@ -67,6 +70,19 @@ bool layout(Metadata &metadata);
 bool encode(const Metadata &metadata, uint8_t *out, size_t capacity);
 bool decode(const uint8_t *data, size_t length, uint64_t file_bytes, Metadata &out);
 uint32_t expected(const Track &track, const Level &level, uint32_t position);
+
+// A Flow response keeps the original descriptor followed by one level's
+// cells in time order. Input chunks can split a cell at any byte.
+class FlowLevel {
+public:
+    bool begin(const uint8_t *data, size_t length, uint64_t file_bytes, uint32_t factor);
+    uint32_t size() const { return header_ + level_.bytes; }
+    size_t select(uint8_t *data, uint32_t offset, size_t length);
+
+private:
+    Level level_;
+    uint32_t header_ = 0, samples_ = 0, levels_ = 0, next_ = 0;
+};
 
 void put_cell(uint8_t *out, uint32_t factor, const Cell &cell);
 bool merge(Cell &out, const Cell &next);

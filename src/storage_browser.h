@@ -20,7 +20,10 @@ struct Request {
     Kind kind;
     char path[256];
     char selection[2048]; // Child names separated by newlines, or destination for Rename.
-    uint32_t offset;
+    union {
+        uint32_t level = 0; // Immutable Flow, in samples per cell.
+        uint32_t offset;    // List page.
+    };
     struct Range { uint32_t first = 0, last = 0; } ranges[8];
     uint8_t range_count = 0;
     bool firmware_repository = false, head = false, unchanged = false;

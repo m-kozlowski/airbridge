@@ -6842,7 +6842,7 @@ StorageBrowser::StartResult open_artifact(const char *day, const char *digest,
         return StorageBrowser::StartResult::BadRequest;
     for (const char *p = digest; *p; ++p)
         if (!(*p >= '0' && *p <= '9') && !(*p >= 'a' && *p <= 'f')) return StorageBrowser::StartResult::BadRequest;
-    if (root && !document) return StorageBrowser::StartResult::BadRequest;
+    if ((root && !document) || (document && operation.level)) return StorageBrowser::StartResult::BadRequest;
     // Admission pins artifact graphs against GC, not unrelated report work.
     foreground_activity();
     __atomic_add_fetch(&artifact_reads, 1, __ATOMIC_ACQ_REL);

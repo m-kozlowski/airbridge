@@ -15,6 +15,7 @@
 #include "json_util.h"
 #include "large_text_buffer.h"
 #include "memory_manager.h"
+#include "report_artifact.h"
 #include "sd_storage.h"
 #include "debug_log.h"
 #include "export_sync.h"
@@ -93,6 +94,7 @@ bool valid_request(const Request &request) {
     if (request.firmware_repository && (request.kind != Kind::List ||
         !ResmedFirmwareRepository::valid_directory(request.path))) return false;
     if (request.range_count > 8 || (request.kind != Kind::Immutable && request.range_count)) return false;
+    if (request.kind == Kind::Immutable && request.level && request.range_count) return false;
     uint64_t bytes = 0;
     for (unsigned i = 0; i < request.range_count; ++i) {
         const auto &range = request.ranges[i];
@@ -604,7 +606,8 @@ uint64_t zip_data_size(uint32_t size, size_t block_bytes) {
 
 
 bool copy_file(Job &job, uint32_t *checksum = nullptr,
-               const char *path = nullptr, uint64_t limit = UINT64_MAX) {
+               const char *path = nullptr, uint64_t limit = UINT64_MAX,
+               ReportArtifact::FlowLevel *level = nullptr) {
     auto &file = job.input;
     uint8_t *buffer = job.copy_buffer;
     uint64_t remaining = std::min(file.size(), limit);
@@ -624,7 +627,8 @@ bool copy_file(Job &job, uint32_t *checksum = nullptr,
         SdStorage::Reader::ReadStatus status;
         if (count && !file.read_at(offset, buffer, count, &status))
             return job.fail("file_read_failed", path, offset, count, file.position() - offset, &status);
-        if (!job.emit(buffer, count)) return false;
+        const size_t used = level ? level->select(buffer, offset, count) : count;
+        if (!job.emit(buffer, used)) return false;
         if (checksum) crc = crc32_ieee_update(crc, buffer, count);
         remaining -= count;
     } while (remaining);
@@ -641,6 +645,7 @@ size_t range_header(const Job &job, unsigned index, char (&out)[160]) {
 
 bool immutable_file(const std::shared_ptr<Job> &transfer) {
     auto &job = *transfer;
+    const uint32_t factor = job.request.level;
     CheckFile check = nullptr;
     if ((job.resolve && !job.resolve(job.session, job.request, check)) || !job.open_input(job.request.path) ||
         (check && !check(job.input))) {
@@ -649,6 +654,7 @@ bool immutable_file(const std::shared_ptr<Job> &transfer) {
     }
     auto &file = job.input;
     job.representation = file.size();
+    ReportArtifact::FlowLevel level;
     uint64_t length = 0;
     char header[160];
     for (unsigned i = 0; i < job.request.range_count; ++i) {
@@ -660,29 +666,52 @@ bool immutable_file(const std::shared_ptr<Job> &transfer) {
         length += uint64_t(range.last) - range.first + 1;
         if (job.request.range_count > 1) length += range_header(job, i, header) + 2;
     }
-    if (!job.request.range_count) length = file.size();
+    if (!job.request.range_count) length = job.representation;
     else if (job.request.range_count > 1) length += sizeof("--ab-range--\r\n") - 1;
-    if (job.request.unchanged || job.request.head) {
-        job.ready(job.request.unchanged ? 304 : 200, nullptr, nullptr, file.size());
-        return true;
-    }
+    const bool body = !job.request.unchanged && !job.request.head;
     // Resolution has released its table-reading workspace before this buffer.
-    if (!job.copy_buffer && !allocate_copy(job)) {
+    if ((body || factor) && !job.copy_buffer && !allocate_copy(job)) {
         job.ready(503, "copy_no_memory", nullptr, 0);
         return job.fail("copy_no_memory");
+    }
+    if (factor) {
+        // The entire single-track header fits the first block, even with
+        // the smaller internal copy buffer. Consume that block only once.
+        const size_t count = std::min<uint64_t>(file.size(), job.copy_capacity);
+        SdStorage::Reader::ReadStatus status;
+        if (!job.checkpoint() || !file.read_at(0, job.copy_buffer, count, &status)) {
+            job.ready(503, "artifact_read_failed", nullptr, 0);
+            return job.fail("artifact_read_failed");
+        }
+        if (!level.begin(job.copy_buffer, count, file.size(), factor)) {
+            job.ready(416, "level_unavailable", nullptr, 0);
+            return job.fail("level_unavailable");
+        }
+        length = job.representation = level.size();
+        if (body && !job.emit(job.copy_buffer, level.select(job.copy_buffer, 0, count))) {
+            job.ready(503, "artifact_read_failed", nullptr, 0);
+            return false;
+        }
+    }
+    if (!body) {
+        job.ready(job.request.unchanged ? 304 : 200, nullptr, nullptr, job.representation);
+        return true;
     }
     if (job.request.range_count <= 1) {
         // Start HTTP with body bytes already available. An empty first TCP
         // callback otherwise waits for its poll even after the SD read ends.
-        const uint64_t first = std::min<uint64_t>(length, job.capacity);
+        auto *filter = factor ? &level : nullptr;
+        const uint64_t input = filter ? file.size() - file.position() : length;
+        const uint64_t first = length <= job.capacity ? input :
+            job.capacity - (filter ? job.copy_capacity : 0);
         const auto offset = job.request.range_count ? job.request.ranges[0].first : 0;
-        if (((job.request.range_count || check) && !file.seek(offset)) ||
-            (first && !copy_file(job, nullptr, nullptr, first))) {
+        if ((!filter && (job.request.range_count || check) && !file.seek(offset)) ||
+            (first && !copy_file(job, nullptr, nullptr, first, filter))) {
             job.ready(503, "artifact_read_failed", nullptr, 0);
             return job.fail("artifact_read_failed");
         }
         job.ready(job.request.range_count ? 206 : 200, nullptr, transfer, length);
-        return length == first || copy_file(job, nullptr, nullptr, length - first);
+        return input == first || copy_file(job, nullptr, nullptr, input - first, filter);
     }
     job.ready(206, nullptr, transfer, length);
     for (unsigned i = 0; i < job.request.range_count; ++i) {

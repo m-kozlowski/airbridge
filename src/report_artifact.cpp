@@ -56,16 +56,16 @@ bool valid_track(const Track &track) {
         uint64_t(track.count) <= 86400000000ull * track.samples_per_record / track.record_us;
 }
 
-bool geometry(Metadata &out, bool initialize) {
+bool geometry(Header &out, Track *tracks, bool initialize) {
     if (!out.track_count || out.track_count > MAX_TRACKS) return false;
     uint32_t header = HEADER_BYTES;
     for (size_t c = 0; c < out.track_count; ++c) {
-        auto &track = out.tracks[c];
+        auto &track = tracks[c];
         if (!valid_track(track) || track.count % track.samples_per_record) return false;
-        const auto &axis = out.tracks[0];
+        const auto &axis = tracks[0];
         if (track.start_ms != axis.start_ms || track.record_us != axis.record_us ||
             track.count / track.samples_per_record != axis.count / axis.samples_per_record) return false;
-        for (size_t i = 0; i < c; ++i) if (out.tracks[i].id == track.id) return false;
+        for (size_t i = 0; i < c; ++i) if (tracks[i].id == track.id) return false;
         uint32_t count = track.count / FIRST_FACTOR + (track.count % FIRST_FACTOR != 0);
         uint16_t levels = 1;
         while (count > TILE_SAMPLES) {
@@ -80,7 +80,7 @@ bool geometry(Metadata &out, bool initialize) {
     else if (out.header_bytes != header) return false;
     uint64_t offset = header;
     for (size_t c = 0; c < out.track_count; ++c) {
-        auto &track = out.tracks[c];
+        auto &track = tracks[c];
         uint32_t factor = FIRST_FACTOR;
         uint32_t count = track.count / factor + (track.count % factor != 0);
         for (size_t l = 0; l < track.level_count; ++l) {
@@ -106,7 +106,7 @@ uint32_t expected(const Track &track, const Level &level, uint32_t position) {
     const uint64_t begin = uint64_t(position) * level.factor;
     return begin < track.count ? std::min<uint64_t>(level.factor, track.count - begin) : 0;
 }
-bool layout(Metadata &metadata) { return geometry(metadata, true); }
+bool layout(Metadata &metadata) { return geometry(metadata, metadata.tracks, true); }
 
 bool encode(const Metadata &metadata, uint8_t *out, size_t capacity) {
     // Validate without copying a multi-kilobyte descriptor onto a task stack.
@@ -153,8 +153,8 @@ bool encode(const Metadata &metadata, uint8_t *out, size_t capacity) {
     return true;
 }
 
-bool decode(const uint8_t *data, size_t length, uint64_t file_bytes, Metadata &out) {
-    out = {};
+static bool decode_tracks(const uint8_t *data, size_t length, uint64_t file_bytes, Header &out,
+                          Track *tracks, size_t capacity) {
     if (!data || length < HEADER_BYTES || memcmp(data, "ABTILE02", 8) ||
         get_le16(data + 8) != VERSION || get_le16(data + 18) != TILE_SAMPLES ||
         get_le32(data + 12) != file_bytes) return false;
@@ -166,11 +166,11 @@ bool decode(const uint8_t *data, size_t length, uint64_t file_bytes, Metadata &o
     out.header_bytes = bytes;
     out.bytes = file_bytes;
     memcpy(out.source, data + 20, sizeof(out.source));
-    if (!out.track_count || out.track_count > MAX_TRACKS) return false;
+    if (!out.track_count || out.track_count > capacity) return false;
     size_t at = HEADER_BYTES;
     for (size_t c = 0; c < out.track_count; ++c) {
         if (at + TRACK_BYTES > bytes) return false;
-        auto &track = out.tracks[c];
+        auto &track = tracks[c];
         const uint8_t *p = data + at;
         track.id = get_le16(p);
         track.level_count = get_le16(p + 2);
@@ -192,7 +192,51 @@ bool decode(const uint8_t *data, size_t length, uint64_t file_bytes, Metadata &o
                 get_le32(data + at + 8), get_le32(data + at + 12)};
         }
     }
-    return at == bytes && geometry(out, false);
+    return at == bytes && geometry(out, tracks, false);
+}
+
+bool decode(const uint8_t *data, size_t length, uint64_t file_bytes, Metadata &out) {
+    out = {};
+    return decode_tracks(data, length, file_bytes, out, out.tracks, MAX_TRACKS);
+}
+
+bool FlowLevel::begin(const uint8_t *data, size_t length, uint64_t file_bytes, uint32_t factor) {
+    Header header;
+    Track track;
+    if (!decode_tracks(data, length, file_bytes, header, &track, 1) ||
+        track.id != uint16_t(SignalId::Flow)) return false;
+    for (unsigned i = 0; i < track.level_count; ++i) {
+        if (track.levels[i].factor != factor) continue;
+        header_ = header.header_bytes;
+        samples_ = track.count;
+        levels_ = track.level_count;
+        level_ = track.levels[i];
+        next_ = 0;
+        return true;
+    }
+    return false;
+}
+
+size_t FlowLevel::select(uint8_t *data, uint32_t offset, size_t length) {
+    const uint32_t end = offset + length;
+    size_t used = offset < header_ ? std::min(end, header_) - offset : 0;
+    while (next_ < level_.count) {
+        // Count cells closed before this sample, then the finer cells
+        // closing on it. This also covers a partial final group.
+        const uint32_t sample = std::min(samples_, (next_ + 1) * level_.factor) - 1;
+        uint32_t at = header_, factor = FIRST_FACTOR, prior = sample / FIRST_FACTOR;
+        for (unsigned i = 0; i < levels_; ++i, factor *= 4, prior /= 4)
+            at += (prior + (factor < level_.factor)) * cell_bytes(factor);
+        if (at >= end) break;
+        const uint32_t first = std::max(offset, at);
+        const uint32_t last = at + cell_bytes(level_.factor);
+        const uint32_t bytes = std::min(last, end) - first;
+        memmove(data + used, data + (first - offset), bytes);
+        used += bytes;
+        if (last > end) break;
+        ++next_;
+    }
+    return used;
 }
 
 void put_cell(uint8_t *out, uint32_t factor, const Cell &cell) {

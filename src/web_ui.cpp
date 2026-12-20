@@ -2907,14 +2907,24 @@ static bool reportRanges(const String &text, StorageBrowser::Request &out) {
 
 static void handleReportArtifact(AsyncWebServerRequest *request) {
     if (!checkAuth(request)) return;
-    if (request->params() != 3 || !request->hasParam("day") || !request->hasParam("hash") || !request->hasParam("kind")) {
+    const bool level = request->hasParam("level");
+    if (request->params() != (level ? 4 : 3) || !request->hasParam("day") ||
+        !request->hasParam("hash") || !request->hasParam("kind")) {
         request->send(400); return;
     }
     const String kind = request->getParam("kind")->value();
     if (kind != "tiles" && kind != "document") { request->send(400); return; }
     StorageBrowser::Request operation = {};
     operation.head = request->method() == HTTP_HEAD;
-    const String tag = "\"" + request->getParam("hash")->value() + "\"";
+    if (level && (kind != "tiles" ||
+        !aircannect::parse_uint32_decimal(request->getParam("level")->value().c_str(), operation.level) ||
+        !operation.level)) {
+        request->send(400); return;
+    }
+    if (level && request->hasHeader("Range")) { request->send(416); return; }
+    String tag = "\"" + request->getParam("hash")->value();
+    if (level) tag += "-flow-" + String(operation.level);
+    tag += '"';
     operation.unchanged = request->hasHeader("If-None-Match") && request->getHeader("If-None-Match")->value() == tag;
     if (request->hasHeader("Range") && !reportRanges(request->getHeader("Range")->value(), operation)) {
         request->send(416); return;
@@ -2930,7 +2940,7 @@ static void handleReportArtifact(AsyncWebServerRequest *request) {
     std::weak_ptr<StorageBrowser::Transfer> active;
     const auto result = EdfReport::open_artifact(request->getParam("day")->value().c_str(),
         request->getParam("hash")->value().c_str(), kind == "document", operation,
-        [deferred, range, count, head, tag, kind](int code, const char *error,
+        [deferred, range, count, head, tag, kind, level](int code, const char *error,
             std::shared_ptr<StorageBrowser::Transfer> transfer, uint64_t size) {
             if (deferred->cancelled()) { if (transfer) transfer->cancel(); return; }
             if (error) {
@@ -2950,7 +2960,7 @@ static void handleReportArtifact(AsyncWebServerRequest *request) {
             if (head && code != 304) response->setContentLength(size);
             response->addHeader("ETag", tag);
             response->addHeader("Cache-Control", "private, max-age=31536000, immutable");
-            response->addHeader("Accept-Ranges", "bytes");
+            if (!level) response->addHeader("Accept-Ranges", "bytes");
             if (code == 206 && count == 1) {
                 char text[96];
                 snprintf(text, sizeof(text), "bytes %lu-%lu/%llu", static_cast<unsigned long>(range.first),
@@ -2990,6 +3000,7 @@ static void handleStorage(AsyncWebServerRequest *request, StorageBrowser::Kind k
     if (!checkAuth(request)) return;
     StorageBrowser::Request operation = {};
     operation.kind = kind;
+    operation.offset = 0;
     operation.firmware_repository = repository;
     const bool mutation = kind == StorageBrowser::Kind::Rename || kind == StorageBrowser::Kind::Delete;
     const String path = request->hasParam("path", mutation)
