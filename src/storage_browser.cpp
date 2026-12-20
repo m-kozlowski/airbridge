@@ -285,7 +285,8 @@ public:
             const uint32_t head = produced.load();
             const size_t room = capacity - (head - consumed.load());
             if (!room) {
-                if (uint32_t(millis() - progress) >= CONSUMER_TIMEOUT_MS)
+                // HTTP tracks ACK progress even when TCP cannot refill from the ring.
+                if (uint32_t(millis() - progress) >= CONSUMER_TIMEOUT_MS && reader_.expired())
                     return fail("consumer_timeout");
                 vTaskDelay(pdMS_TO_TICKS(10));
                 continue;

@@ -114,6 +114,21 @@ void AsyncDeferredResponse::start_ready(AsyncWebServerRequest *request) {
     }
 
     _code = response_->code();
+    if (state_->ack_idle_ms_) {
+        // WebRequest skips its poll callback when TCP has no send space.
+        // Keep its refill behavior, but check for stalled ACKs even then.
+        last_ack_ms_ = millis();
+        request->client()->setAckTimeout(0);
+        request->client()->onPoll([](void *context, AsyncClient *client) {
+            auto *self = static_cast<AsyncDeferredResponse *>(context);
+            auto request = self->state_->request_->shared_from_this();
+            if (uint32_t(millis() - self->last_ack_ms_) >= self->state_->ack_idle_ms_) {
+                client->abort();
+            } else if (client->canSend()) {
+                self->_ack(request.get(), 0, 0);
+            }
+        }, this);
+    }
     response_->_respond(request);
 }
 
@@ -132,6 +147,8 @@ size_t AsyncDeferredResponse::_ack(AsyncWebServerRequest *request,
         start_ready(request);
         return 0;
     }
+
+    if (len && state_->ack_idle_ms_) last_ack_ms_ = millis();
 
     // An ACK or poll can drain the buffer ahead of a queued notification.
     state_->waiting_.store(0);

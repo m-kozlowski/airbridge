@@ -17,6 +17,8 @@ public:
     public:
         ~State() override;
 
+        // Set by the producer before publish(). Waiting for the response is untimed.
+        void set_ack_idle_timeout(uint32_t ms) { ack_idle_ms_ = ms; }
         bool publish(std::unique_ptr<AsyncWebServerResponse> response);
         void arm() override;
         void notify() override;
@@ -35,6 +37,7 @@ public:
 
         std::atomic<uint32_t> waiting_{0};
         std::atomic<bool> cancelled_{false};
+        uint32_t ack_idle_ms_ = 0;
         std::atomic<AsyncWebServerResponse *> ready_{nullptr};
 
         // Accessed only by AsyncTCP, including response destruction.
@@ -60,6 +63,7 @@ private:
 
     std::shared_ptr<State> state_;
     std::unique_ptr<AsyncWebServerResponse> response_;
+    uint32_t last_ack_ms_ = 0;
     bool failed_ = false;
 };
 

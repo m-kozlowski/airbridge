@@ -2886,6 +2886,7 @@ public:
     StorageResponse(const std::shared_ptr<AsyncDeferredResponse::State> &deferred,
                     std::shared_ptr<StorageBrowser::Transfer> transfer,
                     StorageBrowser::Kind kind, uint64_t size, int code = 200) : transfer_(std::move(transfer)) {
+        deferred->set_ack_idle_timeout(60000);
         transfer_->set_reader(deferred);
         _code = code;
         _contentType = kind == StorageBrowser::Kind::List ? "application/json" :
