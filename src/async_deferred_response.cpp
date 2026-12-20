@@ -28,21 +28,35 @@ bool AsyncDeferredResponse::State::publish(
         return false;
     }
 
-    auto self = weak_from_this().lock();
-    if (self) {
-        auto *queued = new (std::nothrow) std::shared_ptr<State>(std::move(self));
-        if (queued && !ac_async_tcp_dispatch(resume, queued)) delete queued;
-    }
-    // Under allocation/queue pressure the existing TCP poll remains a fallback.
+    queue(0);
     return raw != nullptr;
 }
 
+void AsyncDeferredResponse::State::arm() {
+    waiting_.store(generation_);
+}
+
+void AsyncDeferredResponse::State::notify() {
+    const uint32_t ticket = waiting_.exchange(0);
+    if (ticket && !cancelled()) queue(ticket);
+}
+
+void AsyncDeferredResponse::State::queue(uint32_t generation) {
+    // Under allocation/queue pressure the existing TCP poll remains a fallback.
+    if (auto self = weak_from_this().lock()) {
+        auto *queued = new (std::nothrow) Wake{std::move(self), generation};
+        if (queued && !ac_async_tcp_dispatch(resume, queued)) delete queued;
+    }
+}
+
 void AsyncDeferredResponse::State::resume(void *context) {
-    std::unique_ptr<std::shared_ptr<State>> queued(
-        static_cast<std::shared_ptr<State> *>(context));
-    State &state = **queued;
-    if (state.owner_ && state.request_) {
+    std::unique_ptr<Wake> queued(static_cast<Wake *>(context));
+    State &state = *queued->state;
+    if (!state.owner_ || !state.request_) return;
+    if (!queued->generation) {
         state.owner_->start_ready(state.request_);
+    } else if (queued->generation == state.generation_ && !state.owner_->_finished()) {
+        state.owner_->_ack(state.request_, 0, 0);
     }
 }
 
@@ -119,6 +133,9 @@ size_t AsyncDeferredResponse::_ack(AsyncWebServerRequest *request,
         return 0;
     }
 
+    // An ACK or poll can drain the buffer ahead of a queued notification.
+    state_->waiting_.store(0);
+    if (!++state_->generation_) ++state_->generation_;
     return failed_ ? 0 : response_->_ack(request, len, time);
 }
 

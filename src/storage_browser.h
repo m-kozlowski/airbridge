@@ -5,6 +5,8 @@
 #include <functional>
 #include <memory>
 
+#include "read_signal.h"
+
 namespace SdStorage { class Session; class Reader; }
 
 namespace StorageBrowser {
@@ -27,11 +29,16 @@ struct Request {
 class Transfer {
 public:
     virtual ~Transfer() = default;
+    // Set once by Ready before handing the transfer to its consumer.
+    void set_reader(const std::shared_ptr<aircannect::ReadSignal> &reader) { reader_ = reader; }
     virtual size_t read(uint8_t *out, size_t capacity) = 0;
     virtual bool failed() const = 0;
     virtual bool finished() const = 0;
     virtual void cancel() = 0;
     virtual uint64_t representation_size() const { return 0; }
+
+protected:
+    std::weak_ptr<aircannect::ReadSignal> reader_;
 };
 
 using Ready = std::function<void(int code, const char *error,

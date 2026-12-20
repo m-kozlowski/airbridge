@@ -27,6 +27,7 @@ constexpr size_t RING_BYTES = 16 * 1024;
 constexpr size_t INTERNAL_RING_BYTES = 4096;
 constexpr size_t INTERNAL_COPY_BYTES = 1024;
 static_assert(SdStorage::READ_CHUNK_BYTES <= UINT16_MAX, "ZIP stored block length");
+static_assert(INTERNAL_COPY_BYTES <= UINT16_MAX, "internal ZIP block length");
 constexpr uint32_t CONSUMER_TIMEOUT_MS = 30000;
 constexpr unsigned MAX_ACTIVE_READS = 2;
 constexpr unsigned MAX_PENDING_READS = 4;
@@ -134,7 +135,6 @@ public:
     uint8_t *ring = nullptr;
     size_t capacity = 0;
     uint8_t *copy_buffer = nullptr;
-    size_t copy_capacity = 0;
     std::atomic<uint32_t> produced{0}, consumed{0};
     std::atomic<bool> cancelled{false}, done{false}, error{false};
     // Both flags share the existing ownership byte on the 2 MiB boards.
@@ -145,8 +145,8 @@ public:
     log_level_t failure_level = LOG_WARN;
     char failure_context[256] = {};
     ZipEntry *entries = nullptr;
-    size_t entry_count = 0, entry_capacity = 0;
-    size_t selected_count = 0;
+    uint16_t entry_count = 0, entry_capacity = 0;
+    uint16_t selected_count = 0, copy_capacity = 0;
     uint64_t representation = 0;
     uint64_t representation_size() const override { return representation; }
 
@@ -252,9 +252,23 @@ public:
         return checkpoint() && input.next(entry, end);
     }
 
+    void notify_reader() {
+        if (auto reader = reader_.lock()) reader->notify();
+    }
+
     size_t read(uint8_t *out, size_t length) override {
+        if (!length) return 0;
         const uint32_t tail = consumed.load();
         length = std::min<size_t>(length, produced.load() - tail);
+        if (!length) {
+            if (finished()) return 0;
+            if (auto reader = reader_.lock()) {
+                reader->arm();
+                // Data or EOF may have arrived between the empty read and arm.
+                if (done.load() || produced.load() != tail) reader->notify();
+            }
+            return 0;
+        }
         const size_t first = std::min<size_t>(length, capacity - tail % capacity);
         memcpy(out, ring + tail % capacity, first);
         memcpy(out + first, ring, length - first);
@@ -277,6 +291,7 @@ public:
             const size_t count = std::min(length, std::min<size_t>(room, capacity - head % capacity));
             memcpy(ring + head % capacity, data, count);
             produced.store(head + count);
+            notify_reader();
             data += count;
             length -= count;
             progress = millis();
@@ -832,6 +847,7 @@ void produce(void *context) {
     job->copy_buffer = nullptr;
     job->error.store(!success);
     job->done.store(true);
+    job->notify_reader();
     if (mutating(job->request.kind)) {
         portENTER_CRITICAL(&mutation_mux);
         mutation.active = false;

@@ -2863,8 +2863,10 @@ static void handleStorageSessions(AsyncWebServerRequest *request) {
 
 class StorageResponse : public AsyncAbstractResponse {
 public:
-    StorageResponse(std::shared_ptr<StorageBrowser::Transfer> transfer,
+    StorageResponse(const std::shared_ptr<AsyncDeferredResponse::State> &deferred,
+                    std::shared_ptr<StorageBrowser::Transfer> transfer,
                     StorageBrowser::Kind kind, uint64_t size, int code = 200) : transfer_(std::move(transfer)) {
+        transfer_->set_reader(deferred);
         _code = code;
         _contentType = kind == StorageBrowser::Kind::List ? "application/json" :
             kind == StorageBrowser::Kind::Archive ? "application/zip" : "application/octet-stream";
@@ -2938,7 +2940,8 @@ static void handleReportArtifact(AsyncWebServerRequest *request) {
                 return;
             }
             AsyncWebServerResponse *response = nullptr;
-            if (transfer) response = new(std::nothrow) StorageResponse(transfer, StorageBrowser::Kind::Immutable, size, code);
+            if (transfer) response = new(std::nothrow) StorageResponse(
+                deferred, transfer, StorageBrowser::Kind::Immutable, size, code);
             else response = new(std::nothrow) AsyncBasicResponse(code);
             if (!response) { if (transfer) transfer->cancel(); deferred->publish(nullptr); return; }
             response->setContentType(count > 1 && code == 206
@@ -3064,7 +3067,7 @@ static void handleStorage(AsyncWebServerRequest *request, StorageBrowser::Kind k
                     new(std::nothrow) AsyncBasicResponse(code, "application/json", body)));
                 return;
             }
-            auto *response = new(std::nothrow) StorageResponse(transfer, kind, size);
+            auto *response = new(std::nothrow) StorageResponse(deferred, transfer, kind, size);
             if (!response) {
                 Log::logf(CAT_WEB, LOG_WARN, "Storage response allocation failed\n");
                 transfer->cancel();
