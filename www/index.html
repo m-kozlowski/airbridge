@@ -6712,6 +6712,14 @@ function renderDashboardStorage(data) {
   uiText(meter, uiMessage('storage.percentUsed', {percent:{number:percent,max:1,min:1}, total:format(total)}), 'title');
 }
 
+function clearStorageListing() {
+  storageOffset = 0;
+  storageMore = false;
+  storageSelection.clear();
+  document.getElementById('storageEntries').replaceChildren();
+  uiText(document.getElementById('storagePage'), '');
+}
+
 function renderStorageStatus(data) {
   if (data.sd === undefined) return;
   const supported = data.sd !== 'unsupported';
@@ -6728,9 +6736,7 @@ function renderStorageStatus(data) {
     data.sd === 'usb_stopping' && data.sd_error ? 'storage.usbRetry' : 'storage.usbReturn'));
   if (data.sd !== 'mounted') {
     if (storageListAbort) storageListAbort.abort();
-    storageSelection.clear();
-    document.getElementById('storageEntries').replaceChildren();
-    uiText(document.getElementById('storagePage'), '');
+    clearStorageListing();
     uiText(document.getElementById('storageMessage'), uiError(data.sd_error) ||
       ({usb_starting:uiMessage('storage.closingFiles'), usb:uiMessage('storage.recordingPaused'),
         usb_stopping:uiMessage('storage.remounting')}[data.sd] || ''));
@@ -6803,11 +6809,7 @@ function openStoragePath(value) {
   if (storageListAbort) storageListAbort.abort();
   if (path !== storagePath) {
     storagePath = path;
-    storageOffset = 0;
-    storageMore = false;
-    storageSelection.clear();
-    document.getElementById('storageEntries').replaceChildren();
-    uiText(document.getElementById('storagePage'), '');
+    clearStorageListing();
   }
   document.getElementById('storagePath').value = path;
   storageReloadPending = true;
@@ -6815,7 +6817,7 @@ function openStoragePath(value) {
   reloadStorageIfNeeded();
 }
 
-async function loadStorage(path = storagePath, offset = storageOffset) {
+async function loadStorage(path = storagePath, offset = storageOffset, mutationResult = null) {
   if (storageMutation || storageLoading || storageUsbRequest || (lastStatus.sd && lastStatus.sd !== 'mounted')) return;
   storageReloadPending = false;
   const controller = new AbortController();
@@ -6871,9 +6873,13 @@ async function loadStorage(path = storagePath, offset = storageOffset) {
       row.append(check, content, actions); entries.append(row);
     }
     uiText(document.getElementById('storagePage'), uiMessage('storage.page', {number:offset / 32 + 1}));
-    uiText(message, data.entries.length ? '' : uiMessage('storage.emptyDirectory'));
+    uiText(message, mutationResult ?? (data.entries.length ? '' : uiMessage('storage.emptyDirectory')));
   } catch (error) {
-    if (!controller.signal.aborted) uiText(message, uiError(error));
+    if (!controller.signal.aborted) {
+      const detail = uiError(error);
+      uiText(message, mutationResult ? uiMessage('common.value',
+        {value:{items:[mutationResult, detail], separator:' '}}) : detail);
+    }
   } finally {
     storageListAbort = null;
     storageLoading = false;
@@ -6938,15 +6944,16 @@ async function storageMutate(kind, body, repository = false) {
   } finally {
     storageMutation = '';
     if (!repository) storageLoading = false;
-    // Completion is terminal; refresh also after partial failure or lost reply.
+    // Even a partial failure or lost reply can leave the old entries invalid.
+    clearStorageListing();
     if (repository) await loadFirmwareRepository();
-    else await loadStorage(storagePath, 0);
+    else await loadStorage(storagePath, 0, result);
     storageControls();
     renderResmedStatus();
     reloadStorageIfNeeded();
     loadFirmwareRepository();
   }
-  if (repository || lastStatus.sd === 'mounted') uiText(message, result);
+  if (repository) uiText(message, result);
 }
 
 async function storageRename(name, path = storageChild(name), repository = false) {
