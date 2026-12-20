@@ -128,6 +128,7 @@ static void __attribute__((noinline)) command_storage(
             response += sd.bus_clock_limit_khz ? String(sd.bus_clock_limit_khz) + " kHz\n" : "unavailable\n";
             response += "card_type: " + String(SdStorage::card_type_name(sd.card_type)) + '\n';
 #if AB_STORAGE_SDMMC_ENABLED
+            response += "sdmmc_dma_bytes: " + String(unsigned(sd.sdmmc_dma_bytes)) + '\n';
             response += "sdmmc_errors: " + String(errors.total) + '\n';
             if (errors.total) {
                 char line[160];

@@ -75,6 +75,7 @@ struct Status {
     uint32_t bus_clock_limit_khz = 0;
     CardType card_type = CardType::Unknown;
     Bus bus = Bus::None;
+    uint16_t sdmmc_dma_bytes = 0;  // Reserved for local FAT transfers only.
     // First SPI fault is retained until reboot, even if a retry recovered it.
     SpiError spi_error;
     const char *epoch_action = nullptr;

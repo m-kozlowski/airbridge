@@ -30,6 +30,7 @@
 #include <SD_MMC.h>
 #include <driver/sdmmc_host.h>
 #include <driver/sdmmc_defs.h>
+#include <esp_memory_utils.h>
 #include <sdmmc_cmd.h>
 #endif
 #include <esp_vfs_fat.h>
@@ -168,12 +169,30 @@ bool mount_driver_called = false;
 esp_err_t mount_result = ESP_OK;
 sdmmc_card_t *mount_card_info = nullptr;
 sdmmc_card_t *mounted_sdmmc = nullptr; // Valid while the local FAT drive is registered.
+
+// FatFs serializes transfers on the local volume, including direct leases.
+constexpr size_t SECTOR_BYTES = 512;
+BYTE *dma_buffer = nullptr;
+UINT dma_sectors = 0;
+
+void reserve_dma_buffer() {
+    if (!mounted_sdmmc || mounted_sdmmc->csd.sector_size != SECTOR_BYTES) return;
+    for (size_t bytes : {READ_CHUNK_BYTES, SECTOR_BYTES}) {
+        dma_buffer = static_cast<BYTE *>(heap_caps_malloc(bytes, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA));
+        if (dma_buffer) {
+            dma_sectors = bytes / SECTOR_BYTES;
+            break;
+        }
+    }
+    if (!dma_buffer) Log::logf(CAT_STORAGE, LOG_WARN, "SDMMC DMA buffer unavailable, using SDK allocation\n");
+}
 #endif
 
 // Caller holds status_mux. Only copy initialization results, never query the bus.
 void clear_bus_status() {
     status.bus_active = false;
     status.bus_width = 0;
+    status.sdmmc_dma_bytes = 0;
     status.bus_clock_khz = 0;
     status.card_type = CardType::Unknown;
 #if AB_STORAGE_SPI_SD_ENABLED
@@ -198,6 +217,7 @@ void set_spi_bus_status(uint32_t clock_khz, sdcard_type_t type) {
 void set_bus_status(const sdmmc_card_t *card) {
     clear_bus_status();
     status.bus_active = card != nullptr;
+    status.sdmmc_dma_bytes = dma_sectors * SECTOR_BYTES;
     // IDF narrows log_bus_width during initialization; get_bus_width is the slot limit.
     status.bus_width = card && (card->log_bus_width == 0 ||
         card->log_bus_width == 2 || card->log_bus_width == 3)
@@ -716,6 +736,17 @@ Request *next_request() {
     return nullptr;
 }
 
+void end_local_card() {
+    storage_card.end();
+    local_fat_drive = FF_DRV_NOT_USED;
+#if AB_STORAGE_SDMMC_ENABLED
+    mounted_sdmmc = nullptr;
+    heap_caps_free(dma_buffer);
+    dma_buffer = nullptr;
+    dma_sectors = 0;
+#endif
+}
+
 void release_lost_card() {
     if (!__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE)) return;
     if (!loss_notified) {
@@ -731,8 +762,7 @@ void release_lost_card() {
     local_epoch = 0;
     __atomic_store_n(&status.mounted, false, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
-    storage_card.end();
-    local_fat_drive = FF_DRV_NOT_USED;
+    end_local_card();
     loss_notified = false;
     __atomic_store_n(&media_lost, false, __ATOMIC_RELEASE);
 }
@@ -923,38 +953,66 @@ extern "C" esp_err_t __wrap_sdmmc_wait_for_idle(sdmmc_card_t *card, uint32_t car
     if (active_transfer && result != ESP_OK) active_transfer->cmd13_error = result;
     return result;
 }
+
+static bool needs_dma_buffer(const void *data, LBA_t sector, UINT count) {
+    if (!dma_buffer || !count || uint64_t(sector) + count > mounted_sdmmc->csd.capacity) return false;
+#if !SOC_SDMMC_PSRAM_DMA_CAPABLE
+    if (esp_ptr_external_ram(data)) return true;
+#endif
+    return !sdmmc_host_check_buffer_alignment(SDMMC_HOST_SLOT_1, data, size_t(count) * SECTOR_BYTES);
+}
 #endif
 
-template<class Transfer>
-static DRESULT disk_transfer(BYTE drive, LBA_t sector, UINT count, bool write, Transfer transfer) {
+template<class Buffer, class Transfer>
+static DRESULT disk_transfer(BYTE drive, Buffer *data, LBA_t sector, UINT count, Transfer transfer) {
     if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) && drive == local_fat_drive) return RES_NOTRDY;
 #if AB_STORAGE_SDMMC_ENABLED
     if (drive != local_fat_drive &&
-        __atomic_load_n(&mount_caller, __ATOMIC_ACQUIRE) != xTaskGetCurrentTaskHandle()) return transfer();
+        __atomic_load_n(&mount_caller, __ATOMIC_ACQUIRE) != xTaskGetCurrentTaskHandle())
+        return transfer(drive, data, sector, count);
 
-    SdmmcError error = {};
-    active_transfer = &error;
-    const auto result = transfer();
-    active_transfer = nullptr;
-    if (result != RES_OK || error.driver_error != ESP_OK || error.cmd13_error != ESP_OK) {
-        error.lba = sector;
-        error.count = count;
-        error.write = write;
-        record_sdmmc_error(error);
-    }
+    constexpr bool write = std::is_const_v<Buffer>;
+    const bool stage = needs_dma_buffer(data, sector, count);
+    do {
+        const UINT chunk = stage ? std::min(count, dma_sectors) : count;
+        const size_t bytes = size_t(chunk) * SECTOR_BYTES;
+        if constexpr (write) {
+            if (stage) memcpy(dma_buffer, data, bytes);
+        }
+
+        SdmmcError error = {};
+        active_transfer = &error;
+        auto result = transfer(drive, stage ? dma_buffer : data, sector, chunk);
+        active_transfer = nullptr;
+        // Never copy an unconfirmed chunk or issue the next one after a failed wait.
+        if (result != RES_OK || error.driver_error != ESP_OK || error.cmd13_error != ESP_OK) {
+            error.lba = sector;
+            error.count = chunk;
+            error.write = write;
+            record_sdmmc_error(error);
+            if (stage && result == RES_OK) result = RES_ERROR;
+            return check_media(drive, result);
+        }
+
+        if (!stage) break;
+        if constexpr (!write) memcpy(data, dma_buffer, bytes);
+        data += bytes;
+        sector += chunk;
+        count -= chunk;
+    } while (count);
+    return RES_OK;
 #else
-    const auto result = transfer();
+    return check_media(drive, transfer(drive, data, sector, count));
 #endif
-    return check_media(drive, result);
 }
 
 extern "C" DRESULT __real_ff_disk_read(BYTE, BYTE *, LBA_t, UINT);
 extern "C" DRESULT __real_ff_disk_write(BYTE, const BYTE *, LBA_t, UINT);
 extern "C" DRESULT __wrap_ff_disk_read(BYTE drive, BYTE *data, LBA_t sector, UINT count) {
-    return disk_transfer(drive, sector, count, false, [&] { return __real_ff_disk_read(drive, data, sector, count); });
+    return disk_transfer(drive, data, sector, count, __real_ff_disk_read);
 }
 extern "C" DRESULT __wrap_ff_disk_write(BYTE drive, const BYTE *data, LBA_t sector, UINT count) {
-    return disk_transfer(drive, sector, count, true, [&] { return __real_ff_disk_write(drive, data, sector, count); });
+    return disk_transfer(drive, data, sector, count, __real_ff_disk_write);
 }
 
 #if !AB_STORAGE_SPI_SD_ENABLED
@@ -1325,6 +1383,7 @@ void mount_card(bool known_usb_return) {
 #else
     local_fat_drive = mount_card_info ? ff_diskio_get_pdrv_card(mount_card_info) : FF_DRV_NOT_USED;
     mounted_sdmmc = mount_card_info;
+    reserve_dma_buffer();
     memset(local_card_id, 0, sizeof(local_card_id));
     if (mount_card_info) {
         const auto &cid = mount_card_info->cid;
@@ -1420,7 +1479,7 @@ void advance_usb() {
         clear_bus_status();
         __atomic_store_n(&status.mounted, false, __ATOMIC_RELEASE);
         portEXIT_CRITICAL(&status_mux);
-        storage_card.end();
+        end_local_card();
 #if AB_STORAGE_SPI_SD_ENABLED
         esp_err_t result = spi_power_cycle_required ? ESP_ERR_INVALID_STATE :
             storage_card.begin_raw() ? ESP_OK : ESP_FAIL;
