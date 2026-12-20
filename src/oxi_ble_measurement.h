@@ -39,6 +39,10 @@ struct LivePoll {
     bool room_for_history(uint32_t now) const { return int32_t(deadline - now) > PollMs / 2; }
 };
 
+constexpr float viatom_pi(uint8_t raw) {
+    return raw == 0xff ? -1.0f : raw / 10.0f;
+}
+
 struct ViatomLive {
     Wear wear;
     LivePoll poll;
@@ -50,7 +54,7 @@ struct ViatomLive {
         const bool charging = p[8] == 1 || p[8] == 2;
         const bool contact = (p[11] & 1) || oxygen != 255 || hr != 255;
         const bool worn = wear.observe(contact, charging, now);
-        return {oxygen, hr, p[9], p[10] == 255 ? -1.0f : p[10] / 10.0f, worn, charging};
+        return {oxygen, hr, p[9], viatom_pi(p[10]), worn, charging};
     }
 };
 

@@ -866,7 +866,7 @@ static void oxyii_process_frame(uint8_t *frame, size_t frame_len) {
 #endif
     const auto received = millis();
     const bool worn = oxyii_wear.observe(have_oxygen || have_pulse || contact, charging, received);
-    const float pi = worn ? payload[7] / 10.0f : -1.0f;
+    const float pi = worn ? OxiBleMeasurement::viatom_pi(payload[7]) : -1.0f;
 #if AB_STORAGE_HAS_SDCARD
     if (history_link) {
         O2Ring::Oxyii::contact(worn, charging, received);
