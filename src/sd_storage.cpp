@@ -92,6 +92,7 @@ uint32_t file_scope_mask(const char *path) {
     constexpr uint32_t recording = 1u << unsigned(FileScope::Recording);
     constexpr uint32_t reports = 1u << unsigned(FileScope::Reports);
     constexpr uint32_t exports = 1u << unsigned(FileScope::Export);
+    constexpr uint32_t receipts = exports | (1u << unsigned(FileScope::Receipts));
     constexpr uint32_t firmware = 1u << unsigned(FileScope::Firmware);
     constexpr uint32_t sessions = 1u << unsigned(FileScope::SessionFiles);
     constexpr uint32_t str = 1u << unsigned(FileScope::Str);
@@ -111,7 +112,7 @@ uint32_t file_scope_mask(const char *path) {
         {"/airbridge/sources.part", reports | sessions},
         {"/airbridge/pending", recording},
         {"/airbridge/strjobs", recording | (1u << unsigned(FileScope::PendingBanks))},
-        {"/airbridge/exports", exports | (1u << unsigned(FileScope::ReceiptBanks))},
+        {"/airbridge/exports", receipts | (1u << unsigned(FileScope::ReceiptBanks))},
         {"/airbridge/report", reports},
         {"/airbridge/report-v2", reports},
         {"/airbridge/report-v2-gc.bin", reports},
@@ -143,7 +144,7 @@ uint32_t file_scope_mask(const char *path) {
     }
     // Receipt directories are account-specific; the roots above cover ancestors.
     if (!strncasecmp(path, "/airbridge/smb_", 15) ||
-        !strncasecmp(path, "/airbridge/shq_", 15)) mask |= exports;
+        !strncasecmp(path, "/airbridge/shq_", 15)) mask |= receipts;
     return mask;
 }
 }  // namespace

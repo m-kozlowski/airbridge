@@ -2294,7 +2294,7 @@ static void retire_legacy_receipts() {
     static ExportRecords::Retirement *cleanup = nullptr;
     static uint32_t revision = UINT32_MAX, mount = UINT32_MAX;
     static bool done = false, select_next = true;
-    const auto current = SdStorage::files_revision();
+    const auto current = SdStorage::files_revision(SdStorage::FileScope::Receipts);
     const auto current_mount = SdStorage::mount_revision();
     if (revision != current || mount != current_mount) {
         account[0] = 0; done = false; select_next = true; revision = current; mount = current_mount;
@@ -2316,7 +2316,7 @@ static void retire_legacy_receipts() {
                     (strncmp(entry.name, "smb_", 4) && strncmp(entry.name, "shq_", 4)) ||
                     strspn(entry.name + 4, "0123456789abcdefABCDEF") != 8) continue;
                 char candidate[sizeof(account)];
-                snprintf(candidate, sizeof(candidate), "/airbridge/%s/__import", entry.name);
+                snprintf(candidate, sizeof(candidate), "/airbridge/%.12s/__import", entry.name);
                 if (strcmp(candidate, account) > 0 && (!next[0] || strcmp(candidate, next) < 0))
                     strcpy(next, candidate);
             }
@@ -2337,10 +2337,9 @@ static void retire_legacy_receipts() {
                                     : SdStorage::CleanupResult::Failed;
         if (result == SdStorage::CleanupResult::Done) select_next = true;
         if (result == SdStorage::CleanupResult::Failed && access.valid() && !access.yield_requested()) {
-            // External edits or damaged metadata need another owner revision,
-            // not a repeated import/deletion loop on every idle task iteration.
-            done = true;
-            Log::logf(CAT_EXPORT, LOG_WARN, "Receipt cleanup deferred: %s\n", account);
+            // Advance past this account for the rest of the pass, just as for retained files.
+            select_next = true;
+            Log::logf(CAT_EXPORT, LOG_WARN, "Receipt cleanup skipped account: %s\n", account);
         }
     }
     access.end();
