@@ -15,6 +15,7 @@
 #include "usb_storage.h"
 
 #if AB_STORAGE_HAS_SDCARD
+#include <iterator>
 #include <limits>
 #include <ctime>
 #include <new>
@@ -860,15 +861,100 @@ static DRESULT check_media(BYTE drive, DRESULT result) {
     return result;
 }
 
+#if AB_STORAGE_SDMMC_ENABLED
+// Only the synchronous FatFs call on this task owns the driver results.
+// Raw USB transfers and the separate card-removal probe have no such scope.
+static thread_local SdmmcError *active_transfer;
+static SdmmcErrors sdmmc_errors = {};
+
+void get_diagnostics(Status &out, SdmmcErrors &errors) {
+    portENTER_CRITICAL(&status_mux);
+    out = status;
+    errors = sdmmc_errors;
+    portEXIT_CRITICAL(&status_mux);
+}
+
+void format_sdmmc_error(char *line, size_t capacity, const SdmmcError &error) {
+    snprintf(line, capacity,
+             "ms=%lu op=%s lba=%lu count=%lu driver=0x%x cmd13=0x%x largest_dma=%lu",
+             (unsigned long)error.occurred_ms, error.write ? "write" : "read",
+             (unsigned long)error.lba, (unsigned long)error.count,
+             (unsigned)error.driver_error, (unsigned)error.cmd13_error,
+             (unsigned long)error.largest_dma);
+}
+
+static void record_sdmmc_error(SdmmcError &error) {
+    error.occurred_ms = millis();
+    error.largest_dma = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+
+    portENTER_CRITICAL(&status_mux);
+    auto &history = sdmmc_errors;
+    if (!history.total) history.first = error;
+    const size_t used = std::min<size_t>(history.total, std::size(history.recent) - 1);
+    memmove(history.recent + 1, history.recent, used * sizeof(error));
+    history.recent[0] = error;
+    if (history.total < UINT32_MAX) ++history.total;
+    portEXIT_CRITICAL(&status_mux);
+
+    char line[160];
+    format_sdmmc_error(line, sizeof(line), error);
+    Log::logf(CAT_STORAGE, LOG_ERROR, "[SDMMC] %s\n", line);
+}
+
+extern "C" esp_err_t __real_sdmmc_read_sectors(sdmmc_card_t *, void *, size_t, size_t);
+extern "C" esp_err_t __real_sdmmc_write_sectors(sdmmc_card_t *, const void *, size_t, size_t);
+extern "C" esp_err_t __real_sdmmc_wait_for_idle(sdmmc_card_t *, uint32_t);
+
+extern "C" esp_err_t __wrap_sdmmc_read_sectors(sdmmc_card_t *card, void *data, size_t lba, size_t count) {
+    const auto result = __real_sdmmc_read_sectors(card, data, lba, count);
+    if (active_transfer && result != ESP_OK) active_transfer->driver_error = result;
+    return result;
+}
+
+extern "C" esp_err_t __wrap_sdmmc_write_sectors(sdmmc_card_t *card, const void *data, size_t lba, size_t count) {
+    const auto result = __real_sdmmc_write_sectors(card, data, lba, count);
+    if (active_transfer && result != ESP_OK) active_transfer->driver_error = result;
+    return result;
+}
+
+extern "C" esp_err_t __wrap_sdmmc_wait_for_idle(sdmmc_card_t *card, uint32_t card_status) {
+    // IDF can return the data command's success despite a failed CMD13.
+    const auto result = __real_sdmmc_wait_for_idle(card, card_status);
+    if (active_transfer && result != ESP_OK) active_transfer->cmd13_error = result;
+    return result;
+}
+#endif
+
+template<class Transfer>
+static DRESULT disk_transfer(BYTE drive, LBA_t sector, UINT count, bool write, Transfer transfer) {
+    if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) && drive == local_fat_drive) return RES_NOTRDY;
+#if AB_STORAGE_SDMMC_ENABLED
+    if (drive != local_fat_drive &&
+        __atomic_load_n(&mount_caller, __ATOMIC_ACQUIRE) != xTaskGetCurrentTaskHandle()) return transfer();
+
+    SdmmcError error = {};
+    active_transfer = &error;
+    const auto result = transfer();
+    active_transfer = nullptr;
+    if (result != RES_OK || error.driver_error != ESP_OK || error.cmd13_error != ESP_OK) {
+        error.lba = sector;
+        error.count = count;
+        error.write = write;
+        record_sdmmc_error(error);
+    }
+#else
+    const auto result = transfer();
+#endif
+    return check_media(drive, result);
+}
+
 extern "C" DRESULT __real_ff_disk_read(BYTE, BYTE *, LBA_t, UINT);
 extern "C" DRESULT __real_ff_disk_write(BYTE, const BYTE *, LBA_t, UINT);
 extern "C" DRESULT __wrap_ff_disk_read(BYTE drive, BYTE *data, LBA_t sector, UINT count) {
-    if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) && drive == local_fat_drive) return RES_NOTRDY;
-    return check_media(drive, __real_ff_disk_read(drive, data, sector, count));
+    return disk_transfer(drive, sector, count, false, [&] { return __real_ff_disk_read(drive, data, sector, count); });
 }
 extern "C" DRESULT __wrap_ff_disk_write(BYTE drive, const BYTE *data, LBA_t sector, UINT count) {
-    if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) && drive == local_fat_drive) return RES_NOTRDY;
-    return check_media(drive, __real_ff_disk_write(drive, data, sector, count));
+    return disk_transfer(drive, sector, count, true, [&] { return __real_ff_disk_write(drive, data, sector, count); });
 }
 
 #if !AB_STORAGE_SPI_SD_ENABLED

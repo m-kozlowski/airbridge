@@ -41,6 +41,20 @@ struct SpiError {
     char phase[16] = {};
 };
 
+#if AB_STORAGE_SDMMC_ENABLED
+struct SdmmcError {
+    uint32_t occurred_ms, lba, count, largest_dma;
+    int driver_error, cmd13_error;
+    bool write;
+};
+
+struct SdmmcErrors {
+    uint32_t total;
+    SdmmcError first;
+    SdmmcError recent[4];  // Newest first, retained until reboot.
+};
+#endif
+
 struct Status {
     bool supported;
     bool mounted;
@@ -138,6 +152,10 @@ void refresh_usage();
 // SD executor only: current free clusters and allocation unit, not cached usage.
 bool allocation_space(uint64_t &free_bytes, uint32_t &cluster_bytes);
 void get_status(Status &out);
+#if AB_STORAGE_SDMMC_ENABLED
+void get_diagnostics(Status &out, SdmmcErrors &errors);
+void format_sdmmc_error(char *line, size_t capacity, const SdmmcError &error);
+#endif
 const char *state_name(const Status &status);
 const char *format_result_name(FormatResult result);
 const char *card_type_name(CardType type);

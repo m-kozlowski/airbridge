@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <iterator>
 #include "uart_arbiter.h"
 #include "oxi_ble.h"
 #include "oxi_arbiter.h"
@@ -109,7 +110,12 @@ static void __attribute__((noinline)) command_storage(
     const String path = parse_quoted_token(cmd, &position);
     if ((action.isEmpty() || action == "STATUS") && path.isEmpty()) {
         SdStorage::Status sd;
+#if AB_STORAGE_SDMMC_ENABLED
+        SdStorage::SdmmcErrors errors;
+        SdStorage::get_diagnostics(sd, errors);
+#else
         SdStorage::get_status(sd);
+#endif
         response = "state: ";
         response += SdStorage::state_name(sd);
         response += '\n';
@@ -121,6 +127,22 @@ static void __attribute__((noinline)) command_storage(
             response += "bus_clock_limit: ";
             response += sd.bus_clock_limit_khz ? String(sd.bus_clock_limit_khz) + " kHz\n" : "unavailable\n";
             response += "card_type: " + String(SdStorage::card_type_name(sd.card_type)) + '\n';
+#if AB_STORAGE_SDMMC_ENABLED
+            response += "sdmmc_errors: " + String(errors.total) + '\n';
+            if (errors.total) {
+                char line[160];
+                SdStorage::format_sdmmc_error(line, sizeof(line), errors.first);
+                response += "sdmmc_first_error: ";
+                response += line;
+                response += '\n';
+                for (unsigned i = 0; i < errors.total && i < std::size(errors.recent); ++i) {
+                    SdStorage::format_sdmmc_error(line, sizeof(line), errors.recent[i]);
+                    response += "sdmmc_recent[" + String(i) + "]: ";
+                    response += line;
+                    response += '\n';
+                }
+            }
+#endif
             if (sd.spi_error.valid) {
                 const auto &error = sd.spi_error;
                 char detail[288];
