@@ -2386,12 +2386,15 @@ function reportPyramidPrefix(track, sample) {
   return track.levels.reduce((sum,l)=>sum+cells(sample/l.factor)*l.width,0);
 }
 
+function reportTrackEmpty(manifest, track) {
+  return manifest.summary?.partial===false &&
+    manifest.summary.channels?.some(channel=>channel.id===track.id && channel.count===0);
+}
+
 function reportTrackRead(manifest, tracks, visible, range, px) {
   const axis=tracks[0], records=axis.samples/axis.spr;
   if (!records || !visible.length || range[0]>=axis.origin+records*axis.recordMs || range[1]<=axis.origin) return null;
-  const empty = new Set(manifest.summary?.partial === false
-    ? (manifest.summary.channels || []).filter(channel=>channel.count===0).map(channel=>channel.id) : []);
-  const plans=visible.filter(track=>!empty.has(track.id)).map(track=>{
+  const plans=visible.filter(track=>!reportTrackEmpty(manifest,track)).map(track=>{
     const level=reportTrackLevel(track,range,px), step=track.step*level.factor;
     const first=Math.max(0,Math.floor((range[0]-track.origin)/step)-1);
     const last=Math.min(level.count,Math.ceil((range[1]-track.origin)/step)+1);
@@ -2448,10 +2451,70 @@ async function reportArtifactTrackBlocks(manifest, artifact, tracks, visible, ra
   return plans;
 }
 
+function reportPldChannel(id) {
+  return id!=='Flow' && !reportOxiFields.some(([key])=>key===id);
+}
+
 function reportExactTrack(track, view, px) {
   const span = view[1]-view[0], full = reportPlot.full;
   return full && span < full[1]-full[0] && span/track.step <= Math.min(4096,px*2)
     && view[1]>track.origin && view[0]<track.origin+track.samples*track.step;
+}
+
+// RAW windows share the device's 32768-sample budget across signals and sessions.
+async function reportRawSegments(manifest, exact, mask, request, signal) {
+  const segments = new Map(), rates = new Map(), tails = new Map();
+  let samples=0;
+  for (const track of exact.values()) {
+    samples+=track.samples;
+    segments.set(track.id,[]);
+    rates.set(track.id,Math.max(rates.get(track.id)||0,1/track.step));
+  }
+  const rate = [...rates.values()].reduce((sum,r)=>sum+r,0);
+  // Short sessions can be hours apart. Reserve one boundary sample per signal.
+  let span = samples<=32768 ? 86400000 : Math.max(1,Math.min(86400000,Math.floor((32768-rates.size)/rate)));
+  const end = Math.ceil(request.view[1]);
+  for (let from=Math.max(0,Math.floor(request.view[0])); from<end;) {
+    if (signal.aborted) throw new DOMException('Aborted','AbortError');
+    const to = Math.min(end,from+span);
+    const query='action=window&day='+manifest.day+'&channels='+mask+'&from_ms='+from+'&to_ms='+to;
+    const cacheKey='edf-window:'+manifest.dataset+':'+manifest.identity+':'+mask+':'+from+':'+to;
+    let raw=await reportCachedBinary(cacheKey);
+    if (!raw) {
+      if (lastStatus.report_available===false || reportPlot.summary.stale) throw new Error('report_range_not_cached');
+      const revision=reportPlot.summary.data_revision ?? lastStatus.report_data_revision;
+      try {
+        raw=await edfReportRequest('window',query+(revision ? '&revision='+revision : ''),request.generation,signal);
+      } catch (e) {
+        // Overlapping sessions can contribute more samples than the nominal rate.
+        if (e.message!=='window_too_large' || to-from<=1) throw e;
+        span=Math.floor((to-from)/2);
+        continue;
+      }
+      if (raw.day!==manifest.day || raw.identity!==manifest.identity || !Array.isArray(raw.blocks)) throw new Error('Invalid EDF window');
+      await reportStoreBinary(cacheKey,raw);
+    }
+    for (const [session,id,first,...values] of raw.blocks) {
+      const key = session+':'+id;
+      const track = exact.get(key);
+      if (!track || !values.length) continue;
+      let tail = tails.get(key);
+      if (!tail || tail.next !== first) {
+        const segment = {from_ms:track.origin+first*track.step, step_ms:track.step, raw:true, points:[]};
+        segments.get(track.id).push(segment);
+        tail = {segment, next:first};
+        tails.set(key,tail);
+      }
+      for (const value of values) {
+        const scaled = value*track.scale+track.bias;
+        tail.segment.points.push(value===null ? null : [scaled,scaled,1,1]);
+      }
+      tail.next = first+values.length;
+      tail.segment.end_ms = track.origin+tail.next*track.step;
+    }
+    from=to;
+  }
+  return segments;
 }
 
 async function reportArtifactSeries(request, px, signal, publish) {
@@ -2474,6 +2537,13 @@ async function reportArtifactSeries(request, px, signal, publish) {
   }
   data.eventsLoading = wanted('Events') && !!manifest.event_groups?.length;
   const exact = new Map();
+  const full = reportPlot.fullSeries;
+  const reusable = new Map();
+  if (full?.complete && full.excluded===request.excluded && full.from_ms<=request.view[0] && full.to_ms>=request.view[1]) {
+    for (const c of full.channels) {
+      if (c.loaded && c.segments.length && c.segments.every(s=>s.raw)) reusable.set(c.id,c.segments);
+    }
+  }
   let mask=0;
   const artifacts = manifest.artifacts.filter(a=>!reportPlot.hiddenSessions.has(a.session));
   // StorageBrowser admits two reads. Keep one following file in flight while
@@ -2492,13 +2562,21 @@ async function reportArtifactSeries(request, px, signal, publish) {
     }
     data.channels = [...channels.values()]; if (!previous) publish(data);
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
-    const visible = tracks.filter(track => wanted(track.id) && visibleAtStart.has(track.id));
+    const visible = tracks.filter(track => wanted(track.id) && visibleAtStart.has(track.id) && !reportTrackEmpty(manifest,track));
     const coarse = visible.filter(track=>{
-      if (!reportExactTrack(track,request.view,px)) return true;
+      const pld=reportPldChannel(track.id);
+      if (pld && reusable.has(track.id)) {
+        channels.get(track.id).segments=reusable.get(track.id);
+        return false;
+      }
+      const zoom=reportExactTrack(track,request.view,px);
+      if (!zoom && !(pld && track.samples && track.origin<request.view[1] &&
+          track.origin+track.samples*track.step>request.view[0])) return true;
       const id=reportSignalIds.indexOf(track.id);
       exact.set(artifact.session+':'+id,track);
       mask|=1<<id;
-      return false;
+      // The published PLD overview remains usable until every RAW window arrives.
+      return !zoom;
     });
     try {
       const plans = coarse.length ? await reportArtifactTrackBlocks(manifest,artifact,allTracks,coarse,request.view,px,signal) : [];
@@ -2508,47 +2586,12 @@ async function reportArtifactSeries(request, px, signal, publish) {
       }
     } catch (e) {
       if (signal.aborted || e.name === 'AbortError') throw e;
-      for (const track of visible) channels.get(track.id).error=e;
+      for (const track of coarse) channels.get(track.id).error=e;
     }
     if (!previous) publish(data);
   }
-  if (mask) {
-    const from=Math.max(0,Math.floor(request.view[0])), to=Math.ceil(request.view[1]);
-    const query='action=window&day='+manifest.day+'&channels='+mask+'&from_ms='+from+'&to_ms='+to;
-    const cacheKey='edf-window:'+manifest.dataset+':'+manifest.identity+':'+mask+':'+from+':'+to;
-    try {
-      let raw=await reportCachedBinary(cacheKey);
-      if (!raw) {
-        if (lastStatus.report_available===false || reportPlot.summary.stale) throw new Error('report_range_not_cached');
-        const revision=reportPlot.summary.data_revision ?? lastStatus.report_data_revision;
-        raw=await edfReportRequest('window',query+(revision ? '&revision='+revision : ''),request.generation,signal);
-        if (raw.day!==manifest.day || raw.identity!==manifest.identity || !Array.isArray(raw.blocks)) throw new Error('Invalid EDF window');
-        await reportStoreBinary(cacheKey,raw);
-      }
-      const tails = new Map();
-      for (const [session,id,first,...values] of raw.blocks) {
-        const key = session+':'+id;
-        const track = exact.get(key);
-        if (!track || !values.length) continue;
-        let tail = tails.get(key);
-        if (!tail || tail.next !== first) {
-          const segment = {from_ms:track.origin+first*track.step, step_ms:track.step, raw:true, points:[]};
-          channels.get(track.id).segments.push(segment);
-          tail = {segment, next:first};
-          tails.set(key,tail);
-        }
-        for (const value of values) {
-          const scaled = value*track.scale+track.bias;
-          tail.segment.points.push(value===null ? null : [scaled,scaled,1,1]);
-        }
-        tail.next = first+values.length;
-        tail.segment.end_ms = track.origin+tail.next*track.step;
-      }
-    } catch (e) {
-      if (signal.aborted || e.name==='AbortError') throw e;
-      for (const track of exact.values()) channels.get(track.id).error=e;
-    }
-  }
+  const raw = mask && reportRawSegments(manifest,exact,mask,request,signal)
+    .then(segments=>({segments}),error=>({error}));
   if (wanted('Events')) {
     data.events=[]; data.eventError=null;
     try {
@@ -2564,6 +2607,20 @@ async function reportArtifactSeries(request, px, signal, publish) {
     }
   }
   data.eventsLoading=false;
+  if (raw) {
+    if (!previous) publish(data);
+    const {segments,error}=await raw;
+    if (error) {
+      if (signal.aborted || error.name==='AbortError') throw error;
+      for (const track of exact.values()) channels.get(track.id).error=error;
+    } else {
+      for (const [id,parts] of segments) {
+        const channel=channels.get(id);
+        channel.segments=parts;
+        delete channel.error;
+      }
+    }
+  }
   for (const c of channels.values()) if (wanted(c.id)) {
     c.loading=false; c.loaded=visibleAtStart.has(c.id) && !c.error;
   }
@@ -4920,7 +4977,7 @@ function prepareReportCanvas(canvas) {
   return {ctx,W,H};
 }
 
-function drawArtifactSegment(ctx, segment, x, y, channelId) {
+function drawArtifactSegment(ctx, segment, x, y, channelId, view) {
   const points = segment.points;
   if (segment.raw) {
     let first = -1, minimum = 0, maximum = 0, last = 0, pixel = null;
@@ -4943,8 +5000,11 @@ function drawArtifactSegment(ctx, segment, x, y, channelId) {
       if (last !== first) emit(last);
       first = -1;
     };
+    // Zoom reuses full-night PLD samples. Keep one neighbor across either edge.
+    const start=view ? Math.max(0,Math.floor((view[0]-segment.from_ms)/segment.step_ms)) : 0;
+    const end=view ? Math.min(points.length,Math.ceil((view[1]-segment.from_ms)/segment.step_ms)+1) : points.length;
     ctx.beginPath();
-    for (let i = 0; i < points.length; i++) {
+    for (let i = start; i < end; i++) {
       if (!reportBucket(points[i])) { flush(); endRun(); pixel = null; continue; }
       const at = Math.floor(x(segment.from_ms+i*segment.step_ms));
       if (pixel !== at) { flush(); pixel = at; }
@@ -4971,7 +5031,7 @@ function drawArtifactSegment(ctx, segment, x, y, channelId) {
     pixel = null;
   };
   const flow=channelId==='Flow';
-  const oximetry=reportOxiFields.some(([id])=>id===channelId);
+  const pld=reportPldChannel(channelId);
   let contiguous=false;
   ctx.globalAlpha = flow ? 0.55 : 1; ctx.beginPath();
   for (let i = 0; i < points.length; i++) {
@@ -4979,7 +5039,7 @@ function drawArtifactSegment(ctx, segment, x, y, channelId) {
     if (!flow) {
       const t=segment.from_ms+i*segment.step_ms, left=x(t), right=x(Math.min(t+segment.step_ms,segment.end_ms ?? Infinity));
       const [min,max]=points[i], mid=y((min+max)/2);
-      if (oximetry && max>min) {
+      if (!pld && max>min) {
         ctx.globalAlpha=.35; ctx.fillRect(left,y(max),right-left,y(min)-y(max)); ctx.globalAlpha=1;
       }
       if (contiguous) ctx.lineTo(left,mid); else ctx.moveTo(left,mid);
@@ -4997,7 +5057,7 @@ function drawArtifactSegment(ctx, segment, x, y, channelId) {
   for (let i = 0; i < points.length; i++) {
     if (!reportBucket(points[i])) continue;
     const [min,max]=points[i];
-    if (!complete(i) || (!flow && !oximetry && max>min)) bar(xx(i),min,max);
+    if (!complete(i) || (pld && max>min)) bar(xx(i),min,max);
   }
   ctx.stroke(); ctx.globalAlpha = 1;
   if (flow) {
@@ -5083,7 +5143,7 @@ function drawEdfChart(canvas, channel, data, color) {
   for (const member of members) if (data) {
     const memberColor = members.length > 1 ? reportChannelColor(member.id) : color;
     ctx.strokeStyle = memberColor; ctx.fillStyle = memberColor; ctx.lineWidth = 1.2;
-    for (const segment of member.segments || []) drawArtifactSegment(ctx,segment,x,y,member.id);
+    for (const segment of member.segments || []) drawArtifactSegment(ctx,segment,x,y,member.id,view);
   }
   if (!firstChannel || !reportPlot.noMarkers.has(firstChannel.unit==='cmH2O'?'pressure':firstChannel.id))
     drawReportEventMarkers(ctx,data?.events,view,x,pad,gh,members.length > 0);
