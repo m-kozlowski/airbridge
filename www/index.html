@@ -2527,25 +2527,20 @@ async function reportRawSegments(manifest, exact, mask, request, signal) {
   // Short sessions can be hours apart. Reserve one boundary sample per signal.
   let span = samples<=32768 ? 86400000 : Math.max(1,Math.min(86400000,Math.floor((32768-rates.size)/rate)));
   const end = Math.ceil(request.view[1]);
-  for (let from=Math.max(0,Math.floor(request.view[0])); from<end;) {
-    if (signal.aborted) throw new DOMException('Aborted','AbortError');
-    const to = Math.min(end,from+span);
+
+  async function load(from,to,slot,owner) {
     const query='action=window&day='+manifest.day+'&channels='+mask+'&from_ms='+from+'&to_ms='+to;
     const cacheKey='edf-window1:'+manifest.dataset+':'+manifest.identity+':'+mask+':'+from+':'+to;
     const cached=await reportCachedBinary(cacheKey);
-    let raw=cached;
-    if (!raw) {
-      if (lastStatus.report_available===false || reportPlot.summary.stale) throw new Error('report_range_not_cached');
-      const revision=reportPlot.summary.data_revision ?? lastStatus.report_data_revision;
-      try {
-        raw=await edfReportRequest('window',query+(revision ? '&revision='+revision : ''),request.generation,signal);
-      } catch (e) {
-        // Overlapping sessions can contribute more samples than the nominal rate.
-        if (e.message!=='window_too_large' || to-from<=1) throw e;
-        span=Math.floor((to-from)/2);
-        continue;
-      }
-    }
+    if (owner.aborted) throw new DOMException('Aborted','AbortError');
+    if (cached) return {raw:cached};
+    if (lastStatus.report_available===false || reportPlot.summary.stale) throw new Error('report_range_not_cached');
+    const revision=reportPlot.summary.data_revision ?? lastStatus.report_data_revision;
+    const raw=await edfReportRequest(slot,query+(revision ? '&revision='+revision : ''),request.generation,owner);
+    return {raw,cacheKey};
+  }
+
+  function append(raw) {
     const invalid=()=>{throw new Error('Invalid EDF window');};
     if (!(raw instanceof ArrayBuffer) || raw.byteLength<48) invalid();
     const bytes=new Uint8Array(raw), view=new DataView(raw), limit=bytes.length-4;
@@ -2579,8 +2574,42 @@ async function reportRawSegments(manifest, exact, mask, request, signal) {
       tail.segment.end_ms = track.origin+tail.next*track.step;
     }
     if (total!==view.getUint32(limit,true)) invalid();
-    if (!cached) await reportStoreBinary(cacheKey,raw);
-    from=to;
+  }
+
+  let slot='window';
+  function start(from,to) {
+    const controller=new AbortController();
+    const detach=forwardAbort(signal,controller);
+    // The later window may fail before we finish reading the earlier one.
+    const result=load(from,to,slot,controller.signal).catch(error=>({error})).finally(detach);
+    slot=slot==='window' ? 'windowNext' : 'window';
+    return {controller,result};
+  }
+
+  const parallel=[...rates.keys()].some(reportPldChannel);
+  let next;
+  try {
+    for (let from=Math.max(0,Math.floor(request.view[0])); from<end;) {
+      if (signal.aborted) throw new DOMException('Aborted','AbortError');
+      const to=Math.min(end,from+span);
+      const current=next || start(from,to);
+      next=parallel && to<end ? start(to,Math.min(end,to+span)) : null;
+      const {raw,cacheKey,error}=await current.result;
+      if (signal.aborted) throw new DOMException('Aborted','AbortError');
+      if (error) {
+        if (error.message!=='window_too_large' || to-from<=1) throw error;
+        // Overlapping sessions can exceed the budget. Replan from the rejected boundary.
+        next?.controller.abort();
+        next=null;
+        span=Math.floor((to-from)/2);
+        continue;
+      }
+      append(raw);
+      if (cacheKey) await reportStoreBinary(cacheKey,raw);
+      from=to;
+    }
+  } finally {
+    next?.controller.abort();
   }
   return segments;
 }
@@ -2914,7 +2943,8 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
         const snapshot = reportJobs;
         const r = await api('/api/report?source=edf&' + (read.job ? 'job=' + encodeURIComponent(read.job) : query) + scope, {signal:attemptController.signal});
         if (!r) throw new Error('request_cancelled');
-        const data = slot==='window' && r.status===200 ? await r.arrayBuffer() : await r.json();
+        const binary = slot==='window' || slot==='windowNext';
+        const data = binary && r.status===200 ? await r.arrayBuffer() : await r.json();
         if (combined.aborted || generation !== reportGeneration) {
           if (r.status === 202) cancelJob(data.job);
           return;
