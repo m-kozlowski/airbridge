@@ -1709,8 +1709,14 @@ static bool claimUpload(AsyncWebServerRequest *request) {
         if (uploadOwner == request) uploadOk = false;
         return false;
     }
+    uint32_t expected = 0;
+    if (request->hasParam("upload_id") &&
+        (!aircannect::parse_uint32_decimal(request->getParam("upload_id")->value().c_str(), expected) || !expected)) {
+        request->send(400, "application/json", "{\"error\":\"invalid_upload_id\"}");
+        return false;
+    }
     const char *error = nullptr;
-    if (!OtaManager::claim_prepared_upload(uploadLease, &error)) {
+    if (!OtaManager::claim_prepared_upload(uploadLease, &error, expected)) {
         String json = "{\"ok\":false";
         jsonAddString(json, "error", error);
         json += '}';
@@ -2437,9 +2443,22 @@ static void handleEspOtaDone(AsyncWebServerRequest *request) {
 
 static String buildOtaStatus(const OtaManager::Status &status, bool full) {
     String json = "{";
-    json.reserve(full ? 512 : 96);
+    json.reserve(full ? 640 : 320);
     jsonAddString(json, "state", OtaManager::state_name(status.state), false);
     jsonAddUInt32(json, "revision", status.revision);
+    jsonAddUInt32(json, "boot_id", status.boot_id);
+    jsonAddString(json, "running_partition", status.running_partition);
+    const auto &upload = status.upload;
+    if (upload.id) {
+        jsonAddUInt32(json, "upload_id", upload.id);
+        jsonAddString(json, "upload_partition", upload.partition);
+        jsonAddBool(json, "upload_ready", upload.ready);
+        if (full && upload.ready) {
+            jsonAddInt(json, "upload_size", upload.size);
+            jsonAddInt(json, "upload_wire_size", upload.wire_size);
+            jsonAddString(json, "upload_encoding", OtaImage::encoding_name(upload.encoding));
+        }
+    }
     jsonAddUInt32(json, "release_notes_id", status.release_notes_id);
     jsonAddBool(json, "version_comparable", status.version_comparable);
     jsonAddBool(json, "release_installable", status.release_installable);

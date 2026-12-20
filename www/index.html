@@ -7233,7 +7233,7 @@ let otaStatusTimer = null;
 let otaStatus = null, otaWatch = null, otaSerial = 0;
 let otaPrepareWait = null;
 let otaNotes = null;
-let espSubmitting = false, espReady = false;
+let espSubmitting = false, espReady = false, espUnconfirmed = null;
 
 function appendReleaseNotesInline(parent, value) {
   const token = /(\*\*[^*]+\*\*|\x60[^\x60]+\x60)/g;
@@ -7448,15 +7448,16 @@ function renderOtaStatus(d, keepMessage = false) {
 }
 
 function applyOtaStatus(d) {
+  if (otaStatus && d.revision <= otaStatus.revision) { finishOtaObservation(); return; }
   if (otaPrepareWait) {
-    if (d.upload_prepared) { const wait = otaPrepareWait; otaPrepareWait = null; wait.resolve(); }
+    if (d.upload_prepared) { const wait = otaPrepareWait; otaPrepareWait = null; wait.resolve(d); }
     else if (d.state === 'error') { const wait = otaPrepareWait; otaPrepareWait = null; wait.reject(new Error(d.error)); }
   }
-  if (otaStatus && d.revision <= otaStatus.revision) { finishOtaObservation(); return; }
   otaStatus = d;
   renderOtaNotice(d);
   updateOtaNotes(d);
   if (document.getElementById('p-ota').classList.contains('active')) renderOtaStatus(d);
+  if (espUnconfirmed) observeEspUpload(d);
   finishOtaObservation();
 }
 
@@ -7466,9 +7467,14 @@ function finishOtaObservation() {
   var message = '', type = 'ok';
   const restarted = (otaWatch.version && lastStatus.version && lastStatus.version !== otaWatch.version) ||
     (Number.isFinite(otaWatch.uptime) && Number.isFinite(lastStatus.uptime) && lastStatus.uptime < otaWatch.uptime);
-  if (otaWatch.restarting && restarted) {
+  const expected = espReady?.boot_id && espReady.upload_partition;
+  const newBoot = d.boot_id && d.boot_id !== espReady?.boot_id;
+  if (otaWatch.restarting && (expected ? newBoot : restarted)) {
     espReady = false;
-    message = uiMessage('ota.backOnline', {version:lastStatus.version || '--'});
+    if (expected && d.running_partition !== expected) {
+      message = uiMessage(d.running_partition ? 'ota.previousImage' : 'ota.uploadUnconfirmed');
+      type = 'err';
+    } else message = uiMessage('ota.backOnline', {version:lastStatus.version || '--'});
   } else if (d.state === 'error') { message = d.error ? uiMessage('ota.error', {error:uiError(d.error)}) : ''; type = 'err'; }
   else if (otaWatch.restarting) return;
   else if (d.state === 'current' || d.state === 'available') {
@@ -7490,6 +7496,7 @@ function watchOta(restarting, baseline) {
 }
 
 async function otaAction(action, url = '') {
+  espUnconfirmed = null;
   const restarting = action === 'install';
   const baseline = {...lastStatus};
   const serial = otaSerial;
@@ -7573,7 +7580,11 @@ async function espInstall() {
 function uploadResponse(xhr) {
   let data;
   try { data = JSON.parse(xhr.responseText); }
-  catch(e) { throw uiFailure('ota.badUploadResponse', {status:String(xhr.status)}); }
+  catch(e) {
+    if (xhr.status >= 400 && xhr.status < 500) throw uiFailure('ota.badUploadResponse', {status:String(xhr.status)});
+    return null;
+  }
+  if (xhr.status >= 500) return null;
   if (xhr.status !== 200 || !data || (data.ok !== true && data.ok !== 'true')) {
     const error = (data && data.error) || xhr.statusText;
     throw error ? new Error(error) : uiFailure('ota.uploadRejected');
@@ -7581,8 +7592,33 @@ function uploadResponse(xhr) {
   return data;
 }
 
+function observeEspUpload(d) {
+  const plan = espUnconfirmed;
+  if (!plan || !d) return;
+  const msg = document.getElementById('otaReleaseMsg');
+  if (d.boot_id !== plan.boot_id || d.upload_id !== plan.upload_id ||
+      d.upload_partition !== plan.upload_partition) {
+    espUnconfirmed = null;
+    showMsg(msg, uiMessage('ota.uploadUnconfirmed'), 'err', 0);
+  } else if (d.upload_ready) {
+    espUnconfirmed = null;
+    confirmEspUpload(plan);
+  } else if (d.state === 'error') {
+    espUnconfirmed = null;
+    showMsg(msg, uiMessage('ota.uploadFailed', {error:uiError(d.error)}), 'err', 0);
+  } else showMsg(msg, uiMessage('ota.uploadUnconfirmed'), 'err', 0);
+}
+
+function confirmEspUpload(plan) {
+  espReady = plan;
+  document.getElementById('otaReleaseBar').style.width = '100%';
+  uiText(document.getElementById('espProgressText'), '100%');
+  return espReboot();
+}
+
 async function espUploadFile(file) {
   var msgEl = document.getElementById('otaReleaseMsg');
+  espUnconfirmed = null;
   espSubmitting = true;
   if (otaStatus) renderOtaStatus(otaStatus);
   showMsg(msgEl, uiMessage('ota.uploadSending'), 'ok', 0);
@@ -7600,9 +7636,11 @@ async function espUploadFile(file) {
     const preparation = await response.json();
     if (!response.ok) throw new Error(preparation.error || 'prepare_failed');
     applyOtaStatus(preparation);
-    await prepared;
+    const plan = await prepared;
+    if (preparation.upload_id && (plan.upload_id !== preparation.upload_id ||
+        plan.boot_id !== preparation.boot_id || !plan.upload_partition)) throw uiFailure('ota.uploadRejected');
 
-    await new Promise((resolve, reject) => {
+    const reply = await new Promise((resolve, reject) => {
       var xhr = new XMLHttpRequest();
       xhr.upload.onprogress = function(e) {
         if (!e.lengthComputable) return;
@@ -7613,32 +7651,46 @@ async function espUploadFile(file) {
       xhr.onload = function() {
         try { resolve(uploadResponse(xhr)); } catch(e) { reject(e); }
       };
-      xhr.onerror = xhr.onabort = () => reject(uiFailure('ota.uploadError'));
+      xhr.onerror = xhr.onabort = () => resolve(null);
       var fd = new FormData(); fd.append('firmware', file);
-      xhr.open('POST', '/api/esp32/upload'); xhr.send(fd);
+      xhr.open('POST', '/api/esp32/upload' + (plan.upload_id ? '?upload_id=' + plan.upload_id : ''));
+      xhr.send(fd);
     });
-    espReady = true;
-    bar.style.width = '100%';
-    uiText(document.getElementById('espProgressText'), '100%');
-    await espReboot();
+    if (reply) {
+      if (plan.upload_id && reply.partition !== plan.upload_partition) throw uiFailure('ota.uploadRejected');
+      return confirmEspUpload(plan);
+    }
+    if (!plan.upload_id) throw uiFailure('ota.uploadError');
+    espUnconfirmed = plan;
+    showMsg(msgEl, uiMessage('ota.uploadUnconfirmed'), 'err', 0);
   } catch(e) { showMsg(msgEl, uiMessage('ota.uploadFailed', {error:uiError(e)}), 'err', 0); }
   finally { otaPrepareWait = null; espSubmitting = false; if (otaStatus) renderOtaStatus(otaStatus, true); }
+
+  // The final push can arrive before the XHR error or while the GET is in flight.
+  observeEspUpload(otaStatus);
+  if (!espUnconfirmed) return;
+  const pending = espUnconfirmed;
+  try {
+    const r = await api('/api/ota');
+    const status = r?.ok && await r.json();
+    if (status && espUnconfirmed === pending) applyOtaStatus(status);
+  } catch {} // Reconnection also delivers the owner's latest snapshot.
 }
 
 async function espReboot() {
-  const baseline = {...lastStatus};
+  if (!espReady || otaWatch?.restarting) return;
   const msg = document.getElementById('otaReleaseMsg');
-  espSubmitting = true;
+  // SSE can report the new boot before the old HTTP connection closes.
+  watchOta(true, lastStatus);
+  const watch = otaWatch;
   renderEspInstall();
   showMsg(msg, uiMessage('ota.rebooting'), 'ok', 0);
-  try {
-    const response = await api('/api/reboot', {method:'POST'});
-    if (!response?.ok) throw uiFailure('ota.requestRejected');
-    watchOta(true, baseline);
-    finishOtaObservation();
-  } catch(e) {
-    showMsg(msg, uiMessage('ota.restartFailed', {error:uiError(e)}), 'err', 0);
-  } finally { espSubmitting = false; renderEspInstall(); }
+  const response = await api('/api/reboot', {method:'POST'}).catch(() => undefined);
+  if (otaWatch !== watch) return;
+  if (response === undefined || response?.ok) return finishOtaObservation();
+  clearTimeout(otaStatusTimer); otaStatusTimer = null; otaWatch = null;
+  showMsg(msg, uiMessage('ota.restartFailed', {error:uiMessage('ota.requestRejected')}), 'err', 0);
+  renderEspInstall();
 }
 
 function firmwareImageMessages(d) {

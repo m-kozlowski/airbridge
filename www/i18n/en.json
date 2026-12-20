@@ -831,6 +831,8 @@
   "ota.upToDate": "No newer release is available.",
   "ota.updateRestarting": "Update complete. Restarting...",
   "ota.uploadError": "Upload error",
+  "ota.uploadUnconfirmed": "Could not confirm firmware installation.",
+  "ota.previousImage": "AirBridge restarted with the previous firmware.",
   "ota.uploadFailed": "Upload failed: {error}",
   "ota.uploadRejected": "Upload rejected",
   "ota.verificationPassed": "All verification checks passed. BID: {bid}",

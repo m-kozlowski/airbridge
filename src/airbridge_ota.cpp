@@ -22,6 +22,7 @@
 #include <esp_heap_caps.h>
 #include <esp_freertos_hooks.h>
 #include <esp_ota_ops.h>
+#include <esp_random.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -50,6 +51,8 @@ enum Operation : uint8_t {
 struct RuntimeStatus {
     bool initialized = false;
     bool enabled = false;
+    uint32_t boot_id = 0;
+    const char *running_partition = "";
     State result = State::Idle;
     bool reboot_pending = false;
     bool (*reboot_prepare)() = nullptr;
@@ -61,9 +64,8 @@ struct RuntimeStatus {
     bool manual_image_started = false;
     bool upload_preparing = false, upload_prepared = false;
     uint32_t upload_activity_ms = 0;
-    uint32_t upload_lease = 0;
-    size_t upload_wire_size = 0, upload_image_size = 0;
-    OtaImage::Encoding upload_encoding = OtaImage::Encoding::Auto;
+    uint32_t last_upload_id = 0;
+    Upload upload = {};
     bool resmed_staging = false;
     Operation operation = OP_NONE;
     char update_version[OtaRelease::VERSION_MAX] = {};
@@ -413,13 +415,15 @@ bool prepare_image(size_t wire_size, size_t image_size, OtaImage::Encoding encod
 void prepare_upload_task(void *) {
     vTaskDelay(pdMS_TO_TICKS(100));
     const char *error = nullptr;
-    const bool ok = prepare_image(runtime.upload_wire_size, runtime.upload_image_size,
-                                  runtime.upload_encoding, error);
+    auto &upload = runtime.upload;
+    const bool ok = prepare_image(upload.wire_size, upload.size, upload.encoding, error);
     if (lock()) {
         runtime.upload_preparing = false;
         runtime.upload_prepared = ok;
         runtime.upload_activity_ms = millis();
-        if (!ok) {
+        if (ok) {
+            snprintf(upload.partition, sizeof(upload.partition), "%s", image_writer.status().partition);
+        } else {
             image_writer.abort();
             runtime.operation = OP_NONE;
             set_error_locked(error ? error : "prepare_timeout");
@@ -576,6 +580,10 @@ void init() {
     if (!mutex) mutex = xSemaphoreCreateRecursiveMutex();
     if (!mutex || !lock()) return;
     runtime = {};
+    do { runtime.boot_id = esp_random(); } while (!runtime.boot_id);
+    runtime.last_upload_id = runtime.boot_id;
+    const auto *running = esp_ota_get_running_partition();
+    if (running) runtime.running_partition = running->label;
     runtime.initialized = cfg.wifi_mode != WIFI_MODE_OFF;
     runtime.enabled = runtime.initialized && cfg.update_url.length() > 0;
     runtime.next_check_ms = millis() + INITIAL_CHECK_DELAY_MS;
@@ -725,6 +733,7 @@ bool request_install(const char **error, const char *url) {
     if (!rejected) {
         snprintf(work_url, sizeof(work_url), "%s", url ? url : "");
         runtime.operation = OP_INSTALL;
+        runtime.upload = {};
         runtime.bytes = 0;
         runtime.total_size = url ? 0 : available_artifact.size;
         runtime.error[0] = '\0';
@@ -786,6 +795,9 @@ bool get_status(Status &status) {
     status.blocked = cached_start_blocked();
     status.upload_blocked = last_upload_blocked;
     status.revision = status_revision.load();
+    status.boot_id = runtime.boot_id;
+    status.running_partition = runtime.running_partition;
+    status.upload = runtime.upload;
     status.upload_preparing = runtime.upload_preparing;
     status.upload_prepared = runtime.upload_prepared;
     status.state = runtime.reboot_pending ? State::Rebooting :
@@ -816,10 +828,11 @@ bool request_upload_prepare(size_t wire_size, size_t image_size,
     if (!wire_size) { if (error) *error = "invalid_upload_size"; return false; }
     if (!lock()) return false;
     if (!begin_manual_upload(error)) { unlock(); return false; }
-    ++runtime.upload_lease;
-    runtime.upload_wire_size = wire_size;
-    runtime.upload_image_size = image_size;
-    runtime.upload_encoding = encoding;
+    if (!++runtime.last_upload_id) ++runtime.last_upload_id;
+    runtime.upload.id = runtime.last_upload_id;
+    runtime.upload.wire_size = wire_size;
+    runtime.upload.size = image_size;
+    runtime.upload.encoding = encoding;
     runtime.upload_preparing = true;
     runtime.upload_prepared = false;
     runtime.error[0] = 0;
@@ -841,22 +854,23 @@ bool request_upload_prepare(size_t wire_size, size_t image_size,
 bool owns_upload(uint32_t lease) {
     if (!lock()) return false;
     const bool owned = runtime.operation == OP_MANUAL && runtime.manual_image_started &&
-        runtime.upload_lease == lease;
+        runtime.upload.id == lease;
     unlock();
     return owned;
 }
 
-bool claim_prepared_upload(uint32_t &lease, const char **error) {
+bool claim_prepared_upload(uint32_t &lease, const char **error, uint32_t expected) {
     if (!lock()) return false;
     const bool ready = runtime.operation == OP_MANUAL && runtime.upload_prepared &&
+        (!expected || expected == runtime.upload.id) &&
         millis() - runtime.upload_activity_ms < UploadIdleSeconds * 1000;
     if (!ready) { if (error) *error = "prepare_required"; unlock(); return false; }
     runtime.upload_prepared = false;
     runtime.manual_image_started = true;
-    lease = runtime.upload_lease;
+    const auto &upload = runtime.upload;
+    lease = upload.id;
     runtime.upload_activity_ms = millis();
-    const bool ok = image_writer.begin(runtime.upload_wire_size, runtime.upload_image_size,
-                                      runtime.upload_encoding);
+    const bool ok = image_writer.begin(upload.wire_size, upload.size, upload.encoding);
     if (!ok) {
         const char *reason = image_writer.status().error;
         if (error) *error = reason;
@@ -877,6 +891,8 @@ bool begin_manual_upload(const char **error, bool resmed_staging) {
     const bool allowed = !blocked;
     if (allowed) {
         runtime.operation = OP_MANUAL;
+        // A new writer may erase the previous upload's target partition.
+        runtime.upload = {};
         runtime.resmed_staging = resmed_staging;
         runtime.manual_image_started = false;
         runtime.bytes = 0;
@@ -892,6 +908,12 @@ void end_manual_upload(bool success, const char *error) {
     bool ended = runtime.operation == OP_MANUAL;
     const bool image_started = ended && runtime.manual_image_started;
     const OtaImage::Status image = image_started ? image_writer.status() : OtaImage::Status{};
+    if (image_started && success) {
+        runtime.upload.ready = true;
+        runtime.upload.size = image.bytes;
+        runtime.upload.wire_size = image.wire_bytes;
+        runtime.upload.encoding = image.encoding;
+    }
     if (ended && !success) set_error_locked(image.error ? image.error : error);
     if (ended) {
         image_writer.abort();

@@ -837,6 +837,8 @@
   "ota.upToDate": "Brak nowszego wydania.",
   "ota.updateRestarting": "Aktualizacja zakończona. Ponowne uruchamianie...",
   "ota.uploadError": "Błąd przesyłania",
+  "ota.uploadUnconfirmed": "Nie udało się potwierdzić instalacji firmware.",
+  "ota.previousImage": "AirBridge uruchomił się z poprzednim firmware.",
   "ota.uploadFailed": "Przesyłanie nie powiodło się: {error}",
   "ota.uploadRejected": "Przesyłanie odrzucone",
   "ota.verificationPassed": "Wszystkie testy weryfikacyjne zakończone pomyślnie. BID: {bid}",

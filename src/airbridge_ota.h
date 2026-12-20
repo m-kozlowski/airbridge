@@ -10,8 +10,19 @@ namespace OtaManager {
         Busy, Error,
     };
 
+    struct Upload {
+        uint32_t id;
+        char partition[17];
+        size_t size, wire_size;
+        OtaImage::Encoding encoding;
+        bool ready;
+    };
+
     struct Status {
         uint32_t revision;
+        uint32_t boot_id;
+        const char *running_partition;
+        Upload upload;
         bool upload_preparing;
         bool upload_prepared;
         State state;
@@ -57,7 +68,8 @@ namespace OtaManager {
 
     bool request_upload_prepare(size_t wire_size, size_t image_size,
                                 OtaImage::Encoding encoding, const char **error = nullptr);
-    bool claim_prepared_upload(uint32_t &lease, const char **error = nullptr);
+    bool claim_prepared_upload(uint32_t &lease, const char **error = nullptr,
+                               uint32_t expected = 0);
     bool owns_upload(uint32_t lease);
     bool begin_manual_upload(const char **error = nullptr, bool resmed_staging = false);
     void end_manual_upload(bool success, const char *error = nullptr);

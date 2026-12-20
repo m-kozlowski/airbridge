@@ -266,7 +266,16 @@ def load_firmware(path):
     return data
 
 
-def upload(target, data, auth, timeout, chunk_size, *, image_size=None, encoding='plain'):
+def recover_upload(target, prepared, auth, timeout):
+    status = request_json(target, 'GET', '/api/ota', auth, timeout)
+    if any(status.get(key) != prepared[key] for key in ('boot_id', 'upload_id', 'upload_partition')):
+        raise FlashError('upload status belongs to a different attempt')
+    if status.get('upload_ready') is not True:
+        raise FlashError(status.get('error') or 'installation unconfirmed')
+    return {key: status.get('upload_' + key) for key in ('partition', 'size', 'wire_size', 'encoding')}
+
+
+def upload(target, data, auth, timeout, chunk_size, *, image_size=None, encoding='plain', prepared=None):
     started = time.monotonic()
     image_size = len(data) if image_size is None else image_size
     filename = 'firmware.bin.zlib' if encoding == 'zlib' else 'firmware.bin'
@@ -276,8 +285,12 @@ def upload(target, data, auth, timeout, chunk_size, *, image_size=None, encoding
               'Content-Type: application/octet-stream\r\n\r\n').encode()
     suffix = f'\r\n--{boundary}--\r\n'.encode()
     conn = connection(target, timeout)
+    path = target.base_path + '/api/esp32/upload'
+    if prepared:
+        path += f'?upload_id={prepared["upload_id"]}'
+    sent = body = None
     try:
-        conn.putrequest('POST', target.base_path + '/api/esp32/upload', skip_accept_encoding=True)
+        conn.putrequest('POST', path, skip_accept_encoding=True)
         conn.putheader('Content-Type', f'multipart/form-data; boundary={boundary}')
         conn.putheader('Content-Length', str(len(prefix) + len(data) + len(suffix)))
         conn.putheader('Accept', 'application/json')
@@ -294,23 +307,36 @@ def upload(target, data, auth, timeout, chunk_size, *, image_size=None, encoding
         sent = time.monotonic()
         print_progress(target, len(data), len(data), force=True)
         finish_status()
-        body = decode_response(conn.getresponse())
+        response = conn.getresponse()
+        try:
+            body = decode_response(response)
+        except FlashError as error:
+            if 400 <= response.status < 500:
+                raise
+            raise HttpTransportError(str(error)) from error
         if not is_ok(body):
             raise FlashError(f'upload rejected: {body.get("error") or body}')
-        if body.get('size') != image_size:
-            raise FlashError(f'upload size mismatch: expected {image_size}, got {body.get("size")}')
-        if encoding == 'zlib' and (body.get('wire_size') != len(data) or body.get('encoding') != 'zlib'):
-            raise FlashError('compressed upload confirmation mismatch')
-        emit(target, f'upload confirmed, partition={body.get("partition", "unknown")} '
-             f'(send {sent - started:.1f}s, confirmation {time.monotonic() - sent:.1f}s)')
-    except (OSError, http.client.HTTPException) as error:
-        raise FlashError(f'upload connection failed ({error}); outcome unknown, not retrying or rebooting') from error
+    except (HttpTransportError, OSError, http.client.HTTPException) as error:
+        if not prepared or sent is None:
+            raise FlashError(f'upload connection failed ({error}); outcome unknown, not retrying or rebooting') from error
+        emit(target, f'upload reply lost ({error}), checking installation status')
     finally:
         conn.close()
         finish_status()
 
+    if body is None:
+        body = recover_upload(target, prepared, auth, timeout)
+    if body.get('size') != image_size:
+        raise FlashError(f'upload size mismatch: expected {image_size}, got {body.get("size")}')
+    if prepared and body.get('partition') != prepared['upload_partition']:
+        raise FlashError('upload target partition mismatch')
+    if (prepared or encoding == 'zlib') and (body.get('wire_size') != len(data) or body.get('encoding') != encoding):
+        raise FlashError('upload encoding or wire size mismatch')
+    emit(target, f'upload confirmed, partition={body.get("partition", "unknown")} '
+         f'(send {sent - started:.1f}s, confirmation {time.monotonic() - sent:.1f}s)')
 
-def wait_for_reboot(target, previous_uptime, started, auth, timeout, reboot_timeout):
+
+def wait_for_reboot(target, previous_uptime, started, auth, timeout, reboot_timeout, prepared=None):
     emit(target, 'waiting for reboot/API...')
     wait_started = time.monotonic()
     deadline = wait_started + reboot_timeout
@@ -320,17 +346,26 @@ def wait_for_reboot(target, previous_uptime, started, auth, timeout, reboot_time
         if remaining <= 0:
             break
         try:
-            status = request_json(target, 'GET', '/api/status', auth,
+            status = request_json(target, 'GET', '/api/ota' if prepared else '/api/status', auth,
                                   min(timeout, 2.0, remaining))
         except (HttpTransportError, OSError, http.client.HTTPException):
             continue
-        uptime = status.get('uptime')
         # Reachability alone does not prove reboot: the old app can still reply.
-        expected = previous_uptime + time.monotonic() - started
-        if isinstance(uptime, (int, float)) and uptime < expected - 2:
-            emit(target, f'reboot confirmed, version={status.get("version", "unknown")} '
-                 f'(API wait {time.monotonic() - wait_started:.1f}s)')
-            return
+        if prepared:
+            if status.get('boot_id') == prepared['boot_id']:
+                continue
+            if not status.get('boot_id') or not status.get('running_partition'):
+                raise FlashError('cannot confirm the running partition after reboot')
+            if status['running_partition'] != prepared['upload_partition']:
+                raise FlashError('AirBridge restarted with the previous firmware')
+        else:
+            uptime = status.get('uptime')
+            expected = previous_uptime + time.monotonic() - started
+            if not isinstance(uptime, (int, float)) or uptime >= expected - 2:
+                continue
+        emit(target, f'reboot confirmed, version={status.get("version", "unknown")} '
+             f'(API wait {time.monotonic() - wait_started:.1f}s)')
+        return
     raise FlashError('upload succeeded, but reboot could not be confirmed before timeout')
 
 
@@ -340,6 +375,7 @@ def flash_target(target, data, args, auth, encoding='plain', metadata=None):
         emit(target, f'target: {target.label}')
     try:
         wire_data = zlib.compress(data, level=6) if encoding == 'zlib' else data
+        attempt = None
         # Older firmware publishes neither preparation field. A failed prepare
         # on newer firmware must never select the legacy upload sequence.
         if any(key in (metadata or {}) for key in ('upload_preparing', 'upload_prepared')):
@@ -347,6 +383,7 @@ def flash_target(target, data, args, auth, encoding='plain', metadata=None):
             prepared = request_json(target, 'POST', '/api/esp32/prepare', auth, args.timeout,
                                     payload={'wire_size': len(wire_data), 'image_size': len(data),
                                              'encoding': encoding})
+            accepted = prepared
             deadline = time.monotonic() + 65
             while not prepared.get('upload_prepared'):
                 if prepared.get('error') or not prepared.get('upload_preparing'):
@@ -364,14 +401,18 @@ def flash_target(target, data, args, auth, encoding='plain', metadata=None):
                     # Only observe the already accepted operation again. Never
                     # repeat preparation or upload after an ambiguous failure.
                     emit(target, f'{error}; reconnecting to read preparation status')
+            if accepted.get('upload_id'):
+                if (not accepted.get('boot_id') or not prepared.get('upload_partition') or
+                        any(prepared.get(key) != accepted[key] for key in ('boot_id', 'upload_id'))):
+                    raise FlashError('upload preparation changed')
+                attempt = prepared
         upload(target, wire_data, auth, args.timeout, args.chunk_size,
-               image_size=len(data), encoding=encoding)
+               image_size=len(data), encoding=encoding, prepared=attempt)
         if args.no_reboot:
             emit(target, 'firmware staged; reboot manually to activate it')
             return 0
-        status = request_json(target, 'GET', '/api/status', auth, args.timeout)
-        uptime = status.get('uptime')
-        if not isinstance(uptime, (int, float)):
+        uptime = None if attempt else request_json(target, 'GET', '/api/status', auth, args.timeout).get('uptime')
+        if not attempt and not isinstance(uptime, (int, float)):
             raise FlashError('upload succeeded, but device uptime is unavailable; reboot manually')
         started = time.monotonic()
         try:
@@ -383,7 +424,7 @@ def flash_target(target, data, args, auth, encoding='plain', metadata=None):
             emit(target, f'reboot request ended after {time.monotonic() - started:.1f}s: '
                  f'{type(error).__name__}: {error}; restart not yet confirmed')
         if not args.no_wait:
-            wait_for_reboot(target, uptime, started, auth, args.timeout, args.reboot_timeout)
+            wait_for_reboot(target, uptime, started, auth, args.timeout, args.reboot_timeout, attempt)
         else:
             emit(target, 'reboot requested; not waiting for confirmation')
         return 0
