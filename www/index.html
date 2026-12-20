@@ -2478,8 +2478,9 @@ async function reportRawSegments(manifest, exact, mask, request, signal) {
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
     const to = Math.min(end,from+span);
     const query='action=window&day='+manifest.day+'&channels='+mask+'&from_ms='+from+'&to_ms='+to;
-    const cacheKey='edf-window:'+manifest.dataset+':'+manifest.identity+':'+mask+':'+from+':'+to;
-    let raw=await reportCachedBinary(cacheKey);
+    const cacheKey='edf-window1:'+manifest.dataset+':'+manifest.identity+':'+mask+':'+from+':'+to;
+    const cached=await reportCachedBinary(cacheKey);
+    let raw=cached;
     if (!raw) {
       if (lastStatus.report_available===false || reportPlot.summary.stale) throw new Error('report_range_not_cached');
       const revision=reportPlot.summary.data_revision ?? lastStatus.report_data_revision;
@@ -2491,13 +2492,24 @@ async function reportRawSegments(manifest, exact, mask, request, signal) {
         span=Math.floor((to-from)/2);
         continue;
       }
-      if (raw.day!==manifest.day || raw.identity!==manifest.identity || !Array.isArray(raw.blocks)) throw new Error('Invalid EDF window');
-      await reportStoreBinary(cacheKey,raw);
     }
-    for (const [session,id,first,...values] of raw.blocks) {
-      const key = session+':'+id;
-      const track = exact.get(key);
-      if (!track || !values.length) continue;
+    const invalid=()=>{throw new Error('Invalid EDF window');};
+    if (!(raw instanceof ArrayBuffer) || raw.byteLength<48) invalid();
+    const bytes=new Uint8Array(raw), view=new DataView(raw), limit=bytes.length-4;
+    const identity=Array.from(bytes.subarray(12,44),b=>b.toString(16).padStart(2,'0')).join('');
+    if (new TextDecoder().decode(bytes.subarray(0,8))!=='ABWIN001' || view.getUint16(8,true)!==manifest.day ||
+        view.getUint16(10,true)!==mask || identity!==manifest.identity) invalid();
+    let total=0;
+    for (let pos=44; pos<limit;) {
+      if (limit-pos<8) invalid();
+      const session=view.getUint16(pos,true), id=bytes[pos+2], count=bytes[pos+3], first=view.getUint32(pos+4,true);
+      const bitmap=pos+8, payload=bitmap+Math.ceil(count/8);
+      pos=payload+count*2;
+      total+=count;
+      if (!count || id>=16 || !(mask & (1<<id)) || pos>limit || total>32768) invalid();
+      const key=session+':'+id, track=exact.get(key);
+      if (!track) continue;
+      if (first+count>track.samples) invalid();
       let tail = tails.get(key);
       if (!tail || tail.next !== first) {
         const segment = {from_ms:track.origin+first*track.step, step_ms:track.step, raw:true, points:[]};
@@ -2505,13 +2517,16 @@ async function reportRawSegments(manifest, exact, mask, request, signal) {
         tail = {segment, next:first};
         tails.set(key,tail);
       }
-      for (const value of values) {
-        const scaled = value*track.scale+track.bias;
-        tail.segment.points.push(value===null ? null : [scaled,scaled,1,1]);
+      for (let i=0; i<count; ++i) {
+        const valid=bytes[bitmap+(i>>3)] & (1<<(i&7));
+        const scaled=view.getInt16(payload+2*i,true)*track.scale+track.bias;
+        tail.segment.points.push(valid ? [scaled,scaled,1,1] : null);
       }
-      tail.next = first+values.length;
+      tail.next = first+count;
       tail.segment.end_ms = track.origin+tail.next*track.step;
     }
+    if (total!==view.getUint32(limit,true)) invalid();
+    if (!cached) await reportStoreBinary(cacheKey,raw);
     from=to;
   }
   return segments;
@@ -2844,7 +2859,7 @@ function edfReportRequest(slot, query, generation, signal, archiveId = null) {
         const snapshot = reportJobs;
         const r = await api('/api/report?source=edf&' + (read.job ? 'job=' + encodeURIComponent(read.job) : query) + scope, {signal:attemptController.signal});
         if (!r) throw new Error('request_cancelled');
-        const data = await r.json();
+        const data = slot==='window' && r.status===200 ? await r.arrayBuffer() : await r.json();
         if (combined.aborted || generation !== reportGeneration) {
           if (r.status === 202) cancelJob(data.job);
           return;

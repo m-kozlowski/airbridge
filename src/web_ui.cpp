@@ -1094,7 +1094,7 @@ static void handlePostSettings(AsyncWebServerRequest *request) { handleClinicalJ
 class ReportResponse : public BufferedResponse {
 public:
     ReportResponse(int code, SleepReport::Result &&ready) : result_(std::move(ready)) {
-        begin(code, result_.length());
+        begin(code, result_.length(), result_.binary() ? "application/octet-stream" : "application/json");
     }
 
     bool _sourceValid() const override { return result_.available(); }

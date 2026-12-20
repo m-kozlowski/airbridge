@@ -94,6 +94,7 @@ public:
     Result &operator=(const Result &) = delete;
     Result(Result &&other) noexcept;
     bool available() const { return id_ != 0; }
+    bool binary() const { return available() && binary_; }
     size_t length() const { return length_; }
     size_t read(size_t offset, char *out, size_t capacity) const;
     void reset();
@@ -104,6 +105,7 @@ private:
     std::atomic<uint16_t> *readers_ = nullptr;
     const char *data_ = nullptr;
     size_t length_ = 0;
+    bool binary_ = false;
 };
 
 // 202 only while queued or running. Completed bodies can be leased independently

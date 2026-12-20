@@ -63,7 +63,7 @@ Result::~Result() { reset(); }
 Result::Result(Result &&other) noexcept
     : id_(std::exchange(other.id_, 0)), readers_(std::exchange(other.readers_, nullptr)),
       data_(std::exchange(other.data_, nullptr)),
-      length_(std::exchange(other.length_, 0)) {}
+      length_(std::exchange(other.length_, 0)), binary_(std::exchange(other.binary_, false)) {}
 
 }  // namespace EdfReport
 
@@ -4472,21 +4472,23 @@ struct WindowWork : ReportWork {
     size_t session = 0;
     uint8_t kind = 0;
     uint32_t record = 0, samples = 0;
-    bool started = false, comma = false;
+    bool started = false;
     WindowWork(const SdStorage::Session &session, Job &job) : input(session, job) {}
 };
 
-bool window_json(const SdStorage::Session &session, Job &job) {
+bool window_binary(const SdStorage::Session &session, Job &job) {
     const auto &request = job.request;
     if (!job.window) {
         job.window.reset(new (std::nothrow) WindowWork(session, job));
         if (!job.window) return note_issue(job, "window_alloc");
-        uint8_t key[32]; char identity[65];
-        if (!dataset(session) || !publication_key(request, key) ||
-            !aircannect::hex_encode(key, sizeof(key), identity, sizeof(identity), aircannect::HexCase::Lower))
+        uint8_t header[44] = {}, key[32];
+        if (!dataset(session) || !publication_key(request, key))
             return note_issue(job, "publication_key");
-        start_json(job.body, revision() + 1, job.data_revision);
-        job.body.print("\"day\":%u,\"identity\":\"%s\",\"blocks\":[", request.day, identity);
+        memcpy(header, "ABWIN001", 8);
+        SdStorage::put_le16(header + 8, request.day);
+        SdStorage::put_le16(header + 10, request.channels);
+        memcpy(header + 12, key, sizeof(key));
+        if (!job.body.write(header, sizeof(header))) return false;
     }
     auto &work = *job.window;
     auto &input = work.input;
@@ -4537,21 +4539,28 @@ bool window_json(const SdStorage::Session &session, Job &job) {
                         return false;
                     }
                     work.samples += end - first;
-                    job.body.print("%s[%u,%u,%lu",work.comma ? "," : "", unsigned(ordinal), unsigned(c),
-                                   static_cast<unsigned long>(work.record * spr + first));
-                    work.comma = true;
-                    for (uint32_t slot = first; slot < end; ++slot) {
-                        const auto value = data.raw(slot);
-                        if (value.valid) job.body.print(",%d", int(value.raw));
-                        else job.body.print(",null");
+                    // Preserve EDF words verbatim. Validity can depend on a paired signal.
+                    for (uint32_t slot = first; slot < end;) {
+                        const uint8_t count = std::min<uint32_t>(end - slot, UINT8_MAX);
+                        uint8_t block[8 + 32] = {};
+                        SdStorage::put_le16(block, ordinal);
+                        block[2] = c;
+                        block[3] = count;
+                        SdStorage::put_le32(block + 4, work.record * spr + slot);
+                        for (unsigned i = 0; i < count; ++i)
+                            if (data.raw(slot + i).valid) block[8 + i / 8] |= 1u << (i % 8);
+                        if (!job.body.write(block, 8 + (count + 7) / 8) ||
+                            !job.body.write(data.data + slot * 2, count * 2)) return false;
+                        slot += count;
                     }
-                    if (!job.body.print("]")) return false;
                 }
             }
             input.file.close();
         }
     }
-    return job.body.print("]}") && job.body.good();
+    uint8_t total[4];
+    SdStorage::put_le32(total, work.samples);
+    return job.body.write(total, sizeof(total)) && job.body.good();
 }
 Job::~Job() = default;
 
@@ -6331,7 +6340,7 @@ bool work_once() {
         if (!resumed) success = false;
         else if (recovered_index) success = true;
         else if (job->request.action == Action::Reindex) success = reindex(session, *job);
-        else if (job->request.action == Action::Window) success = window_json(session, *job);
+        else if (job->request.action == Action::Window) success = window_binary(session, *job);
         else if (job->request.action == Action::Oximetry) {
             if (job->request.part) job->oxi_inputs = oximetry_inputs();
             const int code = ReportOximetry::read(session, job->request.day, job->request.archive,
@@ -6866,6 +6875,7 @@ int poll(uint32_t id, Result &out) {
     }
     out.data_ = job->body.c_str();
     out.length_ = job->body.length();
+    out.binary_ = job->code == 200 && job->request.action == Action::Window;
     code = job->code;
     if (!out.length_) { out.reset(); return 503; }
     portENTER_CRITICAL(&status_mux);
