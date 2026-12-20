@@ -576,6 +576,7 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Report &status,
     snprintf(archive_id, sizeof(archive_id), "%llu", (unsigned long long)status.report_archive_id);
     jsonAddString(json, "report_archive_id", archive_id);
     jsonAddUInt32(json, "report_last_job", jobs.last_admitted);
+    jsonAddUInt32(json, "report_retry_revision", jobs.retry_revision);
     const struct { const char *key; uint32_t slots; } groups[] = {
         {",\"report_ready_jobs\":[", jobs.ready}, {",\"report_pending_jobs\":[", jobs.pending()},
         {",\"report_stale_jobs\":[", jobs.stale}

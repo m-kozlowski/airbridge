@@ -580,6 +580,7 @@ struct JobPool {
     Job *end() { return data + count; }
 } jobs;
 SemaphoreHandle_t mutex = nullptr, wake = nullptr;
+std::atomic<bool> retry_requested{false};
 TaskHandle_t worker_task = nullptr;
 portMUX_TYPE status_mux = portMUX_INITIALIZER_UNLOCKED;
 Status status;
@@ -855,6 +856,14 @@ void publish(State state, const char *error = "") {
     portEXIT_CRITICAL(&status_mux);
 }
 
+void unlock_jobs() {
+    xSemaphoreGive(mutex);
+    if (!retry_requested.exchange(false)) return;
+    portENTER_CRITICAL(&status_mux);
+    ++status.jobs.retry_revision;
+    portEXIT_CRITICAL(&status_mux);
+}
+
 bool reusable(const Job &job) {
     return job.state == JobState::Free || (job.state == JobState::Complete &&
         !job.readers && (job.cancelled || uint32_t(millis() - job.completed_ms) >=
@@ -968,7 +977,7 @@ bool reclaim_result() {
             (!oldest || int32_t(job.completed_ms - oldest->completed_ms) < 0)) oldest = &job;
     }
     const bool reclaimed = oldest && reset_job(*oldest);
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     return reclaimed;
 }
 void yield_report_cpu(const Job *job = nullptr) {
@@ -2008,7 +2017,7 @@ bool store_cache(const SdStorage::Session &session, const Job &job, const Indexe
                 break;
             }
         }
-        xSemaphoreGive(mutex);
+        unlock_jobs();
         if (!data.cache_store) {
             // Another selector may have completed the transferred prefix.
             // Use the existing cache validator; keep our accepted RAM counters.
@@ -2239,7 +2248,7 @@ bool session_data(const SdStorage::Session &session, const Job &job,
                 break;
             }
         }
-        xSemaphoreGive(mutex);
+        unlock_jobs();
     }
     if (!job.build) job.build.reset(new (std::nothrow) SessionBuild(session, job, entry, artifacts));
     if (!job.build) return note_issue(job, "session_alloc");
@@ -4218,7 +4227,7 @@ bool maintenance_suspended(MaintenancePhase phase) {
     for (const auto &job : jobs)
         if (job.state == JobState::Queued || job.state == JobState::Running ||
             (phase == MaintenancePhase::ArtifactGc && job.state != JobState::Free && !evictable(job))) pinned = true;
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     return pinned;
 }
 
@@ -4282,7 +4291,7 @@ void observe_report_jobs(bool force, bool retained, const Job *io_job, const SdS
         report_progress(job, !retained && job.state == JobState::Running ? report_progress_point(job) :
             aircannect::JobProgressPoint{}, paused || reader_wait);
     }
-    xSemaphoreGive(mutex);
+    unlock_jobs();
 }
 
 void observe_report_io(void *context, SdStorage::IoEvent event, const char *path) {
@@ -4957,7 +4966,7 @@ struct DayCleanup {
                 job.request.action == action && (!day || job.request.day == day) && job.data_revision == artifact_cleanup.data &&
                 !artifact_cleanup.rescan && job.files_revision == artifact_cleanup.files;
             if (use) ++job.readers;
-            xSemaphoreGive(mutex);
+            unlock_jobs();
             if (!use) continue;
             const bool ok = visit(job.body);
             --job.readers;
@@ -5444,7 +5453,7 @@ bool collect_artifacts(const SdStorage::Session &session, CleanupTrace &trace) {
             !job.preparation && !job.summary && !job.history) continue;
         if (!evictable(job)) busy = true;
     }
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     if (busy) return !CleanupTrace::stopped("retained_job");
     const uint32_t data = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
     const bool changed = artifact_cleanup_inputs_changed();
@@ -5753,7 +5762,7 @@ void defer_job(Job *job, const char *reason) {
         job->state = JobState::Queued;
         portEXIT_CRITICAL(&status_mux);
     }
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     observe_report_jobs(true);
 }
 
@@ -5867,7 +5876,7 @@ bool enqueue_backfill(const SdStorage::Session &session) {
         slot->consumers = 0;
         admit_job(*slot);
     }
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     return slot != nullptr;
 }
 
@@ -6041,7 +6050,7 @@ bool work_once() {
         job->storage_yielded = false;
     }
     portEXIT_CRITICAL(&status_mux);
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     const char *blocked = !AirSenseState::local_background_allowed() ? "not_idle" :
         !SdStorage::local_access_allowed() ? "usb_storage" : !SdStorage::mounted() ? "no_sd" : nullptr;
     // A cold picker needs only the loaded catalog. Let the recorder release
@@ -6186,7 +6195,7 @@ bool work_once() {
                 complete_job(*job, catalog_generation);
                 log_result(*job);
                 timing.log();
-                xSemaphoreGive(mutex);
+                unlock_jobs();
             }
             publish(State::Error, "index_unavailable");
             return job != nullptr;
@@ -6307,7 +6316,7 @@ bool work_once() {
     job->issue_path[0] = 0;
     job->accepted_issue.restore(*job);
     job->recovered_index = recovered_index;
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     bool success = false;
     if (__atomic_load_n(&job->cancelled, __ATOMIC_ACQUIRE)) error_body(*job, 410, "cancelled");
     else if (job->request.revision && job->request.revision != job->data_revision)
@@ -6434,7 +6443,7 @@ bool work_once() {
         if (job->consumers) job->background = false;
         job->state = JobState::Queued;
         portEXIT_CRITICAL(&status_mux);
-        xSemaphoreGive(mutex);
+        unlock_jobs();
         publish(interrupted ? State::Blocked : State::Building, interrupted ? "not_idle" : "");
         return yielded;
     } else if (!success && !job->code) error_body(*job, 503, job->issue && !strcmp(job->issue, "recording_headroom") ?
@@ -6448,7 +6457,7 @@ bool work_once() {
     complete_job(*job, result_generation);
     log_result(*job);
     timing.log();
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     publish(State::Ready);
     return true;
 }
@@ -6480,7 +6489,7 @@ void worker(void *) {
             if (waiting_gc && job.state == JobState::Complete && !job.readers)
                 delivery = std::max(delivery, remaining_delivery_ms(job, now));
         }
-        xSemaphoreGive(mutex);
+        unlock_jobs();
         for (const auto &work : maintenance_progress)
             pending |= work.active && !maintenance_suspended(work.phase);
         const bool retry = background_retry || publication.state == State::WaitingStorage ||
@@ -6615,7 +6624,7 @@ void tick() {
     }
     if (!mutex || xSemaphoreTake(mutex, 0) != pdTRUE) return;
     for (auto &job : jobs) if (job.state != JobState::Free && reusable(job)) reset_job(job);
-    xSemaphoreGive(mutex);
+    unlock_jobs();
 }
 
 void get_status(Status &out) {
@@ -6647,11 +6656,16 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     const bool locked = mutex && xSemaphoreTake(mutex, 0) == pdTRUE;
     bool full = false;
     if (join_active(request, id, full)) {
-        if (locked) xSemaphoreGive(mutex);
+        if (locked) unlock_jobs();
         return true;
     }
     if (!locked || full) {
-        if (locked) xSemaphoreGive(mutex);
+        if (locked) unlock_jobs();
+        else if (!full) {
+            retry_requested = true;
+            // The holder may have released the mutex before we registered.
+            if (xSemaphoreTake(mutex, 0) == pdTRUE) unlock_jobs();
+        }
         return reject("busy");
     }
     const ResultInputs inputs;
@@ -6670,12 +6684,12 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
             ((request.action != Action::Summary && request.action != Action::History && request.action != Action::Days && request.action != Action::Prepare) ||
              job.cache_generation == __atomic_load_n(request.action == Action::Prepare ? &eviction_generation : &cache_generation, __ATOMIC_ACQUIRE)) &&
             uint32_t(millis() - job.completed_ms) < RETAIN_MS) {
-            if (job.consumers == UINT16_MAX) { xSemaphoreGive(mutex); return reject("busy"); }
+            if (job.consumers == UINT16_MAX) { unlock_jobs(); return reject("busy"); }
             ++job.consumers;
             job.shared = true;
             job.completed_ms = millis();
             id = job.id;
-            xSemaphoreGive(mutex);
+            unlock_jobs();
             foreground_activity();
             portENTER_CRITICAL(&status_mux);
             ++status.revision;
@@ -6714,10 +6728,10 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
         (request.action != Action::History || !early_history_active) &&
         !EdfCatalog::Sources::ready() && !EdfCatalog::Sources::failed();
     if (!slot || (active >= SLOT_COUNT && !calendar_slot && !before_audit)) {
-        xSemaphoreGive(mutex);
+        unlock_jobs();
         return reject("busy");
     }
-    if (!reset_job(*slot)) { xSemaphoreGive(mutex); return reject("busy"); }
+    if (!reset_job(*slot)) { unlock_jobs(); return reject("busy"); }
     slot->request = request;
     slot->id = next_id++;
     if (!next_id) next_id = 1;
@@ -6726,7 +6740,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     admit_job(*slot);
     __atomic_add_fetch(&foreground_epoch, 1, __ATOMIC_RELEASE);
     id = slot->id;
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     foreground_activity();
     portENTER_CRITICAL(&status_mux);
     ++status.revision;
@@ -6774,7 +6788,7 @@ bool preparation_pending(uint32_t id) {
     bool pending = false;
     for (const auto &job : jobs) if (job.id == id)
         pending = job.state == JobState::Queued || job.state == JobState::Running;
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     return pending;
 }
 
@@ -6790,7 +6804,7 @@ void cancel(uint32_t id) {
         if (job.state == JobState::Queued || job.state == JobState::Complete) reset_job(job);
         break;
     }
-    xSemaphoreGive(mutex);
+    unlock_jobs();
     if (wake) xSemaphoreGive(wake);
 }
 
@@ -6896,7 +6910,7 @@ void Result::reset() {
             if (reusable(job)) reset_job(job);
             break;
         }
-        xSemaphoreGive(mutex);
+        unlock_jobs();
     }
     // Collection may be asleep solely because this response pinned selectors.
     foreground_activity();
