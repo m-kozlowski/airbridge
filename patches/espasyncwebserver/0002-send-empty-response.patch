@@ -1,0 +1,19 @@
+--- a/WebResponses.cpp
++++ b/WebResponses.cpp
+@@ -302,6 +302,16 @@
+     _state = RESPONSE_CONTENT;
+     payloadlen += pcb_written;
+     _assembled_headers = String();  // clear
++
++    // A nonempty body flushes the headers through write(). With no body
++    // the headers just queued by add() must be sent explicitly.
++    if (!_content.length()) {
++      if (!request->client()->send()) {
++        request->client()->close();
++        return 0;
++      }
++      _state = RESPONSE_END;
++    }
+   }
+
+   if (_state == RESPONSE_CONTENT) {
