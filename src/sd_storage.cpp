@@ -990,7 +990,7 @@ static DRESULT disk_transfer(BYTE drive, Buffer *data, LBA_t sector, UINT count,
             error.count = chunk;
             error.write = write;
             record_sdmmc_error(error);
-            if (stage && result == RES_OK) result = RES_ERROR;
+            if (result == RES_OK) result = RES_ERROR;
             return check_media(drive, result);
         }
 
