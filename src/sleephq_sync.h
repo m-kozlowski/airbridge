@@ -33,15 +33,12 @@ struct Progress {
     uint64_t checkpoint_units = 0;
     // A bounded response must finish; hard cancellation is never deferred.
     bool network_request = false;
-    // Worker diagnostics, never exported. Exclude file reads and SD handoffs
-    // inside streamed HTTP bodies from the transport's elapsed time.
-    uint64_t *network_sd_us = nullptr;
-    uint64_t source_us = 0;
+    class Run *transfer = nullptr;
 };
 
 using ProgressCallback = void (*)(void *context, const Progress &progress);
 // Source-read checkpoint on the export worker, never an HTTP event/abort callback.
-using StorageYieldCallback = bool (*)(void *context);
+using StorageAccessCallback = bool (*)(void *context, bool acquire);
 
 struct BacklogChanges {
     bool entry;
@@ -63,16 +60,19 @@ bool pending_files(SdStorage::Session &storage, const Config &config,
 // One run owns authentication and team resolution across catalog entries.
 class Run {
 public:
-    explicit Run(const Config &config, StorageYieldCallback yield = nullptr,
-                 void *yield_context = nullptr,
+    explicit Run(const Config &config, StorageAccessCallback access = nullptr,
+                 void *access_context = nullptr,
                  ExportRecords::SessionReceipts *receipts = nullptr);
     ~Run();
     Run(const Run &) = delete;
     Run &operator=(const Run &) = delete;
+    // Only the export worker calls this, including multipart source reads.
+    bool storage_access(bool acquire, bool detail = false);
     // Call only after I/O unwinds, before ending a still-valid yielded lease.
     bool pause_for_yield(const SdStorage::Session &storage);
     bool visited(uint32_t ordinal) const;
     bool refresh_pending() const { return refresh_pending_; }
+    void clear_refresh() { refresh_pending_ = false; }
     bool resume(SdStorage::Session &storage,
                 aircannect::BackgroundOperationControl &operation,
                 Progress &progress, ProgressCallback callback, void *context,
@@ -99,8 +99,10 @@ private:
     uint32_t team_id_ = 0;
     DayWork *day_ = nullptr;
     bool checkpointed_ = false;
-    StorageYieldCallback yield_ = nullptr;
-    void *yield_context_ = nullptr;
+    StorageAccessCallback access_ = nullptr;
+    void *access_context_ = nullptr;
+    SdStorage::Session *day_storage_ = nullptr;
+    uint32_t oximetry_revision_ = 0;
     ExportRecords::SessionReceipts *receipts_;
     bool refresh_pending_ = false;
 };

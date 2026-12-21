@@ -25,7 +25,8 @@ static constexpr uint32_t SLEEPHQ_READ_WAIT_MS = 500;
 static constexpr uint32_t SLEEPHQ_HTTP_TIMEOUT_MS = 15000;
 static constexpr size_t SLEEPHQ_READ_CHUNK = 384;
 static constexpr size_t SLEEPHQ_WRITE_CHUNK = 4096;
-static constexpr size_t SLEEPHQ_UPLOAD_CHUNK = SLEEPHQ_WRITE_CHUNK;
+// Take one SD turn per block, even when TLS sends it in smaller writes.
+static constexpr size_t SLEEPHQ_UPLOAD_CHUNK = 16 * 1024;
 static constexpr uint32_t SLEEPHQ_UPLOAD_PROGRESS_INTERVAL_MS = 60000;
 static constexpr size_t SLEEPHQ_TOKEN_RESERVE = 2048;
 static constexpr size_t SLEEPHQ_RESPONSE_BODY_INITIAL_RESERVE = 512;
@@ -84,6 +85,10 @@ bool SleepHqClient::configure(const SleepHqConfig &config) {
 
 bool SleepHqClient::configured() const {
     return config_.client_id[0] && config_.client_secret[0];
+}
+
+bool SleepHqClient::has_transport() const {
+    return client_ != nullptr;
 }
 
 void SleepHqClient::disconnect() {
@@ -859,15 +864,21 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
         return false;
     }
 
-    uint8_t *buffer = static_cast<uint8_t *>(
-        Memory::alloc_large(SLEEPHQ_UPLOAD_CHUNK, false));
+    const bool hash_precomputed =
+        request.content_hash && strlen(request.content_hash) == 32;
+    // Keep the smaller oximetry working set while its catalog is open.
+    size_t block = std::min<uint64_t>(request.size ? request.size : 1,
+        hash_precomputed ? SLEEPHQ_UPLOAD_CHUNK : SLEEPHQ_WRITE_CHUNK);
+    auto *buffer = static_cast<uint8_t *>(Memory::alloc_large(block, false));
+    if (!buffer && block > SLEEPHQ_WRITE_CHUNK) {
+        block = SLEEPHQ_WRITE_CHUNK;
+        buffer = static_cast<uint8_t *>(Memory::alloc_large(block, false));
+    }
     if (!buffer) {
         set_error("upload_buffer_alloc");
         disconnect();
         return false;
     }
-    const bool hash_precomputed =
-        request.content_hash && strlen(request.content_hash) == 32;
     md5_context_t md5;
     if (!hash_precomputed) esp_rom_md5_init(&md5);
     uint64_t sent = 0;
@@ -882,10 +893,7 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
             break;
         }
         const uint64_t remaining = request.size - sent;
-        const size_t wanted =
-            remaining > SLEEPHQ_UPLOAD_CHUNK
-                ? SLEEPHQ_UPLOAD_CHUNK
-                : static_cast<size_t>(remaining);
+        const size_t wanted = std::min<uint64_t>(remaining, block);
         size_t read = 0;
         if (!request.read(request.ctx, buffer, wanted, read) ||
             read != wanted) {

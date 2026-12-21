@@ -67,6 +67,7 @@ public:
     bool configure(const SleepHqConfig &config);
     bool configured() const;
 
+    bool has_transport() const;
     void disconnect();
     const char *last_error() const { return last_error_; }
     const char *last_request() const { return last_request_; }

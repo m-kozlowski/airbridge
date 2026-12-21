@@ -99,16 +99,13 @@ struct FileReader {
     uint64_t size;
     Progress &progress;
     uint64_t offset = 0;
-    StorageYieldCallback checkpoint = nullptr;
-    void *checkpoint_context = nullptr;
+    bool detail = false;
 
     bool open() {
-        offset = 0;
-        progress.checkpoint_units = 0;
-        if (file) file.close();
-        if (!storage) return false;
-        if (!file.open(*storage, path) || file.size() != size) {
-            if (file) file.close();
+        file.close();
+        if (!storage || !file.open(*storage, path) || file.size() != size ||
+            (offset && !file.seek(offset))) {
+            file.close();
             return false;
         }
         return true;
@@ -116,32 +113,29 @@ struct FileReader {
 
     static bool read(void *context, uint8_t *out, size_t length,
                      size_t &read_size) {
-        FileReader *reader = static_cast<FileReader *>(context);
+        auto *reader = static_cast<FileReader *>(context);
         read_size = 0;
-        if (!reader || !reader->file || !out) return false;
+        if (!reader || !out) return false;
         auto &progress = reader->progress;
-        Log::ScopedMicros source(progress.source_us, progress.network_sd_us && progress.network_request);
-        if (reader->storage->yield_requested() && reader->checkpoint) {
-            reader->file.close();
-            if (!reader->checkpoint(reader->checkpoint_context) ||
-                !reader->file.open(*reader->storage, reader->path) ||
-                reader->file.size() != reader->size || !reader->file.seek(reader->offset))
-                return false;
+        auto *run = progress.transfer;
+        if (run && !run->storage_access(true, reader->detail)) {
+            run->storage_access(false);
+            return false;
         }
-        read_size = reader->file.read(out, length);
-        if (read_size == length) {
-            reader->offset += read_size;
-            progress.checkpoint_units = reader->offset;
-        }
-        return read_size == length;
+        if (reader->open()) read_size = reader->file.read(out, length);
+        reader->file.close();
+        if (run && !run->storage_access(false, reader->detail)) return false;
+        if (read_size != length) return false;
+        reader->offset += read_size;
+        progress.checkpoint_units = reader->offset;
+        return true;
     }
 
     static bool reset(void *context) {
-        FileReader *reader = static_cast<FileReader *>(context);
+        auto *reader = static_cast<FileReader *>(context);
         if (!reader) return false;
-        auto &progress = reader->progress;
-        Log::ScopedMicros source(progress.source_us, progress.network_sd_us && progress.network_request);
-        return reader->open();
+        reader->offset = reader->progress.checkpoint_units = 0;
+        return true;
     }
 };
 
@@ -168,13 +162,13 @@ static bool network_request(Progress &progress, BackgroundOperationControl &oper
     progress.network_request = true;
     // A rejected preflight cannot leave an unknown remote write to reconcile.
     if (uncertain && stop == BackgroundOperationStop::None) *uncertain = true;
-    const bool measure = progress.network_sd_us && !previous;
-    const auto started = measure ? micros() : 0;
-    const auto local_before = progress.source_us;
-    const bool ok = request();
-    if (measure) *progress.network_sd_us += uint32_t(micros() - started) - (progress.source_us - local_before);
+    auto *run = progress.transfer;
+    const bool handoff = run && !previous && stop == BackgroundOperationStop::None;
+    const bool released = !handoff || run->storage_access(false);
+    const bool ok = released && request();
+    const bool resumed = released && (!handoff || run->storage_access(true));
     progress.network_request = previous;
-    return ok;
+    return ok && resumed;
 }
 
 static void publish(const Progress &progress, ProgressCallback callback,
@@ -451,9 +445,9 @@ bool pending_files(SdStorage::Session &storage, const Config &config,
     return true;
 }
 
-Run::Run(const Config &config, StorageYieldCallback yield, void *yield_context,
+Run::Run(const Config &config, StorageAccessCallback access, void *access_context,
          ExportRecords::SessionReceipts *receipts)
-    : config_(config), yield_(yield), yield_context_(yield_context), receipts_(receipts) {
+    : config_(config), access_(access), access_context_(access_context), receipts_(receipts) {
     client_.configure(config_);
 }
 
@@ -814,7 +808,9 @@ static bool wait_import(SleepHqClient &client, uint32_t id,
             set_error(error, error_size, "import_process_timeout");
             return false;
         }
-        if (!delay_with_abort(operation, IMPORT_POLL_INTERVAL_MS, error, error_size)) return false;
+        if (!network_request(progress, operation, [&] {
+                return delay_with_abort(operation, IMPORT_POLL_INTERVAL_MS, error, error_size);
+            })) return false;
     }
 }
 
@@ -834,7 +830,7 @@ static uint32_t manifest_fingerprint(DayFiles &files) {
 static bool verify_source(const SdStorage::Session &storage,
                            BackgroundOperationControl &operation,
                            char *error, size_t error_size) {
-    // Read-only sessions may coexist, but source mutation needs this lease to end.
+    // The day token is rebound only after validation on each new SD turn.
     if (!storage.valid()) {
         set_error(error, error_size, "source_changed");
         return false;
@@ -986,12 +982,36 @@ struct Run::DayWork {
     }
 };
 
+bool Run::storage_access(bool acquire, bool detail) {
+    if (!access_) return true;
+    if (!access_(access_context_, acquire)) return false;
+    if (!acquire) return true;
+    if (!day_storage_) {
+        refresh_pending_ = oximetry_revision_ != SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
+        return !refresh_pending_;
+    }
+
+    auto &work = *day_;
+    EdfCatalog::Status catalog;
+    EdfCatalog::get_status(catalog);
+    const bool same_files = catalog.ready &&
+        work.files_revision == SdStorage::files_revision(SdStorage::FileScope::Export);
+    if (same_files && work.catalog_revision == EdfCatalog::revision()) {
+        work.source = *day_storage_;
+        return true;
+    }
+    checkpointed_ = refresh_pending_ = true;
+    // Finish an unchanged detail across STR maintenance. A newly
+    // created import must also reach its journal before we refresh.
+    return (detail && same_files) || work.phase == DayWork::Phase::Destination;
+}
+
 bool Run::visited(uint32_t ordinal) const {
     return day_ && day_->days.visited(ordinal);
 }
 
 bool Run::pause_for_yield(const SdStorage::Session &storage) {
-    if (!storage.valid() || (day_ && day_->day[0] && !day_->source.valid() &&
+    if (!storage.valid() || (day_storage_ && !day_->source.valid() &&
         !checkpointed_)) return false;
     if (day_ && day_->upload_unknown) {
         day_->upload_unknown = false;
@@ -1004,6 +1024,11 @@ bool Run::pause_for_yield(const SdStorage::Session &storage) {
 }
 
 Run::~Run() {
+    if (access_ && client_.has_transport()) {
+        const bool released = access_(access_context_, false);
+        client_.disconnect();
+        if (released) access_(access_context_, true);
+    }
     if (day_) {
         day_->~DayWork();
         free(day_);
@@ -1037,6 +1062,10 @@ static const char *oximetry_name(const char *name, const SleepHqOximetry::Journa
 bool Run::oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &previous, bool &found,
                             BackgroundOperationControl &operation, Progress &progress,
                             char *error, size_t error_size) {
+    refresh_pending_ = false;
+    progress.transfer = this;
+    day_storage_ = nullptr;
+    oximetry_revision_ = SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
     found = false;
     if (!team_id_ && !network_request(progress, operation, [&] {
             return client_.resolve_team_id(team_id_, &operation);
@@ -1072,6 +1101,10 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
                    const char *journal, int64_t modified, uint32_t prefix,
                    BackgroundOperationControl &operation, Progress &progress,
                    ProgressCallback callback, void *context, char *error, size_t error_size, bool repair) {
+    refresh_pending_ = false;
+    progress.transfer = this;
+    day_storage_ = nullptr;
+    oximetry_revision_ = SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
     const char *name = strrchr(path, '/') + 1;
     memcpy(progress.current_day, name - 9, 8);
     progress.current_day[8] = 0;
@@ -1105,12 +1138,14 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     const bool resume = previous.team == team_id_ && same;
     aircannect::SleepHqImportInfo info{};
     if (!resume) {
-        if (!request([&] { return client_.create_import(team_id_, info, &operation, true); })) return false;
+        const bool created = request([&] { return client_.create_import(team_id_, info, &operation, true); });
+        if (!created && !(refresh_pending_ && info.id && storage.valid())) return false;
         const bool replacing_rejection = previous.rejected;
         previous = {size, modified, prefix, team_id_, info.id, ring_number, 0, csv_local_start};
         if (!previous.save(storage, journal, replacing_rejection ? "" : nullptr)) {
             set_error(error, error_size, "oximetry_journal_write"); return false;
         }
+        if (!created) return false;
     }
     progress.import_id = previous.id;
     bool found = false;
@@ -1121,20 +1156,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         FileReader reader(progress);
         reader.storage = &storage;
         reader.size = size;
-        struct Yield {
-            Run &run;
-            uint32_t revision;
-        } y{*this, SdStorage::files_revision(SdStorage::FileScope::OximetryExport)};
-        if (yield_) {
-            reader.checkpoint_context = &y;
-            reader.checkpoint = [](void *ctx) {
-                auto &y = *static_cast<Yield *>(ctx);
-                return y.run.yield_(y.run.yield_context_) &&
-                    y.revision == SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
-            };
-        }
         copy_cstr(reader.path, sizeof(reader.path), path);
-        if (!reader.open()) { set_error(error, error_size, "source_changed"); return false; }
         SleepHqUploadRequest upload{previous.id, name, "./", nullptr, size, FileReader::read,
                                     FileReader::reset, &reader, &operation};
         SleepHqUploadResult result;
@@ -1211,6 +1233,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                        receipts_ != nullptr, error, error_size))
         return false;
     checkpointed_ = false;
+    progress.transfer = this;
+    day_storage_ = &storage;
     const SdStorage::Session &source = day_->source;
     auto &snapshot = day_->snapshot;
     auto &work = *day_;
@@ -1403,7 +1427,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         if (!team_id_ && !select_team()) return false;
         checkpoint(progress, WorkStage::Discovery, "day_files");
         if (!work.match_files(client_, team_id_, operation, progress)) {
-            set_error(error, error_size, client_.last_error());
+            set_error(error, error_size, storage.valid() ? client_.last_error() : "source_changed");
             return false;
         }
         size_t details = 0;
@@ -1473,6 +1497,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             return false;
         }
 
+        if (refresh_pending_) return false;
         progress.phase = "import_status";
         if (!wait_for_day(nullptr)) return false;
         work.advance(Phase::Target);
@@ -1480,7 +1505,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     if (work.phase == Phase::Target) {
         checkpoint(progress, WorkStage::Target, "target_inventory");
         if (!work.match_files(client_, team_id_, operation, progress)) {
-            set_error(error, error_size, client_.last_error());
+            set_error(error, error_size, storage.valid() ? client_.last_error() : "source_changed");
             return false;
         }
         bool changed = false;
@@ -1556,43 +1581,11 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             }
             if (attached) ++progress.files_attached;
             else {
-                struct YieldContext {
-                    Run *run; SdStorage::Session *storage;
-                    SdStorage::Session token;
-                    bool root;
-                } yielding{this, &storage, storage, f.root_bit != 0};
                 FileReader reader(progress);
                 reader.storage = &storage;
                 reader.size = f.size;
-                if (yield_) {
-                    reader.checkpoint_context = &yielding;
-                    reader.checkpoint = [](void *context) {
-                        auto &checkpoint = *static_cast<YieldContext *>(context);
-                        auto &run = *checkpoint.run;
-                        auto &work = *run.day_;
-                        if (!checkpoint.token.valid()) return false;
-                        run.checkpointed_ = true;
-                        if (!run.yield_(run.yield_context_)) return false;
-                        checkpoint.token = *checkpoint.storage;
-                        EdfCatalog::Status catalog;
-                        EdfCatalog::get_status(catalog);
-                        if (catalog.ready && work.catalog_revision == EdfCatalog::revision() &&
-                            work.files_revision == SdStorage::files_revision(SdStorage::FileScope::Export)) {
-                            work.source = *checkpoint.storage;
-                            run.checkpointed_ = false;
-                            return true;
-                        }
-                        run.refresh_pending_ = true;
-                        // STR can change without changing a finalized detail.
-                        // Finish that HTTP body, then refresh roots before any
-                        // verification or processing of the day's manifest.
-                        if (catalog.ready && !checkpoint.root &&
-                            work.files_revision == SdStorage::files_revision(SdStorage::FileScope::Export)) return true;
-                        return false;
-                    };
-                }
+                reader.detail = !f.root_bit;
                 file_path(day, f, reader.path, sizeof(reader.path));
-                if (!reader.open()) { set_error(error, error_size, "source_changed"); return false; }
                 SleepHqUploadRequest upload;
                 upload.import_id = state.import_id;
                 upload.name = f.name;
@@ -1606,7 +1599,6 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 progress.phase = "upload";
                 const bool ok = network_request(progress, operation,
                     [&] { return client_.upload_file(upload, result); }, &work.upload_unknown);
-                reader.file.close();
                 if (!ok) { set_error(error, error_size, client_.last_error()); return false; }
                 work.upload_unknown = false;
                 ++progress.files_uploaded;
@@ -1625,7 +1617,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     if (work.phase == Phase::Verify) {
         checkpoint(progress, WorkStage::Verify, "verify_inventory");
         if (!work.match_files(client_, team_id_, operation, progress)) {
-            set_error(error, error_size, client_.last_error());
+            set_error(error, error_size, storage.valid() ? client_.last_error() : "source_changed");
             return false;
         }
         for (size_t i = 0; i < snapshot.files.count; ++i) {

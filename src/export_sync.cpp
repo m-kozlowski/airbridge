@@ -111,8 +111,9 @@ struct RunContext {
     uint64_t progress_step;
     const SleepHqSync::Progress *sleephq_progress;
     const Request *request;
-    bool defer_storage_yield;
-    uint64_t network_sd_us;
+    bool off_card;
+    uint32_t mount, released_at;
+    uint64_t epoch, network_us;
     bool trace_sd;
     SdStorage::Session::YieldReason yield_reason;
     const char *sd_phase, *yield_phase;
@@ -487,16 +488,20 @@ static void publish_sleephq_progress(
 }
 
 static bool run_interrupted(const RunContext &run) {
-    return run.storage_yielded || generation_aborted(run.generation) ||
-           Config::revision(run.section) != run.config_revision ||
-           (run.network_only ? !AirSenseState::device_standby() : !storage.valid());
+    if (run.storage_yielded || generation_aborted(run.generation) ||
+        Config::revision(run.section) != run.config_revision) return true;
+    if (run.network_only) return !AirSenseState::device_standby();
+    if (!run.off_card) return !storage.valid();
+    return !AirSenseState::device_standby() || !SdStorage::local_access_allowed() ||
+           !SdStorage::mounted() || run.mount != SdStorage::mount_revision() ||
+           run.epoch != SdStorage::card_epoch();
 }
 
 static bool run_aborted(void *context) {
     RunContext *run = static_cast<RunContext *>(context);
     if (!run) return true;
     const bool network_request = run->sleephq_progress && run->sleephq_progress->network_request;
-    if (!run->storage_yielded && !run->network_only && !run->defer_storage_yield && !network_request &&
+    if (!run->storage_yielded && !run->network_only && !run->off_card && !network_request &&
         storage.yield_requested(run->trace_sd ? &run->yield_reason : nullptr)) {
         run->storage_yielded = true;
         run->yield_phase = run->sd_phase;
@@ -527,15 +532,28 @@ static bool resume_export_storage(const Request *request, RunContext &run) {
         return uxQueueMessagesWaiting(request_queue) || generation_aborted(run.generation) ||
                Config::revision(run.section) != run.config_revision || !AirSenseState::device_standby();
     };
-    if (!run.storage_yielded || !storage.valid() || cancelled()) return false;
-    storage.end();
-    Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync paused for storage\n", request ? engine_name(request->engine) : "backlog");
+    if (!run.off_card) {
+        if (!run.storage_yielded || cancelled()) return false;
+        run.mount = SdStorage::mount_revision();
+        run.epoch = SdStorage::card_epoch();
+        if (!storage.valid()) return false;
+        storage.end();
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync paused for storage\n", request ? engine_name(request->engine) : "backlog");
+    }
     while (!cancelled() && SdStorage::local_access_allowed()) {
-        const bool ready = (!request || WiFi.status() == WL_CONNECTED) && AirSenseState::device_standby();
+        // Even a lost connection can leave a response to journal locally.
+        const bool ready = (run.off_card || !request || WiFi.status() == WL_CONNECTED) &&
+                           AirSenseState::device_standby();
+        if (run.off_card && (!ready || !SdStorage::mounted() ||
+            run.mount != SdStorage::mount_revision() || run.epoch != SdStorage::card_epoch())) break;
         if (!ready) storage.end();
         check_export_progress(run);
         if (ready && storage.begin()) {
-            run.storage_yielded = false;
+            if (run.mount != SdStorage::mount_revision() || run.epoch != SdStorage::card_epoch()) {
+                storage.end();
+                return false;
+            }
+            if (!run.off_card) run.storage_yielded = false;
             // Admission waiting is not a network operation's idle timeout.
             run.operation.note_progress(millis());
             check_export_progress(run);
@@ -546,22 +564,34 @@ static bool resume_export_storage(const Request *request, RunContext &run) {
     return false;
 }
 
-static bool yield_sleephq_storage(void *context) {
+// Called only on the export worker. A network wait owns neither an SD
+// session nor a place in its FIFO. Each source read takes a fresh turn.
+static bool export_storage_access(void *context, bool acquire) {
     auto &run = *static_cast<RunContext *>(context);
-    run.storage_yielded = true;
-    return run.request && resume_export_storage(run.request, run);
+    if (run.network_only) return true;
+    if (!acquire) {
+        run.mount = SdStorage::mount_revision();
+        run.epoch = SdStorage::card_epoch();
+        if (!storage.valid()) return false;
+        storage.end();
+        run.off_card = true;
+        if (run.trace_sd) run.released_at = micros();
+        return true;
+    }
+    if (!run.off_card) return false;
+    if (run.trace_sd) run.network_us += uint32_t(micros() - run.released_at);
+    const bool ready = resume_export_storage(run.request, run);
+    run.off_card = false;
+    if (!ready) storage.end();
+    return ready;
 }
 
 struct SmbRequestScope {
     RunContext &run;
-    bool previous;
-    Log::ScopedMicros network_time;
-    explicit SmbRequestScope(RunContext &context) : run(context), previous(run.defer_storage_yield),
-        network_time(run.network_sd_us, !run.network_only &&
-            Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG && storage.valid()) {
-        run.defer_storage_yield = true;
+    explicit SmbRequestScope(RunContext &context) : run(context) {
+        export_storage_access(&run, false);
     }
-    ~SmbRequestScope() { run.defer_storage_yield = previous; }
+    ~SmbRequestScope() { export_storage_access(&run, true); }
 };
 
 struct SmbSource {
@@ -575,31 +605,24 @@ struct SmbSource {
     bool checkpoint(RunContext &run, SdStorage::Reader *input, bool &changed,
                     char *error, size_t error_size) {
         changed = false;
-        if (!token.valid()) {
-            copy_text(error, error_size, "source_changed");
-            return false;
-        }
-        if (!run_aborted(&run)) return true;
-        if (!run.storage_yielded || !storage.valid()) {
-            copy_text(error, error_size, "preempted");
-            return false;
-        }
-        if (input) input->close();
-        if (!resume_export_storage(run.request, run)) {
-            copy_text(error, error_size, "preempted");
-            return false;
+        if (run_aborted(&run)) {
+            if (input) input->close();
+            if (!resume_export_storage(run.request, run)) {
+                copy_text(error, error_size, "preempted");
+                return false;
+            }
         }
         changed = files != SdStorage::files_revision(scope) ||
             (root && catalog != EdfCatalog::revision());
         token = storage;
-        if (!changed && input) {
+        if (!changed && input && !*input) {
             if (!input->open(storage, path)) {
                 copy_text(error, error_size, "source_changed");
                 return false;
             }
             changed = input->size() != size;
             if (changed) input->close();
-            else if (!input->seek(offset)) {
+            else if (offset && !input->seek(offset)) {
                 copy_text(error, error_size, "source_changed");
                 return false;
             }
@@ -712,10 +735,9 @@ static bool wait_close(StorageSmbClient &client, RunContext &run,
 
 static void disconnect(StorageSmbClient &client, RunContext &run) {
     // Cleanup may be interrupted too, but cannot change the transfer's outcome.
+    SmbRequestScope request_scope(run);
     RunContext cleanup = run;
     cleanup.operation.ctx = &cleanup;
-    Log::ScopedMicros network_time(run.network_sd_us, !run.network_only &&
-        Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG && storage.valid());
     for (uint16_t i = 0; i < 200; i++) {
         const StorageSmbOperationResult result =
             client.step_disconnect(&cleanup.operation);
@@ -883,19 +905,19 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
         return false;
     }
     RootFileState refreshed;
-    bool recheck_root = false;
+    bool rewrite = false;
     for (;;) {
         const auto scope = archive_path ? SdStorage::FileScope::OximetryExport : SdStorage::FileScope::Export;
         SmbSource source{local_path, root != nullptr, scope};
         bool changed = false;
         if (!source.checkpoint(run, nullptr, changed, error, error_size)) return false;
-        if (root && (recheck_root || root->files_revision != SdStorage::files_revision(SdStorage::FileScope::Export) ||
+        if (root && (rewrite || root->files_revision != SdStorage::files_revision(SdStorage::FileScope::Export) ||
                      root->catalog_revision != EdfCatalog::revision())) {
             if (!config) { copy_text(error, error_size, "source_changed"); return false; }
             if (!read_root_state(*config, local_path, buffer, buffer_size, refreshed,
                                  error, error_size, run)) return false;
             root = &refreshed;
-            recheck_root = false;
+            rewrite = false;
             if (!root->exists) return true;
         }
         source = SmbSource{local_path, root != nullptr, scope};
@@ -919,14 +941,13 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
             return false;
         }
 
+        input.close();
         StorageSmbRemoteStat remote_stat;
-        if (!wait_stat(client, remote, remote_stat, run, error, error_size)) {
-            input.close();
-            return false;
-        }
-        if (!archive_path && (!root || root->confirmed) && remote_stat.exists && !remote_stat.directory &&
+        if (!wait_stat(client, remote, remote_stat, run, error, error_size)) return false;
+        if (!source.checkpoint(run, nullptr, changed, error, error_size)) return false;
+        if (changed) continue;
+        if (!rewrite && !archive_path && (!root || root->confirmed) && remote_stat.exists && !remote_stat.directory &&
             remote_stat.size == local_size) {
-            input.close();
             note_skipped();
             advance_export(run, UINT64_MAX, "file_complete");
             return true;
@@ -937,10 +958,7 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
         char *slash = strrchr(parent, '/');
         if (slash) {
             *slash = 0;
-            if (!wait_ensure_directory(client, parent, run, error, error_size)) {
-                input.close();
-                return false;
-            }
+            if (!wait_ensure_directory(client, parent, run, error, error_size)) return false;
         }
         // A failed overwrite must not leave confirmation of the previous contents.
         if (root) roots_cached = false;
@@ -949,10 +967,7 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
             return false;
         }
         advance_export(run, 0, "upload", local_path);
-        if (!wait_open(client, remote, run, error, error_size)) {
-            input.close();
-            return false;
-        }
+        if (!wait_open(client, remote, run, error, error_size)) return false;
 
         uint64_t sent = 0;
         bool success = true;
@@ -965,6 +980,7 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
             const size_t remaining = static_cast<size_t>(local_size - sent);
             const size_t wanted = min(buffer_size, remaining);
             const size_t read = input.read(buffer, wanted);
+            input.close();
             if (read != wanted ||
                 !wait_write(client, buffer, read, run, error, error_size)) {
                 if (read != wanted) copy_text(error, error_size, "local_read_short");
@@ -980,11 +996,12 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
         input.close();
         if (changed && success) {
             if (!wait_close(client, run, error, error_size)) return false;
-            recheck_root = true;
+            rewrite = true;
             continue;
         }
         if (success) success = wait_close(client, run, error, error_size);
         if (!success) {
+            SmbRequestScope request_scope(run);
             client.abort_connection();
             return false;
         }
@@ -994,9 +1011,10 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
             copy_text(error, error_size, "remote_verify_failed");
             return false;
         }
-        if (!source.token.valid()) {
-            copy_text(error, error_size, "source_changed");
-            return false;
+        if (!source.checkpoint(run, nullptr, changed, error, error_size)) return false;
+        if (changed) {
+            rewrite = true;
+            continue;
         }
         note_uploaded(sent);
         if (root && !write_smb_marker(root->directory, root->path,
@@ -1264,6 +1282,10 @@ static bool run_smb(const Request &request, RunContext &run) {
             publish_change();
             success = sync_session_files(client, entry, buffer, buffer_size,
                                          run, error, sizeof(error));
+            if (success && files_revision != SdStorage::files_revision(SdStorage::FileScope::Export)) {
+                copy_text(error, sizeof(error), "source_changed");
+                success = false;
+            }
             if (success && !write_state_marker(config, entry)) {
                 copy_text(error, sizeof(error), "state_marker_write");
                 success = false;
@@ -1537,16 +1559,15 @@ static bool run_sleephq(const Request &request, RunContext &run) {
 
     SleepHqSync::Progress progress = {};
     run.sleephq_progress = &progress;
-    if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG && storage.valid())
-        progress.network_sd_us = &run.network_sd_us;
     ExportRecords::SessionReceipts receipts;
-    SleepHqSync::Run sync(config, yield_sleephq_storage, &run, single_day ? nullptr : &receipts);
+    SleepHqSync::Run sync(config, export_storage_access, &run, single_day ? nullptr : &receipts);
     SleepHqSync::BacklogChanges changes = {};
     auto step = [&](auto &&action) {
         for (;;) {
             if (action()) return true;
             if (sync.refresh_pending() && !run.storage_yielded &&
                 storage.valid() && !request_aborted(request)) {
+                sync.clear_refresh();
                 error[0] = 0;
                 continue;
             }
@@ -2321,8 +2342,8 @@ static RunResult run_logged(const Request &request,
     const bool supplement = request.kind == RequestKind::Retry && sleephq_retry.supplement;
     const bool success = run(request, context);
     if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG)
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] network with SD=%llums attempt=%lums\n",
-            name, (unsigned long long)(context.network_sd_us / 1000), (unsigned long)(millis() - started));
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] network without SD=%llums attempt=%lums\n",
+            name, (unsigned long long)(context.network_us / 1000), (unsigned long)(millis() - started));
     storage.set_io_observer(nullptr, nullptr);
     check_export_progress(context);
     T result;
