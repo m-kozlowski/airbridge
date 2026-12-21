@@ -4,6 +4,7 @@
 #include "app_config.h"
 #include "build_info.h"
 #include "debug_log.h"
+#include "edf_report.h"
 #include "export_sync.h"
 #include "ota_release_manifest.h"
 #include "ota_url_client.h"
@@ -35,6 +36,7 @@ static constexpr size_t MANIFEST_MAX_BYTES = 4 * 1024;
 static constexpr size_t RELEASE_NOTES_MAX_BYTES = 32 * 1024;
 static constexpr size_t RELEASE_NOTES_INTERNAL_BYTES = 4 * 1024;
 static constexpr uint32_t INITIAL_CHECK_DELAY_MS = 60 * 1000;
+static constexpr uint32_t REPORT_WAIT_MS = 120 * 1000;
 static constexpr uint32_t CHECK_INTERVAL_MS = 24UL * 60 * 60 * 1000;
 static constexpr uint32_t RETRY_INTERVAL_MS = 60UL * 60 * 1000;
 static constexpr uint32_t HEAP_RETRY_MS = 10000;
@@ -63,6 +65,7 @@ struct RuntimeStatus {
     size_t total_size = 0;
     uint32_t last_check_ms = 0;
     uint32_t next_check_ms = 0;
+    uint32_t report_wait_since_ms = 0;
     bool therapy_active = false;
     uint32_t resume_checks_ms = 0;
     uint32_t reboot_at_ms = 0;
@@ -171,6 +174,18 @@ const char *reboot_image_blocked() {
     return running->address != boot->address ? "different_boot_image_selected" : nullptr;
 }
 
+// Never move the original deadline on interruption or a TLS memory retry.
+// A stalled report must not hide an update that could fix it.
+const char *report_delay_locked(bool starting) {
+    const auto reports = EdfReport::activity();
+    if (reports.recent_request) return "waiting_reader";
+    if (runtime.report_wait_since_ms &&
+        uint32_t(millis() - runtime.report_wait_since_ms) >= REPORT_WAIT_MS) return nullptr;
+    if (reports.foreground_pending) return "waiting_report";
+    if (starting && !runtime.last_check_ms && reports.background) return "waiting_startup";
+    return nullptr;
+}
+
 // Observe transitions from the main loop even while HTTPS is blocked in a read.
 bool check_interrupted_locked() {
     const bool therapy = Arbiter::get_state() == SYS_THERAPY;
@@ -180,7 +195,8 @@ bool check_interrupted_locked() {
     }
     runtime.therapy_active = therapy;
     if (!check) return false;
-    if (therapy || (!check->manual && ExportSync::busy())) check->interrupted = true;
+    if (therapy || (!check->manual && (ExportSync::busy() || report_delay_locked(false))))
+        check->interrupted = true;
     return check->interrupted;
 }
 
@@ -191,9 +207,11 @@ bool automatic_check_due_locked(const char *blocked = nullptr) {
         runtime.resume_checks_ms = 0;
     if (!runtime.enabled || runtime.operation != OP_NONE || runtime.reboot_pending ||
         !deadline_due(now, runtime.next_check_ms)) return false;
+    if (!runtime.report_wait_since_ms) runtime.report_wait_since_ms = runtime.next_check_ms;
     if (runtime.therapy_active) blocked = "waiting_therapy";
     else if (runtime.resume_checks_ms) blocked = "waiting_post_therapy";
     else if (ExportSync::busy()) blocked = "waiting_export";
+    else if (!blocked) blocked = report_delay_locked(true);
     if (blocked) check_timing.enter(blocked);
     return !blocked;
 }
@@ -338,7 +356,7 @@ void check_task(void *argument) {
 
 // Called with the OTA mutex held and OP_CHECK reserved.
 const char *launch_check(bool manual) {
-    if (!manual && ExportSync::busy()) return "background_work_active";
+    if (!manual && (ExportSync::busy() || report_delay_locked(true))) return "background_work_active";
     check_timing.enter(manual ? "manual" : "scheduled");
     const auto tls = aircannect::TlsMemory::status();
     const bool external = tls.installed && tls.psram_enabled;
@@ -358,8 +376,10 @@ const char *launch_check(bool manual) {
     check->external_stack = external;
     const auto caps = external ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
     check_timing.enter("task_dispatch");
+    if (manual) EdfReport::set_manual_update_check(true);
     if (xTaskCreatePinnedToCoreWithCaps(check_task, "ota_check", TASK_STACK_BYTES,
             check.get(), tskIDLE_PRIORITY, &check->task, 0, caps | MALLOC_CAP_8BIT) != pdPASS) {
+        if (manual) EdfReport::set_manual_update_check(false);
         check.reset();
         check_timing.enter("task_failed", true);
         return "update_task_alloc_failed";
@@ -399,6 +419,7 @@ void finish_check() {
 
     if (!lock()) return;
     runtime.operation = OP_NONE;
+    if (result->manual) EdfReport::set_manual_update_check(false);
     if (result->generation != check_generation || result->deferred ||
         (result->interrupted && strcmp(result->error, "ble_restore_failed"))) {
         if (result->generation == check_generation) {
@@ -417,6 +438,7 @@ void finish_check() {
     const bool failed = result->error[0];
     runtime.result = result->available ? State::Available : State::Current;
     runtime.last_check_ms = millis();
+    runtime.report_wait_since_ms = 0;
     runtime.next_check_ms = runtime.last_check_ms + (failed ? RETRY_INTERVAL_MS : CHECK_INTERVAL_MS);
     available_artifact = failed ? OtaRelease::Artifact{} : result->artifact;
     snprintf(runtime.update_version, sizeof(runtime.update_version), "%s", result->version);
@@ -889,6 +911,7 @@ void config_changed() {
     published_notes.reset();
     runtime.release_notes_id = 0;
     available_artifact = {};
+    runtime.report_wait_since_ms = 0;
     runtime.next_check_ms = millis() + INITIAL_CHECK_DELAY_MS;
     unlock(true);
 }

@@ -58,6 +58,15 @@ struct Status {
     char error[48] = {};
 };
 
+// Scheduling hints only. Ready results can coexist with an unfinished GC.
+struct Activity {
+    bool recent_request = false;
+    bool foreground_pending = false;  // Queued or running requests and unreleased readers.
+    bool background = false;
+};
+
+Activity activity();
+void set_manual_update_check(bool active);
 void init();
 void tick();  // Nonblocking maintenance/wakeup; no filesystem or EDF parsing.
 void get_status(Status &out);

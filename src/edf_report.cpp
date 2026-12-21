@@ -603,6 +603,8 @@ struct MaintenanceProgress {
 } maintenance_progress[size_t(MaintenancePhase::Count)];
 MaintenanceProgress *maintenance_io = nullptr;
 uint32_t artifact_reads = 0;
+std::atomic<bool> manual_update_check{false};
+std::atomic<bool> background_turn{false};
 uint32_t foreground_at = 0;
 bool foreground_seen = false;
 uint32_t backfill_revision = 0;
@@ -1005,7 +1007,8 @@ bool aborted(const Job *job, const SdStorage::Session &session, bool cooperative
     // A one-shot SD request can disappear before an outer decoder checks
     // why its nested read stopped. Resume the same record on the next grant.
     if (cooperative && job && job->storage_yielded) return true;
-    if (cooperative && session.yield_requested(yield)) {
+    if (cooperative && (session.yield_requested(yield) ||
+        (manual_update_check && (!job || job->background)))) {
         if (job) job->storage_yielded = true;
         return true;
     }
@@ -3220,7 +3223,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     bool checked_long_listing = false;
     const auto checkpoint_preempted = [&]() {
         const uint32_t epoch = __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE);
-        if (durable) return session.yield_requested() || job.foreground_epoch != epoch;
+        if (durable) return manual_update_check || session.yield_requested() || job.foreground_epoch != epoch;
         if (job.request.publications || job.selected_before_listing) return false;
         if (job.foreground_epoch == epoch) {
             if (checked_long_listing || uint32_t(millis() - job.turn_started_ms) < DAYS_PROTECTED_TURN_MS)
@@ -3437,6 +3440,7 @@ CleanupTrace *CleanupTrace::current = nullptr;
 
 bool cleanup_cancelled(void *context) {
     const auto &session = *static_cast<const SdStorage::Session *>(context);
+    if (manual_update_check) return CleanupTrace::stopped("manual_update_check");
     if (__atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE)) return CleanupTrace::stopped("artifact_reader");
     if (foreground_wait()) return CleanupTrace::stopped("foreground");
     auto *trace = CleanupTrace::current;
@@ -4255,8 +4259,9 @@ void observe_maintenance_progress(MaintenanceProgress &work, bool retained = fal
     if (!work.active) return;
     const bool readers = io_event ? *io_event == SdStorage::IoEvent::WaitingForReader :
         SdStorage::waiting_for_readers() || maintenance_suspended(work.phase);
-    const bool paused = !AirSenseState::local_background_allowed() || !SdStorage::local_access_allowed() ||
-        readers || (work.phase == MaintenancePhase::ArtifactGc && !strcmp(work.wait_reason, "catalog_not_ready"));
+    const bool paused = manual_update_check || !AirSenseState::local_background_allowed() ||
+        !SdStorage::local_access_allowed() || readers ||
+        (work.phase == MaintenancePhase::ArtifactGc && !strcmp(work.wait_reason, "catalog_not_ready"));
     const uint64_t cursor = maintenance_cursor(work.phase);
     if (!retained && cursor != work.cursor) { work.cursor = cursor; work.steps = 0; }
     using Event = aircannect::JobProgressWatch::Event;
@@ -4308,7 +4313,7 @@ void observe_report_jobs(bool force, bool retained, const Job *io_job, const SdS
         if (job.cancelled || (job.state != JobState::Queued && job.state != JobState::Running)) continue;
         const bool reader_wait = io_event && &job == io_job ? *io_event == SdStorage::IoEvent::WaitingForReader : readers;
         report_progress(job, !retained && job.state == JobState::Running ? report_progress_point(job) :
-            aircannect::JobProgressPoint{}, paused || reader_wait);
+            aircannect::JobProgressPoint{}, paused || reader_wait || (job.background && manual_update_check));
     }
     unlock_jobs();
 }
@@ -5957,7 +5962,7 @@ bool maintenance_work(SdStorage::Session &session, MaintenancePhase phase,
     return ok;
 }
 
-bool work_once() {
+bool work_turn() {
     static const char *reported_index_error = nullptr;
     // Keep a refused admission's FIFO ticket across worker retries.
     static SdStorage::Session session;
@@ -6047,8 +6052,9 @@ bool work_once() {
     // Serve foreground promptly, but reserve a useful bounded backfill turn
     // after a burst. SD ownership and peer turns remain SdStorage's decision.
     const bool downloading = StorageBrowser::downloading();
-    if (downloading) backfill = nullptr;
-    const bool backfill_pending = !before && scanned && !downloading && backfill_enabled &&
+    const bool pause = manual_update_check.load();
+    if (downloading || pause) backfill = nullptr;
+    const bool backfill_pending = !before && scanned && !downloading && !pause && backfill_enabled &&
         (!background_retry || int32_t(millis() - background_retry) >= 0) &&
         (backfill_revision != __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE) || backfill_before ||
          backfill_period < sizeof(PERIODS) / sizeof(PERIODS[0]));
@@ -6079,6 +6085,7 @@ bool work_once() {
     const bool retained = wait_for_append && job &&
         (before ? append_generation && outside_append(*job, affected, before) : job == early_job);
     const bool interactive_trend = trend_turn && job == trend;
+    background_turn = !job || job->background;
     if (job) {
         job->state = JobState::Running;
         job->protected_turn = interactive_trend || protected_backfill || (protected_foreground && !serve_night);
@@ -6090,6 +6097,10 @@ bool work_once() {
     }
     portEXIT_CRITICAL(&status_mux);
     unlock_jobs();
+    if (pause && !job) {
+        session.end();
+        return false;
+    }
     if (before && !job) {
         session.end();
         publish(State::Ready);
@@ -6514,6 +6525,14 @@ bool work_once() {
     return true;
 }
 
+bool work_once() {
+    // Keep background work visible between consecutive turns, including when a
+    // turn publishes Ready but the inventory or collector still has work.
+    const bool more = work_turn();
+    if (!more) background_turn = false;
+    return more;
+}
+
 void worker(void *) {
     uint32_t logged_stack_minimum = UINT32_MAX;
     while (true) {
@@ -6560,6 +6579,28 @@ void artifact_read_released() {
 }
 
 }  // namespace
+
+Activity activity() {
+    Activity result;
+    result.recent_request = foreground_wait() != 0;
+    result.foreground_pending = __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) != 0;
+    portENTER_CRITICAL(&status_mux);
+    const auto pending = status.jobs.pending();
+    for (size_t i = 0; i < jobs.count; ++i) {
+        if (!status.jobs.ids[i]) continue;
+        if (jobs.data[i].readers) result.foreground_pending = true;
+        if (!(pending & (uint32_t(1) << i))) continue;
+        if (jobs.data[i].consumers) result.foreground_pending = true;
+        else result.background = true;
+    }
+    result.background |= status.available && (background_turn || status.state == State::WaitingStorage);
+    portEXIT_CRITICAL(&status_mux);
+    return result;
+}
+
+void set_manual_update_check(bool active) {
+    if (manual_update_check.exchange(active) && !active && wake) xSemaphoreGive(wake);
+}
 
 void init() {
     if (mutex) return;
@@ -6985,6 +7026,8 @@ void Result::reset() {
 }  // namespace EdfReport
 #else
 namespace EdfReport {
+Activity activity() { return {}; }
+void set_manual_update_check(bool) {}
 void init() {}
 void tick() {}
 void get_status(Status &out) {
