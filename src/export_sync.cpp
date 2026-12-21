@@ -172,6 +172,11 @@ struct BacklogEntry {
     uint8_t recording_files;
     SleepHqSync::PendingFiles shq;
     uint8_t flags;
+
+    void clear_pending(bool smb) {
+        flags &= ~(smb ? SMB_PENDING : SHQ_PENDING);
+        if (!smb) shq = SleepHqSync::PendingFiles::None;
+    }
 };
 static BacklogEntry *backlog_entries = nullptr;
 static uint32_t backlog_entry_count = 0;
@@ -1068,10 +1073,12 @@ static Backlog completed_backlog(const RunContext &run, const EdfCatalog::Status
     completed.config_revision = run.config_revision;
     completed.catalog_generation = catalog.generation;
     completed.files_revision = files_revision;
-    // The next refresh must read the completed markers, not prior queue counts.
-    const uint8_t mask = run.section == Config::Section::Smb ? SMB_VALID : SHQ_VALID;
+
+    // A full sync may verify an earlier failed marker read without rewriting it.
+    // Keep invalid rows invalid until the next count checks their sources.
+    const bool smb = run.section == Config::Section::Smb;
     for (uint32_t i = 0; i < backlog_entry_count; ++i)
-        backlog_entries[i].flags &= ~mask;
+        backlog_entries[i].clear_pending(smb);
     return completed;
 }
 
@@ -1574,8 +1581,6 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         return shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
     });
     if (backlog_changed || failed_days || processing_pending) {
-        for (uint32_t n = 0; n < backlog_entry_count; ++n)
-            backlog_entries[n].flags &= ~SHQ_VALID;
         portENTER_CRITICAL(&sleephq_status_mux);
         sleephq_status.backlog = {};
         portEXIT_CRITICAL(&sleephq_status_mux);
@@ -1794,13 +1799,8 @@ static void restore_month(ExportRecords::MonthProof &proof, uint32_t ordinal, bo
     if (proof.span.end > backlog_entry_count) return;
     for (uint32_t i = ordinal; i < proof.span.end; ++i) {
         auto &row = backlog_entries[i];
-        row.flags &= ~WAITING;
-        if (smb) {
-            row.flags = (row.flags & ~SMB_PENDING) | SMB_VALID;
-        } else {
-            row.shq = SleepHqSync::PendingFiles::None;
-            row.flags = (row.flags & ~SHQ_PENDING) | SHQ_VALID;
-        }
+        row.clear_pending(smb);
+        row.flags = (row.flags & ~WAITING) | (smb ? SMB_VALID : SHQ_VALID);
     }
 }
 
@@ -1906,9 +1906,7 @@ static void refresh_backlog() {
         }
     }
     uint8_t invalidate = 0;
-    if (!incremental || files_changed || backlog_receipt_writes != ExportRecords::writes)
-        invalidate = SMB_VALID | SHQ_VALID;
-    backlog_receipt_writes = ExportRecords::writes;
+    if (!incremental || files_changed) invalidate = SMB_VALID | SHQ_VALID;
     if (smb_revision != backlog_smb_revision) invalidate |= SMB_VALID;
     if (shq_revision != backlog_shq_revision) invalidate |= SHQ_VALID;
     for (uint32_t i = 0; i < backlog_entry_count; ++i) {
@@ -1920,6 +1918,27 @@ static void refresh_backlog() {
             backlog_entries[changes.indexes[i]] = {};
     }
     if (cache_ready) {
+        auto &smb_changes = ExportRecords::smb_changes;
+        auto &shq_changes = ExportRecords::shq_changes;
+        const bool check_smb = !(invalidate & SMB_VALID) && smb_changes.months.any();
+        const bool check_shq = !(invalidate & SHQ_VALID) && shq_changes.months.any();
+        // Catalog ordinals need not be adjacent. SleepHQ also needs the
+        // journal for the therapy date, which can precede the file month.
+        if ((check_smb || check_shq) && !EdfCatalog::visit_loaded(catalog.generation,
+                [&](uint32_t i, const EdfCatalog::Entry &entry) {
+                    auto &flags = backlog_entries[i].flags;
+                    if (check_smb && smb_changes.contains(entry.file_prefix)) flags &= ~SMB_VALID;
+                    if (check_shq && (shq_changes.contains(entry.file_prefix) ||
+                                      shq_changes.contains(entry.therapy_day))) flags &= ~SHQ_VALID;
+                    return true;
+                })) {
+            storage.end();
+            request_backlog_refresh();
+            return;
+        }
+        smb_changes.months.reset();
+        shq_changes.months.reset();
+        backlog_receipt_writes = ExportRecords::writes;
         backlog_catalog_generation = catalog.generation;
         backlog_files_revision = files_revision;
         backlog_source_revision = sources;

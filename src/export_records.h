@@ -2,6 +2,7 @@
 
 #include "storage_month.h"
 #include "debug_log.h"
+#include <bitset>
 #include <memory>
 
 // ExportSync owns these records. Existing marker/journal codecs remain with
@@ -9,12 +10,41 @@
 namespace ExportRecords {
 using State = StorageMonths::State;
 using Table = StorageMonths::Table<80, 64, StorageBanks::SessionIo, SdStorage::FileScope::ReceiptBanks>;
+// One bit per month in the recorder's uint32_t epoch range. An out-of-range
+// date conservatively invalidates this exporter alone.
+struct ChangedMonths {
+    static constexpr unsigned Count = (2106 - 1970 + 1) * 12;
+    std::bitset<Count> months;
+
+    static unsigned index(const char *date) {
+        unsigned year = 0;
+        for (unsigned i = 0; i < 4; ++i) year = year * 10 + date[i] - '0';
+        const unsigned month = (date[4] - '0') * 10 + date[5] - '0';
+        if (year < 1970 || year > 2106 || !month || month > 12) return Count;
+        return (year - 1970) * 12 + month - 1;
+    }
+
+    void mark(unsigned month) {
+        if (month == Count) months.set();
+        else months[month] = true;
+    }
+
+    bool contains(const char *date) const {
+        const auto month = index(date);
+        return month == Count ? months.all() : months[month];
+    }
+};
+inline ChangedMonths smb_changes, shq_changes;
+
 struct Address {
     char account[80]{}, month[160]{}, key[64]{};
+    ChangedMonths *changes = nullptr;
+    unsigned index = 0;
 };
 inline bool address(const char *legacy, Address &out) {
     constexpr const char *root = "/airbridge/";
     if (strncmp(legacy, root, strlen(root))) return false;
+    out.changes = nullptr;
     const char *name = legacy + strlen(root);
     if (strncmp(name, "smb_", 4) && strncmp(name, "shq_", 4)) return false;
     if (strspn(name + 4, "0123456789abcdefABCDEF") != 8 || name[12] != '/') return false;
@@ -41,8 +71,11 @@ inline bool address(const char *legacy, Address &out) {
     if (strchr(key, '/') || strlen(key) >= sizeof(out.key)) return false;
     strcpy(out.key, key);
     const char *date = !strncmp(key, "day_", 4) ? key + 4 : key;
-    if (strspn(date, "0123456789") >= 8)
+    if (strspn(date, "0123456789") >= 8) {
+        out.changes = !strncmp(name, "smb_", 4) ? &smb_changes : &shq_changes;
+        out.index = ChangedMonths::index(date);
         return Table::path(out.account, date, out.month);
+    }
     return snprintf(out.month, sizeof(out.month), "%s/root", out.account) < int(sizeof(out.month));
 }
 // Public producers: ExportSync's session/root markers and SleepHqSync's
@@ -81,8 +114,15 @@ inline ImportProof imports[2];
 inline unsigned import_slot = 0;
 inline bool raw_write(const SdStorage::Session &session, const Address &where,
                       const char *key, const uint8_t *bytes, size_t size, bool present, Table::Work &work) {
-    ++writes;
-    return Table::put_on(session, where.month, key, bytes, size, present, work);
+    bool unchanged = false;
+    const bool ok = Table::put_on(session, where.month, key, bytes, size, present, work,
+                                  nullptr, nullptr, &unchanged);
+    // A failed readback can leave a new bank on disk.
+    if (!unchanged) {
+        ++writes;
+        if (where.changes) where.changes->mark(where.index);
+    }
+    return ok;
 }
 inline State raw_read(const SdStorage::Session &session, const Address &where,
                       const char *key, Table::Work &work, Table::Row &row) {

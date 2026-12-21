@@ -335,7 +335,8 @@ struct Table {
         return true;
     }
     static bool update_on(const typename Io::Session &access, const char *prefix, Work &work,
-                          Checkpoint checkpoint = nullptr, void *owner = nullptr) {
+                          Checkpoint checkpoint = nullptr, void *owner = nullptr,
+                          bool *unchanged = nullptr) {
         struct Compare { const Row &next; bool same = false; } compare{work.added};
         const auto state = scan_on(access, prefix, work, [](const Row &row, void *context) {
             auto &c = *static_cast<Compare *>(context);
@@ -343,7 +344,9 @@ struct Table {
                 row.size == c.next.size && !memcmp(row.data, c.next.data, row.size);
             return true;
         }, &compare, checkpoint, owner);
-        if (state == State::Ready && compare.same) return true;
+        const bool same = state == State::Ready && compare.same;
+        if (unchanged) *unchanged = same;
+        if (same) return true;
         if (state != State::Ready && (state != State::Missing || !initialize_on(access, prefix, work, checkpoint, owner))) return false;
         return rewrite_on(access, prefix, work, nullptr, nullptr, &work.added, nullptr, 0, checkpoint, owner);
     }
@@ -356,10 +359,11 @@ struct Table {
     }
     static bool put_on(const typename Io::Session &access, const char *prefix, const char *key,
                        const uint8_t *data, size_t size, bool present, Work &work,
-                       Checkpoint checkpoint = nullptr, void *owner = nullptr) {
+                       Checkpoint checkpoint = nullptr, void *owner = nullptr,
+                       bool *unchanged = nullptr) {
         if (!stage(key, data, size, present, work)) return false;
         if (!Traits::path(prefix, 0, work.reader.path) || !access.ensure_parent(work.reader.path, false)) return false;
-        return update_on(access, prefix, work, checkpoint, owner);
+        return update_on(access, prefix, work, checkpoint, owner, unchanged);
     }
     static bool rewrite(fs::FS &fs, const char *prefix, Work &work, Visitor keep, void *context,
                         const Row *added = nullptr, typename Engine::Append append = nullptr, uint32_t count = 0) {
