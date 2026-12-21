@@ -7,6 +7,7 @@
 #include <strings.h>
 
 #include "json_util.h"
+#include "memory_manager.h"
 #include "string_util.h"
 
 namespace aircannect {
@@ -43,17 +44,6 @@ bool status_is_one_of(const char *status,
     return false;
 }
 
-bool status_contains_failure_token(const char *status) {
-    if (!status || !status[0]) return false;
-    char lower[AC_SLEEPHQ_STATUS_MAX] = {};
-    copy_cstr(lower, sizeof(lower), status);
-    for (char *p = lower; *p; ++p) {
-        *p = static_cast<char>(tolower(static_cast<unsigned char>(*p)));
-    }
-    return strstr(lower, "fail") || strstr(lower, "error") ||
-           strstr(lower, "reject") || strstr(lower, "cancel");
-}
-
 bool parse_remote_file_item(JsonVariantConst item, SleepHqRemoteFile &file) {
     JsonVariantConst attr = item["attributes"];
     json_variant_to_uint32(attr["id"], file.id);
@@ -74,14 +64,21 @@ bool parse_import_item(JsonVariantConst item, SleepHqImportInfo &out) {
     JsonVariantConst attr = item["attributes"];
     if (!json_variant_to_uint32(item["id"], out.id))
         json_variant_to_uint32(attr["id"], out.id);
+    if (!out.id) return false;
     json_variant_to_uint32(attr["team_id"], out.team_id);
     json_variant_to_uint32(attr["machine_id"], out.machine_id);
     copy_cstr(out.status, sizeof(out.status), json_string_or_empty(attr["status"]));
     copy_cstr(out.processed_at, sizeof(out.processed_at),
               json_string_or_empty(attr["processed_at"]));
-    copy_cstr(out.failed_reason, sizeof(out.failed_reason),
-              json_string_or_empty(attr["failed_reason"]));
-    return out.id != 0;
+    const char *reason = json_string_or_empty(attr["failed_reason"]);
+    if (*reason) {
+        const size_t size = strlen(reason) + 1;
+        auto *copy = static_cast<char *>(Memory::alloc_large(size, size <= 256));
+        if (!copy) return false;
+        memcpy(copy, reason, size);
+        out.failed_reason.reset(copy, Memory::free);
+    }
+    return true;
 }
 
 }  // namespace
@@ -343,15 +340,6 @@ SleepHqImportStatusKind sleephq_classify_import_status(const char *status) {
         "processing",
         "importing",
     };
-    static const char *const FAILURE[] = {
-        "failed",
-        "failure",
-        "error",
-        "errored",
-        "rejected",
-        "cancelled",
-        "canceled",
-    };
 
     if (status_is_one_of(status, SUCCESS,
                          sizeof(SUCCESS) / sizeof(SUCCESS[0]))) {
@@ -361,9 +349,7 @@ SleepHqImportStatusKind sleephq_classify_import_status(const char *status) {
                          sizeof(TRANSIENT) / sizeof(TRANSIENT[0]))) {
         return SleepHqImportStatusKind::Transient;
     }
-    if (status_is_one_of(status, FAILURE,
-                         sizeof(FAILURE) / sizeof(FAILURE[0])) ||
-        status_contains_failure_token(status)) {
+    if (status && !strcmp(status, "failed")) {
         return SleepHqImportStatusKind::Failure;
     }
     return SleepHqImportStatusKind::Unknown;
@@ -401,7 +387,7 @@ bool sleephq_parse_import_json(const char *json, SleepHqImportInfo &out,
         return false;
     }
     if (!parse_import_item(doc["data"], out)) {
-        set_error(error, error_size, "import_id_missing");
+        set_error(error, error_size, out.id ? "response_alloc_failed" : "import_id_missing");
         return false;
     }
     set_error(error, error_size, "");

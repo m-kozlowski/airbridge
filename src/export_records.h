@@ -113,11 +113,39 @@ struct ImportProof {
 };
 inline ImportProof imports[2];
 inline unsigned import_slot = 0;
+
+// A journal and its optional diagnostic text must change in the same bank.
+// Stream the text in row-sized pieces without growing the receipt cache.
+inline bool replace_journal(const SdStorage::Session &session, const Address &where,
+                            const uint8_t *bytes, size_t size, Table::Work &work, const char *note) {
+    if (!Table::stage(where.key, bytes, size, true, work)) return false;
+    struct Note { const char *key, *text; size_t key_len, length; };
+    Note detail{where.key, note, strlen(where.key), strlen(note)};
+    constexpr size_t chunk = sizeof(Table::Row::data);
+    auto keep = [](const Table::Row &row, void *ctx) {
+        const auto &d = *static_cast<Note *>(ctx);
+        return strncmp(row.key, d.key, d.key_len) || row.key[d.key_len] != '#';
+    };
+    auto append = [](uint32_t index, Table::Row &row, void *ctx) {
+        const auto &d = *static_cast<Note *>(ctx);
+        const size_t offset = index * chunk;
+        const int n = snprintf(row.key, sizeof(row.key), "%s#%lu", d.key, (unsigned long)index);
+        if (n <= 0 || size_t(n) >= sizeof(row.key)) return false;
+        row.present = true;
+        row.size = std::min(sizeof(row.data), d.length - offset);
+        memcpy(row.data, d.text + offset, row.size);
+        return true;
+    };
+    return Table::rewrite_on(session, where.month, work, keep, &detail, &work.added,
+                             append, (detail.length + chunk - 1) / chunk);
+}
+
 inline bool raw_write(const SdStorage::Session &session, const Address &where,
-                      const char *key, const uint8_t *bytes, size_t size, bool present, Table::Work &work) {
+                      const char *key, const uint8_t *bytes, size_t size, bool present, Table::Work &work,
+                      const char *note = nullptr) {
     bool unchanged = false;
-    const bool ok = Table::put_on(session, where.month, key, bytes, size, present, work,
-                                  nullptr, nullptr, &unchanged);
+    const bool ok = note ? replace_journal(session, where, bytes, size, work, note) :
+        Table::put_on(session, where.month, key, bytes, size, present, work, nullptr, nullptr, &unchanged);
     // A failed readback can leave a new bank on disk.
     if (!unchanged) {
         ++writes;
@@ -243,11 +271,11 @@ inline State read(const SdStorage::Session &session, const char *legacy,
     return State::Ready;
 }
 inline bool write(const SdStorage::Session &session, const char *legacy,
-                  const uint8_t *bytes, size_t size, bool present = true) {
+                  const uint8_t *bytes, size_t size, bool present = true, const char *note = nullptr) {
     StorageMonths::Owned<Table> owned;
     Address where;
     return owned.value && address(legacy, where) && prepare(session, legacy, *owned.value) &&
-        raw_write(session, where, where.key, bytes, size, present, *owned.value);
+        raw_write(session, where, where.key, bytes, size, present, *owned.value, note);
 }
 inline bool erase(const SdStorage::Session &session, const char *legacy) {
     return write(session, legacy, nullptr, 0, false);
@@ -312,7 +340,7 @@ class SessionReceipts {
         void reset() { count = 0; overflow = false; }
 
         void add(const Table::Row &row, unsigned bank_size) {
-            if (overflow || row.key[0] == '!') return; // Legacy import proofs.
+            if (overflow || row.key[0] == '!' || strchr(row.key, '#')) return; // Proofs and diagnostics.
             if (count == Limit || strlen(row.key) >= sizeof(Record::key) || row.size > sizeof(Record::data)) {
                 overflow = true;
                 return;

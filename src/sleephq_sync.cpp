@@ -612,7 +612,7 @@ static bool day_confirmed(SdStorage::Session &storage, const StatePaths &account
 }
 
 static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
-                      const char *day, const DayState &state) {
+                      const char *day, const DayState &state, const char *note = nullptr) {
     uint8_t b[DAY_JOURNAL_SIZE] = {};
     memcpy(b, "ABHD", 4);
     b[4] = 1;
@@ -625,7 +625,7 @@ static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
     memcpy(b + 20, state.processed_at, sizeof(state.processed_at));
     memcpy(b + 52, day, 8);
     SdStorage::put_le32(b + 60, crc32_ieee(b, 60));
-    return ExportRecords::write(storage, paths.journal, b, sizeof(b));
+    return ExportRecords::write(storage, paths.journal, b, sizeof(b), true, note);
 }
 
 static void file_path(const char *day, const DayFile &file, char *out, size_t size) {
@@ -758,13 +758,21 @@ static bool missing_import(const SleepHqClient &client) {
         id[0] && valid_digits(id, strlen(id));
 }
 
+static const char *log_rejection(const SleepHqImportInfo &info) {
+    const char *reason = info.failed_reason ? info.failed_reason.get() : "";
+    Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] import=%lu failed_reason=%.*s\n",
+              (unsigned long)info.id, int(std::min<size_t>(160, strcspn(reason, "\r\n"))), reason);
+    return reason;
+}
+
 static bool wait_import(SleepHqClient &client, uint32_t id,
                          BackgroundOperationControl &operation, SleepHqImportInfo &info,
                          const char *previous, Progress &progress, ProgressCallback callback,
                          void *context, char *error, size_t error_size,
-                         uint32_t *retained_deadline = nullptr, bool oximetry = false) {
+                         bool &recheck, uint32_t *retained_deadline = nullptr) {
     // The first GET after REPAIR can still show the previous rejection.
-    bool stale_failure = oximetry && sleephq_classify_import_status(info.status) == SleepHqImportStatusKind::Failure;
+    bool retry = sleephq_classify_import_status(info.status) == SleepHqImportStatusKind::Failure;
+    bool first = true;
     uint32_t local_deadline = 0;
     uint32_t &deadline = retained_deadline ? *retained_deadline : local_deadline;
     if (!deadline) {
@@ -783,16 +791,19 @@ static bool wait_import(SleepHqClient &client, uint32_t id,
         const auto kind = aircannect::sleephq_classify_import_status(info.status);
         if (kind == SleepHqImportStatusKind::Failure) {
             if (!previous) return true; // An idle failed import can be repaired.
-            if ((oximetry && !stale_failure) || strcmp(previous, info.processed_at)) {
+            // A repeated old failure gets one status check next pass. After a
+            // status transition, failed is conclusive even without a timestamp.
+            recheck = retry && !strcmp(previous, info.processed_at);
+            if (!first || !recheck) {
                 set_error(error, error_size, "import_failed");
                 return false;
             }
-        }
+        } else retry = false;
         if (kind == SleepHqImportStatusKind::Success &&
             (!previous || (info.processed_at[0] && strcmp(previous, info.processed_at))))
             return true;
         if (!previous && status_needs_process(info.status)) return true;
-        stale_failure = false;
+        first = false;
         if (int32_t(millis() - deadline) >= 0) {
             set_error(error, error_size, "import_process_timeout");
             return false;
@@ -1033,8 +1044,9 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     aircannect::SleepHqImportInfo info{};
     if (!resume) {
         if (!request([&] { return client_.create_import(team_id_, info, &operation, true); })) return false;
+        const bool replacing_rejection = previous.rejected;
         previous = {size, modified, prefix, team_id_, info.id, ring_number, 0, csv_local_start};
-        if (!previous.save(storage, journal)) {
+        if (!previous.save(storage, journal, replacing_rejection ? "" : nullptr)) {
             set_error(error, error_size, "oximetry_journal_write"); return false;
         }
     }
@@ -1098,11 +1110,10 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     }
     if (!request([&] { return client_.get_import(previous.id, info, &operation); })) return false;
     const auto kind = sleephq_classify_import_status(info.status);
-    if (match.found && kind == SleepHqImportStatusKind::Success)
-        return true;
     auto reject = [&] {
         previous.rejected = 1;
-        set_error(error, error_size, previous.save(storage, journal) ? "import_failed" : "oximetry_journal_write");
+        const bool saved = previous.save(storage, journal, log_rejection(info));
+        set_error(error, error_size, saved ? "import_failed" : "oximetry_journal_write");
         return false;
     };
     // The response to process_import may have been lost before we saw the rejection.
@@ -1110,21 +1121,20 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     if (previous.rejected) {
         // A lost REPAIR response must resume this ID, even after a reboot.
         previous.rejected = 0;
-        if (!previous.save(storage, journal)) {
+        if (!previous.save(storage, journal, "")) {
             set_error(error, error_size, "oximetry_journal_write");
             return false;
         }
     }
+    if (match.found && kind == SleepHqImportStatusKind::Success) return true;
     char prior[sizeof(info.processed_at)]{};
     copy_cstr(prior, sizeof(prior), info.processed_at);
     if ((!match.found || status_needs_process(info.status) || kind == SleepHqImportStatusKind::Failure) &&
         !request([&] { return client_.process_import(previous.id, &operation); })) return false;
+    bool recheck = false;
     if (wait_import(client_, previous.id, operation, info, prior, progress, callback, context,
-                    error, error_size, nullptr, true)) return true;
-    if (strcmp(error, "import_failed")) return false;
-    // Without a new timestamp the server may still be showing the old failure.
-    // Keep the ID pending for a status check on the next pass.
-    if (kind == SleepHqImportStatusKind::Failure && !strcmp(prior, info.processed_at)) return false;
+                    error, error_size, recheck)) return true;
+    if (strcmp(error, "import_failed") || recheck) return false;
     return reject();
 }
 
@@ -1181,16 +1191,18 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             for (size_t i = 0; i < snapshot.files.count; ++i)
                 state.rejected_roots |= snapshot.files.items[i].root_bit;
         }
-        const bool saved = save_day(storage, paths, day, state);
+        const char *note = result == ProcessResult::Rejected ? log_rejection(info) : nullptr;
+        const bool saved = save_day(storage, paths, day, state, note);
         if (changes && saved) changes->other_entries = true;
         set_error(error, error_size, saved ? reason : "inflight_write");
         return false;
     };
     auto wait_for_day = [&](const char *previous) {
+        bool recheck = false;
         if (wait_import(client_, state.import_id, operation, info, previous,
-                        progress, callback, context, error, error_size, &work.wait_deadline)) return true;
+                        progress, callback, context, error, error_size, recheck, &work.wait_deadline)) return true;
         if (!strcmp(error, "import_failed"))
-            return remember_result(ProcessResult::Rejected, "import_failed");
+            return remember_result(recheck ? ProcessResult::TimedOut : ProcessResult::Rejected, "import_failed");
         if (!strcmp(error, "import_process_timeout"))
             return remember_result(ProcessResult::TimedOut, "import_process_timeout");
         return false;
@@ -1332,8 +1344,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             const bool same = state.fingerprint == work.fingerprint;
             const bool timed_out = state.result == ProcessResult::TimedOut;
             const bool newer = info.processed_at[0] && strcmp(state.processed_at, info.processed_at);
-            if (kind == SleepHqImportStatusKind::Failure && same &&
-                (timed_out || (state.phase == 2 && newer)))
+            if (kind == SleepHqImportStatusKind::Failure && same && (timed_out || state.phase == 2))
                 return remember_result(ProcessResult::Rejected, "import_failed");
             if (timed_out) {
                 const bool success = kind == SleepHqImportStatusKind::Success;
@@ -1421,7 +1432,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         publish(progress, callback, context);
         // Persist the destination before adding any files. A lost ACK is recovered
         // from its remote inventory, rather than from an optimistic local bit mask.
-        if (!save_day(storage, paths, day, state)) {
+        if (!save_day(storage, paths, day, state, work.changed_submission ? "" : nullptr)) {
             set_error(error, error_size, "inflight_write");
             return false;
         }
@@ -1607,13 +1618,13 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             return false;
         }
         const auto kind = sleephq_classify_import_status(info.status);
-        if (kind == SleepHqImportStatusKind::Failure && strcmp(info.processed_at, state.processed_at))
+        if (kind == SleepHqImportStatusKind::Failure)
             return remember_result(ProcessResult::Rejected, "import_failed");
         const bool completed = kind == SleepHqImportStatusKind::Success &&
             info.processed_at[0] && strcmp(info.processed_at, state.processed_at);
         work.process_unknown = false;
         work.advance(completed ? Phase::Confirm : status_needs_process(info.status) ||
-            kind == SleepHqImportStatusKind::Success || kind == SleepHqImportStatusKind::Failure
+            kind == SleepHqImportStatusKind::Success
                 ? Phase::Process : Phase::WaitProcess);
     }
     if (work.phase == Phase::Process) {

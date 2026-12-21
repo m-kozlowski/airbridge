@@ -12,8 +12,8 @@ struct Journal {
 
     int64_t csv_local_start = 0;
 
-    bool save(const SdStorage::Session &sd, const char *path) const {
-        return ExportRecords::write(sd, path, reinterpret_cast<const uint8_t *>(this), sizeof(*this));
+    bool save(const SdStorage::Session &sd, const char *path, const char *note = nullptr) const {
+        return ExportRecords::write(sd, path, reinterpret_cast<const uint8_t *>(this), sizeof(*this), true, note);
     }
 
     ExportRecords::State read(const SdStorage::Session &sd, const char *path,

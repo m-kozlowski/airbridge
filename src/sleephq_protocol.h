@@ -2,6 +2,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <memory>
 
 #include "large_text_buffer.h"
 #include "storage_path.h"
@@ -31,7 +32,7 @@ struct SleepHqImportInfo {
     uint32_t machine_id = 0;
     char status[AC_SLEEPHQ_STATUS_MAX] = {};
     char processed_at[32] = {};
-    char failed_reason[AC_SLEEPHQ_ERROR_MAX] = {};
+    std::shared_ptr<const char> failed_reason;
 };
 
 using SleepHqImportCallback = bool (*)(void *ctx, const SleepHqImportInfo &import);
