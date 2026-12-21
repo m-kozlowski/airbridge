@@ -1,0 +1,16 @@
+--- a/AsyncTCP.cpp
++++ b/AsyncTCP.cpp
+@@ -1013,8 +1013,12 @@
+ bool AsyncClient::send() {
+   auto backup = _tx_last_packet;
+   _tx_last_packet = millis();
+-  if (_tcp_output(&_pcb) == ERR_OK) {
++
++  // tcp_write already accepted the bytes. On ERR_MEM lwIP keeps the
++  // unsent segments and retries on incoming traffic or the next TCP poll.
++  const esp_err_t err = _tcp_output(&_pcb);
++  if (err == ERR_OK || err == ERR_MEM) {
+     return true;
+   }
+   _tx_last_packet = backup;
+   return false;
