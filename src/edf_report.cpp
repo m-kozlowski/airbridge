@@ -1,4 +1,5 @@
 #include "edf_report.h"
+#include "export_wake.h"
 #include "work_progress.h"
 #include "report_paths.h"
 #include "board.h"
@@ -850,12 +851,14 @@ ReportArtifact::Lookup lookup_publication(const SdStorage::Session &session,
 
 void publish(State state, const char *error = "") {
     portENTER_CRITICAL(&status_mux);
-    if (status.state != state || strcmp(status.error, error)) {
+    const bool changed = status.state != state;
+    if (changed || strcmp(status.error, error)) {
         status.state = state;
         snprintf(status.error, sizeof(status.error), "%s", error);
         ++status.revision;
     }
     portEXIT_CRITICAL(&status_mux);
+    if (changed) ExportSync::wake();
 }
 
 void unlock_jobs() {
@@ -864,6 +867,7 @@ void unlock_jobs() {
     portENTER_CRITICAL(&status_mux);
     ++status.jobs.retry_revision;
     portEXIT_CRITICAL(&status_mux);
+    ExportSync::wake();
 }
 
 bool reusable(const Job &job) {
@@ -883,6 +887,7 @@ bool reset_job(Job &job) {
     if (job.state == JobState::Complete && job.code == 200 &&
         (job.request.action == Action::Days || job.request.action == Action::Prepare))
         ++cleanup_result_revision;
+    if (job.id) ExportSync::wake();
     job.~Job();
     new (&job) Job;
     return true;
@@ -926,6 +931,7 @@ void complete_job(Job &job, uint32_t generation) {
     else status.jobs.ready |= uint32_t(1) << slot;
     ++status.revision;
     portEXIT_CRITICAL(&status_mux);
+    ExportSync::wake();
 }
 
 // Calendar discovery and native zoom are short interactive reads. They can
@@ -7011,7 +7017,7 @@ void Result::reset() {
     auto *readers = std::exchange(readers_, nullptr);
     data_ = nullptr;
     length_ = 0;
-    readers->fetch_sub(1, std::memory_order_release);
+    if (readers->fetch_sub(1, std::memory_order_release) == 1) ExportSync::wake();
     if (xSemaphoreTake(mutex, 0) == pdTRUE) {
         for (auto &job : jobs) if (job.id == released) {
             if (reusable(job)) reset_job(job);

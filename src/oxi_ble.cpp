@@ -1,4 +1,5 @@
 #include "oxi_ble.h"
+#include "export_wake.h"
 #include "oxi_ble_policy.h"
 #include "oxi_ble_measurement.h"
 #include "oxi_pc60fw.h"
@@ -199,8 +200,10 @@ static void publish_recordings_policy() {
         if (device.recordings)
             crc = crc32_ieee_update(crc, reinterpret_cast<const uint8_t *>(device.addr), strlen(device.addr));
     }
-    recordings_policy_revision.store(crc32_ieee_finish(crc));
+    const auto revision = crc32_ieee_finish(crc);
+    const bool changed = recordings_policy_revision.exchange(revision) != revision;
     portEXIT_CRITICAL(&known_mux);
+    if (changed) ExportSync::wake();
 }
 #endif
 

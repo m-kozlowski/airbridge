@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "edf_catalog.h"
+#include "export_wake.h"
 
 namespace ExportSync {
 

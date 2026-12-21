@@ -1,4 +1,5 @@
 #include "live_stream.h"
+#include "export_wake.h"
 #include "uart_arbiter.h"
 #include "debug_log.h"
 #include <string.h>
@@ -82,7 +83,10 @@ static bool device_subscribe(int sidx, bool on, cmd_source_t src = CMD_SRC_INTER
                                 resp, &resp_len, LS_DEVICE_CMD_TIMEOUT);
     // A lost ACK leaves the device state unknown, even if the command ran.
     streams[sidx].sync_pending = !ok;
-    if (ok) streams[sidx].subscribed = on;
+    if (ok) {
+        streams[sidx].subscribed = on;
+        ExportSync::wake();
+    }
     return ok;
 }
 
@@ -364,6 +368,7 @@ void reattach() {
     for (int i = 0; i < LIVE_STREAMS_MAX; i++) {
         if (!streams[i].in_use || streams[i].ref_count == 0) continue;
         streams[i].subscribed = false;
+        ExportSync::wake();
         if (device_subscribe(i, true)) {
             streams[i].subscribed = true;
             Log::logf(CAT_STREAM, LOG_DEBUG,

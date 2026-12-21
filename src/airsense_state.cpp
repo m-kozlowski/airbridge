@@ -95,7 +95,10 @@ static void accept_rop(const char *text, Arbiter::VarResult result,
             Air10Clock::request_post_therapy_sync();
             mhr_requested = true;
         }
-        if (new_rop != prev_rop) WebUI::push_status_event();
+        if (new_rop != prev_rop) {
+            ExportSync::wake();
+            WebUI::push_status_event();
+        }
         health_requested |= new_rop != prev_rop;
         if (health_requested) last_health_poll = last_rop_poll;
         read_step = health_requested ? ReadStep::Stk : ReadStep::None;

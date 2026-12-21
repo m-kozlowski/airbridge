@@ -1,4 +1,5 @@
 #include "airbridge_ota.h"
+#include "export_wake.h"
 #include "sd_storage.h"
 
 #include "app_config.h"
@@ -84,6 +85,7 @@ struct RuntimeStatus {
 
 static RuntimeStatus runtime;
 static std::atomic<uint32_t> status_revision{0};
+static std::atomic<bool> export_waiting{false};
 static const char *last_blocked = nullptr;
 static const char *last_upload_blocked = nullptr;
 static SemaphoreHandle_t mutex = nullptr;
@@ -144,13 +146,20 @@ bool observe_idle0() {
     return true;
 }
 
+bool esp_busy_locked() {
+    return runtime.reboot_pending || runtime.operation == OP_INSTALL ||
+        runtime.operation == OP_CHECK || (runtime.operation == OP_MANUAL && !runtime.resmed_staging);
+}
+
 bool lock(TickType_t timeout = portMAX_DELAY) {
     return !mutex || xSemaphoreTakeRecursive(mutex, timeout) == pdTRUE;
 }
 
 void unlock(bool changed = false) {
     if (changed) status_revision.fetch_add(1);
+    const bool available = !esp_busy_locked();
     if (mutex) xSemaphoreGiveRecursive(mutex);
+    if (available && export_waiting.exchange(false)) ExportSync::wake();
 }
 
 uint8_t progress_percent(size_t bytes, size_t total) {
@@ -1153,9 +1162,12 @@ bool busy() {
 }
 
 bool esp_busy() {
+    // Arm before trying the mutex. A lock timeout also means busy and
+    // must not miss the release even if no OTA operation was running.
+    export_waiting = true;
     if (!lock(pdMS_TO_TICKS(20))) return true;
-    const bool result = runtime.reboot_pending || runtime.operation == OP_INSTALL ||
-        runtime.operation == OP_CHECK || (runtime.operation == OP_MANUAL && !runtime.resmed_staging);
+    const bool result = esp_busy_locked();
+    export_waiting = result;
     unlock();
     return result;
 }

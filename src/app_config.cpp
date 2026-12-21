@@ -1,4 +1,5 @@
 #include "app_config.h"
+#include "export_wake.h"
 #include "ui_languages_generated.h"
 #include "ui_themes_generated.h"
 #include "auth_utils.h"
@@ -187,6 +188,7 @@ static void reset_value(const KVEntry &entry) {
 static void apply_defaults() {
     for (const KVEntry &entry : kv_table) reset_value(entry);
     for (auto &revision : section_revisions) __atomic_add_fetch(&revision, 1, __ATOMIC_RELEASE);
+    ExportSync::wake();
     cfg.wifi_net_count = 0;
     for (int i = 0; i < WIFI_MAX_NETWORKS; i++) {
         cfg.wifi_nets[i].ssid = "";
@@ -329,6 +331,7 @@ static bool load_values() {
         }
     }
     for (auto &revision : section_revisions) __atomic_add_fetch(&revision, 1, __ATOMIC_RELEASE);
+    ExportSync::wake();
     return legacy;
 }
 
@@ -617,8 +620,10 @@ bool Config::set_value(const char *key, const char *value) {
             }
 #endif
             }
-            if (changed) __atomic_add_fetch(&section_revisions[static_cast<size_t>(entry.section)],
-                                             1, __ATOMIC_RELEASE);
+            if (changed) {
+                __atomic_add_fetch(&section_revisions[static_cast<size_t>(entry.section)], 1, __ATOMIC_RELEASE);
+                if (entry.section == Section::Smb || entry.section == Section::SleepHq) ExportSync::wake();
+            }
             return true;
         }
     }

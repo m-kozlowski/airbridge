@@ -1,4 +1,5 @@
 #include "edf_catalog.h"
+#include "export_wake.h"
 
 #include "board.h"
 
@@ -66,6 +67,7 @@ static void set_error(const char *message) {
     status.error[sizeof(status.error) - 1] = 0;
     __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
+    ExportSync::wake();
     Log::logf(CAT_EDF, LOG_ERROR, "catalog: %s\n",
               message ? message : "catalog error");
 }
@@ -452,6 +454,7 @@ static bool load_catalog(bool recover = false) {
     portENTER_CRITICAL(&status_mux);
     status.ready = true; __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
+    ExportSync::wake();
     return true;
 }
 
@@ -463,6 +466,7 @@ void init() {
     status.error[0] = 0;
     __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
+    ExportSync::wake();
     storage = SdStorage::filesystem();
     if (!storage) return;
     if (!mutex) mutex = xSemaphoreCreateMutex();
@@ -532,6 +536,7 @@ bool commit(const Entry &entry) {
         if (change_count < 32) ++change_count;
         __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
         portEXIT_CRITICAL(&status_mux);
+        ExportSync::wake();
         Metadata::catalog_committed(changed_index, entry, status.entries, status.generation);
         Log::logf(CAT_EDF, LOG_DEBUG,
                   "catalog commit %s entries=%u generation=%u\n",
@@ -572,6 +577,7 @@ bool retire_absent(uint32_t ordinal, uint32_t generation) {
             status.ready = true;
             __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
             portEXIT_CRITICAL(&status_mux);
+            ExportSync::wake();
             Log::logf(CAT_EDF, LOG_INFO, "retired missing session %.15s entries=%u\n",
                       reinterpret_cast<const char *>(intent + 12), last);
         }

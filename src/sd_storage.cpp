@@ -1,4 +1,5 @@
 #include "sd_storage.h"
+#include "export_wake.h"
 #include "oxi_export_path.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "fatfs_cursor.h"
@@ -287,6 +288,7 @@ struct BackgroundWaiter {
 // Report, export, ring archive, live CSV, recorder audit and EDF metadata.
 BackgroundWaiter background_waiters[6];
 bool background_queue_full = false;
+bool background_send_blocked = false;
 char first_background_client[16] = {};
 uint32_t first_background_waiter = 0;
 uint32_t first_background_waiter_at = 0;
@@ -424,7 +426,9 @@ void revoke_sessions(bool preserve_waiters = false) {
     __atomic_store_n(&protected_background, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&reader_blocked_write, false, __ATOMIC_RELEASE);
     if (!preserve_waiters) {
+        const bool revoked = background_waiters[0].token;
         for (auto &waiting : background_waiters) waiting = {};
+        if (revoked) ExportSync::wake();
         background_queue_full = false;
         __atomic_store_n(&first_background_waiter, 0, __ATOMIC_RELEASE);
     }
@@ -433,6 +437,7 @@ void revoke_sessions(bool preserve_waiters = false) {
 
 void refresh_background_waiters(uint32_t remove = 0) {
     size_t next = 0;
+    bool expired = false;
     const BackgroundWaiter *peer = nullptr;
     for (const auto &waiting : background_waiters) {
         if (waiting.token && waiting.token != remove &&
@@ -440,9 +445,10 @@ void refresh_background_waiters(uint32_t remove = 0) {
             background_waiters[next] = waiting;
             if (!peer && waiting.request_yield) peer = &background_waiters[next];
             ++next;
-        }
+        } else if (waiting.token && waiting.token != remove) expired = true;
     }
-    if (next < sizeof(background_waiters) / sizeof(background_waiters[0])) background_queue_full = false;
+    const bool space = background_queue_full && next < std::size(background_waiters);
+    if (space) background_queue_full = false;
     while (next < sizeof(background_waiters) / sizeof(background_waiters[0]))
         background_waiters[next++] = {};
     portENTER_CRITICAL(&status_mux);
@@ -451,6 +457,9 @@ void refresh_background_waiters(uint32_t remove = 0) {
     first_background_waiter_at = peer ? peer->requested_ms : 0;
     __atomic_store_n(&first_background_waiter, background_waiters[0].token, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
+    // Expired callbacks no longer own their context. The export task has
+    // process lifetime and can safely retry after losing a ticket.
+    if (expired || space) ExportSync::wake();
 }
 
 bool request_background_turn(Request &request) {
@@ -790,12 +799,27 @@ void release_lost_card() {
 constexpr size_t IO_TASK_STACK = 8192;
 
 void io_task(void *) {
+    bool local = false, readers = false;
+    uint32_t mount = 0;
     uint32_t logged_stack_minimum = UINT32_MAX;
     while (true) {
         release_lost_card();
         advance_usb();
         notify_background_waiter();
         Request *request = next_request();
+        if (__atomic_load_n(&background_send_blocked, __ATOMIC_ACQUIRE) &&
+            uxQueueSpacesAvailable(background_requests)) {
+            __atomic_store_n(&background_send_blocked, false, __ATOMIC_RELEASE);
+            ExportSync::wake();
+        }
+        const bool available = local_access_allowed() && mounted() && !recording_owner;
+        const bool blocked = waiting_for_readers();
+        if (available != local || blocked != readers || mount != mount_revision()) {
+            local = available;
+            readers = blocked;
+            mount = mount_revision();
+            ExportSync::wake();
+        }
         if (!request) {
             if (Log::get_cat_level(CAT_STORAGE) >= LOG_DEBUG) {
                 const auto minimum = uxTaskGetStackHighWaterMark(nullptr);
@@ -854,6 +878,12 @@ bool dispatch(Request &request, bool control) {
         control ? requests : background_slot(request.access)
         ? background_requests : interactive_requests;
     const bool queued = xQueueSend(queue, &pointer, control ? portMAX_DELAY : 0) == pdTRUE;
+    if (!queued && queue == background_requests && request.kind == Request::Begin) {
+        // No FIFO ticket yet. Recheck on the executor even if it freed a
+        // slot between the refused send and registering this interest.
+        __atomic_store_n(&background_send_blocked, true, __ATOMIC_RELEASE);
+        wake_worker();
+    }
     if (queued) {
         wake_worker();
         // Keep the queued request and its stack context alive. Observation does
@@ -1903,6 +1933,8 @@ void notify_files_changed(const char *path, const char *destination) {
     portEXIT_CRITICAL(&status_mux);
     if (changed && (mask & (1u << unsigned(FileScope::SessionFiles))))
         changed(path, destination, revision);
+    if (mask & ((1u << unsigned(FileScope::SessionFiles)) | (1u << unsigned(FileScope::Export)) |
+                (1u << unsigned(FileScope::OximetryExport)))) ExportSync::wake();
 }
 
 void notify_str_changed() {
@@ -1928,6 +1960,7 @@ bool acquire(uint16_t first_day) {
     const bool taken = dispatch(request, true);
     cancel_acquire();
     __atomic_sub_fetch(&recorder_waiting, 1, __ATOMIC_ACQ_REL);
+    if (!taken) ExportSync::wake();
     return taken;
 #else
     (void)first_day;

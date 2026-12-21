@@ -1,4 +1,5 @@
 #include "wifi_setup.h"
+#include "export_wake.h"
 #include "app_config.h"
 #include "debug_log.h"
 #include "network_hints.h"
@@ -136,6 +137,7 @@ static void observe_wall_clock(ClockSource source) {
     clock_set_ms = now;
     clock_epoch_ms = int64_t(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
     portEXIT_CRITICAL(&clock_mux);
+    ExportSync::wake();
 }
 
 static void ntp_sync_cb(struct timeval *tv) {
@@ -188,17 +190,20 @@ static void wifi_event_cb(WiFiEvent_t event, WiFiEventInfo_t info) {
         got_ip = true;
         hint_refresh_pending = true;
         status_revision.fetch_add(1);
+        ExportSync::wake();
         break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
         sta_address.store(0);
         sta_disconnected = true;
         last_disconnect_reason = info.wifi_sta_disconnected.reason;
         status_revision.fetch_add(1);
+        ExportSync::wake();
         break;
     case ARDUINO_EVENT_WIFI_STA_LOST_IP:
     case ARDUINO_EVENT_WIFI_STA_STOP:
         sta_address.store(0);
         status_revision.fetch_add(1);
+        ExportSync::wake();
         break;
     case ARDUINO_EVENT_WIFI_AP_STOP:
         ap_address.store(0);

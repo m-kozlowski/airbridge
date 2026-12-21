@@ -1,4 +1,5 @@
 #include "uart_arbiter.h"
+#include "export_wake.h"
 #include "app_config.h"
 #include "debug_log.h"
 #include "live_stream.h"
@@ -1598,7 +1599,11 @@ void Arbiter::remove_frame_listener(uart_frame_listener_t listener) {
 }
 
 system_state_t Arbiter::get_state()         { return sys_state; }
-void Arbiter::set_state(system_state_t s)   { sys_state = s; }
+void Arbiter::set_state(system_state_t s) {
+    if (sys_state == s) return;
+    sys_state = s;
+    ExportSync::wake();
+}
 
 bool Arbiter::wait_idle(uint16_t timeout_ms) {
     uint32_t start = millis();
@@ -1616,7 +1621,7 @@ void Arbiter::enter_transparent(Stream *bridge) {
     transparent_pending_baud = 0;
     transparent_pending_baud_at = 0;
     transparent_reboot_baud_at = 0;
-    sys_state = SYS_TRANSPARENT;
+    set_state(SYS_TRANSPARENT);
     set_baud(RESMED_DEFAULT_BAUD);
     transparent_last_activity = millis();
     portENTER_CRITICAL(&transparent_mux);
@@ -1643,7 +1648,7 @@ void Arbiter::exit_transparent() {
     transparent_pending_baud = 0;
     transparent_pending_baud_at = 0;
     transparent_check_reboot_baud(true);
-    sys_state = SYS_IDLE;
+    set_state(SYS_IDLE);
     portENTER_CRITICAL(&transparent_mux);
     transparent_active = false;
     rx_reset_requested.store(true);

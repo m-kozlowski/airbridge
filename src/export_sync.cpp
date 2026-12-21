@@ -503,6 +503,15 @@ static void export_storage_wait(void *context, SdStorage::IoEvent event, const c
         path ? "sd_write_wait" : "sd_io_wait", &event);
 }
 
+// Notifications stay latched across the state check and the wait. Only
+// deadlines use a timeout. Every wake rechecks the owner, even a stale hint.
+static void wait_for_work(uint32_t delay_ms = UINT32_MAX) {
+    if (!delay_ms) return;
+    const TickType_t ticks = delay_ms == UINT32_MAX ? portMAX_DELAY :
+        TickType_t((uint64_t(delay_ms) * configTICK_RATE_HZ + 999) / 1000);
+    ulTaskNotifyTake(pdTRUE, ticks);
+}
+
 static bool resume_export_storage(const Request *request, RunContext &run) {
     const auto cancelled = [&] {
         if (request) return request_aborted(*request);
@@ -523,7 +532,7 @@ static bool resume_export_storage(const Request *request, RunContext &run) {
             check_export_progress(run);
             return true;
         }
-        vTaskDelay(pdMS_TO_TICKS(100));
+        wait_for_work();
     }
     return false;
 }
@@ -1903,14 +1912,17 @@ static bool count_root_dates(uint32_t generation, uint32_t &count, Backlog &shq)
     return ok;
 }
 
-static void refresh_backlog() {
+// A pending turn keeps the worker's SD ticket for the count, ahead of
+// receipt cleanup. An interrupted count requests another turn explicitly.
+static bool refresh_backlog() {
     static WorkProgress progress;
     const auto &config = Config::get();
     if (!config.smb_enabled && !config.sleephq_enabled) {
         progress = {};
+        ox_deadline = 0;
         __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
         storage.end(); // Also withdraw a previous unsuccessful admission.
-        return;
+        return true;
     }
     if (ox_queue.changed()) request_backlog_refresh();
     const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
@@ -1925,9 +1937,10 @@ static void refresh_backlog() {
         sources == backlog_source_revision && session_files == backlog_session_files_revision &&
         catalog.generation == backlog_catalog_generation &&
         files_revision == backlog_files_revision && backlog_receipt_writes == ExportRecords::writes &&
-        smb_revision == backlog_smb_revision && shq_revision == backlog_shq_revision) return;
+        smb_revision == backlog_smb_revision && shq_revision == backlog_shq_revision) return true;
     if (uxQueueMessagesWaiting(request_queue) || !catalog.ready ||
-        !AirSenseState::device_standby() || !storage.begin()) return;
+        !AirSenseState::device_standby()) return true;
+    if (!storage.begin()) return false;
     RunContext run = {};
     run.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
     run.section = Config::Section::Smb;
@@ -1994,7 +2007,7 @@ static void refresh_backlog() {
                 })) {
             storage.end();
             request_backlog_refresh();
-            return;
+            return false;
         }
         smb_changes.months.reset();
         shq_changes.months.reset();
@@ -2025,8 +2038,8 @@ static void refresh_backlog() {
                       progress.frontier, catalog.entries, rate);
         if (uxQueueMessagesWaiting(request_queue) || run_aborted(&run)) {
             storage.end();
-            __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
-            return;
+            request_backlog_refresh();
+            return false;
         }
         auto &cached = backlog_entries[i];
         if (smb.known && !(cached.flags & SMB_VALID))
@@ -2095,8 +2108,8 @@ static void refresh_backlog() {
             if (smb_month.candidate && i + 1 == smb_month.span.end) cached.flags &= ~SMB_VALID;
             if (shq_month.candidate && i + 1 == shq_month.span.end) cached.flags &= ~SHQ_VALID;
             storage.end();
-            __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
-            return;
+            request_backlog_refresh();
+            return false;
         }
         if (smb.known) finish_month(smb_month, i + 1, true, smb_account, catalog.generation);
         if (shq.known) finish_month(shq_month, i + 1, false, shq_account, catalog.generation);
@@ -2163,13 +2176,13 @@ static void refresh_backlog() {
             backlog_entries[i].flags = 0;
         roots_cached = false;
         storage.end();
-        __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
-        return;
+        request_backlog_refresh();
+        return false;
     }
     if (run.storage_yielded) {
         storage.end();
-        __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
-        return;
+        request_backlog_refresh();
+        return false;
     }
     storage.end();
     Backlog previous_smb, previous_shq;
@@ -2188,6 +2201,7 @@ static void refresh_backlog() {
     if (run.trace_sd) Log::logf(CAT_EXPORT, LOG_DEBUG, "Backlog finished sessions=%u/%u\n", catalog.entries, catalog.entries);
     progress = {};
     publish_change();
+    return true;
 }
 
 template <typename T>
@@ -2376,7 +2390,8 @@ static bool take_sleephq_retry(Request &request) {
     return true;
 }
 
-static void retire_legacy_receipts() {
+// Run one cleanup turn. Continue immediately only while work can advance.
+static bool retire_legacy_receipts() {
     static char account[48]{};
     static ExportRecords::Retirement *cleanup = nullptr;
     static uint32_t revision = UINT32_MAX, mount = UINT32_MAX;
@@ -2387,14 +2402,13 @@ static void retire_legacy_receipts() {
         account[0] = 0; done = false; select_next = true; revision = current; mount = current_mount;
         if (cleanup) *cleanup = {};
     }
-    if (done || !SdStorage::local_access_allowed() || !AirSenseState::device_standby()) return;
-    SdStorage::Session access;
-    if (!access.begin()) { access.end(); return; }
+    if (done || !SdStorage::local_access_allowed() || !AirSenseState::device_standby()) return false;
+    if (!storage.begin()) return false;
     if (select_next) {
         char next[sizeof(account)]{};
         SdStorage::Reader root;
         bool complete = false;
-        if (root.open(access, "/airbridge", true)) {
+        if (root.open(storage, "/airbridge", true)) {
             for (;;) {
                 SdStorage::Reader::Entry entry; bool end;
                 if (!root.next(entry, end)) break;
@@ -2414,46 +2428,56 @@ static void retire_legacy_receipts() {
             } else if (next[0]) { strcpy(account, next); select_next = false; }
             else done = true;
         } else if (root.directory_missing()) done = true;
+        else if (storage.valid() && !storage.yield_requested()) {
+            storage.end();
+            return false;
+        }
     }
     if (!done && !select_next) {
         if (!cleanup) {
             void *memory = aircannect::Memory::alloc_large(sizeof(ExportRecords::Retirement));
             if (memory) cleanup = new (memory) ExportRecords::Retirement;
         }
-        const auto result = cleanup ? ExportRecords::retire(access, account, *cleanup)
+        const auto result = cleanup ? ExportRecords::retire(storage, account, *cleanup)
                                     : SdStorage::CleanupResult::Failed;
         if (result == SdStorage::CleanupResult::Done) select_next = true;
-        if (result == SdStorage::CleanupResult::Failed && access.valid() && !access.yield_requested()) {
+        if (result == SdStorage::CleanupResult::Failed && storage.valid() && !storage.yield_requested()) {
             // Advance past this account for the rest of the pass, just as for retained files.
             select_next = true;
             Log::logf(CAT_EXPORT, LOG_WARN, "Receipt cleanup skipped account: %s\n", account);
         }
     }
-    access.end();
+    storage.end();
     if ((done || select_next) && cleanup) {
         aircannect::Memory::free(cleanup); cleanup = nullptr;
     }
+    return !done;
 }
 
-static bool take_idle_backfill(Request &request) {
+static bool foreground_busy() {
+    if (OtaManager::esp_busy() || LiveStream::is_active()) return true;
+    EdfReport::Status report;
+    EdfReport::get_status(report);
+    return report.state == EdfReport::State::Building || report.state == EdfReport::State::WaitingStorage;
+}
+
+static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
     static uint32_t idle_since = 0;
     if (!backfill[0].pending && !backfill[1].pending) return false;
     if (!AirSenseState::device_standby() || WiFi.status() != WL_CONNECTED ||
-        !SdStorage::local_access_allowed() || !SdStorage::mounted() || OtaManager::esp_busy() ||
-        SdStorage::waiting_for_readers() || LiveStream::is_active() || busy()) {
-        backfill_idle = false;
-        return false;
-    }
-    EdfReport::Status report;
-    EdfReport::get_status(report);
-    if (report.state == EdfReport::State::Building || report.state == EdfReport::State::WaitingStorage) {
+        !SdStorage::local_access_allowed() || !SdStorage::mounted() ||
+        SdStorage::waiting_for_readers() || busy() || foreground_busy()) {
         backfill_idle = false;
         return false;
     }
     const uint32_t now = millis();
     if (!backfill_idle) idle_since = now;
     backfill_idle = true;
-    if (uint32_t(now - idle_since) < 3000) return false;
+    const uint32_t quiet = now - idle_since;
+    if (quiet < 3000) {
+        wait_ms = std::min(wait_ms, 3000 - quiet);
+        return false;
+    }
     for (const auto &engine : engines) {
         auto &work = backfill[size_t(engine.id)];
         if (!work.pending) continue;
@@ -2464,14 +2488,23 @@ static bool take_idle_backfill(Request &request) {
             work.pending = true;
             work.revision = revision;
         }
-        if (work.blocked || uint32_t(now - work.since_ms) < work.delay_ms ||
-            (engine.id == Engine::SleepHq && (sleephq_retry.pending || sleephq_retry.blocked))) continue;
+        if (work.blocked || (engine.id == Engine::SleepHq &&
+            (sleephq_retry.pending || sleephq_retry.blocked))) continue;
+        const uint32_t elapsed = now - work.since_ms;
+        if (elapsed < work.delay_ms) {
+            wait_ms = std::min(wait_ms, work.delay_ms - elapsed);
+            continue;
+        }
         Backlog counts = engine.id == Engine::Smb ? status.backlog : sleephq_status.backlog;
         validate_backlog(counts, engine.section);
         if (!counts.known || counts.error[0]) {
-            request_backlog_refresh();
-            work.since_ms = now;
-            work.delay_ms = counts.error[0] ? export_retry_delay(0) : 0;
+            // An unavailable catalog or a pending SD turn will wake us.
+            if (counts.error[0]) {
+                request_backlog_refresh();
+                work.since_ms = now;
+                work.delay_ms = export_retry_delay(0);
+                wait_ms = std::min(wait_ms, work.delay_ms);
+            }
             continue;
         }
         if (!counts.files) {
@@ -2509,7 +2542,17 @@ static bool claim_transfer() {
     return false;
 }
 
+static uint32_t backlog_wait(uint32_t wait_ms) {
+    if (!ox_deadline) return wait_ms;
+    const auto now = time(nullptr);
+    if (ox_deadline <= now) return 0;
+    return std::min<uint64_t>(wait_ms, uint64_t(ox_deadline - now) * 1000);
+}
+
 static void export_task(void *) {
+    notify_worker.store([] { xTaskNotifyGive(export_task_handle); });
+    storage.set_admission_notify([](void *) { wake(); });
+
     while (true) {
         const uint32_t shq_revision = Config::revision(Config::Section::SleepHq);
         if (sleephq_retry.config_revision != shq_revision) {
@@ -2531,12 +2574,21 @@ static void export_task(void *) {
                 backoff ? "retry_backoff" : readers ? "sd_reader_wait" : "queued",
                 !standby || !local || !network || backoff || readers);
         }
-        retire_legacy_receipts();
-        refresh_backlog();
+        const bool can_retire = refresh_backlog();
+        uint32_t wait_ms = UINT32_MAX;
+        const uint32_t checked = millis();
         Request request;
-        if (xQueueReceive(request_queue, &request, pdMS_TO_TICKS(1000)) != pdTRUE &&
-            !take_sleephq_retry(request) && !take_oximetry_request(request) && !take_idle_backfill(request))
+        if (xQueueReceive(request_queue, &request, 0) != pdTRUE &&
+            !take_sleephq_retry(request) && !take_oximetry_request(request) &&
+            !take_idle_backfill(request, wait_ms)) {
+            if (can_retire && retire_legacy_receipts()) continue;
+            if (sleephq_retry.pending && int32_t(sleephq_retry.due_ms - checked) > 0)
+                wait_ms = std::min(wait_ms, sleephq_retry.due_ms - checked);
+            if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
+            wait_for_work(backlog_wait(wait_ms));
             continue;
+        }
+        storage.end(); // Withdraw any pending maintenance ticket before network/report waits.
         backfill_idle = false;
         if (request.generation !=
             __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
@@ -2548,16 +2600,21 @@ static void export_task(void *) {
                     run_check(request);
                     break;
                 }
-                vTaskDelay(pdMS_TO_TICKS(100));
+                wait_for_work();
             }
             transfer = Transfer::Waiting;
             continue;
         }
-        while (request.kind != RequestKind::IdleBackfill && (WiFi.status() != WL_CONNECTED ||
-                AirSenseState::rop() < 0) &&
-               !request_aborted(request)) {
-            refresh_backlog();
-            vTaskDelay(pdMS_TO_TICKS(1000));
+        const auto offline = [&] {
+            return (WiFi.status() != WL_CONNECTED || AirSenseState::rop() < 0) && !request_aborted(request);
+        };
+        if (request.kind != RequestKind::IdleBackfill && offline()) {
+            do {
+                refresh_backlog();
+                // Counting can itself wait for SD and consume the network hint.
+                if (offline()) wait_for_work(backlog_wait(UINT32_MAX));
+            } while (offline());
+            storage.end();
         }
         if (request_aborted(request)) {
             settle_request(request);
@@ -2568,8 +2625,10 @@ static void export_task(void *) {
             uint32_t preparation = 0;
             const uint32_t started = millis();
             while (!request_aborted(request) && uint32_t(millis() - started) < 60000 &&
-                   EdfReport::preparation_pending(request.entry.therapy_day, preparation))
-                vTaskDelay(pdMS_TO_TICKS(100));
+                   EdfReport::preparation_pending(request.entry.therapy_day, preparation)) {
+                const uint32_t elapsed = millis() - started;
+                if (elapsed < 60000) wait_for_work(60000 - elapsed);
+            }
         }
         if (request_aborted(request)) {
             settle_request(request);
@@ -2593,11 +2652,11 @@ static void export_task(void *) {
                     !AirSenseState::device_standby() ? "standby" : !local ? "usb" :
                     !ready ? "network" : readers ? "sd_reader_wait" : "storage_busy", !ready || !local || readers);
                 if (selected.kind == RequestKind::IdleBackfill &&
-                    (!ready || !local || readers || uxQueueMessagesWaiting(request_queue))) break;
+                    (!ready || !local || readers || !SdStorage::mounted() ||
+                     uxQueueMessagesWaiting(request_queue) || foreground_busy())) break;
                 if (!ready) storage.end();
                 if (!ready || !storage.begin()) {
-                    if (selected.kind == RequestKind::IdleBackfill) break;
-                    vTaskDelay(pdMS_TO_TICKS(100));
+                    wait_for_work();
                     continue;
                 }
                 if (!claim_transfer()) {
@@ -2605,7 +2664,7 @@ static void export_task(void *) {
                     const bool idle = selected.kind == RequestKind::IdleBackfill;
                     if (!idle) {
                         do {
-                            vTaskDelay(pdMS_TO_TICKS(100));
+                            wait_for_work();
                         } while (!request_aborted(selected) && network_ready() &&
                                  SdStorage::local_access_allowed() && SdStorage::mounted() &&
                                  OtaManager::esp_busy());
@@ -2714,6 +2773,7 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
         portEXIT_CRITICAL(engine.mux);
     }
     publish_change();
+    wake();
     return true;
 }
 
@@ -2747,6 +2807,7 @@ static const char *enqueue_request(Engine id, Action action, bool startup,
         } else engine->set_state(State::Error, "queue_full");
         return "queue_full";
     }
+    wake();
     return nullptr;
 }
 
@@ -2773,6 +2834,7 @@ bool request_manual(Engine engine, Action action, const char *from, const char *
 void request_backlog_refresh(bool files_changed) {
     if (files_changed) __atomic_store_n(&backlog_files_changed, true, __ATOMIC_RELEASE);
     __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
+    wake();
 }
 
 static void validate_backlog(Backlog &out, Config::Section section) {

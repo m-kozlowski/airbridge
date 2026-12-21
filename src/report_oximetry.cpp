@@ -1,4 +1,5 @@
 #include "board.h"
+#include "export_wake.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "report_oximetry.h"
 #include "oxi_day_registry.h"
@@ -1082,6 +1083,7 @@ RegistryTurn rebuild_days(const SdStorage::Session &sd) {
             uses_ring_clock = s.rings;
             published = last_sealed;
         }
+        ExportSync::wake();
 #ifdef AB_OXI_RESTART_PROBE
         if (auto *p = OxiRestartProbe::current()) p->confirmed = true;
 #endif
