@@ -732,6 +732,9 @@ void process_request(Request &value) {
             request->success = true;
         }
     } else if (!direct_owner && background_allowed(request->generation) && mounted()) {
+        // A reader may have repopulated the day lookup while the edit waited.
+        if (request->path) invalidate_directory_cursor(request->path);
+        if (request->destination) invalidate_directory_cursor(request->destination);
 #ifdef AB_OXI_RESTART_PROBE
         executing_for = request->caller;
 #endif
@@ -2194,8 +2197,6 @@ bool Session::mutate(const char *path, const char *destination,
 #if AB_STORAGE_HAS_SDCARD
     if (!path || !*path || access_ == Access::ReadOnly || !operation || !valid() ||
         xTaskGetCurrentTaskHandle() == worker) return false;
-    invalidate_directory_cursor(path);
-    if (destination) invalidate_directory_cursor(destination);
     if (io_observer_) {
         io_observer_(io_context_, IoEvent::BeforeWrite, path);
         if (destination) io_observer_(io_context_, IoEvent::BeforeWrite, destination);
@@ -2524,30 +2525,23 @@ bool Session::ensure_parent(const char *path, bool notify) const {
 }
 
 #if AB_STORAGE_HAS_SDCARD
-static FRESULT open_input(FIL *input, const char *path, const char *native, uint32_t lease) {
-    // All reads run on sd_io. Only canonical children of one DATALOG day can
-    // reuse its lookup, until a new grant, mount or DATALOG mutation.
+static FRESULT open_input(FIL *input, const char *path, const char *native) {
+    // Only sd_io uses this position. A new grant can reuse the directory
+    // cluster, but each file still gets a fresh name lookup and handle.
     if (strncmp(path, "/DATALOG/", 9) || strspn(path + 9, "0123456789") != 8 ||
         path[17] != '/' || !path[18] || strpbrk(path + 18, "/\\:") || path[18] == '.')
         return f_open(input, native, FA_READ);
 
     static struct {
-        uint32_t lease, mount, revision;
+        DirectoryCursor directory;
         char day[8];
-        DWORD cluster;
     } last{};
-    const auto revision = __atomic_load_n(&directory_generation, __ATOMIC_ACQUIRE);
-    const auto mount = mount_revision();
-    if (last.lease != lease || last.revision != revision || last.mount != mount ||
-        memcmp(last.day, path + 9, sizeof(last.day))) {
-        last.lease = lease;
-        last.revision = revision;
-        last.mount = mount;
+    if (!last.directory.valid() || memcmp(last.day, path + 9, sizeof(last.day))) {
+        last.directory.reset();
         memcpy(last.day, path + 9, sizeof(last.day));
-        last.cluster = 0;
     }
-    const auto result = f_open_sibling(input, native, path + 18, &last.cluster);
-    if (result != FR_OK) last.cluster = 0;
+    const auto result = f_open_sibling(input, native, path + 18, &last.directory.cluster);
+    if (result != FR_OK) last.directory.cluster = 0;
     return result;
 }
 #endif
@@ -2614,7 +2608,7 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
         if (!fat_path(path, native)) return false;
         auto *input = new (std::nothrow) FIL{};
         if (!input) return false;
-        const auto result = open_input(input, path, native, session.generation_);
+        const auto result = open_input(input, path, native);
         if (result != FR_OK) {
             missing_ = result == FR_NO_FILE || result == FR_NO_PATH;
             delete input;
