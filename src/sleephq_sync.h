@@ -22,6 +22,8 @@ struct Progress {
     uint64_t bytes_uploaded;
     uint32_t import_id;
     char current_day[9];
+    uint32_t failed_oximetry_files = 0;
+    char first_failed_oximetry_day[9]{};
     char import_status[aircannect::AC_SLEEPHQ_STATUS_MAX];
     const char *phase;
     char file[128];
@@ -83,7 +85,8 @@ public:
     bool sync_oximetry_file(SdStorage::Session &storage, const char *path, uint16_t ring_number, int64_t csv_local_start, uint64_t size,
                   const char *journal, int64_t modified, uint32_t prefix,
                   aircannect::BackgroundOperationControl &operation, Progress &progress,
-                  ProgressCallback callback, void *context, char *error, size_t error_size);
+                  ProgressCallback callback, void *context, char *error, size_t error_size,
+                  bool repair = false);
 
 private:
     struct DayWork;

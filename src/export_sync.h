@@ -91,6 +91,8 @@ struct SleepHqStatus {
     char first_failed_day[9];
     uint32_t invalid_journals;
     char first_invalid_day[9];
+    uint32_t failed_oximetry_files;
+    char first_failed_oximetry_day[9];
     bool retry_pending;
     uint32_t retry_at_epoch;
     Activity activity;
@@ -99,7 +101,9 @@ struct SleepHqStatus {
     Backlog backlog;
 
     const char *warning() const {
-        return invalid_journals ? "day_journal_invalid" : failed_days ? "import_failed" : "";
+        if (invalid_journals) return "day_journal_invalid";
+        if (failed_days) return "import_failed";
+        return failed_oximetry_files ? "oximetry_import_failed" : "";
     }
 };
 

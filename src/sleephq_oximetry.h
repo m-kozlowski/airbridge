@@ -5,7 +5,8 @@
 
 namespace SleepHqOximetry {
 using Stop = std::function<bool()>;
-using Visit = std::function<bool(const OxiExport::File &)>;
+enum class VisitResult { Confirmed, Rejected, Error };
+using Visit = std::function<VisitResult(const OxiExport::File &)>;
 using Downloads = std::function<bool(const char *)>;
 
 // Runs on the export worker. A count observes the same selection and

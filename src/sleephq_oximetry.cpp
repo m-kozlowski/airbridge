@@ -345,7 +345,14 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                         if (!f.ring_number) f.ring_number = OxiSources::advertised_number(c.device);
                         if (c.clock_offset != INT64_MIN) f.csv_local_start = c.start / 1000 + c.clock_offset;
                     }
-                    if (stop() || !visit(f) || stale() || (!count_only && !receipts.acknowledge(f))) return false;
+                    if (stop()) return false;
+                    const auto result = visit(f);
+                    if (result == VisitResult::Error || stale()) return false;
+                    if (result == VisitResult::Rejected) {
+                        complete = false;
+                        continue;
+                    }
+                    if (!count_only && !receipts.acknowledge(f)) return false;
                     if (count_only && c.remember && !work->counted.mark(sd,own,true,c.confirmed,stop)) return false;
                     c.confirmed = true;
                 }

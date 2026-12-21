@@ -339,10 +339,12 @@ counts when `backlog_state` is `"ready"`. SleepHQ can finish with dates pending.
 
 | `warning` | Count | First affected date (`YYYYMMDD`) |
 |---|---|---|
-| `import_failed` | `failed_days` dates rejected by SleepHQ | `first_failed_day` |
 | `day_journal_invalid` | `invalid_journals` dates skipped because saved import progress is damaged | `first_invalid_day` |
+| `import_failed` | `failed_days` CPAP dates rejected by SleepHQ | `first_failed_day` |
+| `oximetry_import_failed` | `failed_oximetry_files` rejected oximetry files | `first_failed_oximetry_day` |
 
-If both counts are positive, `warning` is `day_journal_invalid`.
+When several counts are positive, `warning` reports the first match in table order.
+Rejected oximetry files remain in `backlog_files` while other uploads continue.
 REPAIR also skips dates with damaged import progress.
 
 Read `activity.phase`, `activity.wait` and `activity.file` for progress,

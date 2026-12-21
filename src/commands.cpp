@@ -448,6 +448,10 @@ static void __attribute__((noinline)) command_export(
             response += " first=" + String(sleephq_status.first_failed_day);
             response += " failed_days=" + String(sleephq_status.failed_days);
         }
+        if (sleephq_status.failed_oximetry_files) {
+            response += " first_failed_oximetry_day=" + String(sleephq_status.first_failed_oximetry_day);
+            response += " failed_oximetry_files=" + String(sleephq_status.failed_oximetry_files);
+        }
         if (sleephq_status.last_error[0])
             response += " error=" + String(sleephq_status.last_error);
         response += "\n";

@@ -6,9 +6,15 @@ namespace SleepHqOximetry {
 struct Journal {
     uint64_t bytes;
     int64_t modified;
-    uint32_t prefix, team, id, ring_number;
+    uint32_t prefix, team, id;
+    // The ring number plus one never exceeded 10000. Its upper half was zero.
+    uint16_t ring_number, rejected = 0;
 
     int64_t csv_local_start = 0;
+
+    bool save(const SdStorage::Session &sd, const char *path) const {
+        return ExportRecords::write(sd, path, reinterpret_cast<const uint8_t *>(this), sizeof(*this));
+    }
 
     ExportRecords::State read(const SdStorage::Session &sd, const char *path,
                               ExportRecords::Batch *batch = nullptr) {

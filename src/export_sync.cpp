@@ -1367,6 +1367,8 @@ static void reset_sleephq_retry(uint32_t revision) {
         portENTER_CRITICAL(&sleephq_status_mux);
         sleephq_status.invalid_journals = 0;
         sleephq_status.first_invalid_day[0] = 0;
+        sleephq_status.failed_oximetry_files = 0;
+        sleephq_status.first_failed_oximetry_day[0] = 0;
         portEXIT_CRITICAL(&sleephq_status_mux);
     }
     sleephq_retry = {};
@@ -1421,12 +1423,26 @@ static bool selected_oximetry(const std::string &account, const char *preference
 static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sync,
                          const Request &request, RunContext &run, SleepHqSync::Progress &progress,
                          char *error, size_t error_size) {
+    using SleepHqOximetry::VisitResult;
+    // A resumed SD lease walks the pending files again.
+    progress.failed_oximetry_files = 0;
+    progress.first_failed_oximetry_day[0] = 0;
     return selected_oximetry(ox_account(false, SleepHqSync::account_hash(config)),
         config.oximetry_source, request.from_day, request.to_day, config.prefer_bin, false, [&](const OxiExport::File &f) {
             const auto journal = f.receipt + ".import";
-            return storage.ensure_parent(journal.c_str(), false) && sync.sync_oximetry_file(storage, f.local.c_str(), f.ring_number, f.csv_local_start, f.size,
-                journal.c_str(), f.stamp.modified, f.stamp.prefix, run.operation, progress,
-                publish_sleephq_progress, &run, error, error_size);
+            if (!storage.ensure_parent(journal.c_str(), false)) return VisitResult::Error;
+            if (sync.sync_oximetry_file(storage, f.local.c_str(), f.ring_number, f.csv_local_start,
+                    f.size, journal.c_str(), f.stamp.modified, f.stamp.prefix, run.operation, progress,
+                    publish_sleephq_progress, &run, error, error_size, request.action == Action::Repair))
+                return VisitResult::Confirmed;
+            if (strcmp(error, "import_failed")) return VisitResult::Error;
+            if (!progress.failed_oximetry_files)
+                copy_text(progress.first_failed_oximetry_day, sizeof(progress.first_failed_oximetry_day), progress.current_day);
+            ++progress.failed_oximetry_files;
+            Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Oximetry pending: %s import=%lu\n",
+                      f.relative.c_str(), (unsigned long)progress.import_id);
+            error[0] = 0;
+            return VisitResult::Rejected;
         }, run, error, error_size);
 }
 
@@ -1600,7 +1616,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     if (success && !single_day) success = step([&] {
         return shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
     });
-    const bool pending_dates = failed_days || invalid_journals || processing_pending;
+    const bool pending_dates = failed_days || invalid_journals || processing_pending || progress.failed_oximetry_files;
     if (backlog_changed || pending_dates) {
         portENTER_CRITICAL(&sleephq_status_mux);
         sleephq_status.backlog = {};
@@ -1630,6 +1646,12 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     sleephq_status.last_sync_epoch = epoch;
     sleephq_status.current_day[0] = 0;
     if (!request.from_day[0] && !pending_dates) sleephq_status.backlog = completed;
+    if (!single_day && (!request.from_day[0] || progress.failed_oximetry_files ||
+        (sleephq_status.failed_oximetry_files == 1 && includes(sleephq_status.first_failed_oximetry_day)))) {
+        sleephq_status.failed_oximetry_files = progress.failed_oximetry_files;
+        copy_text(sleephq_status.first_failed_oximetry_day, sizeof(sleephq_status.first_failed_oximetry_day),
+                  progress.first_failed_oximetry_day);
+    }
     if (!supplement) {
         sleephq_status.failed_days = failed_days;
         copy_text(sleephq_status.first_failed_day, sizeof(sleephq_status.first_failed_day), first_failed_day);
@@ -1777,7 +1799,7 @@ static void count_oximetry(Backlog &b, Engine engine, uint32_t account, const ch
                            RunContext &run) {
     const bool smb = engine == Engine::Smb;
     uint32_t count = 0;
-    auto pending = [&](const OxiExport::File &) { ++count; return true; };
+    auto pending = [&](const OxiExport::File &) { ++count; return SleepHqOximetry::VisitResult::Confirmed; };
     b.known = smb ? walk_smb_recordings(account, true, [](const OxiExport::File &) { return true; },
                                         run, b.error, sizeof(b.error), count) :
                     selected_oximetry(ox_account(false, account), preference, "", "", prefer_bin, true, pending, run);

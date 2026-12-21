@@ -1114,6 +1114,7 @@
   "sync.device": "Urządzenie {id}",
   "sync.endpoint": "Miejsce docelowe",
   "sync.failedDays": "Dni zaległe po błędzie przetwarzania: {count}. Pierwszy: {date}.",
+  "sync.failedOximetry": "Odrzucone pliki oksymetrii: {count}. Pierwsza data: {date}.",
   "sync.invalidJournals": "Uszkodzone dzienniki importu: {count}. Pierwsza pominięta data: {date}.",
   "sync.failed": "Synchronizacja nie powiodła się",
   "sync.fileCount": "Pliki",
