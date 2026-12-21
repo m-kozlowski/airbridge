@@ -68,6 +68,7 @@ public:
     Run &operator=(const Run &) = delete;
     // Call only after I/O unwinds, before ending a still-valid yielded lease.
     bool pause_for_yield(const SdStorage::Session &storage);
+    bool visited(uint32_t ordinal) const;
     bool refresh_pending() const { return refresh_pending_; }
     bool resume(SdStorage::Session &storage,
                 aircannect::BackgroundOperationControl &operation,

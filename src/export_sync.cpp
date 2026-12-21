@@ -1532,12 +1532,6 @@ static bool run_sleephq(const Request &request, RunContext &run) {
             publish_sleephq_progress, &run, error, sizeof(error), &changes);
     }));
     bool backlog_changed = changes.other_entries;
-    aircannect::LargeTextBuffer visited(65536, 4096);
-    // A resumed legacy journal also appears in the catalog loop.
-    if ((failed_days || processing_pending) && !visited.append(progress.current_day, sizeof(held_day))) {
-        copy_text(error, sizeof(error), "day_inventory_alloc");
-        success = false;
-    }
     auto sync_date = [&](const char *day) {
         return continue_after_date(step([&] {
             const bool ok = sync.sync_day(storage, day, request.action == Action::Repair,
@@ -1547,6 +1541,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         }));
     };
     if (single_day) success = sync_date(request.entry.therapy_day);
+    const auto account = SleepHqSync::account_hash(config);
     uint32_t selected_days = 0, waiting_sessions = 0;
     uint32_t first = catalog.entries;
     for (uint32_t i = supplement || single_day ? 0 : catalog.entries; success && i > 0; i--) {
@@ -1555,7 +1550,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
             break;
         }
         if (request.action != Action::Repair && skip_complete_month(i, first, false,
-                SleepHqSync::account_hash(config), catalog.generation, receipts)) continue;
+                account, catalog.generation, receipts)) continue;
         EdfCatalog::Entry entry;
         if (!storage.run([&](fs::FS &) { return EdfCatalog::read(i - 1, entry); })) {
             copy_text(error, sizeof(error), "catalog_read");
@@ -1568,21 +1563,23 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         }
         if (request.from_day[0] && (strcmp(entry.therapy_day, request.from_day) < 0 ||
                                    strcmp(entry.therapy_day, request.to_day) > 0)) continue;
-        bool seen = false;
-        for (size_t offset = 0; offset < visited.length(); offset += 9)
-            if (!memcmp(visited.c_str() + offset, entry.therapy_day, 8)) { seen = true; break; }
-        if (seen) continue;
-        if (!visited.append(entry.therapy_day, 9)) {
-            copy_text(error, sizeof(error), "day_inventory_alloc");
-            success = false;
-            break;
-        }
-        ++selected_days;
+        if (sync.visited(i - 1)) continue;
         run.progress_step = uint64_t(catalog.entries - i + 1) << 32;
         progress.checkpoint_step = 0;
         progress.checkpoint_units = 0;
         progress.phase = "day_inventory";
         advance_export(run, 0, "day_inventory");
+        if (request.action != Action::Repair) {
+            SleepHqSync::PendingFiles files;
+            bool incomplete;
+            if (!SleepHqSync::pending_files(storage, config, entry, files, incomplete,
+                                            error, sizeof(error), &receipts)) {
+                success = false;
+                break;
+            }
+            if (!incomplete) continue;
+        }
+        ++selected_days;
         success = sync_date(entry.therapy_day);
     }
     receipts.clear();

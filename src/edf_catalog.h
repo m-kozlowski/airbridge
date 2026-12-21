@@ -144,6 +144,27 @@ Lookup lookup(const char *file_prefix, Entry *entry = nullptr,
 bool find(const char *file_prefix, Entry &entry);
 // Caller releases the matching entries with Memory::free, including on errors.
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count);
+
+// One catalog pass. Index only on the first requested day. A catalog
+// revision invalidates both the ordering and the visited ordinals.
+class DayIndex {
+public:
+    DayIndex() = default;
+    ~DayIndex();
+    DayIndex(const DayIndex &) = delete;
+    DayIndex &operator=(const DayIndex &) = delete;
+    bool visited(uint32_t ordinal) const;
+
+private:
+    friend bool snapshot_day(const char *, Entry *&, uint32_t &, DayIndex *);
+    bool prepare();
+
+    uint16_t *order_ = nullptr;
+    uint8_t *visited_ = nullptr;
+    uint32_t count_ = 0, revision_ = 0;
+};
+bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index);
+
 // Memory-only publication; ready is false until a changed filesystem is loaded.
 void get_status(Status &out);
 uint32_t revision();

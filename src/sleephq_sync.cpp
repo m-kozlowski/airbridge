@@ -80,8 +80,6 @@ enum class JournalLoad : uint8_t {
 struct StatePaths {
     char directory[48];
     char journal[80];
-    char journal_part[88];
-    char journal_backup[88];
 };
 
 struct FileSpec {
@@ -204,20 +202,10 @@ static bool build_state_paths(const Config &config, StatePaths &paths) {
     const int journal_length = snprintf(
         paths.journal, sizeof(paths.journal), "%s/inflight.bin",
         paths.directory);
-    const int part_length = snprintf(
-        paths.journal_part, sizeof(paths.journal_part), "%s.part",
-        paths.journal);
-    const int backup_length = snprintf(
-        paths.journal_backup, sizeof(paths.journal_backup), "%s.bak",
-        paths.journal);
     return directory_length > 0 &&
            static_cast<size_t>(directory_length) < sizeof(paths.directory) &&
            journal_length > 0 &&
-           static_cast<size_t>(journal_length) < sizeof(paths.journal) &&
-           part_length > 0 &&
-           static_cast<size_t>(part_length) < sizeof(paths.journal_part) &&
-           backup_length > 0 &&
-           static_cast<size_t>(backup_length) < sizeof(paths.journal_backup);
+           static_cast<size_t>(journal_length) < sizeof(paths.journal);
 }
 
 static bool valid_digits(const char *text, size_t length) {
@@ -270,25 +258,9 @@ static bool remove_journal(SdStorage::Session &access, const StatePaths &paths) 
 
 static bool marker_path(const StatePaths &paths,
                         const EdfCatalog::Entry &entry,
-                        char *path, size_t path_size,
-                        char *part = nullptr, size_t part_size = 0,
-                        char *backup = nullptr, size_t backup_size = 0) {
-    const int path_length = snprintf(path, path_size, "%s/%s.done",
-                                     paths.directory, entry.file_prefix);
-    if (path_length <= 0 || static_cast<size_t>(path_length) >= path_size)
-        return false;
-    if (part) {
-        const int part_length = snprintf(part, part_size, "%s.part", path);
-        if (part_length <= 0 ||
-            static_cast<size_t>(part_length) >= part_size) return false;
-    }
-    if (backup) {
-        const int backup_length = snprintf(backup, backup_size, "%s.bak",
-                                           path);
-        if (backup_length <= 0 ||
-            static_cast<size_t>(backup_length) >= backup_size) return false;
-    }
-    return true;
+                        char *path, size_t path_size) {
+    const int length = snprintf(path, path_size, "%s/%s.done", paths.directory, entry.file_prefix);
+    return length > 0 && static_cast<size_t>(length) < path_size;
 }
 
 static void encode_marker(const EdfCatalog::Entry &entry, uint8_t *data, bool external_details = false) {
@@ -328,10 +300,7 @@ static bool marker_valid(SdStorage::Session &storage, const StatePaths &paths,
 static bool write_marker(SdStorage::Session &access, const StatePaths &paths,
                          const EdfCatalog::Entry &entry, bool external_details) {
     char path[80];
-    char part[88];
-    char backup[88];
-    if (!marker_path(paths, entry, path, sizeof(path), part, sizeof(part),
-                     backup, sizeof(backup))) return false;
+    if (!marker_path(paths, entry, path, sizeof(path))) return false;
     uint8_t data[MARKER_SIZE];
     encode_marker(entry, data, external_details);
     return ExportRecords::write(access, path, data, sizeof(data));
@@ -405,7 +374,7 @@ static bool status_needs_process(const char *status) {
            strcasecmp(status, "uploading") == 0;
 }
 
-static bool day_confirmed(SdStorage::Session &storage, const Config &config,
+static bool day_confirmed(SdStorage::Session &storage, const StatePaths &account,
                           const char *day, ExportRecords::SessionReceipts *receipts);
 
 }  // namespace
@@ -467,7 +436,7 @@ bool pending_files(SdStorage::Session &storage, const Config &config,
     }
     bool changed = false;
     const bool marked = marker_valid(storage, paths, entry, true, &changed, nullptr, receipts);
-    if (marked && day_confirmed(storage, config, entry.therapy_day, receipts)) return true;
+    if (marked && day_confirmed(storage, paths, entry.therapy_day, receipts)) return true;
     incomplete = true;
     files = marked ? PendingFiles::None : changed ? PendingFiles::Roots : PendingFiles::Recording;
     Journal journal = {};
@@ -595,13 +564,11 @@ struct DayState {
     char processed_at[32] = {};
 };
 
-static bool day_paths(const Config &config, const char *day, StatePaths &paths) {
-    if (!day || strlen(day) != 8 || !valid_digits(day, 8) ||
-        !build_state_paths(config, paths)) return false;
-    snprintf(paths.journal, sizeof(paths.journal), "%s/day_%s.bin", paths.directory, day);
-    snprintf(paths.journal_part, sizeof(paths.journal_part), "%s.part", paths.journal);
-    snprintf(paths.journal_backup, sizeof(paths.journal_backup), "%s.bak", paths.journal);
-    return true;
+static bool day_paths(const StatePaths &account, const char *day, StatePaths &paths) {
+    if (!day || strlen(day) != 8 || !valid_digits(day, 8)) return false;
+    paths = account;
+    const int n = snprintf(paths.journal, sizeof(paths.journal), "%s/day_%s.bin", paths.directory, day);
+    return n > 0 && static_cast<size_t>(n) < sizeof(paths.journal);
 }
 
 static JournalLoad load_day(SdStorage::Session &storage, const StatePaths &paths,
@@ -631,11 +598,11 @@ static JournalLoad load_day(SdStorage::Session &storage, const StatePaths &paths
     return valid ? JournalLoad::Valid : JournalLoad::Invalid;
 }
 
-static bool day_confirmed(SdStorage::Session &storage, const Config &config,
+static bool day_confirmed(SdStorage::Session &storage, const StatePaths &account,
                           const char *day, ExportRecords::SessionReceipts *receipts) {
     StatePaths paths;
     DayState state;
-    return day_paths(config, day, paths) &&
+    return day_paths(account, day, paths) &&
         load_day(storage, paths, day, state, receipts) == JournalLoad::Valid &&
         state.phase == 0 && state.team_id;
 }
@@ -729,9 +696,10 @@ static bool hash_file(SdStorage::Session &storage, const char *day, DayFile &fil
 }
 
 static bool snapshot_day(SdStorage::Session &storage, const char *day,
-                          DaySnapshot &snapshot, char *error, size_t error_size) {
+                          DaySnapshot &snapshot, EdfCatalog::DayIndex *index,
+                          char *error, size_t error_size) {
     if (!storage.run([&](fs::FS &) {
-            return EdfCatalog::snapshot_day(day, snapshot.entries, snapshot.count);
+            return EdfCatalog::snapshot_day(day, snapshot.entries, snapshot.count, index);
         })) {
         set_error(error, error_size, storage.valid() ? "catalog_read" : "storage_unavailable");
         return false;
@@ -858,6 +826,7 @@ struct Run::DayWork {
         Verify, Process, RecoverProcess, WaitProcess, Confirm, Done,
     };
     DaySnapshot snapshot;
+    EdfCatalog::DayIndex days;
     SdStorage::Session source;
     HashCursor hash;
     char day[9] = {};
@@ -946,7 +915,7 @@ struct Run::DayWork {
     }
 
     bool refresh(SdStorage::Session &storage, const char *selected, bool reuse, bool continuing,
-                 char *error, size_t error_size) {
+                 bool catalog_pass, char *error, size_t error_size) {
         EdfCatalog::Status published;
         EdfCatalog::get_status(published);
         if (continuing && !strcmp(day, selected) && published.ready &&
@@ -956,7 +925,7 @@ struct Run::DayWork {
             return true;
         }
         DaySnapshot fresh;
-        if (!snapshot_day(storage, selected, fresh, error, error_size)) return false;
+        if (!snapshot_day(storage, selected, fresh, catalog_pass ? &days : nullptr, error, error_size)) return false;
         const uint32_t catalog = EdfCatalog::revision();
         const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Export);
         const bool same_day = !strcmp(day, selected);
@@ -992,6 +961,10 @@ struct Run::DayWork {
         return true;
     }
 };
+
+bool Run::visited(uint32_t ordinal) const {
+    return day_ && day_->days.visited(ordinal);
+}
 
 bool Run::pause_for_yield(const SdStorage::Session &storage) {
     if (!storage.valid() || (day_ && day_->day[0] && !day_->source.valid() &&
@@ -1139,8 +1112,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     }
     if (!operation_allows(operation, error, error_size)) return false;
     StatePaths paths, legacy_paths;
-    if (!configured(config_) || !day_paths(config_, day, paths) ||
-        !build_state_paths(config_, legacy_paths)) {
+    if (!configured(config_) || !build_state_paths(config_, legacy_paths) ||
+        !day_paths(legacy_paths, day, paths)) {
         set_error(error, error_size, "invalid_day_or_config");
         return false;
     }
@@ -1153,7 +1126,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         if (!memory) { set_error(error, error_size, "day_inventory_alloc"); return false; }
         day_ = new (memory) DayWork;
     }
-    if (!day_->refresh(storage, day, checkpointed_ || day_->finished, checkpointed_, error, error_size))
+    if (!day_->refresh(storage, day, checkpointed_ || day_->finished, checkpointed_,
+                       receipts_ != nullptr, error, error_size))
         return false;
     checkpointed_ = false;
     const SdStorage::Session &source = day_->source;

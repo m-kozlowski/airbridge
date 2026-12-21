@@ -287,6 +287,16 @@ static bool finish_retirement(Months::Work &work, const uint8_t *intent) {
     return complete_manifest(work, count - 1, gen + 1, true);
 }
 
+static void sort_ordinals(uint16_t *rows, uint32_t count, size_t offset, size_t width) {
+    static_assert(MAX_ENTRIES <= UINT16_MAX);
+    for (uint32_t i = 0; i < count; ++i) rows[i] = i;
+    std::sort(rows, rows + count, [=](uint16_t a, uint16_t b) {
+        const int cmp = memcmp(entries + size_t(a) * entry_stride + offset,
+                               entries + size_t(b) * entry_stride + offset, width);
+        return cmp ? cmp < 0 : a < b;
+    });
+}
+
 static bool import_catalog(Months::Work &work, uint32_t &import_generation, uint32_t &import_count, bool &retired, bool recover) {
     Months::Row marker;
     const auto found = Months::get(*storage, IMPORT_PREFIX, "complete", work, marker);
@@ -328,12 +338,7 @@ static bool import_catalog(Months::Work &work, uint32_t &import_generation, uint
     } order{count ? static_cast<uint16_t *>(aircannect::Memory::alloc_large(
         size_t(count) * sizeof(uint16_t), count <= 128)) : nullptr};
     if (count && !order.rows) return false;
-    for (uint32_t i = 0; i < count; ++i) order.rows[i] = i;
-    if (count) std::sort(order.rows, order.rows + count, [](uint16_t a, uint16_t b) {
-        const int month = memcmp(entries + size_t(a) * entry_stride + 8,
-                                 entries + size_t(b) * entry_stride + 8, 6);
-        return month ? month < 0 : a < b;
-    });
+    if (count) sort_ordinals(order.rows, count, 8, 6);
     struct MonthImport {
         const uint16_t *rows;
         char date[7]{};
@@ -678,17 +683,62 @@ bool find(const char *file_prefix, Entry &entry) {
     return lookup(file_prefix, &entry) == Lookup::Found;
 }
 
+DayIndex::~DayIndex() {
+    aircannect::Memory::free(order_);
+}
+
+// Under the catalog mutex. Keep the ordinal order and one flag per
+// original ordinal together, including sessions in other receipt months.
+bool DayIndex::prepare() {
+    const auto n = status.entries;
+    if (count_ == n && revision_ == revision()) return true;
+    if (count_ != n) {
+        aircannect::Memory::free(order_);
+        count_ = 0;
+        order_ = static_cast<uint16_t *>(aircannect::Memory::alloc_large(
+            n * (sizeof(uint16_t) + sizeof(uint8_t)), n <= 128));
+        if (!order_) return false;
+        visited_ = reinterpret_cast<uint8_t *>(order_ + n);
+        count_ = n;
+    }
+    sort_ordinals(order_, n, 0, 8);
+    memset(visited_, 0, n);
+    revision_ = revision();
+    return true;
+}
+
+bool DayIndex::visited(uint32_t ordinal) const {
+    return ordinal < count_ && revision_ == revision() && visited_[ordinal];
+}
+
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
+    return snapshot_day(day, out, count, nullptr);
+}
+
+bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index) {
     out = nullptr;
     count = 0;
     if (!mutex || !day || !valid_digits(day, 8) ||
         xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
 
     bool success = load_catalog();
-    uint32_t capacity = 0;
-    for (uint32_t i = 0; success && i < status.entries; i++) {
-        const auto *bytes = entries + size_t(i) * entry_stride;
-        if (memcmp(bytes, day, 8)) continue;
+    uint32_t first = 0, capacity = 0;
+    if (success && index && status.entries) {
+        success = index->prepare();
+        if (success) {
+            auto *rows = index->order_;
+            first = std::lower_bound(rows, rows + status.entries, day, [](uint16_t i, const char *key) {
+                return memcmp(entries + size_t(i) * entry_stride, key, 8) < 0;
+            }) - rows;
+        }
+    }
+    for (uint32_t i = first; success && i < status.entries; i++) {
+        const uint32_t ordinal = index ? index->order_[i] : i;
+        const auto *bytes = entries + size_t(ordinal) * entry_stride;
+        if (memcmp(bytes, day, 8)) {
+            if (index) break;
+            continue;
+        }
         Entry entry;
         success = decode_entry(bytes, entry_stride, entry);
         if (!success) break;
@@ -703,6 +753,8 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
         }
         out[count++] = entry;
     }
+    if (success && index)
+        for (uint32_t i = first; i < first + count; ++i) index->visited_[index->order_[i]] = 1;
     xSemaphoreGive(mutex);
     if (!success) {
         aircannect::Memory::free(out);
