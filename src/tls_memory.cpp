@@ -117,7 +117,7 @@ TlsMemoryAdmission admission() {
     const auto tls = status();
     TlsMemoryAdmission out;
     out.psram_allocator = tls.installed && tls.psram_enabled && tls.install_result == 0;
-    out.minimum_free = (out.psram_allocator ? 48 : 60) * 1024;
+    out.minimum_free = (out.psram_allocator ? 40 : 60) * 1024;
     out.minimum_largest = (out.psram_allocator ? 8 : 36) * 1024;
     out.internal_free = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
     out.internal_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
