@@ -253,13 +253,13 @@ uint32_t daily_update = 0;
 // A truncated SHA-256 is only a RAM skip hint, never deletion authority.
 struct CleanupProof { uint16_t day; uint8_t key[16]; };
 static_assert(sizeof(CleanupProof) == 18, "day plus 128-bit skip key");
-constexpr size_t MAX_CLEANUP_DAYS = 1825;
+constexpr size_t MAX_CLEANUP_DAYS = 2048;
 aircannect::LargeTextBuffer cleanup_proofs{MAX_CLEANUP_DAYS * sizeof(CleanupProof), 0};
 
 std::array<uint8_t, (MAX_CLEANUP_DAYS + 7) / 8> cleanup_ready{};
 // Versions of GC interpretation and document/checkpoint producers. Change this
 // when a producer changes semantics without changing its public wire version.
-constexpr uint32_t CLEANUP_POLICY = 3;
+constexpr uint32_t CLEANUP_POLICY = 4;
 constexpr const char *CLEANUP_SNAPSHOT = "/airbridge/report-v2-gc.bin";
 constexpr const char *CLEANUP_PART = "/airbridge/report-v2-gc.part";
 struct CleanupSnapshot {
@@ -4675,7 +4675,7 @@ struct DayCleanup {
         // Numeric bodies cache their source hash; documents cache their full SHA.
         uint8_t source[32] = {}, digest[32] = {};
         uint32_t bytes = 0;
-        bool keep = false, discard = false, leaf = false;
+        bool keep = false, discard = false, may_reference = false, opaque = false;
         uint16_t period = 0;
         bool replacement = false, empty_manifest = false, verified = false, mapped = false, current_reference = false, current_binding = false;
     };
@@ -4687,6 +4687,7 @@ struct DayCleanup {
     aircannect::LargeTextBuffer partial_document{MAX_BODY, 0};
     int source_kind = -1;
     bool current_checked = false, foreign_entries = false, orphan = false, missing = false;
+    bool protect_graph = false, protect_tables = false;
     ReportArtifact::Document current;
     ReportArtifact::DayPrune table_prune;
     ReportArtifact::DayRead table_read;
@@ -4849,6 +4850,8 @@ struct DayCleanup {
         if (file->mapped && memcmp(file->digest, row.digest, sizeof(file->digest))) return Lookup::Invalid;
         memcpy(file->digest, row.digest, sizeof(file->digest));
         file->mapped = true;
+        if (row.kind == Row::DocumentRow && !(row.flags & Row::Refused) &&
+            row.tag != Row::Events && row.tag != Row::Histograms) file->may_reference = true;
         if (row.kind == Row::TileRow) {
             if (file->verified && memcmp(file->source, row.source, sizeof(file->source))) return Lookup::Invalid;
             if (!file->verified) {
@@ -4874,7 +4877,6 @@ struct DayCleanup {
             discard = source_count && ((row.flags & Row::Refused) ||
                 ((row.tag == Row::Events || row.tag == Row::Histograms) &&
                  source(base) && row.name_generation != rebuild_generation));
-            if (row.flags & Row::Refused) file->leaf = true;
             if (row.tag == Row::Day && !(row.flags & (Row::Retired | Row::Refused))) {
                 Request request; request.day = day;
                 uint8_t expected[32];
@@ -4932,6 +4934,13 @@ struct DayCleanup {
         memcpy(document.digest, file.digest, sizeof(document.digest));
         return ReportArtifact::document_read(session, prefix, document, partial_document,
             nullptr, false, cleanup_cancelled, &session, true);
+    }
+    void preserve_unknown(File &file, bool manifest = false) {
+        file.keep = file.opaque = true;
+        // A manifest can reach any body. A leaf may have its only binding
+        // in the older bank, which a rewrite from the newer bank would lose.
+        protect_graph |= manifest || file.may_reference;
+        protect_tables |= protect_graph || (file.mapped && !file.current_binding);
     }
     bool covered(JsonObjectConst summary, bool period = false) const {
         if (!summary["sessions"].is<JsonArrayConst>() || !summary["partial"].is<bool>() || summary["partial"].as<bool>()) return false;
@@ -5087,7 +5096,6 @@ struct DayCleanup {
             for (auto &i = cursor; i < count; ++i) {
                 if (!active()) return Lookup::Failed;
                 auto &file = files[i];
-                if (file.leaf) { file.discard = true; continue; }
                 if (strlen(file.name) == 12 && !strcmp(file.name + 8, ".abt") &&
                     strspn(file.name, "0123456789abcdef") == 8 && file.bytes >= ReportArtifact::HEADER_BYTES) {
                     if (file.verified) { file.discard = true; continue; }
@@ -5100,35 +5108,36 @@ struct DayCleanup {
                 }
                 if (strlen(file.name) != 12 || strcmp(file.name + 8, ".abp") ||
                     strspn(file.name, "0123456789abcdef") != 8) continue;
-                uint8_t first[16];
-                memset(first, 0, sizeof(first));
-                if (file.bytes < 11) return Lookup::Invalid;
-                if (!read(file, first, std::min<size_t>(file.bytes, sizeof(first)))) return Lookup::Failed;
-                const bool histogram = !memcmp(first, "ABHIST02", 8) && SdStorage::get_le16(first + 8) == 2;
-                if (histogram &&
-                    SdStorage::get_le32(first + 12) == file.bytes) { file.discard = true; continue; }
-                if (memcmp(first, "{\"source\":\"edf\",", 16) && memcmp(first, "{\"events\":[", 11)) {
-                    uint8_t reason[32] = {};
-                    if (file.bytes >= sizeof(reason) || !read(file, reason, file.bytes)) return Lookup::Invalid;
-                    bool refused = false;
-                    for (const char *known : {"partial_source", "source_header", "artifact_lookup", "numeric_files_missing"})
-                        refused |= file.bytes == strlen(known) && !memcmp(reason, known, file.bytes);
-                    if (!refused) return Lookup::Invalid;
-                    file.discard = true; continue;
-                }
+                if (!file.mapped && (!file.bytes || file.bytes > MAX_BODY)) continue;
                 if (file.bytes > MAX_BODY) return Lookup::Invalid;
                 ReportArtifact::Document document;
                 document.bytes = file.bytes;
                 CleanupTrace::at("read_document", directory, file.name);
-                if (!read_document(file, document)) return Lookup::Failed;
+                if (!read_document(file, document)) return active() ? Lookup::Invalid : Lookup::Failed;
                 aircannect::LargeTextBuffer body(MAX_BODY, 0);
                 body.swap(partial_document);
+                const auto *first = reinterpret_cast<const uint8_t *>(body.c_str());
+                if (file.bytes >= 16 && !memcmp(first, "ABHIST02", 8) && SdStorage::get_le16(first + 8) == 2) {
+                    if (SdStorage::get_le32(first + 12) != file.bytes) return Lookup::Invalid;
+                    file.discard = true;
+                    continue;
+                }
+                const bool manifest = file.bytes >= 16 && !memcmp(first, "{\"source\":\"edf\",", 16);
+                if (!manifest && (file.bytes < 11 || memcmp(first, "{\"events\":[", 11))) {
+                    bool refused = false;
+                    for (const char *known : {"partial_source", "source_header", "artifact_lookup", "numeric_files_missing"})
+                        refused |= file.bytes == strlen(known) && !memcmp(first, known, file.bytes);
+                    if (refused) file.discard = true;
+                    else preserve_unknown(file);
+                    continue;
+                }
                 aircannect::JsonAllocator allocator(false);
                 JsonDocument json(&allocator);
                 const auto error = deserializeJson(json, body.c_str(), body.length());
                 if (error) return error == DeserializationError::NoMemory ? Lookup::Failed : Lookup::Invalid;
                 const auto root = json.as<JsonObjectConst>();
                 if (root.size() == 1 && root["events"].is<JsonArrayConst>()) { file.discard = true; continue; }
+                if (!manifest) { preserve_unknown(file); continue; }
                 if (root["source"] != "edf" || !root["day"].is<uint16_t>() || root["day"].as<uint16_t>() != day) return Lookup::Invalid;
                 if (!root["artifacts"].is<JsonArrayConst>()) {
                     const bool period_shape = root.size() == 21 && root["nights"].is<JsonArrayConst>();
@@ -5139,11 +5148,12 @@ struct DayCleanup {
                         file.replacement &= complete && file.period == period;
                         file.period = period;
                         file.discard = complete;
-                    } else return Lookup::Invalid;
+                    } else preserve_unknown(file, true);
                     continue;
                 }
                 const bool tile_format = root.size() == 11 && root["histogram_format"] == 2 && root["tile_format"] == 2;
-                if (!tile_format || !root["event_groups"].is<JsonArrayConst>() ||
+                if (!tile_format) { preserve_unknown(file, true); continue; }
+                if (!root["event_groups"].is<JsonArrayConst>() ||
                     !root["summary"].is<JsonObjectConst>() || root["dataset"] != dataset_id) return Lookup::Invalid;
                 const bool replacement = !memcmp(document.digest, current.digest, 32);
                 const bool covered = covered_manifest(root);
@@ -5169,7 +5179,7 @@ struct DayCleanup {
                     replacement |= files[n].period == files[i].period && files[n].replacement;
                 files[i].discard = replacement;
             }
-            advance(Prune);
+            advance(protect_tables ? RemoveHeads : Prune);
         }
         if (phase == Prune) {
             if (!active()) return Lookup::Failed;
@@ -5180,6 +5190,7 @@ struct DayCleanup {
                     snprintf(name, sizeof(name), "%08lx.%s", static_cast<unsigned long>(row.alias),
                         row.kind == ReportArtifact::DayRecord::DocumentRow ? "abp" : "abt");
                     const auto *file = owner.find(name);
+                    if (file && file->opaque) return true;
                     if (file && file->current_binding) {
                         if (row.flags & ReportArtifact::DayRecord::Retired) return false;
                         if (row.tag >= ReportArtifact::DayRecord::Events &&
@@ -5217,6 +5228,7 @@ struct DayCleanup {
                 const auto &file = files[i];
                 const char *ext = strrchr(file.name, '.');
                 const bool body = ext && (!strcmp(ext, ".abp") || !strcmp(ext, ".abt"));
+                if (body && (protect_graph || (protect_tables && file.mapped))) continue;
                 if (!file.discard || file.keep || body != bodies) continue;
                 if (!active()) return Lookup::Failed;
                 char path[224]; snprintf(path, sizeof(path), "%s/%s", directory, file.name);
