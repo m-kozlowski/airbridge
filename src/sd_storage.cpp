@@ -374,6 +374,34 @@ bool select_epoch(bool force) {
     return result.source == CardEpoch::Source::Reused;
 }
 
+// One sequential background transfer can resume across grants. Only sd_io
+// touches this hint. Another file can evict it without affecting correctness.
+struct FilePosition {
+    DirectoryCursor cursor;
+    char path[64] = {};
+    uint32_t handle = 0, first = 0, size = 0, revision = 0;
+    FileScope scope = FileScope::SessionFiles;
+
+    bool valid() const {
+        return cursor.valid() && revision == files_revision(scope);
+    }
+
+    void bind(uint32_t id, const char *name, FIL &file) {
+        const bool str = !strcmp(name, "/STR.edf");
+        if ((!str && strncmp(name, "/DATALOG/", 9)) || strlen(name) >= sizeof(path) ||
+            f_size(&file) > UINT32_MAX) return;
+        if (strcmp(path, name) || size != f_size(&file) || first != file.obj.sclust || !valid()) {
+            cursor.reset();
+            strcpy(path, name);
+            first = file.obj.sclust;
+            size = f_size(&file);
+            scope = str ? FileScope::Str : FileScope::SessionFiles;
+            revision = files_revision(scope);
+        }
+        handle = id;
+    }
+} last_read;
+
 struct OpenFile {
     fs::File file;
     uint32_t id = 0;
@@ -382,7 +410,14 @@ struct OpenFile {
     FIL *input = nullptr;
     bool readable() { return input || (file && !file.isDirectory()); }
     bool seek(uint32_t offset) {
-        return input ? f_lseek(input, offset) == FR_OK && f_tell(input) == offset : file.seek(offset);
+        if (!input) return file.seek(offset);
+        const bool resume = id == last_read.handle && offset && offset == last_read.cursor.offset &&
+                            last_read.valid();
+        if (id == last_read.handle) last_read.cursor.offset = 0;
+        const auto result = resume
+            ? f_lseek_cursor(input, offset, last_read.first, last_read.cursor.cluster)
+            : f_lseek(input, offset);
+        return result == FR_OK && f_tell(input) == offset;
     }
     size_t read(uint8_t *out, size_t size, bool &ok, Reader::ReadStatus *status = nullptr) {
         ok = true;
@@ -390,6 +425,10 @@ struct OpenFile {
         UINT count = 0;
         const auto result = f_read(input, out, size, &count);
         ok = result == FR_OK;
+        if (id == last_read.handle) {
+            last_read.cursor.offset = ok && count && count == size ? f_tell(input) : 0;
+            if (last_read.cursor.offset) last_read.cursor.cluster = input->clust;
+        }
         if (status) *status = {int(result), f_tell(input) == f_size(input)};
         return count;
     }
@@ -399,7 +438,15 @@ struct OpenFile {
             delete directory;
             directory = nullptr;
         }
-        if (input) { f_close(input); delete input; input = nullptr; }
+        if (input) {
+            const auto closed = f_close(input);
+            if (id == last_read.handle) {
+                last_read.handle = 0;
+                if (closed != FR_OK) last_read.cursor.offset = 0;
+            }
+            delete input;
+            input = nullptr;
+        }
         file.close();
         id = owner = 0;
     }
@@ -2610,6 +2657,7 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
         if (!input) return false;
         const auto result = open_input(input, path, native);
         if (result != FR_OK) {
+            if (!strcmp(last_read.path, path)) last_read.cursor.offset = 0;
             missing_ = result == FR_NO_FILE || result == FR_NO_PATH;
             delete input;
             return false;
@@ -2623,6 +2671,7 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
         size_ = f_size(input);
         slot->input = input;
         handle_ = retain_file(*slot, {}, session.generation_);
+        if (session.access_ == Access::Background) last_read.bind(handle_, path, *input);
         physical_offset_ = 0;
         return true;
     });

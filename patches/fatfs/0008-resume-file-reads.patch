@@ -1,0 +1,47 @@
+--- a/ff.c
++++ b/ff.c
+@@ -4494,7 +4494,9 @@
+ /*-----------------------------------------------------------------------*/
+-
++
+-FRESULT f_lseek (
++FRESULT f_lseek_cursor (
+-	FIL* fp,		/* Pointer to the file object */
++	FIL* fp,		/* Pointer to the file object */
+-	FSIZE_t ofs		/* File pointer from top of file */
++	FSIZE_t ofs,		/* File pointer from top of file */
++	DWORD first,		/* First cluster of the unchanged file */
++	DWORD cluster		/* Cluster containing byte ofs - 1 */
+ )
+ {
+@@ -4518,4 +4520,15 @@
+ #endif
+-	if (res != FR_OK) LEAVE_FF(fs, res);
++	if (res != FR_OK) LEAVE_FF(fs, res);
++
++	/* A fresh handle has no sector buffer contents. At a sector boundary
++	 * f_read only needs the cluster of the preceding byte, even on a
++	 * fragmented chain. It follows the next link at a cluster boundary. */
++	if (cluster >= 2 && cluster < fs->n_fatent && fs->fs_type <= FS_FAT32 &&
++		first >= 2 && first == fp->obj.sclust && fp->flag == FA_READ &&
++		!fp->fptr && !fp->sect && ofs && ofs < fp->obj.objsize && ofs % SS(fs) == 0) {
++		fp->clust = cluster;
++		fp->fptr = ofs;
++		LEAVE_FF(fs, FR_OK);
++	}
+-
++
+ #if FF_USE_FASTSEEK
+@@ -4651,5 +4664,9 @@
+ }
+-
++
++FRESULT f_lseek (FIL* fp, FSIZE_t ofs)
++{
++	return f_lseek_cursor(fp, ofs, 0, 0);
++}
+-
++
+-
++
+ #if FF_FS_MINIMIZE <= 1

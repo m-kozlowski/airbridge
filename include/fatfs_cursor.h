@@ -9,6 +9,9 @@ FRESULT f_readdir_cluster(FF_DIR *directory, FILINFO *entry, DWORD *cluster);
 /* Read-only. A zero parent resolves path and returns its containing cluster.
  * A subsequent read may use leaf only while that same directory is unchanged. */
 FRESULT f_open_sibling(FIL *file, const TCHAR *path, const TCHAR *leaf, DWORD *parent);
+/* The caller verifies the file and chain are unchanged across close/open.
+ * cluster contains byte offset - 1. Ineligible positions use ordinary seek. */
+FRESULT f_lseek_cursor(FIL *file, FSIZE_t offset, DWORD first, DWORD cluster);
 /* volume must name the FAT root (e.g. "0:/"). The namespace must be unchanged.
  * Validates . and .. or reopens path and checks its cluster before seeking.
  * parent=0 always uses path. UINT32_MAX means end of directory.
