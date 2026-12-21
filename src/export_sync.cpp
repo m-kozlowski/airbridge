@@ -1365,6 +1365,8 @@ static void publish_sleephq_retry(uint32_t delay_ms = 0) {
 static void reset_sleephq_retry(uint32_t revision) {
     if (sleephq_retry.config_revision != revision) {
         portENTER_CRITICAL(&sleephq_status_mux);
+        sleephq_status.failed_days = 0;
+        sleephq_status.first_failed_day[0] = 0;
         sleephq_status.invalid_journals = 0;
         sleephq_status.first_invalid_day[0] = 0;
         sleephq_status.failed_oximetry_files = 0;
@@ -1653,14 +1655,15 @@ static bool run_sleephq(const Request &request, RunContext &run) {
                   progress.first_failed_oximetry_day);
     }
     if (!supplement) {
-        sleephq_status.failed_days = failed_days;
-        copy_text(sleephq_status.first_failed_day, sizeof(sleephq_status.first_failed_day), first_failed_day);
-        // Syncing an unrelated date cannot clear a journal warning.
-        if (invalid_journals || full_catalog ||
-            (sleephq_status.invalid_journals == 1 && includes(sleephq_status.first_invalid_day))) {
-            sleephq_status.invalid_journals = invalid_journals;
-            copy_text(sleephq_status.first_invalid_day, sizeof(sleephq_status.first_invalid_day), first_invalid_day);
-        }
+        // A successful partial run can clear a warning only if it covered the sole affected date.
+        const auto update_dates = [&](uint32_t &count, char (&first_day)[9], uint32_t found, const char *day) {
+            if (found || full_catalog || (count == 1 && includes(first_day))) {
+                count = found;
+                copy_text(first_day, sizeof(first_day), day);
+            }
+        };
+        update_dates(sleephq_status.failed_days, sleephq_status.first_failed_day, failed_days, first_failed_day);
+        update_dates(sleephq_status.invalid_journals, sleephq_status.first_invalid_day, invalid_journals, first_invalid_day);
     }
     sleephq_status.last_error[0] = 0;
     capture_run_outcome(sleephq_status.last_run, sleephq_status, true, epoch);

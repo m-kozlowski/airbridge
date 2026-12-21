@@ -528,14 +528,18 @@ struct DayFiles {
     }
 };
 
+// Bump only when changed CPAP submissions warrant retrying a rejected import.
+// Zero keeps the fingerprint of existing ABHD v1 rejections.
+static constexpr uint32_t CpapSubmissionVersion = 0;
+
 struct DaySnapshot {
     EdfCatalog::Entry *entries = nullptr;
     uint32_t count = 0;
     DayFiles files;
     ~DaySnapshot() { free(entries); }
 
-    uint32_t catalog_fingerprint() const {
-        uint32_t crc = crc32_ieee_initial();
+    uint32_t catalog_fingerprint(uint32_t version = CpapSubmissionVersion) const {
+        uint32_t crc = crc32_ieee_initial() ^ version;
         for (uint32_t i = 0; i < count; ++i) {
             // snapshot_day sorts by prefix, the key of each session marker.
             const auto &entry = entries[i];
