@@ -9,6 +9,7 @@
 #include "sd_storage.h"
 
 namespace ExportRecords { class SessionReceipts; }
+namespace SleepHqOximetry { struct Journal; }
 
 namespace SleepHqSync {
 
@@ -82,6 +83,9 @@ public:
                       void *callback_context, char *error, size_t error_size,
                       BacklogChanges *changes = nullptr);
     const char *last_request() const { return client_.last_request(); }
+    bool oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &journal, bool &found,
+                           aircannect::BackgroundOperationControl &operation, Progress &progress,
+                           char *error, size_t error_size);
     bool sync_oximetry_file(SdStorage::Session &storage, const char *path, uint16_t ring_number, int64_t csv_local_start, uint64_t size,
                   const char *journal, int64_t modified, uint32_t prefix,
                   aircannect::BackgroundOperationControl &operation, Progress &progress,

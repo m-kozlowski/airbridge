@@ -1010,13 +1010,69 @@ Run::~Run() {
     }
 }
 
+using OximetryName = char[sizeof("O2Ring 0000_YYYYMMDDhhmmss.csv")];
+
+static const char *oximetry_name(const char *name, const SleepHqOximetry::Journal &previous,
+                                 OximetryName &upload_name) {
+    const char *extension = strrchr(name, '.');
+    const bool original = extension && !strcmp(extension, ".bin");
+    if (previous.ring_number && previous.ring_number <= 10000) {
+        const auto number = unsigned(previous.ring_number - 1);
+        if (original) {
+            snprintf(upload_name, sizeof(upload_name), "%.14s-%04u", name, number);
+            name = upload_name;
+        } else if (previous.csv_local_start) {
+            const time_t wall = previous.csv_local_start;
+            tm local{};
+            char stamp[15];
+            if (gmtime_r(&wall, &local) && strftime(stamp, sizeof(stamp), "%Y%m%d%H%M%S", &local) == 14) {
+                snprintf(upload_name, sizeof(upload_name), "O2Ring %04u_%s.csv", number, stamp);
+                name = upload_name;
+            }
+        }
+    }
+    return name;
+}
+
+bool Run::oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &previous, bool &found,
+                            BackgroundOperationControl &operation, Progress &progress,
+                            char *error, size_t error_size) {
+    found = false;
+    if (!team_id_ && !network_request(progress, operation, [&] {
+            return client_.resolve_team_id(team_id_, &operation);
+        })) {
+        set_error(error, error_size, client_.last_error());
+        return false;
+    }
+    if (previous.team != team_id_) return true;
+    OximetryName upload_name;
+    struct Match { const char *name; uint64_t size; bool found; };
+    Match match{oximetry_name(name, previous, upload_name), previous.bytes, false};
+    bool more = true;
+    for (uint32_t page = 1; more && !match.found; ++page) {
+        size_t count = 0;
+        if (!network_request(progress, operation, [&] {
+            return client_.list_import_files(previous.id, page,
+                [](void *ctx, const aircannect::SleepHqRemoteFile &f) {
+                    auto &m = *static_cast<Match *>(ctx);
+                    m.found |= !strcmp(m.name, f.name) && !strcmp("./", f.path) && m.size == f.size;
+                    return true;
+                }, &match, count, more, &operation);
+        })) {
+            set_error(error, error_size, client_.last_error());
+            return false;
+        }
+        operation.note_progress(millis());
+    }
+    found = match.found;
+    return true;
+}
+
 bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint16_t ring_number, int64_t csv_local_start, uint64_t size,
                    const char *journal, int64_t modified, uint32_t prefix,
                    BackgroundOperationControl &operation, Progress &progress,
                    ProgressCallback callback, void *context, char *error, size_t error_size, bool repair) {
     const char *name = strrchr(path, '/') + 1;
-    const char *extension = strrchr(name, '.');
-    const bool original = extension && !strcmp(extension, ".bin");
     memcpy(progress.current_day, name - 9, 8);
     progress.current_day[8] = 0;
     copy_cstr(progress.file, sizeof(progress.file), path);
@@ -1056,38 +1112,12 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
             set_error(error, error_size, "oximetry_journal_write"); return false;
         }
     }
-    char upload_name[sizeof("O2Ring 0000_YYYYMMDDhhmmss.csv")];
-    if (previous.ring_number && previous.ring_number <= 10000) {
-        const auto number = unsigned(previous.ring_number - 1);
-        if (original) {
-            snprintf(upload_name, sizeof(upload_name), "%.14s-%04u", name, number);
-            name = upload_name;
-        } else if (previous.csv_local_start) {
-            const time_t wall = previous.csv_local_start;
-            tm local{};
-            char stamp[15];
-            if (gmtime_r(&wall, &local) && strftime(stamp, sizeof(stamp), "%Y%m%d%H%M%S", &local) == 14) {
-                snprintf(upload_name, sizeof(upload_name), "O2Ring %04u_%s.csv", number, stamp);
-                name = upload_name;
-            }
-        }
-    }
     progress.import_id = previous.id;
-    struct Match { const char *name; uint64_t size; bool found; };
-    Match match{name, size, false};
-    if (resume) {
-        bool more = true;
-        for (uint32_t page = 1; more && !match.found; ++page) {
-            size_t count = 0;
-            if (!request([&] { return client_.list_import_files(previous.id, page,
-                [](void *ctx, const aircannect::SleepHqRemoteFile &f) {
-                    auto &m = *static_cast<Match *>(ctx);
-                    m.found |= !strcmp(m.name, f.name) && !strcmp("./", f.path) && m.size == f.size;
-                    return true;
-                }, &match, count, more, &operation); })) return false;
-        }
-    }
-    if (!match.found) {
+    bool found = false;
+    if (resume && !oximetry_uploaded(name, previous, found, operation, progress, error, error_size)) return false;
+    if (!found) {
+        OximetryName upload_name;
+        name = oximetry_name(name, previous, upload_name);
         FileReader reader(progress);
         reader.storage = &storage;
         reader.size = size;
@@ -1123,7 +1153,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         return false;
     };
     // The response to process_import may have been lost before we saw the rejection.
-    if (match.found && kind == SleepHqImportStatusKind::Failure && !repair) return reject();
+    if (found && kind == SleepHqImportStatusKind::Failure && !repair) return reject();
     if (previous.rejected) {
         // A lost REPAIR response must resume this ID, even after a reboot.
         previous.rejected = 0;
@@ -1132,10 +1162,10 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
             return false;
         }
     }
-    if (match.found && kind == SleepHqImportStatusKind::Success) return true;
+    if (found && kind == SleepHqImportStatusKind::Success) return true;
     char prior[sizeof(info.processed_at)]{};
     copy_cstr(prior, sizeof(prior), info.processed_at);
-    if ((!match.found || status_needs_process(info.status) || kind == SleepHqImportStatusKind::Failure) &&
+    if ((!found || status_needs_process(info.status) || kind == SleepHqImportStatusKind::Failure) &&
         !request([&] { return client_.process_import(previous.id, &operation); })) return false;
     bool recheck = false;
     if (wait_import(client_, previous.id, operation, info, prior, progress, callback, context,

@@ -44,14 +44,23 @@ struct Folder {
 
 struct Candidate : Original {
     File::Stamp stamp{};
+    Journal prior{};
     uint32_t index, period_ms = 0;
     int64_t clock_offset = INT64_MIN;
     bool counterpart = false;
+    bool reserved = false, checked = false;
     bool resume = false, published = false, confirmed = false, blocked = false, remember = false;
     bool pending() const { return published && !confirmed && !blocked; }
+    bool check_reservation(bool count_only, const CheckUpload &check_upload) {
+        // A count cannot consult SleepHQ. Keep the pending import in the queue.
+        if (!reserved || checked || count_only) return true;
+        checked = true;
+        return check_upload && check_upload(name, prior, reserved);
+    }
     bool suppressed_by(const Candidate &other, bool counted = false) {
         if (!other.published || !overlaps(*this, other)) return false;
         if (other.confirmed || counted) return true;
+        if (reserved != other.reserved) return other.reserved;
         if (live == other.live) return false;
         counterpart = true;
         const auto &memory = live ? other : *this;
@@ -145,16 +154,18 @@ struct Receipts {
         File::Stamp saved{};
         const auto receipt = read(sd, f.receipt + ".done", saved, &records);
         if (receipt == Read::Error) return false;
-        Journal prior{};
-        if (previous_format && !(d->clean && receipt == Read::Ok)) {
-            const auto journal = prior.read(sd, (f.receipt + ".import").c_str(), &records);
-            if (journal != ExportRecords::State::Ready && journal != ExportRecords::State::Missing) return false;
-            if (journal == ExportRecords::State::Missing && receipt == Read::Missing) return true;
-        }
         if (d->clean && receipt == Read::Ok) {
             c.published = c.confirmed = true;
             return true;
         }
+        const auto read_prior = [&] {
+            c.prior = {};
+            const auto journal = c.prior.read(sd, (f.receipt + ".import").c_str(), &records);
+            return journal == ExportRecords::State::Ready || journal == ExportRecords::State::Missing;
+        };
+        // Avoid opening an alternative representation with no export history.
+        if (previous_format && !read_prior()) return false;
+        if (previous_format && !c.prior.id && receipt == Read::Missing) return true;
         bool exists = false;
         if (!sd.run([&](fs::FS &fs) { exists = fs.exists(f.local.c_str()); return true; })) return false;
         if (!exists) return true;
@@ -167,8 +178,12 @@ struct Receipts {
             f.stamp.prefix = uint32_t(revision);
         }
         c.stamp = f.stamp;
-        c.resume = prior.matches(c.stamp.size, c.stamp.modified, c.stamp.prefix);
         c.confirmed = c.published && receipt == Read::Ok && saved == c.stamp;
+        if (c.pending()) {
+            if (!previous_format && !read_prior()) return false;
+            c.resume = c.prior.matches(c.stamp.size, c.stamp.modified, c.stamp.prefix);
+            c.reserved = c.resume && !c.prior.rejected;
+        }
         return true;
     }
     bool inspect(Candidate &c) {
@@ -209,7 +224,8 @@ static_assert(sizeof(CatalogWork) < 17*1024);
 bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry::Identity id,
                   std::string_view pref, const char *from, const char *to, bool count_only,
                   const Visit &visit, const Stop &stop, const Stop &stale,
-                  const Downloads &downloads, time_t now, time_t &deadline, bool prefer_bin, uint32_t download_policy) {
+                  const Downloads &downloads, time_t now, time_t &deadline, bool prefer_bin, uint32_t download_policy,
+                  const CheckUpload &check_upload) {
     using Catalog = OxiDayRegistry::ExportCatalog;
     using Lookup = Catalog::Lookup;
     using namespace OxiDayRegistry::V6;
@@ -319,7 +335,10 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
             folder = *d;
             // A late BIN changes the registry, and disabling downloads changes the policy key.
             // Neither case needs a permanent pending entry for the live CSV.
-            if (prefer_bin && c.live && downloads(c.device)) continue;
+            if (prefer_bin && c.live && downloads(c.device)) {
+                if (!c.check_reservation(count_only, check_upload)) return false;
+                if (!c.reserved) continue;
+            }
             if (c.pending()) {
                 UtcIndex::Cursor cursor{};
                 const auto own = key.refs.address / 3;
@@ -334,10 +353,13 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                     bool simulated = false;
                     if (!receipts.inspect(other) ||
                         (count_only && !work->counted.mark(sd,token,false,simulated,stop))) return false;
+                    if (other.pending() && !simulated &&
+                        (!c.check_reservation(count_only, check_upload) ||
+                         !other.check_reservation(count_only, check_upload))) return false;
                     if (c.suppressed_by(other,simulated)) { c.blocked = true; break; }
                     c.remember |= other.published && !other.confirmed;
                 }
-                if (c.pending() && !prefer_bin && c.wait_for_noon(downloads, now, deadline)) c.blocked = true;
+                if (c.pending() && !c.reserved && !prefer_bin && c.wait_for_noon(downloads, now, deadline)) c.blocked = true;
                 if (c.pending()) {
                     auto f = receipts.file(c);
                     if (!count_only && strcmp(c.device, "udp")) {
@@ -367,7 +389,8 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
 
 bool sync(const SdStorage::Session &sd, const std::string &account, std::string_view preference,
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
-          const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin, uint32_t download_policy) {
+          const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin, uint32_t download_policy,
+          const CheckUpload &check_upload) {
     const auto archive = ReportOximetry::export_identity();
     ready = archive.id != 0;
     if (!ready) return false;
@@ -378,7 +401,8 @@ bool sync(const SdStorage::Session &sd, const std::string &account, std::string_
                files != SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
     };
     const auto interrupted = [&] { return stop() || stale(); };
-    return sync_catalog(sd,account,archive,preference,from,to,count_only,visit,interrupted,stale,downloads,now,deadline,prefer_bin,download_policy);
+    return sync_catalog(sd,account,archive,preference,from,to,count_only,visit,interrupted,stale,
+                        downloads,now,deadline,prefer_bin,download_policy,check_upload);
 }
 }
 #endif

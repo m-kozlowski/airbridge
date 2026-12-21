@@ -1405,7 +1405,8 @@ static time_t ox_deadline = 0;
 template<class Visit>
 static bool selected_oximetry(const std::string &account, const char *preference, const char *from,
                          const char *to, bool prefer_bin, bool count_only, Visit visit, RunContext &run,
-                         char *error = nullptr, size_t error_size = 0) {
+                         char *error = nullptr, size_t error_size = 0,
+                         const SleepHqOximetry::CheckUpload &check_upload = {}) {
     if (!*preference) {
         if (count_only) ox_deadline = 0;
         return true;
@@ -1416,7 +1417,7 @@ static bool selected_oximetry(const std::string &account, const char *preference
     const auto ok = SleepHqOximetry::sync(storage, account, preference, from, to, count_only, visit,
         [&] { return OxiBle::recordings_revision() != policy ||
                      (run_aborted(&run) && !resume_export_storage(run.request, run)); },
-        OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy);
+        OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy, check_upload);
     if (!ready && error) copy_text(error, error_size, "catalog_not_ready");
     if (ok && count_only) ox_deadline = deadline;
     return ok;
@@ -1445,7 +1446,9 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
                       f.relative.c_str(), (unsigned long)progress.import_id);
             error[0] = 0;
             return VisitResult::Rejected;
-        }, run, error, error_size);
+        }, run, error, error_size, [&](const char *name, const auto &prior, bool &found) {
+            return sync.oximetry_uploaded(name, prior, found, run.operation, progress, error, error_size);
+        });
 }
 
 static bool run_sleephq(const Request &request, RunContext &run) {
