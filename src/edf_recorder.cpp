@@ -3689,7 +3689,7 @@ static void start_session(const ControlEvent &event) {
     portEXIT_CRITICAL(&status_mux);
     if (!start_current) return;
     start_pld();
-    if (!SdStorage::acquire()) {
+    if (!SdStorage::acquire(session_native_day)) {
         stop_pld();
         if (SdStorage::local_access_allowed()) status_error("storage busy at recording start");
         return;

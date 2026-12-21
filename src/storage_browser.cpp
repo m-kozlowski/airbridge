@@ -216,10 +216,16 @@ public:
         return false;
     }
 
+    bool storage_allowed(uint16_t before) const {
+        if (!before) return AirSenseState::local_background_allowed();
+        return request.kind == Kind::Immutable && request.report_day && request.report_day < before;
+    }
+
     bool admit_reader(const char *path) {
-        while (!cancelled.load() && SdStorage::mounted() && SdStorage::local_access_allowed() &&
-               AirSenseState::local_background_allowed()) {
-            if (session.begin(SdStorage::Access::ReadOnly, path)) return true;
+        while (!cancelled.load() && SdStorage::mounted() && SdStorage::local_access_allowed()) {
+            const auto before = SdStorage::recording_before();
+            if (!storage_allowed(before)) break;
+            if (session.begin(SdStorage::Access::ReadOnly, path, before)) return true;
             vTaskDelay(pdMS_TO_TICKS(10));
         }
         return fail("storage_wait_interrupted", path);
@@ -900,7 +906,7 @@ void produce(void *context) {
 const char *launch(const std::shared_ptr<Job> &job) {
     if (job->cancelled.load()) return "cancelled";
     if (!SdStorage::local_access_allowed() || !SdStorage::mounted() ||
-        !AirSenseState::local_background_allowed()) return "storage_unavailable";
+        !job->storage_allowed(SdStorage::recording_before())) return "storage_unavailable";
     if (!mutating(job->request.kind) && !job->listing) {
         job->capacity = RING_BYTES;
         job->ring = static_cast<uint8_t *>(aircannect::Memory::alloc_large(RING_BYTES, false));

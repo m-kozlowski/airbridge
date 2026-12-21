@@ -110,6 +110,11 @@ use `day=0` for the latest completed recording. The defaults on SD builds are
 `first_day` and `last_day` use the same integer day numbers. To request a
 specific EDF data revision, pass it as `revision`. A stale revision returns `409`.
 
+During recording, `days` lists earlier nights and `day=0` selects the latest
+of them. A request for the night being recorded or a period returns
+`409 not_idle`. A change in the available dates can also change
+`report_data_revision`.
+
 ### Latest night
 
 ```sh

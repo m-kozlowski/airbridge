@@ -13,13 +13,14 @@ namespace StorageBrowser {
 
 constexpr uint32_t LIST_PAGE_SIZE = 32;
 
-enum class Kind { List, File, Archive, Rename, Delete, Immutable };
+enum class Kind : uint8_t { List, File, Archive, Rename, Delete, Immutable };
 enum class StartResult { Started, BadRequest, Busy, Unavailable };
 
 struct Request {
     Kind kind;
     char path[256];
     char selection[2048]; // Child names separated by newlines, or destination for Rename.
+    uint16_t report_day = 0; // Verified immutable selector from EdfReport.
     union {
         uint32_t level = 0; // Immutable Flow, in samples per cell.
         uint32_t offset;    // List page.

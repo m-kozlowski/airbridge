@@ -1121,7 +1121,9 @@ bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identi
             month = report_directory->months[window ? report_directory->month_count - 1 - i : i];
         }
         const auto first = Air10Clock::civil_seconds({1970 + month.number / 12, 1 + month.number % 12, 1, 0, 0, 0}) / 86400;
-        const uint32_t occupied = month.occupied_days;
+        uint32_t occupied = month.occupied_days;
+        if (const auto before = sd.report_before())
+            occupied &= (1u << std::clamp(int(before) - int(first), 0, 31)) - 1;
         if (!occupied) continue;
         if (window) {
             // Newest month first so a zero focus resolves before emitting any dates.
@@ -1160,7 +1162,7 @@ bool days(const SdStorage::Session &sd, aircannect::LargeTextBuffer &out, Identi
             if (after && !nearby[2]) nearby[2] = first + __builtin_ctz(after);
             continue;
         }
-        for (auto bits = month.occupied_days; bits; bits &= bits-1) {
+        for (auto bits = occupied; bits; bits &= bits-1) {
             if (!append_day(first + __builtin_ctz(bits))) return false;
         }
     }

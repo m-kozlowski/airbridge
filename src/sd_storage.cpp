@@ -234,6 +234,7 @@ void set_bus_status(const sdmmc_card_t *card) {
 struct Request {
     enum Kind { Run, Acquire, Record, TryAcquire, Release, Close, Begin, End, Mount, UsbIo } kind;
     bool idle_only;
+    uint16_t report_before;
     bool (*operation)(fs::FS &, void *);
     void *context;
     uint32_t generation;
@@ -262,6 +263,7 @@ unsigned interactive_streak = 0;
 uint32_t generation = 1;
 struct Lease {
     uint32_t generation = 0;
+    uint16_t report_before = 0;
     Access access = Access::Background;
     char read_root[256] = {};
 };
@@ -302,6 +304,7 @@ TaskHandle_t executing_for = nullptr; // Only accessed by sd_io.
 #endif
 TaskHandle_t direct_owner = nullptr;
 TaskHandle_t recording_owner = nullptr;
+uint16_t first_recording_day = 0;
 #if AB_USB_MSC_ENABLED
 #if AB_STORAGE_SPI_SD_ENABLED
 uint32_t usb_sectors = 0;
@@ -522,7 +525,9 @@ bool background_slot(Access access) {
     return access == Access::Background || access == Access::LiveOximetry || access == Access::BackgroundOnRelease;
 }
 
-bool access_allowed(Access access) {
+bool access_allowed(Access access, uint16_t before) {
+    if (before) return access == Access::ReadOnly && before == recording_before() &&
+        local_access_allowed() && !__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE);
     if (access == Access::Firmware) return firmware_allowed();
     if (access == Access::LiveOximetry)
         return local_access_allowed() && !__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE) &&
@@ -534,7 +539,7 @@ bool background_allowed(uint32_t expected) {
     if (!expected) return false;
     for (const Lease &session : sessions)
         if (expected == __atomic_load_n(&session.generation, __ATOMIC_ACQUIRE))
-            return access_allowed(session.access);
+            return access_allowed(session.access, session.report_before);
     return false;
 }
 
@@ -619,7 +624,7 @@ void process_request(Request &value) {
 #endif
     } else if (request->kind == Request::Begin) {
         refresh_background_waiters();
-        if (!mounted() || !access_allowed(request->access)) return;
+        if (!mounted() || !access_allowed(request->access, request->report_before)) return;
         const bool background = background_slot(request->access);
         const bool background_turn = background &&
             request_background_turn(*request);
@@ -663,6 +668,7 @@ void process_request(Request &value) {
         }
         snprintf(slot->read_root, sizeof(slot->read_root), "%s", request->path ? request->path : "");
         slot->access = request->access;
+        slot->report_before = request->report_before;
         __atomic_store_n(&slot->generation, request->generation, __ATOMIC_RELEASE);
         __atomic_add_fetch(&active_sessions, 1, __ATOMIC_RELEASE);
         if (background) {
@@ -701,6 +707,8 @@ void process_request(Request &value) {
             if (!idle) revoke_sessions(request->kind == Request::TryAcquire && background_allowed());
             auto &owner = request->kind == Request::Acquire ? recording_owner : direct_owner;
             __atomic_store_n(&owner, request->caller, __ATOMIC_RELEASE);
+            if (request->kind == Request::Acquire)
+                __atomic_store_n(&first_recording_day, request->report_before, __ATOMIC_RELEASE);
             request->success = true;
         }
     } else if (request->kind == Request::Close) {
@@ -710,6 +718,7 @@ void process_request(Request &value) {
     } else if (request->kind == Request::Release) {
         auto &owner = recording_owner ? recording_owner : direct_owner;
         if (owner == request->caller) {
+            __atomic_store_n(&first_recording_day, 0, __ATOMIC_RELEASE);
             __atomic_store_n(&owner, nullptr, __ATOMIC_RELEASE);
             request->success = true;
         }
@@ -1902,16 +1911,26 @@ void notify_str_changed() {
     portEXIT_CRITICAL(&status_mux);
 }
 
-bool acquire() {
+uint16_t recording_before() {
+#if AB_STORAGE_HAS_SDCARD
+    if (Arbiter::get_state() == SYS_THERAPY)
+        return __atomic_load_n(&first_recording_day, __ATOMIC_ACQUIRE);
+#endif
+    return 0;
+}
+
+bool acquire(uint16_t first_day) {
 #if AB_STORAGE_HAS_SDCARD
     __atomic_add_fetch(&recorder_waiting, 1, __ATOMIC_ACQ_REL);
     Request request = {};
     request.kind = Request::Acquire;
+    request.report_before = first_day;
     const bool taken = dispatch(request, true);
     cancel_acquire();
     __atomic_sub_fetch(&recorder_waiting, 1, __ATOMIC_ACQ_REL);
     return taken;
 #else
+    (void)first_day;
     return false;
 #endif
 }
@@ -2018,12 +2037,13 @@ void release() {
 #endif
 }
 
-bool Session::begin(Access access, const char *read_root) {
+bool Session::begin(Access access, const char *read_root, uint16_t before) {
 #if AB_STORAGE_HAS_SDCARD
-    if (valid()) return access == access_;
+    if (valid()) return access == access_ && report_before_ == before;
     if (generation_ && access != access_) end();
     Request request = {};
     request.kind = Request::Begin;
+    request.report_before = before;
     request.access = access;
     request.path = read_root;
     request.generation = generation_;
@@ -2032,9 +2052,10 @@ bool Session::begin(Access access, const char *read_root) {
     const bool admitted = dispatch(request, false);
     generation_ = request.generation;
     access_ = access;
+    report_before_ = before;
     return admitted;
 #else
-    (void)access; (void)read_root;
+    (void)access; (void)read_root; (void)before;
     return false;
 #endif
 }

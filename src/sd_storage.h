@@ -205,7 +205,10 @@ void notify_str_changed();
 // Recording only. Revoke stale sessions and pin the mount until release().
 // Submit one synchronous SD operation at a time. The caller retains its
 // buffers until the executor returns the operation's result.
-bool acquire();
+// Keep the first open night excluded through a noon rollover. The previous
+// segment joins the audited report index only after recording stops.
+bool acquire(uint16_t first_day = 0);
+uint16_t recording_before();  // Exclusive date bound, zero outside capture.
 bool record(bool (*operation)(fs::FS &, void *), void *context);
 template <typename F> bool record(F &&operation) {
     return record([](fs::FS &, void *context) {
@@ -241,8 +244,12 @@ public:
     // BackgroundOnRelease waits in the same FIFO without asking the current
     // owner to interrupt its work.
     // Background tickets expire after 1.5 s without begin. Copies borrow the
-    // token; the owner ends it after its Readers/Writer. Recording revokes all.
-    bool begin(Access access = Access::Background, const char *read_root = nullptr);
+    // token; the owner ends it after its Readers/Writer. Recording revokes
+    // existing sessions. Only closed-night readers pass recording_before()
+    // as report_before. Each SD step checks that this cutoff still applies.
+    bool begin(Access access = Access::Background, const char *read_root = nullptr,
+               uint16_t report_before = 0);
+    uint16_t report_before() const { return report_before_; }
     void end();
     bool valid() const;
     // Allocation floor for this background lease. Check on the SD executor
@@ -324,6 +331,7 @@ public:
 
 private:
     uint32_t generation_ = 0;
+    uint16_t report_before_ = 0;
     Access access_ = Access::Background;
     AdmissionNotify admission_notify_ = nullptr;
     void *admission_context_ = nullptr;

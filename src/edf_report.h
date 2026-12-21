@@ -46,6 +46,7 @@ struct JobList {
 struct Status {
 #if AB_STORAGE_HAS_SDCARD
     JobList jobs;
+    uint16_t report_before = 0;
 #endif
     bool supported = false, mounted = false, available = false;
     State state = State::Blocked;
