@@ -207,15 +207,24 @@ struct SleepHqRetry {
 static SleepHqRetry sleephq_retry = {};
 // Owned by export_task. The catalog and receipts survive restart.
 struct IdleBackfill {
+    bool check_on_start = false;
     bool pending = false;
     bool blocked = false;
     uint8_t attempts = 0;
     uint32_t revision = 0;
     uint32_t delay_ms = 0;
     uint32_t since_ms = 0;
+
+    bool due(uint32_t now, uint32_t &wait_ms) const {
+        const uint32_t elapsed = now - since_ms;
+        if (elapsed >= delay_ms) return true;
+        wait_ms = std::min(wait_ms, delay_ms - elapsed);
+        return false;
+    }
 };
 static IdleBackfill backfill[size_t(Engine::Count)];
 static bool backfill_idle = false;
+static uint32_t startup_until = 0;
 
 // Worker-owned diagnostics survive cooperative retries without retaining I/O.
 static ExportProgress export_progress[size_t(Engine::Count)];
@@ -1722,6 +1731,32 @@ static bool check_sleephq(RunContext &run, char *error, size_t error_size) {
         SleepHqSync::check_account(config, run.operation, error, error_size);
 }
 
+static bool smb_transport_failure(const char *error) {
+    for (const char *prefix : {"dns_", "connect:", "poll:", "service:", "socket_"})
+        if (!strncmp(error, prefix, strlen(prefix))) return true;
+    return !strcmp(error, "smb_transport") || !strcmp(error, "operation_timeout") || !strcmp(error, "not_connected") ||
+           !strcmp(error, "host_not_resolved");
+}
+
+static void finish_startup_check(const Request &request, bool success, const char *error) {
+    auto &work = backfill[size_t(request.engine)];
+    if (!work.check_on_start || work.revision != request.config_revision) return;
+    if (success) {
+        work.check_on_start = work.blocked = false;
+        work.delay_ms = work.attempts = 0;
+        return;
+    }
+    if (request.kind != RequestKind::Startup || WiFi.status() != WL_CONNECTED) return;
+    const bool heap = !strcmp(error, "tls_heap_guard");
+    work.since_ms = millis();
+    if (heap) work.delay_ms = SleepHqRetry::HeapCheckMs;
+    else if (request.engine == Engine::Smb)
+        work.delay_ms = smb_transport_failure(error) ? export_retry_delay(work.attempts) : 0;
+    else work.delay_ms = sleephq_retry_delay(error, work.attempts);
+    work.blocked = !work.delay_ms;
+    if (!heap && !work.blocked && work.attempts < 2) ++work.attempts;
+}
+
 static void run_check(const Request &request) {
     const auto &engine = *engine_adapter(request.engine);
     char error[96] = {};
@@ -1752,7 +1787,7 @@ static void run_check(const Request &request) {
     if (run_aborted(&run)) {
         success = false;
         copy_text(error, sizeof(error), "preempted");
-    }
+    } else finish_startup_check(request, success, error);
     set_check(request.engine, request.generation, success ? CheckState::Passed : CheckState::Failed,
               request.config_revision, success ? "" : error[0] ? error : "check_failed");
     __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
@@ -1833,7 +1868,7 @@ static bool take_oximetry_request(Request &request) {
     for (size_t i = 0; i < size_t(Engine::Count); ++i) {
         const auto &engine = engines[i];
         const auto config = Config::revision(engine.section);
-        if (!ox_queue.pending[i] ||
+        if (backfill[i].check_on_start || !ox_queue.pending[i] ||
             (ox_queue.sent[i] && ox_queue.requested[i] == ox_queue.observed && ox_queue.config[i] == config) ||
             !(Config::get().*engine.enabled && Config::get().*engine.automatic)) continue;
         if (engine.id == Engine::SleepHq && (sleephq_retry.pending || sleephq_retry.blocked)) continue;
@@ -2216,13 +2251,6 @@ static void publish_run_outcome(const T &result, bool success) {
     publish_change();
 }
 
-static bool smb_transport_failure(const char *error) {
-    for (const char *prefix : {"dns_", "connect:", "poll:", "service:", "socket_"})
-        if (!strncmp(error, prefix, strlen(prefix))) return true;
-    return !strcmp(error, "smb_transport") || !strcmp(error, "operation_timeout") || !strcmp(error, "not_connected") ||
-           !strcmp(error, "host_not_resolved");
-}
-
 static void record_backfill_outcome(const Request &request, bool success, bool interrupted,
                                     bool supplement, const char *error) {
     auto &work = backfill[size_t(request.engine)];
@@ -2235,7 +2263,7 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
     if (work.revision != request.config_revision) work = {};
     work.revision = request.config_revision;
     if (interrupted) {
-        if (post || request.kind == RequestKind::Startup) work.pending = true;
+        if (post) work.pending = true;
         return;
     }
     if (request.engine == Engine::Smb && !success && !strcmp(error, "smb_access_denied")) {
@@ -2244,6 +2272,7 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
         return;
     }
     if (!full && !post) return;
+    work.check_on_start = false;
     work.pending = !full || !success;
     work.blocked = false;
     if (request.engine == Engine::Smb && !success) {
@@ -2277,7 +2306,6 @@ static RunResult run_logged(const Request &request,
               request.action == Action::Repair ? "repair" : request.kind == RequestKind::Retry ? "retry" :
               request.kind == RequestKind::PostTherapy ? "post_therapy" :
               request.kind == RequestKind::Oximetry ? "oximetry" :
-              request.kind == RequestKind::Startup ? "startup" :
               request.kind == RequestKind::IdleBackfill ? "idle_backfill" : "manual",
               (unsigned long)(started - request.queued_ms));
     RunContext context = {};
@@ -2454,24 +2482,89 @@ static bool retire_legacy_receipts() {
     return !done;
 }
 
+static void schedule_startup() {
+    const auto &cfg = Config::get();
+    const uint32_t deadline = millis() + 120000;
+    for (const auto &engine : engines) {
+        engine.set_state(cfg.*engine.enabled ? State::Idle : State::Disabled, nullptr);
+        if (!(cfg.*engine.enabled && cfg.*engine.automatic && engine.configured())) continue;
+        auto &work = backfill[size_t(engine.id)];
+        work.check_on_start = work.pending = true;
+        work.revision = Config::revision(engine.section);
+        startup_until = deadline ? deadline : 1;
+    }
+}
+
+static bool network_ready() {
+    return AirSenseState::device_standby() && WiFi.status() == WL_CONNECTED;
+}
+
 static bool foreground_busy() {
     if (OtaManager::esp_busy() || LiveStream::is_active()) return true;
-    EdfReport::Status report;
-    EdfReport::get_status(report);
-    return report.state == EdfReport::State::Building || report.state == EdfReport::State::WaitingStorage;
+    // A stalled startup job may still have a consumer. Fresh requests
+    // restart the quiet interval even after the startup deadline.
+    return (!startup_until || int32_t(startup_until - millis()) > 0) &&
+        EdfReport::activity().foreground_pending;
+}
+
+static bool take_startup_check(Request &request, uint32_t &wait_ms) {
+    for (const auto &engine : engines) {
+        auto &work = backfill[size_t(engine.id)];
+        if (!work.check_on_start) continue;
+        if (work.revision != Config::revision(engine.section)) {
+            work = {};
+            continue;
+        }
+        if (work.blocked || !work.due(millis(), wait_ms)) continue;
+        const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
+        if (!network_ready() || !SdStorage::local_access_allowed() || !SdStorage::mounted() ||
+            busy() || foreground_busy()) return false;
+        if (__atomic_exchange_n(&check_pending, true, __ATOMIC_ACQ_REL)) return false;
+        if (generation_aborted(generation)) {
+            __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
+            return false;
+        }
+        request = {};
+        request.kind = RequestKind::Startup;
+        request.action = Action::Check;
+        request.engine = engine.id;
+        request.generation = generation;
+        request.config_revision = work.revision;
+        request.queued_ms = millis();
+        set_check(engine.id, request.generation, CheckState::Pending, request.config_revision);
+        return true;
+    }
+    return false;
+}
+
+// A report can publish Ready between GC turns. Wait for the owner's actual
+// activity, but never extend the startup budget on an unrelated wake.
+static bool defer_startup_inventory(uint32_t &wait_ms) {
+    if (!startup_until) return false;
+    const auto remaining = int32_t(startup_until - millis());
+    const auto reports = EdfReport::activity();
+    if (remaining <= 0) {
+        if (!reports.foreground_pending) startup_until = 0;
+        return false;
+    }
+    if (!reports.background && !reports.foreground_pending &&
+        (EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed())) return false;
+    storage.end(); // Withdraw any outstanding request for an SD turn.
+    backfill_idle = false;
+    wait_ms = std::min(wait_ms, uint32_t(remaining));
+    return true;
 }
 
 static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
     static uint32_t idle_since = 0;
     if (!backfill[0].pending && !backfill[1].pending) return false;
-    if (!AirSenseState::device_standby() || WiFi.status() != WL_CONNECTED ||
-        !SdStorage::local_access_allowed() || !SdStorage::mounted() ||
+    if (!network_ready() || !SdStorage::local_access_allowed() || !SdStorage::mounted() ||
         SdStorage::waiting_for_readers() || busy() || foreground_busy()) {
         backfill_idle = false;
         return false;
     }
     const uint32_t now = millis();
-    if (!backfill_idle) idle_since = now;
+    if (!backfill_idle || EdfReport::activity().recent_request) idle_since = now;
     backfill_idle = true;
     const uint32_t quiet = now - idle_since;
     if (quiet < 3000) {
@@ -2480,7 +2573,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
     }
     for (const auto &engine : engines) {
         auto &work = backfill[size_t(engine.id)];
-        if (!work.pending) continue;
+        if (!work.pending || work.check_on_start) continue;
         if (!(Config::get().*engine.enabled && Config::get().*engine.automatic)) continue;
         const uint32_t revision = Config::revision(engine.section);
         if (work.revision != revision) {
@@ -2490,11 +2583,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
         }
         if (work.blocked || (engine.id == Engine::SleepHq &&
             (sleephq_retry.pending || sleephq_retry.blocked))) continue;
-        const uint32_t elapsed = now - work.since_ms;
-        if (elapsed < work.delay_ms) {
-            wait_ms = std::min(wait_ms, work.delay_ms - elapsed);
-            continue;
-        }
+        if (!work.due(now, wait_ms)) continue;
         Backlog counts = engine.id == Engine::Smb ? status.backlog : sleephq_status.backlog;
         validate_backlog(counts, engine.section);
         if (!counts.known || counts.error[0]) {
@@ -2522,10 +2611,6 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
         return true;
     }
     return false;
-}
-
-static bool network_ready() {
-    return AirSenseState::device_standby() && WiFi.status() == WL_CONNECTED;
 }
 
 static bool claim_transfer() {
@@ -2574,19 +2659,22 @@ static void export_task(void *) {
                 backoff ? "retry_backoff" : readers ? "sd_reader_wait" : "queued",
                 !standby || !local || !network || backoff || readers);
         }
-        const bool can_retire = refresh_backlog();
+        Request request;
         uint32_t wait_ms = UINT32_MAX;
         const uint32_t checked = millis();
-        Request request;
         if (xQueueReceive(request_queue, &request, 0) != pdTRUE &&
-            !take_sleephq_retry(request) && !take_oximetry_request(request) &&
-            !take_idle_backfill(request, wait_ms)) {
-            if (can_retire && retire_legacy_receipts()) continue;
-            if (sleephq_retry.pending && int32_t(sleephq_retry.due_ms - checked) > 0)
-                wait_ms = std::min(wait_ms, sleephq_retry.due_ms - checked);
-            if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
-            wait_for_work(backlog_wait(wait_ms));
-            continue;
+            !take_startup_check(request, wait_ms) && !take_sleephq_retry(request)) {
+            const bool deferred = defer_startup_inventory(wait_ms);
+            const bool can_retire = !deferred && refresh_backlog();
+            if (uxQueueMessagesWaiting(request_queue)) continue;
+            if (deferred || (!take_oximetry_request(request) && !take_idle_backfill(request, wait_ms))) {
+                if (can_retire && retire_legacy_receipts()) continue;
+                if (sleephq_retry.pending && int32_t(sleephq_retry.due_ms - checked) > 0)
+                    wait_ms = std::min(wait_ms, sleephq_retry.due_ms - checked);
+                if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
+                wait_for_work(deferred ? wait_ms : backlog_wait(wait_ms));
+                continue;
+            }
         }
         storage.end(); // Withdraw any pending maintenance ticket before network/report waits.
         backfill_idle = false;
@@ -2701,12 +2789,10 @@ const char *state_name(State value) {
     return "unknown";
 }
 
-static const char *enqueue_request(Engine id, Action action, bool startup = false,
-                                   const char *from = nullptr, const char *to = nullptr);
-
 void init() {
     if (request_queue || !SdStorage::mounted()) return;
     request_queue = xQueueCreate(4, sizeof(Request));
+    schedule_startup();
     BaseType_t created = pdFAIL;
     if (request_queue && aircannect::Memory::psram_available()) {
         created = xTaskCreatePinnedToCoreWithCaps(
@@ -2724,11 +2810,6 @@ void init() {
             engine.set_state(State::Error, "task_initialization_failed");
         Log::logf(CAT_EXPORT, LOG_ERROR, "Task initialization failed\n");
         return;
-    }
-    for (const auto &engine : engines) {
-        engine.set_state(Config::get().*engine.enabled ? State::Idle : State::Disabled, nullptr);
-        if (Config::get().*engine.enabled && Config::get().*engine.automatic)
-            (void)enqueue_request(engine.id, Action::Sync, true);
     }
 }
 
@@ -2777,7 +2858,7 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
     return true;
 }
 
-static const char *enqueue_request(Engine id, Action action, bool startup,
+static const char *enqueue_request(Engine id, Action action,
                                    const char *from, const char *to) {
     const auto *engine = engine_adapter(id);
     if (!engine) return "invalid_engine";
@@ -2789,7 +2870,7 @@ static const char *enqueue_request(Engine id, Action action, bool startup,
     if (check && __atomic_exchange_n(&check_pending, true, __ATOMIC_ACQ_REL))
         return "busy";
     Request request = {};
-    request.kind = startup ? RequestKind::Startup : RequestKind::Manual;
+    request.kind = RequestKind::Manual;
     request.engine = id;
     request.action = action;
     request.generation =
@@ -2826,7 +2907,7 @@ bool request_manual(Engine engine, Action action, const char *from, const char *
     const char *reason = !valid(from) || !valid(to) || (!from[0] && to[0]) ||
         strcmp(from, to) > 0 || (action != Action::Repair && (from[0] || to[0]))
         ? "invalid_day_range" : action_blocked(engine, action);
-    if (!reason) reason = enqueue_request(engine, action, false, from, to);
+    if (!reason) reason = enqueue_request(engine, action, from, to);
     if (error) *error = reason;
     return reason == nullptr;
 }

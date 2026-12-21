@@ -6535,7 +6535,7 @@ bool work_once() {
     // Keep background work visible between consecutive turns, including when a
     // turn publishes Ready but the inventory or collector still has work.
     const bool more = work_turn();
-    if (!more) background_turn = false;
+    if (!more && background_turn.exchange(false)) ExportSync::wake();
     return more;
 }
 
@@ -6580,7 +6580,7 @@ void worker(void *) {
 
 void artifact_read_released() {
     foreground_activity();
-    __atomic_sub_fetch(&artifact_reads, 1, __ATOMIC_ACQ_REL);
+    if (!__atomic_sub_fetch(&artifact_reads, 1, __ATOMIC_ACQ_REL)) ExportSync::wake();
     if (wake) xSemaphoreGive(wake);
 }
 
