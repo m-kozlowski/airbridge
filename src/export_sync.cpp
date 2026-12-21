@@ -765,13 +765,16 @@ static bool write_state_marker(const SmbConfig &config,
 }
 
 static bool state_marker_exists(const SmbConfig &config,
-                                const EdfCatalog::Entry &entry) {
+                                const EdfCatalog::Entry &entry,
+                                ExportRecords::BacklogReceipts *receipts = nullptr) {
     char directory[48];
     char path[80];
     if (!state_marker_path(config, entry.file_prefix, directory, sizeof(directory),
                            path, sizeof(path))) return false;
     uint8_t marker[12]; size_t size = 0;
-    const bool valid = ExportRecords::read(storage, path, marker, sizeof(marker), size) == ExportRecords::State::Ready &&
+    const auto result = receipts ? receipts->find(storage, path, marker, sizeof(marker), size)
+                                 : ExportRecords::read(storage, path, marker, sizeof(marker), size);
+    const bool valid = result == ExportRecords::State::Ready &&
         size == sizeof(marker) &&
         memcmp(marker, "ABSM", 4) == 0 && marker[4] == 1 &&
         marker[5] == entry.flags &&
@@ -1793,9 +1796,9 @@ static bool month_receipts_complete(uint32_t index, void *owner) {
         !(entry.flags & (smb ? SMB_PENDING : SHQ_PENDING));
 }
 
-static void restore_month(ExportRecords::MonthProof &proof, uint32_t ordinal, bool smb,
-                          uint32_t account, uint32_t generation) {
-    if (ordinal < proof.span.end || !proof.inspect(storage, smb, account, ordinal, generation)) return;
+static void restore_month(ExportRecords::MonthProof &proof, ExportRecords::BacklogReceipts &receipts,
+                          uint32_t ordinal, bool smb, uint32_t account, uint32_t generation) {
+    if (ordinal < proof.span.end || !proof.inspect(storage, smb, account, ordinal, generation, &receipts)) return;
     if (proof.span.end > backlog_entry_count) return;
     for (uint32_t i = ordinal; i < proof.span.end; ++i) {
         auto &row = backlog_entries[i];
@@ -1955,6 +1958,7 @@ static void refresh_backlog() {
     uint32_t shq_root_sets = 0;
     int identification_crc = -1;
     ExportRecords::MonthProof smb_month, shq_month;
+    ExportRecords::BacklogReceipts smb_receipts, shq_receipts;
     const auto smb_account = endpoint_hash(smb_config);
     const auto shq_account = SleepHqSync::account_hash(shq_config);
     for (uint32_t i = 0; i < catalog.entries && (smb.known || shq.known); ++i) {
@@ -1969,9 +1973,9 @@ static void refresh_backlog() {
         }
         auto &cached = backlog_entries[i];
         if (smb.known && !(cached.flags & SMB_VALID))
-            restore_month(smb_month, i, true, smb_account, catalog.generation);
+            restore_month(smb_month, smb_receipts, i, true, smb_account, catalog.generation);
         if (shq.known && !(cached.flags & SHQ_VALID))
-            restore_month(shq_month, i, false, shq_account, catalog.generation);
+            restore_month(shq_month, shq_receipts, i, false, shq_account, catalog.generation);
         const bool read_smb = smb.known && !(cached.flags & SMB_VALID);
         const bool read_shq = shq.known && !(cached.flags & SHQ_VALID);
         EdfCatalog::Entry entry = {};
@@ -1995,13 +1999,13 @@ static void refresh_backlog() {
             continue;
         }
         if (read_smb) {
-            const bool pending = !state_marker_exists(smb_config, entry);
+            const bool pending = !state_marker_exists(smb_config, entry, &smb_receipts);
             cached.flags = (cached.flags & ~SMB_PENDING) | SMB_VALID | (pending ? SMB_PENDING : 0);
         }
         if (read_shq) {
             bool incomplete = false;
             shq.known = SleepHqSync::pending_files(storage, shq_config, entry,
-                cached.shq, incomplete, shq.error, sizeof(shq.error));
+                cached.shq, incomplete, shq.error, sizeof(shq.error), &shq_receipts);
             if (shq.known)
                 cached.flags = (cached.flags & ~SHQ_PENDING) | SHQ_VALID | (incomplete ? SHQ_PENDING : 0);
         }
@@ -2041,6 +2045,8 @@ static void refresh_backlog() {
         if (shq.known) finish_month(shq_month, i + 1, false, shq_account, catalog.generation);
     }
     observations.close();
+    smb_receipts.clear();
+    shq_receipts.clear();
     if (smb.known && (!roots_cached || roots_endpoint != endpoint_hash(smb_config) ||
                       roots_catalog_generation != catalog.generation)) {
         run.sd_phase = "smb_roots";

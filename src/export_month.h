@@ -12,7 +12,8 @@ struct MonthProof {
     bool candidate = false;
 
     bool inspect(const SdStorage::Session &sd, bool smb, uint32_t account,
-                 uint32_t ordinal, uint32_t catalog_generation) {
+                 uint32_t ordinal, uint32_t catalog_generation,
+                 BacklogReceipts *receipts = nullptr) {
         candidate = false;
         span.first = ordinal;
         span.end = ordinal + 1;
@@ -24,8 +25,8 @@ struct MonthProof {
 
         char legacy[64], month[160], path[192];
         if (!paths(smb, account, legacy, month, path)) return false;
+        StorageMonths::Owned<Table> work;
         {
-            StorageMonths::Owned<Table> work;
             if (!work.value || !prepare(sd, legacy, *work.value) ||
                 Table::select_on(sd, month, *work.value) != State::Ready ||
                 !Table::certain(*work.value)) return false;
@@ -49,6 +50,8 @@ struct MonthProof {
             }
         } else if (!reader.missing()) return false;
         candidate = !complete && sd.valid();
+        reader.close();
+        if (candidate && receipts) receipts->load(sd, month, *work.value, true);
         return complete && sd.valid();
     }
 

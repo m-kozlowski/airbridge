@@ -8,6 +8,8 @@
 #include "sleephq_client.h"
 #include "sd_storage.h"
 
+namespace ExportRecords { class BacklogReceipts; }
+
 namespace SleepHqSync {
 
 using Config = aircannect::SleepHqConfig;
@@ -53,7 +55,8 @@ bool complete(SdStorage::Session &storage, const Config &config,
 enum class PendingFiles : uint8_t { None, Roots, Recording };
 bool pending_files(SdStorage::Session &storage, const Config &config,
                    const EdfCatalog::Entry &entry, PendingFiles &files,
-                   bool &incomplete, char *error, size_t error_size);
+                   bool &incomplete, char *error, size_t error_size,
+                   ExportRecords::BacklogReceipts *receipts = nullptr);
 // One run owns authentication and team resolution across catalog entries.
 class Run {
 public:
