@@ -315,7 +315,7 @@ const char *launch_check(bool manual) {
     check->external_stack = external;
     const auto caps = external ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
     if (xTaskCreatePinnedToCoreWithCaps(check_task, "ota_check", TASK_STACK_BYTES,
-            check.get(), 1, &check->task, 0, caps | MALLOC_CAP_8BIT) != pdPASS) {
+            check.get(), tskIDLE_PRIORITY, &check->task, 0, caps | MALLOC_CAP_8BIT) != pdPASS) {
         check.reset();
         return "update_task_alloc_failed";
     }
