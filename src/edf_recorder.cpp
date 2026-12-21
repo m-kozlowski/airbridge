@@ -134,6 +134,7 @@ struct WaveClock {
     bool initialized;
     uint8_t last_sequence;
     uint32_t relative_ms;
+    uint32_t pending_mkp_ms;
 };
 
 static Status status = {true};
@@ -2802,6 +2803,17 @@ static bool mean_mkp(uint32_t target_ms, int16_t &value) {
     return false;
 }
 
+static void store_mask_pressure() {
+    // PLD can arrive before the last BRP slot in [target - 10 s, target).
+    // At most one target can wait: BRP resyncs at 400 ms, PLD rows are 2 s apart.
+    const uint32_t target = wave_clock.pending_mkp_ms;
+    if (!target || wave_clock.relative_ms + 40 < target) return;
+    wave_clock.pending_mkp_ms = 0;
+    int16_t value = EDF_MISSING;
+    (void)mean_mkp(session_clock.captured_ms + target, value);
+    store_sample(pld, "MaskPress.2s", target / 60000, target % 60000 / 2000, value);
+}
+
 static void process_wave(const RawFrame &raw, const StreamSchema &schema,
                          const DecodedFrame &decoded) {
     uint32_t sample_ms = relative_ms(raw.captured_ms);
@@ -2833,6 +2845,7 @@ static void process_wave(const RawFrame &raw, const StreamSchema &schema,
                       unsigned(decoded.sequence), unsigned(delta),
                       (unsigned long)raw.captured_ms, (long)drift);
             wave_clock.relative_ms = sample_ms;
+            wave_clock.pending_mkp_ms = 0;
             mkp_count = mkp_next = 0;
         } else
             wave_clock.relative_ms = predicted;
@@ -2867,6 +2880,7 @@ static void process_wave(const RawFrame &raw, const StreamSchema &schema,
             }
         }
     }
+    store_mask_pressure();
     if (decoded_value(schema, decoded, "TCV", value))
         store_sample(brp, "TrigCycEvt.40ms", record, slot, value);
 }
@@ -3113,9 +3127,8 @@ static void store_pld_row(const RawFrame &raw) {
     memcpy(&row, raw.payload, sizeof(row));
     for (size_t i = 0; i < sizeof(pld_sources) / sizeof(pld_sources[0]); i++)
         store_sample(pld, pld_sources[i].label, record, slot, row.values[i]);
-    int16_t mask_pressure = EDF_MISSING;
-    (void)mean_mkp(target_ms, mask_pressure);
-    store_sample(pld, "MaskPress.2s", record, slot, mask_pressure);
+    wave_clock.pending_mkp_ms = elapsed;
+    store_mask_pressure();
     int16_t inspiration = EDF_MISSING;
     (void)brh_inspiration(target_ms, inspiration);
     store_sample(pld, "Ti.2s", record, slot, inspiration);
