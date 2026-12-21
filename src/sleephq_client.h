@@ -147,7 +147,8 @@ private:
                       const BackgroundOperationControl *operation);
     static esp_err_t http_event(esp_http_client_event_t *event);
     bool tls_heap_available();
-    bool operation_allows(const BackgroundOperationControl *operation);
+    bool operation_allows(const BackgroundOperationControl *operation, const char *stage);
+    bool finish_open(esp_err_t result, uint32_t started_ms);
     bool write_all(const char *data, size_t len,
                    const BackgroundOperationControl *operation);
     bool write_bytes(const uint8_t *data, size_t len,
