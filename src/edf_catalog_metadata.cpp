@@ -13,6 +13,7 @@
 
 #include "air10_clock.h"
 #include "edf_clock_stamp.h"
+#include "edf_source_observations.h"
 #include "crc.h"
 #include "memory_manager.h"
 #include "report_edf.h"
@@ -159,7 +160,7 @@ static Row retry_io(Row row) {
     return row;
 }
 
-static Row inspect_file(const SdStorage::Session &session, Row row) {
+static Row inspect_file(const SdStorage::Session &session, Row row, uint32_t *opens) {
     uint8_t slot = 0;
     while (slot < SESSION_FILE_COUNT && (row.scanned & (1u << slot))) ++slot;
     if (slot == SESSION_FILE_COUNT) return row;
@@ -169,10 +170,12 @@ static Row inspect_file(const SdStorage::Session &session, Row row) {
              row.value.file_prefix, SESSION_SUFFIXES[slot]);
     bool partial = false;
     SdStorage::Reader file;
+    if (opens) ++*opens;
     if (!file.open(session, path)) {
         if (file.missing()) {
             strcat(path, ".part");
             partial = true;
+            if (opens) ++*opens;
             if (!file.open(session, path) && file.missing()) {
                 row.checked(bit);
                 return row;
@@ -378,7 +381,32 @@ void publish_session(const SessionMetadata &session) {
     portEXIT_CRITICAL(&live_mux);
 }
 
-uint32_t refresh_metadata(SdStorage::Session &session) {
+void observe_session(uint32_t index, const Entry &entry, uint8_t present,
+                     const uint32_t *sizes, uint32_t start, uint32_t end) {
+    if (!metadata_mutex || xSemaphoreTake(metadata_mutex, portMAX_DELAY) != pdTRUE) return;
+    if (history_ready && index < row_count &&
+        files_revision == SdStorage::files_revision(SdStorage::FileScope::SessionFiles) &&
+        !strcmp(rows[index].value.file_prefix, entry.file_prefix) &&
+        !strcmp(rows[index].value.therapy_day, entry.therapy_day)) {
+        Row &row = rows[index];
+        clear_files(row);
+        row.value.files_mask = present & ALL_FILES;
+        memcpy(row.value.file_sizes, sizes, sizeof(row.value.file_sizes));
+        // Only BRP, PLD and SAD contribute to the recorded time interval.
+        row.scanned = ALL_FILES & ~(present & 7);
+        if (start && end >= start) {
+            row.value.start_seconds = start;
+            row.value.end_seconds = end;
+            row.numeric_start = true;
+            row.scanned = ALL_FILES;
+        }
+        cursor = std::max(cursor, index + 1);
+        signal_alignment();
+    }
+    xSemaphoreGive(metadata_mutex);
+}
+
+uint32_t refresh_metadata(SdStorage::Session &session, uint32_t *edf_opens) {
     Status catalog;
     get_status(catalog);
     if (!catalog.ready || !SdStorage::mounted() || !SdStorage::local_access_allowed()) return 1000;
@@ -457,7 +485,9 @@ uint32_t refresh_metadata(SdStorage::Session &session) {
             xSemaphoreGive(metadata_mutex);
         }
     } else {
-        const Row result = inspect_file(session, selected_row);
+        const Row result = inspect_file(session, selected_row, edf_opens);
+        if (result.scanned == ALL_FILES && result.numeric_start && session.valid())
+            Sources::save_coverage(session, selected, result.value);
         const bool valid = session.valid();
         session.end();
         if (!valid) return 0;
@@ -648,7 +678,8 @@ PageResult copy_page(const char *since, Page &out, const char *cursor, uint32_t 
 
 namespace EdfCatalog {
 void publish_session(const SessionMetadata &) {}
-uint32_t refresh_metadata(SdStorage::Session &) { return UINT32_MAX; }
+void observe_session(uint32_t, const Entry &, uint8_t, const uint32_t *, uint32_t, uint32_t) {}
+uint32_t refresh_metadata(SdStorage::Session &, uint32_t *) { return UINT32_MAX; }
 bool clock_window(int64_t, ClockWindow &, uint32_t, uint32_t) { return false; }
 AlignmentState alignment(uint32_t, uint32_t, Alignment &, AlignmentWait &wait) { wait = {}; return AlignmentState::Unsupported; }
 bool AlignmentWait::signalled() { return false; }

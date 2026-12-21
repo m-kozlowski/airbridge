@@ -25,6 +25,8 @@ namespace EdfCatalog::Sources {
 namespace {
 constexpr const char *PATH = "/airbridge/sources.bin";
 constexpr size_t HEADER = 64, ROW = 160;
+constexpr size_t START = 148, END = 152;
+static_assert(END + 8 == ROW);
 constexpr uint32_t LIMIT = 4096;
 struct Scan {
     uint64_t epoch = 0;
@@ -45,6 +47,7 @@ uint8_t *seen = nullptr;
 uint32_t retired = 0, proof_generation = 0, remaining = 0;
 uint32_t forced = 0, completed = 0, requested = 0;
 uint64_t verified_epoch = 0;
+uint64_t coverage_epoch = 0;
 uint32_t verified_mount = 0, verified_files = 0, verified_catalog_files = 0, verified_force = 0, verified_request = 0;
 uint32_t verified_count = 0;
 // Only resume_append carries evidence for earlier ordinals across an audit.
@@ -87,17 +90,21 @@ bool load(const SdStorage::Session &session, uint64_t at,
     missing = at + size > reader.size();
     return missing || reader.read_at(at, bytes, size);
 }
-bool store(const SdStorage::Session &session, uint64_t at,
-           const uint8_t *bytes, size_t size, bool create = false) {
-    table_reader.close();
-    ++scan.write_attempts;
-    const bool ok = session.mutate(PATH, [&](fs::FS &fs) {
+bool write_at(const SdStorage::Session &session, uint64_t at,
+              const uint8_t *bytes, size_t size, bool create = false) {
+    return session.mutate(PATH, [&](fs::FS &fs) {
         auto file = fs.open(PATH, create ? "w+" : "r+");
         if (!file || !file.seek(at)) return false;
         const bool written = SdStorage::write_exact(file, bytes, size);
         file.flush();
         return written && !file.getWriteError();
     });
+}
+bool store(const SdStorage::Session &session, uint64_t at,
+           const uint8_t *bytes, size_t size, bool create = false) {
+    table_reader.close();
+    ++scan.write_attempts;
+    const bool ok = write_at(session, at, bytes, size, create);
     if (ok) scan.written_bytes += size;
     return ok;
 }
@@ -199,12 +206,14 @@ Step begin(const SdStorage::Session &session) {
     uint8_t header[HEADER] = {};
     bool missing = false;
     if (!load(session, 0, header, sizeof(header), missing, table_reader)) return Step::Error;
+    memcpy(&coverage_epoch, header + 24, sizeof(coverage_epoch));
     const bool valid = cid && !missing && intact(header, HEADER) &&
         !memcmp(header, "ABSO", 4) && SdStorage::get_le16(header + 4) == 2 &&
         SdStorage::get_le16(header + 6) == ROW &&
         !memcmp(header + 8, card_id, sizeof(card_id));
     scan.old_valid = valid && scan.force == last_full_force;
     if (!valid) {
+        coverage_epoch = 0;
         memset(header, 0, sizeof(header));
         memcpy(header, "ABSO", 4);
         SdStorage::put_le16(header + 4, 2);
@@ -302,7 +311,8 @@ bool resume_append(const Entry &entry, uint16_t day) {
 }
 
 bool record(const SdStorage::Session &session, const Entry &entry,
-            const Observation *observed) {
+            const Observation *observed, Coverage &coverage) {
+    coverage = {};
     if (!current()) return false;
     uint32_t index = 0;
     Entry candidate;
@@ -346,6 +356,13 @@ bool record(const SdStorage::Session &session, const Entry &entry,
                 !reader.read_at(0, value, 8)) return false;
         }
         row[26] |= 1u << i;
+    }
+    // The final eight reserved bytes contain the numeric EDF time bounds.
+    // Compare the entire source identity before carrying them across boots.
+    if (reuse && coverage_epoch == scan.epoch && !memcmp(row, old, START)) {
+        coverage.start = SdStorage::get_le32(old + START);
+        coverage.end = SdStorage::get_le32(old + END);
+        memcpy(row + START, old + START, 8);
     }
     seal(row, ROW);
     const bool changed = missing || memcmp(row, old, ROW);
@@ -506,6 +523,44 @@ bool sidecar_count(const SdStorage::Session &session, uint32_t index, const Entr
     return true;
 }
 
+void save_coverage(const SdStorage::Session &session, uint32_t index,
+                   const SessionMetadata &metadata) {
+    // Only one background lease can run. Never patch a row during an audit
+    // or after the underlying session, card or mount changed.
+    if (metadata.part_mask || metadata.start_seconds <= 0 ||
+        metadata.end_seconds < metadata.start_seconds || metadata.end_seconds > UINT32_MAX ||
+        !fully_audited()) return;
+    Entry entry{};
+    memcpy(entry.therapy_day, metadata.therapy_day, sizeof(entry.therapy_day));
+    memcpy(entry.file_prefix, metadata.file_prefix, sizeof(entry.file_prefix));
+    SdStorage::Reader reader;
+    uint8_t row[ROW] = {};
+    bool absent = false;
+    if (!read_row(session, index, entry, row, reader, 0, &absent) || absent ||
+        (row[24] & 31) != metadata.files_mask) return;
+    for (size_t i = 0; i < SESSION_FILE_COUNT; ++i)
+        if (SdStorage::get_le32(row + 28 + i * 8) != metadata.file_sizes[i]) return;
+
+    const auto epoch = SdStorage::card_epoch();
+    if (coverage_epoch == epoch && SdStorage::get_le32(row + START) == metadata.start_seconds &&
+        SdStorage::get_le32(row + END) == metadata.end_seconds) return;
+    if (coverage_epoch != epoch) {
+        uint8_t header[HEADER];
+        bool missing = false;
+        if (!load(session, 0, header, HEADER, missing, reader) || missing || !intact(header, HEADER)) return;
+        reader.close();
+        memcpy(header + 24, &epoch, sizeof(epoch));
+        seal(header, HEADER);
+        if (!write_at(session, 0, header, HEADER)) { invalidate(); return; }
+        coverage_epoch = epoch;
+    }
+    reader.close();
+    SdStorage::put_le32(row + START, metadata.start_seconds);
+    SdStorage::put_le32(row + END, metadata.end_seconds);
+    seal(row, ROW);
+    if (!write_at(session, HEADER + uint64_t(index) * ROW, row, ROW)) invalidate();
+}
+
 bool read(const SdStorage::Session &session, uint32_t index,
           const Entry &entry, Key &key, SdStorage::Reader *shared, uint32_t date, bool *absent) {
     uint8_t row[ROW] = {};
@@ -527,7 +582,8 @@ void reset() {}
 void close_reader() {}
 size_t scratch_bytes() { return 0; }
 Step begin(const SdStorage::Session &) { return Step::Error; }
-bool record(const SdStorage::Session &, const Entry &, const Observation *) { return false; }
+bool record(const SdStorage::Session &, const Entry &, const Observation *, Coverage &) { return false; }
+void save_coverage(const SdStorage::Session &, uint32_t, const SessionMetadata &) {}
 bool finish(const SdStorage::Session &, bool) { return false; }
 bool fully_audited() { return false; }
 bool preserve(uint32_t) { return false; }

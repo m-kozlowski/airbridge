@@ -87,9 +87,13 @@ PageResult copy_page(const char *since, Page &out, const char *cursor = nullptr,
 void release_page(Page &page);
 // Live updates copy a fixed-size value; closing also updates the historical row.
 void publish_session(const SessionMetadata &session);
+// Apply a listing from this session's own therapy directory. Unknown times
+// leave only the listed numeric headers for the standby worker.
+void observe_session(uint32_t index, const Entry &entry, uint8_t present,
+                     const uint32_t *sizes, uint32_t start, uint32_t end);
 // One EDF or STR chunk per turn. Zero continues immediately, UINT32_MAX
 // waits for changed inputs. Keep the same session for an SD admission retry.
-uint32_t refresh_metadata(SdStorage::Session &session);
+uint32_t refresh_metadata(SdStorage::Session &session, uint32_t *edf_opens = nullptr);
 
 // EDF civil seconds minus ESP seconds for this instant. When no recorded
 // session covers it, the caller uses its local timezone, not a guessed anchor.

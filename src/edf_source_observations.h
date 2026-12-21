@@ -19,17 +19,25 @@ struct Observation {
     char prefix[16] = {};
     uint32_t sizes[10] = {}, modified[10] = {};
     uint16_t present = 0;
+    uint8_t partial = 0;
     uint32_t brp_modified = 0;
 };
 
+struct Coverage {
+    uint32_t start = 0, end = 0;
+};
+
 enum class Step : uint8_t { Ready, Error };
-// All mutation APIs below run only on the recorder worker, with an SD session.
+// The recorder owns the audit. Only the metadata worker fills missing
+// coverage, under a background lease after the audit has finished.
 void reset();
 void close_reader();
 size_t scratch_bytes();
 Step begin(const SdStorage::Session &session);
 bool record(const SdStorage::Session &session, const Entry &entry,
-            const Observation *observed);
+            const Observation *observed, Coverage &coverage);
+void save_coverage(const SdStorage::Session &session, uint32_t index,
+                   const SessionMetadata &metadata);
 bool finish(const SdStorage::Session &session, bool full_listing);
 bool fully_audited();
 // Recorder only. A copy in another day or an unfinished recovery file

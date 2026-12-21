@@ -2115,7 +2115,10 @@ static bool observe_source(const SdStorage::Reader::Entry &entry) {
         strcpy(item[slot].prefix, prefix);
     }
     item += slot;
-    if (*tail) return true; // Keep this prefix; only finalized files describe sources.
+    if (*tail) {
+        if (!crc && !strcasecmp(tail, ".part")) item->partial |= 1u << file;
+        return true;
+    }
     if (!crc && file == 0) item->brp_modified = entry.modified;
     if (crc) file += EdfCatalog::SESSION_FILE_COUNT;
     item->present |= 1u << file;
@@ -2304,7 +2307,11 @@ static bool audit_slice() {
             // Copies in another day cannot describe the catalogued sources.
             if (found == EdfCatalog::Lookup::Found) {
                 if (observed.present && !strcmp(entry.therapy_day, audit.days->name)) {
-                    if (!EdfCatalog::Sources::record(audit.lease, entry, &observed)) return false;
+                    EdfCatalog::Sources::Coverage coverage;
+                    if (!EdfCatalog::Sources::record(audit.lease, entry, &observed, coverage)) return false;
+                    if (!(observed.partial & ~observed.present))
+                        EdfCatalog::observe_session(ordinal, entry, observed.present, observed.sizes,
+                                                    coverage.start, coverage.end);
                 } else if (!EdfCatalog::Sources::preserve(ordinal)) return false;
             }
             audit.import_checked = false;
@@ -4607,14 +4614,15 @@ static bool metadata_allowed() {
     portEXIT_CRITICAL(&status_mux);
     return idle && storage_ready && AirSenseState::local_background_allowed() &&
         SdStorage::local_access_allowed() && SdStorage::mounted() &&
-        !Air10Clock::background_work_pending() && !Air10Stream::requested_pending();
+        !Air10Clock::background_work_pending() && !Air10Stream::requested_pending() &&
+        (EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed());
 }
 
 static void metadata_task(void *) {
     SdStorage::Session session;
     session.set_admission_notify([](void *task) { xTaskNotifyGive(static_cast<TaskHandle_t>(task)); },
                                  xTaskGetCurrentTaskHandle());
-    uint32_t started = 0, turns = 0;
+    uint32_t started = 0, turns = 0, opens = 0;
     for (;;) {
         if (!metadata_enabled || !metadata_allowed()) {
             metadata_enabled = false;
@@ -4623,7 +4631,7 @@ static void metadata_task(void *) {
             continue;
         }
         if (!started) started = millis();
-        const auto wait = EdfCatalog::refresh_metadata(session);
+        const auto wait = EdfCatalog::refresh_metadata(session, &opens);
         if (!wait) {
             ++turns;
             continue;
@@ -4632,11 +4640,12 @@ static void metadata_task(void *) {
             session.end();
             if (turns) {
                 Log::logf(CAT_EDF, LOG_DEBUG,
-                          "metadata scan turns=%lu elapsed_ms=%lu uptime_ms=%lu stack_free=%u\n",
+                          "metadata scan turns=%lu elapsed_ms=%lu uptime_ms=%lu stack_free=%u edf_opens=%lu\n",
                           static_cast<unsigned long>(turns), static_cast<unsigned long>(millis() - started),
-                          static_cast<unsigned long>(millis()), unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+                          static_cast<unsigned long>(millis()), unsigned(uxTaskGetStackHighWaterMark(nullptr)),
+                          static_cast<unsigned long>(opens));
             }
-            started = turns = 0;
+            started = turns = opens = 0;
         }
         ulTaskNotifyTake(pdTRUE, wait == UINT32_MAX ? portMAX_DELAY : std::max<TickType_t>(1, pdMS_TO_TICKS(wait)));
     }
@@ -4734,17 +4743,20 @@ static void recorder_task(void *) {
 
 void tick_metadata() {
     if (!metadata_task_handle) return;
-    static uint32_t catalog = 0, files = 0, str = 0;
+    static uint32_t catalog = 0, files = 0, str = 0, audit = 0;
     const bool allowed = metadata_allowed();
     const bool changed = metadata_enabled.exchange(allowed) != allowed;
     if (allowed) {
         const auto revision = EdfCatalog::revision();
         const auto sessions = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
         const auto summary = SdStorage::files_revision(SdStorage::FileScope::Str);
-        if (!changed && catalog == revision && files == sessions && str == summary) return;
+        const auto sources = EdfCatalog::Sources::revision();
+        if (!changed && catalog == revision && files == sessions && str == summary && audit == sources)
+            return;
         catalog = revision;
         files = sessions;
         str = summary;
+        audit = sources;
     } else if (!changed) return;
     xTaskNotifyGive(metadata_task_handle);
 }
