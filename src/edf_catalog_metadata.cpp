@@ -52,6 +52,8 @@ static uint32_t reload_revision = 0;
 static SemaphoreHandle_t metadata_mutex = nullptr;
 static Row *rows = nullptr;
 static uint32_t row_count = 0, catalog_generation = 0;
+// Walk backwards once. Revisit deferred rows when the first retry falls due.
+static uint32_t cursor = 0, retry_cursor = 0, retry_at = 0;
 static uint32_t files_revision = 0;
 static bool history_ready = false;
 static uint32_t alignment_notice = 0;
@@ -276,7 +278,10 @@ static void files_changed(const char *path, const char *destination, uint32_t re
             return affects_session(path, value) || (destination && affects_session(destination, value));
         };
         for (uint32_t i = 0; i < row_count; ++i) {
-            if (affected(rows[i].value)) clear_files(rows[i]);
+            if (affected(rows[i].value)) {
+                clear_files(rows[i]);
+                cursor = std::max(cursor, i + 1);
+            }
         }
         portENTER_CRITICAL(&live_mux);
         if (live.present && live.files_revision == files_revision) {
@@ -306,6 +311,8 @@ void catalog_reloaded(uint32_t count, uint32_t generation, bool (*read_entry)(ui
     const Row tail = row_count == count + 1 && !reset ? rows[count] : Row{};
     ++reload_revision;
     history_ready = resize_rows(count);
+    cursor = row_count;
+    retry_cursor = 0;
     for (uint32_t i = 0; history_ready && i < count; ++i) {
         Entry entry;
         history_ready = read_entry(i, entry);
@@ -333,7 +340,10 @@ void catalog_committed(uint32_t index, const Entry &entry, uint32_t count, uint3
     ++reload_revision;
     if (history_ready && files_revision == SdStorage::files_revision(SdStorage::FileScope::SessionFiles)) {
         history_ready = resize_rows(count) && index < row_count;
-        if (history_ready) set_entry(rows[index], entry, false);
+        if (history_ready) {
+            set_entry(rows[index], entry, false);
+            cursor = std::max(cursor, index + 1);
+        }
     } else history_ready = false;
     catalog_generation = generation;
     signal_alignment();
@@ -368,24 +378,24 @@ void publish_session(const SessionMetadata &session) {
     portEXIT_CRITICAL(&live_mux);
 }
 
-void refresh_metadata() {
+uint32_t refresh_metadata(SdStorage::Session &session) {
     Status catalog;
     get_status(catalog);
-    if (!catalog.ready || !SdStorage::mounted() || !SdStorage::local_access_allowed()) return;
+    if (!catalog.ready || !SdStorage::mounted() || !SdStorage::local_access_allowed()) return 1000;
 
     bool rebuild = !metadata_mutex;
-    if (metadata_mutex && xSemaphoreTake(metadata_mutex, 0) == pdTRUE) {
+    if (metadata_mutex && xSemaphoreTake(metadata_mutex, portMAX_DELAY) == pdTRUE) {
         rebuild = !history_ready || catalog_generation != catalog.generation ||
             files_revision != SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
         xSemaphoreGive(metadata_mutex);
-    } else if (metadata_mutex) return;
+    }
     // Retry an optional allocation failure without rereading the persisted catalog.
-    if (rebuild && !Metadata::rebuild_projection()) return;
-    if (!metadata_mutex) return;
+    if (rebuild && !Metadata::rebuild_projection()) return 1000;
+    if (!metadata_mutex) return 1000;
     const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
     const uint32_t str_files = SdStorage::files_revision(SdStorage::FileScope::Str);
-    if (xSemaphoreTake(metadata_mutex, 0) != pdTRUE) return;
-    if (!history_ready || files_revision != files) { xSemaphoreGive(metadata_mutex); return; }
+    if (xSemaphoreTake(metadata_mutex, portMAX_DELAY) != pdTRUE) return 1000;
+    if (!history_ready || files_revision != files) { xSemaphoreGive(metadata_mutex); return 1000; }
     const uint32_t reload = reload_revision;
     if (str_files_revision != str_files) {
         str_known = false;
@@ -393,37 +403,52 @@ void refresh_metadata() {
         str_files_revision = str_files;
         reset_str_read();
     }
-    const bool read_str = !str_known && (!str_retry_at || int32_t(millis() - str_retry_at) >= 0);
-    uint32_t selected = row_count;
-    if (!read_str) {
-        for (uint32_t i = row_count; i; --i) {
-            if (rows[i - 1].scanned != ALL_FILES &&
-                ((!rows[i - 1].retry_at && !rows[i - 1].io_backoff) ||
-                 int32_t(millis() - rows[i - 1].retry_at) >= 0)) {
-                selected = i - 1;
-                break;
-            }
-        }
+    const uint32_t now = millis();
+    const bool read_str = !str_known && (!str_retry_at || int32_t(now - str_retry_at) >= 0);
+    if (retry_cursor && int32_t(now - retry_at) >= 0) {
+        cursor = std::max(cursor, retry_cursor);
+        retry_cursor = 0;
     }
-    const bool inspect = selected < row_count;
+    while (!read_str && cursor) {
+        const Row &row = rows[cursor - 1];
+        if (row.scanned != ALL_FILES) {
+            if ((!row.retry_at && !row.io_backoff) || int32_t(now - row.retry_at) >= 0) break;
+            if (!retry_cursor || int32_t(row.retry_at - retry_at) < 0) retry_at = row.retry_at;
+            retry_cursor = std::max(retry_cursor, cursor);
+        }
+        --cursor;
+    }
+    if (!read_str && !cursor) {
+        const uint32_t wait = std::min(str_known ? UINT32_MAX : str_retry_at - now,
+                                       retry_cursor ? retry_at - now : UINT32_MAX);
+        xSemaphoreGive(metadata_mutex);
+        return wait;
+    }
+    const uint32_t selected = read_str ? row_count : cursor - 1;
     Row selected_row;
-    if (inspect) selected_row = rows[selected];
+    if (!read_str) selected_row = rows[selected];
     xSemaphoreGive(metadata_mutex);
 
-    if (!read_str && !inspect) return;
-    static SdStorage::Session session;
-    if (!session.begin(SdStorage::Access::BackgroundOnRelease)) return;
+    if (!session.begin(SdStorage::Access::BackgroundOnRelease)) {
+        const auto retry = session.admission_retry_ms();
+        return retry ? retry : UINT32_MAX;
+    }
     if (read_str) {
         StrMetadata result;
         const auto step = read_str_turn(session, result);
+        const bool valid = session.valid();
         session.end();
+        if (!valid) {
+            reset_str_read();
+            return 0;
+        }
         if (step == StrRead::Failed) {
             reset_str_read();
             str_retry_at = millis() + 1000;
         }
         if (str_files != SdStorage::files_revision(SdStorage::FileScope::Str)) {
             reset_str_read();
-            return;
+            return 0;
         }
         if (step == StrRead::Ready && xSemaphoreTake(metadata_mutex, portMAX_DELAY) == pdTRUE) {
             str_metadata = result;
@@ -433,7 +458,9 @@ void refresh_metadata() {
         }
     } else {
         const Row result = inspect_file(session, selected_row);
+        const bool valid = session.valid();
         session.end();
+        if (!valid) return 0;
         if (xSemaphoreTake(metadata_mutex, portMAX_DELAY) == pdTRUE) {
             if (reload == reload_revision && selected < row_count && rows[selected].scanned != ALL_FILES &&
                 files == SdStorage::files_revision(SdStorage::FileScope::SessionFiles)) {
@@ -443,6 +470,7 @@ void refresh_metadata() {
             xSemaphoreGive(metadata_mutex);
         }
     }
+    return 0;
 }
 
 static bool project(const Row &row, int64_t anchor, Alignment &out) {
@@ -620,7 +648,7 @@ PageResult copy_page(const char *since, Page &out, const char *cursor, uint32_t 
 
 namespace EdfCatalog {
 void publish_session(const SessionMetadata &) {}
-void refresh_metadata() {}
+uint32_t refresh_metadata(SdStorage::Session &) { return UINT32_MAX; }
 bool clock_window(int64_t, ClockWindow &, uint32_t, uint32_t) { return false; }
 AlignmentState alignment(uint32_t, uint32_t, Alignment &, AlignmentWait &wait) { wait = {}; return AlignmentState::Unsupported; }
 bool AlignmentWait::signalled() { return false; }

@@ -7,6 +7,8 @@
 #include "json_cursor.h"
 #include "wifi_setup.h"
 
+namespace SdStorage { class Session; }
+
 namespace EdfCatalog {
 
 enum EntryFlags : uint8_t {
@@ -85,8 +87,9 @@ PageResult copy_page(const char *since, Page &out, const char *cursor = nullptr,
 void release_page(Page &page);
 // Live updates copy a fixed-size value; closing also updates the historical row.
 void publish_session(const SessionMetadata &session);
-// Standby worker only. One background SD turn per EDF or STR chunk.
-void refresh_metadata();
+// One EDF or STR chunk per turn. Zero continues immediately, UINT32_MAX
+// waits for changed inputs. Keep the same session for an SD admission retry.
+uint32_t refresh_metadata(SdStorage::Session &session);
 
 // EDF civil seconds minus ESP seconds for this instant. When no recorded
 // session covers it, the caller uses its local timezone, not a guessed anchor.

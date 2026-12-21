@@ -11,6 +11,7 @@
 #include <Arduino.h>
 #include <FS.h>
 #include <algorithm>
+#include <atomic>
 #include <esp_heap_caps.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
@@ -144,6 +145,8 @@ static StaticQueue_t raw_queue_state;
 static uint8_t *raw_queue_storage = nullptr;
 static uint16_t raw_queue_capacity = 0;
 static TaskHandle_t recorder_task_handle = nullptr;
+static TaskHandle_t metadata_task_handle = nullptr;
+static std::atomic<bool> metadata_enabled{false};
 static uart_frame_listener_t frame_listener = -1;
 static volatile bool capture_active = false;
 static volatile bool therapy_start_pending = false;
@@ -153,7 +156,7 @@ static uint32_t recording_therapy_on_ms = 0;
 static ControlEvent latest_stop = {};
 static uint32_t next_start_ms = 0;
 static uint32_t next_recording_state_ms = 0;
-static bool storage_ready = false;
+static std::atomic<bool> storage_ready{false};
 static bool journals_deferred = false;
 static uint32_t journal_retry_ms = 0, journal_retry_at = 0;
 static uint32_t next_storage_ms = 0;
@@ -2239,7 +2242,13 @@ static bool audit_slice() {
             }
             if (end) {
                 if (!audit.root_done) audit.full_listing = true;
-                end_audit_read(); audit.listed = true; ++audit.progress; break;
+                // Recovery needs direct access. Otherwise use the rest of
+                // this bounded turn for the observations and next directory.
+                if (audit.partials || audit.sessions) end_audit_read();
+                else audit.reader.close();
+                audit.listed = true;
+                ++audit.progress;
+                break;
             }
             if (!audit_item(entry)) return false;
             audit.cursor = next;
@@ -2303,6 +2312,7 @@ static bool audit_slice() {
             ++audit.progress;
             return true;
         }
+        EdfCatalog::Sources::close_reader();
         if (audit.source_more) {
             for (uint32_t i = 0; i < audit.observation_count; ++i)
                 if (strcmp(audit.observations[i].prefix, audit.source_after) > 0)
@@ -2316,7 +2326,6 @@ static bool audit_slice() {
         }
         audit.source_at = audit.observation_count = 0;
         audit.source_after[0] = 0;
-        end_audit_read();
         ++audit.summary.days;
         if (!EdfCatalog::Sources::finish_day(audit.days->name)) return false;
         pop_item(audit.days);
@@ -4578,6 +4587,48 @@ static void poll_recording_state() {
     else if (!zle && wanted) request_stop();
 }
 
+static bool metadata_allowed() {
+    portENTER_CRITICAL(&status_mux);
+    const bool idle = !status.active && !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE);
+    portEXIT_CRITICAL(&status_mux);
+    return idle && storage_ready && AirSenseState::local_background_allowed() &&
+        SdStorage::local_access_allowed() && SdStorage::mounted() &&
+        !Air10Clock::background_work_pending() && !Air10Stream::requested_pending();
+}
+
+static void metadata_task(void *) {
+    SdStorage::Session session;
+    session.set_admission_notify([](void *task) { xTaskNotifyGive(static_cast<TaskHandle_t>(task)); },
+                                 xTaskGetCurrentTaskHandle());
+    uint32_t started = 0, turns = 0;
+    for (;;) {
+        if (!metadata_enabled || !metadata_allowed()) {
+            metadata_enabled = false;
+            session.end();
+            ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+            continue;
+        }
+        if (!started) started = millis();
+        const auto wait = EdfCatalog::refresh_metadata(session);
+        if (!wait) {
+            ++turns;
+            continue;
+        }
+        if (wait == UINT32_MAX) {
+            session.end();
+            if (turns) {
+                Log::logf(CAT_EDF, LOG_DEBUG,
+                          "metadata scan turns=%lu elapsed_ms=%lu uptime_ms=%lu stack_free=%u\n",
+                          static_cast<unsigned long>(turns), static_cast<unsigned long>(millis() - started),
+                          static_cast<unsigned long>(millis()), unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+            }
+            started = turns = 0;
+        }
+        ulTaskNotifyTake(pdTRUE, wait == UINT32_MAX ? portMAX_DELAY : std::max<TickType_t>(1, pdMS_TO_TICKS(wait)));
+    }
+}
+
 static void recorder_task(void *) {
     while (true) {
         if (post_processing_cancelled() || (!status.pending_str &&
@@ -4661,20 +4712,45 @@ static void recorder_task(void *) {
             }
             trace_recorder_step(step_started, "str_refresh", true);
             cleanup_pending_import();
-            if (AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
-                !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
-                !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) &&
-                !Air10Clock::background_work_pending() && !Air10Stream::requested_pending())
-                EdfCatalog::refresh_metadata();
-            trace_recorder_step(step_started, "pending_cleanup_and_metadata", true);
+            trace_recorder_step(step_started, "pending_cleanup", true);
         }
     }
 }
 
 }  // namespace
 
+void tick_metadata() {
+    if (!metadata_task_handle) return;
+    static uint32_t catalog = 0, files = 0, str = 0;
+    const bool allowed = metadata_allowed();
+    const bool changed = metadata_enabled.exchange(allowed) != allowed;
+    if (allowed) {
+        const auto revision = EdfCatalog::revision();
+        const auto sessions = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
+        const auto summary = SdStorage::files_revision(SdStorage::FileScope::Str);
+        if (!changed && catalog == revision && files == sessions && str == summary) return;
+        catalog = revision;
+        files = sessions;
+        str = summary;
+    } else if (!changed) return;
+    xTaskNotifyGive(metadata_task_handle);
+}
+
+static void start_metadata_task() {
+    if (metadata_task_handle) return;
+    for (const auto cap : {MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL}) {
+        if (xTaskCreatePinnedToCoreWithCaps(metadata_task, "edf_meta", 4096, nullptr, 1,
+                &metadata_task_handle, 1, cap | MALLOC_CAP_8BIT) == pdPASS) return;
+    }
+    metadata_task_handle = nullptr;
+    Log::logf(CAT_EDF, LOG_WARN, "metadata task allocation failed\n");
+}
+
 void init() {
-    if (status.ready) return;
+    if (status.ready) {
+        start_metadata_task();
+        return;
+    }
     raw_queue_capacity = RAW_QUEUE_CAPACITY_PSRAM;
     raw_queue_storage = static_cast<uint8_t *>(aircannect::Memory::alloc_large(
         sizeof(RawFrame) * raw_queue_capacity, false));
@@ -4731,6 +4807,7 @@ void init() {
     portENTER_CRITICAL(&status_mux);
     status.ready = true;
     portEXIT_CRITICAL(&status_mux);
+    start_metadata_task();
     Log::logf(CAT_EDF, LOG_DEBUG,
               "recorder ready queue=%u (%s)\n",
               raw_queue_capacity,
@@ -4803,6 +4880,7 @@ void get_status(Status &out) {
 namespace EdfRecorder {
 
 void init() {}
+void tick_metadata() {}
 void therapy_started() {}
 void request_stop() {}
 bool begin_clock_write(const char **reason) {

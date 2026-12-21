@@ -232,6 +232,7 @@ void loop() {
     SleepReport::tick();
 
 #if AB_STORAGE_HAS_SDCARD
+    EdfRecorder::tick_metadata();
     static uint32_t recorder_retry_ms = 0;
     if (millis() - recorder_retry_ms >= 5000) {
         recorder_retry_ms = millis();

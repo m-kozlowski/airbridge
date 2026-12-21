@@ -28,6 +28,8 @@ struct Status {
 };
 
 void init();
+// Signal the catalog worker on changes in standby access or file revisions.
+void tick_metadata();
 // Detailed capture follows ZLE; system standby/connection loss can also stop it.
 void therapy_started();
 void request_stop();
