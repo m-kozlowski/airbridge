@@ -135,9 +135,9 @@ const char *engine_name(Engine engine);
 void request_backlog_refresh(bool files_changed = false);
 uint32_t revision();
 PublicationStamp publication_stamp();
-// Includes queued exports and connection tests. Only active transfers block manual OTA.
-bool busy();
-bool transfer_active();
+bool busy();             // Includes queued exports and connection tests.
+bool work_ready();       // Ready or active work takes priority over scheduled checks.
+bool transfer_active();  // Only a reserved transfer blocks manual ESP updates.
 void get_status(Status &out);
 void get_sleephq_status(SleepHqStatus &out);
 const char *action_blocked(Engine engine, Action action);

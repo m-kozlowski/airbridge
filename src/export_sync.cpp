@@ -9,6 +9,7 @@
 #if AB_STORAGE_HAS_SDCARD
 
 #include <algorithm>
+#include <atomic>
 #include <Arduino.h>
 #include <FS.h>
 #include <WiFi.h>
@@ -218,7 +219,11 @@ static bool backfill_idle = false;
 
 // Worker-owned diagnostics survive cooperative retries without retaining I/O.
 static ExportProgress export_progress[size_t(Engine::Count)];
-static bool running_transfer = false;
+
+// Only the export worker advances this state. A queued request alone has
+// no claim on the network while it waits for standby, a report or the card.
+enum class Transfer : uint8_t { Waiting, Ready, Active };
+static std::atomic<Transfer> transfer{Transfer::Waiting};
 
 static void publish_activity(Engine engine, const char *phase, const char *wait,
                              const char *file = nullptr);
@@ -2486,11 +2491,21 @@ static bool take_idle_backfill(Request &request) {
     return false;
 }
 
-// Announce first, so whichever owner starts second sees the first.
+static bool network_ready() {
+    return AirSenseState::device_standby() && WiFi.status() == WL_CONNECTED;
+}
+
 static bool claim_transfer() {
-    __atomic_store_n(&running_transfer, true, __ATOMIC_RELEASE);
+    // Let a scheduled check yield without claiming an active transfer.
+    // A connection test can also reach this point to report lost standby.
+    const auto intent = network_ready() ? Transfer::Ready : Transfer::Waiting;
+    transfer = intent;
+    if (OtaManager::esp_busy()) return false;
+
+    // A manual update can still start between the check and the reservation.
+    transfer = Transfer::Active;
     if (!OtaManager::esp_busy()) return true;
-    __atomic_store_n(&running_transfer, false, __ATOMIC_RELEASE);
+    transfer = intent;
     return false;
 }
 
@@ -2531,11 +2546,11 @@ static void export_task(void *) {
             while (!generation_aborted(request.generation)) {
                 if (claim_transfer()) {
                     run_check(request);
-                    __atomic_store_n(&running_transfer, false, __ATOMIC_RELEASE);
                     break;
                 }
                 vTaskDelay(pdMS_TO_TICKS(100));
             }
+            transfer = Transfer::Waiting;
             continue;
         }
         while (request.kind != RequestKind::IdleBackfill && (WiFi.status() != WL_CONNECTED ||
@@ -2549,14 +2564,12 @@ static void export_task(void *) {
             continue;
         }
 
-        const uint32_t preparation = request.kind == RequestKind::PostTherapy && request.engine == Engine::Count
-            ? EdfReport::prepare_before_export(request.entry.therapy_day) : 0;
-        const uint32_t preparation_started = millis();
-        while (!request_aborted(request)) {
-            const bool preparing = EdfReport::preparation_pending(preparation) &&
-                uint32_t(millis() - preparation_started) < 60000;
-            if (!preparing) break;
-            vTaskDelay(pdMS_TO_TICKS(100));
+        if (request.kind == RequestKind::PostTherapy && request.engine == Engine::Count) {
+            uint32_t preparation = 0;
+            const uint32_t started = millis();
+            while (!request_aborted(request) && uint32_t(millis() - started) < 60000 &&
+                   EdfReport::preparation_pending(request.entry.therapy_day, preparation))
+                vTaskDelay(pdMS_TO_TICKS(100));
         }
         if (request_aborted(request)) {
             settle_request(request);
@@ -2572,8 +2585,7 @@ static void export_task(void *) {
             auto &progress = begin_export_progress(selected);
             progress.queued = false;
             while (!request_aborted(selected)) {
-                const bool ready = WiFi.status() == WL_CONNECTED &&
-                    AirSenseState::device_standby();
+                const bool ready = network_ready();
                 const bool local = SdStorage::local_access_allowed();
                 const bool readers = SdStorage::waiting_for_readers();
                 check_waiting_exports();
@@ -2590,14 +2602,20 @@ static void export_task(void *) {
                 }
                 if (!claim_transfer()) {
                     storage.end();
-                    if (selected.kind == RequestKind::IdleBackfill) break;
-                    do {
-                        vTaskDelay(pdMS_TO_TICKS(100));
-                    } while (!request_aborted(selected) && OtaManager::esp_busy());
+                    const bool idle = selected.kind == RequestKind::IdleBackfill;
+                    if (!idle) {
+                        do {
+                            vTaskDelay(pdMS_TO_TICKS(100));
+                        } while (!request_aborted(selected) && network_ready() &&
+                                 SdStorage::local_access_allowed() && SdStorage::mounted() &&
+                                 OtaManager::esp_busy());
+                    }
+                    transfer = Transfer::Waiting;
+                    if (idle) break;
                     continue;
                 }
                 const RunResult result = engine.run(selected);
-                __atomic_store_n(&running_transfer, false, __ATOMIC_RELEASE);
+                transfer = Transfer::Waiting;
                 const bool yielded = result == RunResult::Yielded && storage.valid() &&
                     !request_aborted(selected);
                 storage.end();
@@ -2779,8 +2797,12 @@ PublicationStamp publication_stamp() {
         __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)};
 }
 
+bool work_ready() {
+    return transfer.load() != Transfer::Waiting;
+}
+
 bool transfer_active() {
-    return __atomic_load_n(&running_transfer, __ATOMIC_ACQUIRE);
+    return transfer.load() == Transfer::Active;
 }
 
 bool busy() {
@@ -2859,6 +2881,7 @@ void init() {}
 uint32_t revision() { return 0; }
 PublicationStamp publication_stamp() { return {}; }
 bool busy() { return false; }
+bool work_ready() { return false; }
 bool transfer_active() { return false; }
 void therapy_started() {}
 bool request_post_therapy(const EdfCatalog::Entry &) { return false; }

@@ -195,7 +195,7 @@ bool check_interrupted_locked() {
     }
     runtime.therapy_active = therapy;
     if (!check) return false;
-    if (therapy || (!check->manual && (ExportSync::busy() || report_delay_locked(false))))
+    if (therapy || (!check->manual && (ExportSync::work_ready() || report_delay_locked(false))))
         check->interrupted = true;
     return check->interrupted;
 }
@@ -210,7 +210,7 @@ bool automatic_check_due_locked(const char *blocked = nullptr) {
     if (!runtime.report_wait_since_ms) runtime.report_wait_since_ms = runtime.next_check_ms;
     if (runtime.therapy_active) blocked = "waiting_therapy";
     else if (runtime.resume_checks_ms) blocked = "waiting_post_therapy";
-    else if (ExportSync::busy()) blocked = "waiting_export";
+    else if (ExportSync::work_ready()) blocked = "waiting_export";
     else if (!blocked) blocked = report_delay_locked(true);
     if (blocked) check_timing.enter(blocked);
     return !blocked;
@@ -356,7 +356,7 @@ void check_task(void *argument) {
 
 // Called with the OTA mutex held and OP_CHECK reserved.
 const char *launch_check(bool manual) {
-    if (!manual && (ExportSync::busy() || report_delay_locked(true))) return "background_work_active";
+    if (!manual && (ExportSync::work_ready() || report_delay_locked(true))) return "background_work_active";
     check_timing.enter(manual ? "manual" : "scheduled");
     const auto tls = aircannect::TlsMemory::status();
     const bool external = tls.installed && tls.psram_enabled;

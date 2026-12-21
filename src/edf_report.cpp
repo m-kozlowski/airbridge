@@ -6861,36 +6861,37 @@ void session_closed(uint16_t day) {
     if (wake) xSemaphoreGive(wake);
 }
 
+// Caller holds status_mux. A result stays published even while the worker
+// holds the job mutex for unrelated work.
+static bool job_pending_locked(uint32_t id) {
+    for (size_t i = 0; id && i < jobs.count; ++i)
+        if (status.jobs.ids[i] == id) return status.jobs.pending() & (uint32_t(1) << i);
+    return false;
+}
+
 bool closed_session_pending() {
     const auto mount = SdStorage::mount_revision();
     portENTER_CRITICAL(&status_mux);
     bool pending = false;
     if (worker_task && status.available && closed_mount == mount) {
-        pending = closed_day != 0;
-        for (size_t i = 0; closed_job && i < jobs.count; ++i) {
-            if (status.jobs.ids[i] != closed_job) continue;
-            pending = status.jobs.pending() & (uint32_t(1) << i);
-            break;
-        }
+        pending = closed_day || job_pending_locked(closed_job);
         if (!pending) closed_job = 0;
     }
     portEXIT_CRITICAL(&status_mux);
     return pending;
 }
 
-uint32_t prepare_before_export(const char *therapy_day) {
-    Request request; request.action = Action::Prepare;
-    if (!therapy_day || !catalog_day(therapy_day, request.day)) return 0;
-    uint32_t id = 0;
-    return submit(request, id) ? id : 0;
-}
-
-bool preparation_pending(uint32_t id) {
-    if (!id || !mutex || xSemaphoreTake(mutex, 0) != pdTRUE) return false;
-    bool pending = false;
-    for (const auto &job : jobs) if (job.id == id)
-        pending = job.state == JobState::Queued || job.state == JobState::Running;
-    unlock_jobs();
+bool preparation_pending(const char *therapy_day, uint32_t &id) {
+    if (!id) {
+        Request request;
+        request.action = Action::Prepare;
+        if (!therapy_day || !catalog_day(therapy_day, request.day)) return false;
+        const char *error = nullptr;
+        if (!submit(request, id, &error)) return error && !strcmp(error, "busy");
+    }
+    portENTER_CRITICAL(&status_mux);
+    const bool pending = job_pending_locked(id);
+    portEXIT_CRITICAL(&status_mux);
     return pending;
 }
 
@@ -7042,8 +7043,7 @@ bool submit(const Request &, uint32_t &, const char **error) {
 void cancel(uint32_t) {}
 void session_closed(uint16_t) {}
 bool closed_session_pending() { return false; }
-uint32_t prepare_before_export(const char *) { return 0; }
-bool preparation_pending(uint32_t) { return false; }
+bool preparation_pending(const char *, uint32_t &) { return false; }
 StorageBrowser::StartResult open_artifact(const char *, const char *, bool, StorageBrowser::Request &,
     StorageBrowser::Ready, std::weak_ptr<StorageBrowser::Transfer> &) {
     return StorageBrowser::StartResult::Unavailable;
