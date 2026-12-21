@@ -766,7 +766,7 @@ static bool write_state_marker(const SmbConfig &config,
 
 static bool state_marker_exists(const SmbConfig &config,
                                 const EdfCatalog::Entry &entry,
-                                ExportRecords::BacklogReceipts *receipts = nullptr) {
+                                ExportRecords::SessionReceipts *receipts = nullptr) {
     char directory[48];
     char path[80];
     if (!state_marker_path(config, entry.file_prefix, directory, sizeof(directory),
@@ -1133,10 +1133,11 @@ static bool smb_oximetry(const SmbConfig &config, StorageSmbClient &client, uint
 // A hit advances over a contiguous catalog span. Late imports can make a
 // month noncontiguous; the same proof covers every span of that month.
 static bool skip_complete_month(uint32_t &remaining, uint32_t &first, bool smb,
-                                uint32_t account, uint32_t generation) {
+                                uint32_t account, uint32_t generation,
+                                ExportRecords::SessionReceipts &receipts) {
     if (remaining > first) return false;
     ExportRecords::MonthProof proof;
-    const bool complete = proof.inspect(storage, smb, account, remaining - 1, generation);
+    const bool complete = proof.inspect(storage, smb, account, remaining - 1, generation, &receipts);
     first = proof.span.first;
     if (complete) remaining = first + 1;
     return complete;
@@ -1200,6 +1201,7 @@ static bool run_smb(const Request &request, RunContext &run) {
     uint32_t waiting_sessions = 0;
     run.sd_phase = "sessions";
     if (success && request.kind != RequestKind::Oximetry) {
+        ExportRecords::SessionReceipts receipts;
         const bool single = request.kind == RequestKind::PostTherapy;
         uint32_t first = catalog.entries;
         const uint32_t candidates = single ? unsigned(request.entry.file_prefix[0] != 0) : catalog.entries;
@@ -1210,7 +1212,8 @@ static bool run_smb(const Request &request, RunContext &run) {
                 success = false;
                 break;
             }
-            if (!single && skip_complete_month(i, first, true, endpoint_hash(config), catalog.generation)) continue;
+            if (!single && skip_complete_month(i, first, true, endpoint_hash(config),
+                                               catalog.generation, receipts)) continue;
             uint32_t ordinal = i - 1;
             EdfCatalog::Entry entry = {};
             run.progress_step = uint64_t(single ? 1 : catalog.entries - i + 1) << 32;
@@ -1228,7 +1231,7 @@ static bool run_smb(const Request &request, RunContext &run) {
                 ++waiting_sessions;
                 continue;
             }
-            if (state_marker_exists(config, entry)) continue;
+            if (state_marker_exists(config, entry, single ? nullptr : &receipts)) continue;
             invalidate_backlog_entry(ordinal, SMB_VALID);
             portENTER_CRITICAL(&status_mux);
             copy_text(status.current_day, sizeof(status.current_day), entry.therapy_day);
@@ -1241,6 +1244,7 @@ static bool run_smb(const Request &request, RunContext &run) {
                 success = false;
             }
         }
+        receipts.clear();
         if (success) {
             run.sd_phase = "smb_roots";
             run.progress_step = uint64_t(catalog.entries + 1) << 32;
@@ -1485,7 +1489,8 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     run.sleephq_progress = &progress;
     if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG && storage.valid())
         progress.network_sd_us = &run.network_sd_us;
-    SleepHqSync::Run sync(config, yield_sleephq_storage, &run);
+    ExportRecords::SessionReceipts receipts;
+    SleepHqSync::Run sync(config, yield_sleephq_storage, &run, single_day ? nullptr : &receipts);
     SleepHqSync::BacklogChanges changes = {};
     auto step = [&](auto &&action) {
         for (;;) {
@@ -1550,7 +1555,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
             break;
         }
         if (request.action != Action::Repair && skip_complete_month(i, first, false,
-                SleepHqSync::account_hash(config), catalog.generation)) continue;
+                SleepHqSync::account_hash(config), catalog.generation, receipts)) continue;
         EdfCatalog::Entry entry;
         if (!storage.run([&](fs::FS &) { return EdfCatalog::read(i - 1, entry); })) {
             copy_text(error, sizeof(error), "catalog_read");
@@ -1580,6 +1585,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         advance_export(run, 0, "day_inventory");
         success = sync_date(entry.therapy_day);
     }
+    receipts.clear();
     if (success && !single_day) success = step([&] {
         return shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
     });
@@ -1796,7 +1802,7 @@ static bool month_receipts_complete(uint32_t index, void *owner) {
         !(entry.flags & (smb ? SMB_PENDING : SHQ_PENDING));
 }
 
-static void restore_month(ExportRecords::MonthProof &proof, ExportRecords::BacklogReceipts &receipts,
+static void restore_month(ExportRecords::MonthProof &proof, ExportRecords::SessionReceipts &receipts,
                           uint32_t ordinal, bool smb, uint32_t account, uint32_t generation) {
     if (ordinal < proof.span.end || !proof.inspect(storage, smb, account, ordinal, generation, &receipts)) return;
     if (proof.span.end > backlog_entry_count) return;
@@ -1958,7 +1964,7 @@ static void refresh_backlog() {
     uint32_t shq_root_sets = 0;
     int identification_crc = -1;
     ExportRecords::MonthProof smb_month, shq_month;
-    ExportRecords::BacklogReceipts smb_receipts, shq_receipts;
+    ExportRecords::SessionReceipts smb_receipts, shq_receipts;
     const auto smb_account = endpoint_hash(smb_config);
     const auto shq_account = SleepHqSync::account_hash(shq_config);
     for (uint32_t i = 0; i < catalog.entries && (smb.known || shq.known); ++i) {

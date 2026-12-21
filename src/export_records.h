@@ -104,7 +104,7 @@ inline bool checkpoint_path(const char *legacy, char (&out)[160]) {
     return address(legacy, where) && snprintf(out, sizeof(out), "%s/ox.progress", where.account) < int(sizeof(out));
 }
 // Only ExportSync mutates receipts. External mutations use FileScope::Export.
-inline uint32_t writes = 0;
+inline uint32_t writes = 0, inflight_writes = 0;
 struct ImportProof {
     char account[80]{};
     typename Table::Engine::Bank bank;
@@ -122,6 +122,7 @@ inline bool raw_write(const SdStorage::Session &session, const Address &where,
     if (!unchanged) {
         ++writes;
         if (where.changes) where.changes->mark(where.index);
+        else if (!strcmp(where.key, "inflight.bin")) ++inflight_writes;
     }
     return ok;
 }
@@ -291,11 +292,11 @@ bool collect_month(const SdStorage::Session &sd, const char *month, Table::Work 
     return Table::scan_on(sd,month,work,visit,&collect) == State::Ready;
 }
 
-// Scoped to a single backlog count. A SleepHQ marker and its therapy-day
+// Scoped to one account and catalog pass. A SleepHQ marker and its therapy-day
 // journal can straddle a month boundary. Keep both months through that run
 // of sessions, with no open files. The two exporters together use at most
 // 86 KiB in PSRAM, released before counting oximetry.
-class BacklogReceipts {
+class SessionReceipts {
     struct Record {
         char key[21];
         uint8_t size;
@@ -336,18 +337,35 @@ class BacklogReceipts {
     unsigned next = 0;
     uint32_t mount = 0, revision = 0, serial = 0;
 
+    // The legacy SleepHQ journal belongs to the account, outside the two
+    // session months. A missing journal is the usual result.
+    uint32_t inflight_serial = 0;
+    char inflight_path[48]{};
+    State inflight = State::Failed;
+    uint8_t journal[sizeof(Record::data)]{};
+    size_t journal_size = 0;
+
     bool current() const {
         return mount == SdStorage::mount_revision() && serial == writes &&
             revision == SdStorage::files_revision(SdStorage::FileScope::Export);
     }
 
+    void discard_months() {
+        for (auto &slot : slots) slot = {};
+    }
+
     Month *lookup(const char *month) {
-        if (!current()) {
+        const auto mounted = SdStorage::mount_revision();
+        const auto edited = SdStorage::files_revision(SdStorage::FileScope::Export);
+        if (mount != mounted || revision != edited || inflight_serial != inflight_writes) {
             clear();
-            mount = SdStorage::mount_revision();
-            revision = SdStorage::files_revision(SdStorage::FileScope::Export);
-            serial = writes;
+            mount = mounted;
+            revision = edited;
+            inflight_serial = inflight_writes;
+        } else if (serial != writes) {
+            discard_months();
         }
+        serial = writes;
         for (unsigned i = 0; i < 2; ++i) {
             if (strcmp(slots[i].path, month)) continue;
             next = i ^ 1;
@@ -357,12 +375,9 @@ class BacklogReceipts {
     }
 
 public:
-    // Only the journal's readability matters to the count, once per account.
-    bool inflight_checked = false;
-
     void clear() {
-        for (auto &slot : slots) slot = {};
-        inflight_checked = false;
+        discard_months();
+        inflight_path[0] = 0;
     }
 
     Month *load(const SdStorage::Session &sd, const char *path, Table::Work &work, bool selected) {
@@ -394,8 +409,22 @@ public:
 
     State find(const SdStorage::Session &sd, const char *path, uint8_t *out, size_t capacity, size_t &size) {
         Address where;
-        if (!sd.valid() || !address(path, where) || !where.changes) return State::Failed;
+        if (!sd.valid() || !address(path, where)) return State::Failed;
         auto *slot = lookup(where.month);
+        if (!where.changes) {
+            if (strcmp(where.key, "inflight.bin") || strlen(path) >= sizeof(inflight_path))
+                return State::Failed;
+            if (strcmp(path, inflight_path)) {
+                inflight_path[0] = 0;
+                inflight = read(sd, path, journal, sizeof(journal), journal_size);
+                if (inflight == State::Ready || inflight == State::Missing) strcpy(inflight_path, path);
+            }
+            if (inflight != State::Ready) return inflight;
+            if (journal_size > capacity) return State::Invalid;
+            size = journal_size;
+            memcpy(out, journal, size);
+            return State::Ready;
+        }
         if (!slot) {
             StorageMonths::Owned<Table> work;
             if (!work.value || !prepare(sd, path, *work.value)) return State::Failed;

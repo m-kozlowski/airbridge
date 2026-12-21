@@ -8,7 +8,7 @@
 #include "sleephq_client.h"
 #include "sd_storage.h"
 
-namespace ExportRecords { class BacklogReceipts; }
+namespace ExportRecords { class SessionReceipts; }
 
 namespace SleepHqSync {
 
@@ -56,12 +56,13 @@ enum class PendingFiles : uint8_t { None, Roots, Recording };
 bool pending_files(SdStorage::Session &storage, const Config &config,
                    const EdfCatalog::Entry &entry, PendingFiles &files,
                    bool &incomplete, char *error, size_t error_size,
-                   ExportRecords::BacklogReceipts *receipts = nullptr);
+                   ExportRecords::SessionReceipts *receipts = nullptr);
 // One run owns authentication and team resolution across catalog entries.
 class Run {
 public:
     explicit Run(const Config &config, StorageYieldCallback yield = nullptr,
-                 void *yield_context = nullptr);
+                 void *yield_context = nullptr,
+                 ExportRecords::SessionReceipts *receipts = nullptr);
     ~Run();
     Run(const Run &) = delete;
     Run &operator=(const Run &) = delete;
@@ -92,6 +93,7 @@ private:
     bool checkpointed_ = false;
     StorageYieldCallback yield_ = nullptr;
     void *yield_context_ = nullptr;
+    ExportRecords::SessionReceipts *receipts_;
     bool refresh_pending_ = false;
 };
 

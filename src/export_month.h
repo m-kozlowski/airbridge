@@ -13,7 +13,7 @@ struct MonthProof {
 
     bool inspect(const SdStorage::Session &sd, bool smb, uint32_t account,
                  uint32_t ordinal, uint32_t catalog_generation,
-                 BacklogReceipts *receipts = nullptr) {
+                 SessionReceipts *receipts = nullptr) {
         candidate = false;
         span.first = ordinal;
         span.end = ordinal + 1;

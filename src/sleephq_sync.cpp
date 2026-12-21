@@ -254,9 +254,10 @@ static bool decode_journal(const uint8_t *data, Journal &journal) {
 }
 
 static JournalLoad load_journal(SdStorage::Session &access, const StatePaths &paths,
-                                Journal &journal, bool = true) {
+                                Journal &journal, ExportRecords::SessionReceipts *receipts) {
     uint8_t data[JOURNAL_SIZE]; size_t size = 0;
-    const auto result = ExportRecords::read(access, paths.journal, data, sizeof(data), size);
+    const auto result = receipts ? receipts->find(access, paths.journal, data, sizeof(data), size)
+                                 : ExportRecords::read(access, paths.journal, data, sizeof(data), size);
     if (result == ExportRecords::State::Failed) return JournalLoad::Unavailable;
     if (result == ExportRecords::State::Missing) return JournalLoad::Missing;
     return result == ExportRecords::State::Ready && size == sizeof(data) && decode_journal(data, journal)
@@ -304,7 +305,7 @@ static void encode_marker(const EdfCatalog::Entry &entry, uint8_t *data, bool ex
 static bool marker_valid(SdStorage::Session &storage, const StatePaths &paths,
                          const EdfCatalog::Entry &entry, bool include_str = true,
                          bool *str_changed = nullptr, bool *read_failed = nullptr,
-                         ExportRecords::BacklogReceipts *receipts = nullptr) {
+                         ExportRecords::SessionReceipts *receipts = nullptr) {
     char path[80];
     if (!marker_path(paths, entry, path, sizeof(path))) return false;
     uint8_t data[MARKER_SIZE];
@@ -405,7 +406,7 @@ static bool status_needs_process(const char *status) {
 }
 
 static bool day_confirmed(SdStorage::Session &storage, const Config &config,
-                          const char *day, ExportRecords::BacklogReceipts *receipts);
+                          const char *day, ExportRecords::SessionReceipts *receipts);
 
 }  // namespace
 
@@ -456,7 +457,7 @@ bool complete(SdStorage::Session &storage, const Config &config,
 bool pending_files(SdStorage::Session &storage, const Config &config,
                    const EdfCatalog::Entry &entry, PendingFiles &files,
                    bool &incomplete, char *error, size_t error_size,
-                   ExportRecords::BacklogReceipts *receipts) {
+                   ExportRecords::SessionReceipts *receipts) {
     files = PendingFiles::None;
     incomplete = false;
     StatePaths paths = {};
@@ -469,20 +470,19 @@ bool pending_files(SdStorage::Session &storage, const Config &config,
     if (marked && day_confirmed(storage, config, entry.therapy_day, receipts)) return true;
     incomplete = true;
     files = marked ? PendingFiles::None : changed ? PendingFiles::Roots : PendingFiles::Recording;
-    if (receipts && receipts->inflight_checked) return true;
     Journal journal = {};
-    const auto loaded = load_journal(storage, paths, journal, false);
+    const auto loaded = load_journal(storage, paths, journal, receipts);
     if (loaded == JournalLoad::Unavailable || loaded == JournalLoad::Invalid) {
         set_error(error, error_size, loaded == JournalLoad::Invalid
             ? "inflight_invalid" : "storage_unavailable");
         return false;
     }
-    if (receipts) receipts->inflight_checked = true;
     return true;
 }
 
-Run::Run(const Config &config, StorageYieldCallback yield, void *yield_context)
-    : config_(config), yield_(yield), yield_context_(yield_context) {
+Run::Run(const Config &config, StorageYieldCallback yield, void *yield_context,
+         ExportRecords::SessionReceipts *receipts)
+    : config_(config), yield_(yield), yield_context_(yield_context), receipts_(receipts) {
     client_.configure(config_);
 }
 
@@ -496,7 +496,7 @@ bool Run::resume(SdStorage::Session &storage, BackgroundOperationControl &operat
     StatePaths paths;
     if (!build_state_paths(config_, paths)) return false;
     Journal legacy = {};
-    const auto loaded = load_journal(storage, paths, legacy);
+    const auto loaded = load_journal(storage, paths, legacy, receipts_);
     if (loaded == JournalLoad::Missing) return true;
     if (loaded != JournalLoad::Valid) {
         set_error(error, error_size, loaded == JournalLoad::Invalid
@@ -605,7 +605,7 @@ static bool day_paths(const Config &config, const char *day, StatePaths &paths) 
 }
 
 static JournalLoad load_day(SdStorage::Session &storage, const StatePaths &paths,
-                            const char *day, DayState &state, ExportRecords::BacklogReceipts *receipts = nullptr) {
+                            const char *day, DayState &state, ExportRecords::SessionReceipts *receipts = nullptr) {
     uint8_t b[64]; size_t size = 0;
     const auto loaded = receipts ? receipts->find(storage, paths.journal, b, sizeof(b), size)
                                  : ExportRecords::read(storage, paths.journal, b, sizeof(b), size);
@@ -632,7 +632,7 @@ static JournalLoad load_day(SdStorage::Session &storage, const StatePaths &paths
 }
 
 static bool day_confirmed(SdStorage::Session &storage, const Config &config,
-                          const char *day, ExportRecords::BacklogReceipts *receipts) {
+                          const char *day, ExportRecords::SessionReceipts *receipts) {
     StatePaths paths;
     DayState state;
     return day_paths(config, day, paths) &&
@@ -1187,8 +1187,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         return false;
     };
     if (work.phase == Phase::Start) {
-        const auto loaded = load_day(storage, paths, day, state);
-        const auto old = load_journal(storage, legacy_paths, legacy);
+        const auto loaded = load_day(storage, paths, day, state, receipts_);
+        const auto old = load_journal(storage, legacy_paths, legacy, receipts_);
         if (loaded == JournalLoad::Invalid || old == JournalLoad::Invalid) {
             set_error(error, error_size, "inflight_invalid");
             return false;
@@ -1224,7 +1224,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         bool confirmed = !repair && !work.migrating && loaded == JournalLoad::Valid &&
             state.phase == 0 && state.team_id;
         for (uint32_t i = 0; confirmed && i < snapshot.count; ++i)
-            confirmed = marker_valid(storage, legacy_paths, snapshot.entries[i]);
+            confirmed = marker_valid(storage, legacy_paths, snapshot.entries[i], true,
+                                     nullptr, nullptr, receipts_);
         if (confirmed) { work.finished = true; return true; }
         work.uploaded_before = progress.files_uploaded;
         work.present_before = progress.files_skipped;
@@ -1363,7 +1364,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         // A processed detail file cannot confirm a later revision of STR.
         for (uint32_t i = 0; complete && i < snapshot.count; ++i) {
             bool changed = false, failed = false;
-            marker_valid(storage, legacy_paths, snapshot.entries[i], false, &changed, &failed);
+            marker_valid(storage, legacy_paths, snapshot.entries[i], false, &changed, &failed, receipts_);
             if (failed) {
                 set_error(error, error_size, "storage_unavailable");
                 return false;
