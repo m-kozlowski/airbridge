@@ -189,10 +189,12 @@ static uint32_t roots_catalog_generation = 0;
 
 // Only export_task mutates retry policy; published timing lives in its status.
 struct SleepHqRetry {
+    static constexpr uint32_t HeapCheckMs = 10000;
+
     uint32_t config_revision;
     uint32_t due_ms;
     uint8_t attempt;
-    uint8_t heap_attempt;
+    bool waiting_for_heap;
     bool pending;
     bool blocked;
     bool supplement;
@@ -1323,8 +1325,7 @@ static uint32_t export_retry_delay(uint8_t attempt) {
     return delays[attempt < 3 ? attempt : 2];
 }
 
-static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt,
-                                   uint8_t heap_attempt) {
+static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt) {
     bool retryable = false;
     if (strncmp(error, "http_", 5) == 0) {
         unsigned code = 0;
@@ -1335,7 +1336,7 @@ static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt,
         static const char *const transient[] = {
             "connect_failed", "write_failed", "response_header_failed",
             "response_incomplete", "operation_timeout", "import_process_timeout",
-            "import_missing", "import_closed_before_upload", "tls_heap_guard",
+            "import_missing", "import_closed_before_upload",
             "http_client_alloc_failed", "request_alloc_failed", "token_alloc_failed",
             "request_header_alloc_failed", "response_alloc_failed", "upload_buffer_alloc",
             "catalog_not_ready", "catalog_read", "storage_unavailable", "state_directory",
@@ -1346,13 +1347,12 @@ static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt,
         for (const char *value : transient)
             if (strcmp(error, value) == 0) { retryable = true; break; }
     }
-    if (!retryable) return 0;
-    // Brief heap pressure gets three short retries, then normal backoff.
-    if (strcmp(error, "tls_heap_guard") == 0 && heap_attempt < 3) return 10000;
-    return export_retry_delay(attempt);
+    return retryable ? export_retry_delay(attempt) : 0;
 }
 
-static void publish_sleephq_retry(uint32_t delay_ms = 0) {
+static void set_sleephq_retry(uint32_t delay_ms = 0) {
+    sleephq_retry.pending = delay_ms != 0;
+    sleephq_retry.due_ms = millis() + delay_ms;
     const uint32_t retry_at = delay_ms
         ? static_cast<uint32_t>(time(nullptr)) + delay_ms / 1000 : 0;
     portENTER_CRITICAL(&sleephq_status_mux);
@@ -1375,27 +1375,27 @@ static void reset_sleephq_retry(uint32_t revision) {
     }
     sleephq_retry = {};
     sleephq_retry.config_revision = revision;
-    publish_sleephq_retry();
+    set_sleephq_retry();
 }
 
 static void sleephq_failed(const char *error, const SleepHqSync::Progress &progress = {},
                            const char *request = "") {
-    const uint32_t delay_ms = sleephq_retry_delay(
-        error, sleephq_retry.attempt, sleephq_retry.heap_attempt);
-    if (delay_ms == 10000) ++sleephq_retry.heap_attempt;
-    else if (delay_ms && sleephq_retry.attempt < UINT8_MAX) ++sleephq_retry.attempt;
-    sleephq_retry.pending = delay_ms != 0;
+    sleephq_retry.waiting_for_heap = !strcmp(error, "tls_heap_guard");
+    const uint32_t delay_ms = sleephq_retry.waiting_for_heap
+        ? SleepHqRetry::HeapCheckMs : sleephq_retry_delay(error, sleephq_retry.attempt);
+    if (delay_ms && !sleephq_retry.waiting_for_heap && sleephq_retry.attempt < UINT8_MAX)
+        ++sleephq_retry.attempt;
     sleephq_retry.blocked = !delay_ms;
-    sleephq_retry.due_ms = millis() + delay_ms;
     auto &diagnostics = export_progress[size_t(Engine::SleepHq)];
     if (diagnostics.active)
         note_export_progress(diagnostics, progress.phase ? progress.phase : "admission",
                              delay_ms ? "retry_backoff" : "failed", delay_ms != 0);
     set_sleephq_state(State::Error, error);
-    publish_sleephq_retry(delay_ms);
+    set_sleephq_retry(delay_ms);
     Log::logf(CAT_EXPORT, delay_ms ? LOG_WARN : LOG_ERROR,
-              "[SLEEPHQ] Sync failed: %s phase=%s import=%lu retry=%lus request=%s file=%s\n",
-              error, progress.phase ? progress.phase : "admission",
+              "[SLEEPHQ] Sync %s: %s phase=%s import=%lu retry=%lus request=%s file=%s\n",
+              sleephq_retry.waiting_for_heap ? "deferred" : "failed", error,
+              progress.phase ? progress.phase : "admission",
               (unsigned long)progress.import_id, (unsigned long)(delay_ms / 1000),
               request[0] ? request : "-", progress.file[0] ? progress.file : "-");
 }
@@ -1471,7 +1471,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         (request.kind == RequestKind::PostTherapy && sleephq_retry.pending) ||
         sleephq_retry.config_revision != config_revision)
         reset_sleephq_retry(config_revision);
-    sleephq_retry.pending = false;
+    sleephq_retry.waiting_for_heap = false;
     sleephq_retry.action = request.action;
     sleephq_retry.supplement = request.kind == RequestKind::Oximetry ||
         (request.kind == RequestKind::Retry && sleephq_retry.supplement);
@@ -1481,7 +1481,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         (request.kind == RequestKind::Retry && request.entry.therapy_day[0]);
     copy_text(sleephq_retry.therapy_day, sizeof(sleephq_retry.therapy_day),
               single_day ? request.entry.therapy_day : "");
-    publish_sleephq_retry();
+    set_sleephq_retry();
     char error[96] = {};
     SleepHqSync::Config config = {};
     if (!snapshot_sleephq_config(config, error, sizeof(error))) {
@@ -2281,13 +2281,14 @@ static RunResult run_logged(const Request &request,
     T result;
     snapshot(result);
     record_backfill_outcome(request, success, run_interrupted(context), supplement, result.last_error);
-    if (!success && !run_interrupted(context) && result.state == State::Error)
+    const bool retry_pending = request.engine == Engine::SleepHq && sleephq_retry.pending;
+    if (!success && !run_interrupted(context) && result.state == State::Error &&
+        !(retry_pending && sleephq_retry.waiting_for_heap))
         publish_run_outcome(result, false);
     if (success && result.state != State::Disabled) {
         context.progress_step = UINT64_MAX;
         advance_export(context, 0, "complete");
     }
-    const bool retry_pending = request.engine == Engine::SleepHq && sleephq_retry.pending;
     if (retry_pending)
         note_export_progress(*context.progress, context.progress->phase, "retry_backoff", true);
     else if (!context.storage_yielded)
@@ -2352,6 +2353,11 @@ static bool take_sleephq_retry(Request &request) {
         WiFi.status() != WL_CONNECTED || !SdStorage::mounted() ||
         !SdStorage::local_access_allowed() || busy() ||
         __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) return false;
+    if (sleephq_retry.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
+        set_sleephq_retry(SleepHqRetry::HeapCheckMs);
+        return false;
+    }
+
     request = {};
     request.kind = RequestKind::Retry;
     request.engine = Engine::SleepHq;

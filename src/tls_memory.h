@@ -19,11 +19,21 @@ struct TlsMemoryStatus {
     uint32_t frees = 0;
 };
 
+struct TlsMemoryAdmission {
+    bool available = false;
+    bool psram_allocator = false;
+    size_t internal_free = 0;
+    size_t internal_largest = 0;
+    size_t minimum_free = 0;
+    size_t minimum_largest = 0;
+};
+
 namespace TlsMemory {
 
 // Install once during setup, before any task can allocate TLS contexts.
 bool begin();
 TlsMemoryStatus status();
+TlsMemoryAdmission admission();
 
 }  // namespace TlsMemory
 }  // namespace aircannect
