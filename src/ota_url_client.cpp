@@ -22,7 +22,53 @@ static constexpr int HTTP_BUFFER_BYTES = 1024;
 static constexpr int HTTP_TX_BUFFER_BYTES = 1024;
 static constexpr int REDIRECT_LIMIT = 5;
 
+// Milliseconds from client setup. A reused connection has no connect event.
+// The HTTP callback only records offsets, the caller logs after cleanup.
+struct HttpTiming {
+    struct Hop {
+        int32_t connected = -1, sent = -1, header = -1, data = -1, finished = -1;
+    };
+    bool enabled = Log::get_cat_level(CAT_OTA) >= LOG_DEBUG;
+    uint32_t start = enabled ? millis() : 0;
+    uint32_t perform = 0, returned = 0;
+    unsigned hop = 0;
+    Hop hops[REDIRECT_LIMIT + 1];
+
+    void record(int event) {
+        if (!enabled) return;
+        if ((event == HTTP_EVENT_ON_CONNECTED || event == HTTP_EVENT_HEADERS_SENT) &&
+            hops[hop].sent >= 0 && hop < REDIRECT_LIMIT) ++hop;
+        Hop &h = hops[hop];
+        switch (event) {
+        case HTTP_EVENT_ON_CONNECTED: h.connected = millis() - start; break;
+        case HTTP_EVENT_HEADERS_SENT: h.sent = millis() - start; break;
+        case HTTP_EVENT_ON_HEADER:
+            if (h.header < 0) h.header = millis() - start;
+            break;
+        case HTTP_EVENT_ON_DATA:
+            if (h.data < 0) h.data = millis() - start;
+            break;
+        case HTTP_EVENT_ON_FINISH: h.finished = millis() - start; break;
+        }
+    }
+
+    void report(int status) const {
+        if (!enabled) return;
+        const unsigned elapsed = millis() - start;
+        for (unsigned i = 0; i <= hop; ++i) {
+            const auto &h = hops[i];
+            Log::logf(CAT_OTA, LOG_DEBUG,
+                      "HTTP hop=%u ms perform=%u connected=%d sent=%d header=%d data=%d finish=%d\n",
+                      i, unsigned(perform), int(h.connected), int(h.sent), int(h.header),
+                      int(h.data), int(h.finished));
+        }
+        Log::logf(CAT_OTA, LOG_DEBUG, "HTTP status=%d ms returned=%u cleanup_end=%u\n",
+                  status, unsigned(returned), elapsed);
+    }
+};
+
 struct StreamContext {
+    HttpTiming timing;
     size_t expected_size = 0;
     size_t *response_size = nullptr;
     size_t offset = 0;
@@ -34,6 +80,7 @@ struct StreamContext {
 };
 
 struct FetchContext {
+    HttpTiming timing;
     uint8_t *buffer = nullptr;
     size_t capacity = 0;
     size_t offset = 0;
@@ -122,42 +169,7 @@ void capture_transport_error(esp_http_client_handle_t client,
     else set_error(error, "url_transport_failed");
 }
 
-template<class Context>
-bool receive(const char *url, http_event_handle_cb handler, Context &ctx) {
-    Error &error = *ctx.error;
-    if (!allowed(ctx.continue_callback, ctx.callback_ctx)) {
-        set_error(error, "url_cancelled");
-        return false;
-    }
-
-    esp_http_client_handle_t client = create_client(url, HTTP_METHOD_GET, handler, &ctx);
-    if (!client) {
-        set_error(error, "url_client_alloc_failed");
-        return false;
-    }
-
-    const esp_err_t result = esp_http_client_perform(client);
-    error.http_status = esp_http_client_get_status_code(client);
-    if (!error.code[0]) {
-        if (!allowed(ctx.continue_callback, ctx.callback_ctx)) set_error(error, "url_cancelled");
-        else if (result != ESP_OK) capture_transport_error(client, result, error);
-        else if (error.http_status != 200)
-            snprintf(error.code, sizeof(error.code), "url_http_%d", error.http_status);
-        else if (!ctx.size_checked || ctx.offset != ctx.expected_size)
-            set_error(error, "url_incomplete_response");
-    }
-    esp_http_client_cleanup(client);
-    return !error.code[0];
-}
-
-esp_err_t stream_event(esp_http_client_event_t *event) {
-    if (!event || !event->user_data || event->event_id != HTTP_EVENT_ON_DATA ||
-        event->data_len <= 0) return ESP_OK;
-    StreamContext &ctx = *(StreamContext *)event->user_data;
-    if (ctx.error->code[0]) return ESP_FAIL;
-    if (!allowed(ctx.continue_callback, ctx.callback_ctx))
-        return abort_response(event, *ctx.error, "url_cancelled");
-    if (esp_http_client_get_status_code(event->client) != 200) return ESP_OK;
+esp_err_t receive_data(StreamContext &ctx, esp_http_client_event_t *event) {
     if (!ctx.size_checked) {
         int64_t length = esp_http_client_get_content_length(event->client);
         if (!ctx.expected_size) {
@@ -183,14 +195,7 @@ esp_err_t stream_event(esp_http_client_event_t *event) {
     return ESP_OK;
 }
 
-esp_err_t fetch_event(esp_http_client_event_t *event) {
-    if (!event || !event->user_data || event->event_id != HTTP_EVENT_ON_DATA ||
-        event->data_len <= 0) return ESP_OK;
-    FetchContext &ctx = *(FetchContext *)event->user_data;
-    if (ctx.error->code[0]) return ESP_FAIL;
-    if (!allowed(ctx.continue_callback, ctx.callback_ctx))
-        return abort_response(event, *ctx.error, "url_cancelled");
-    if (esp_http_client_get_status_code(event->client) != 200) return ESP_OK;
+esp_err_t receive_data(FetchContext &ctx, esp_http_client_event_t *event) {
     if (!ctx.size_checked) {
         int64_t length = esp_http_client_get_content_length(event->client);
         if (length <= 0)
@@ -209,6 +214,50 @@ esp_err_t fetch_event(esp_http_client_event_t *event) {
     memcpy(ctx.buffer + ctx.offset, event->data, len);
     ctx.offset += len;
     return ESP_OK;
+}
+
+template<class Context>
+esp_err_t http_event(esp_http_client_event_t *event) {
+    if (!event || !event->user_data) return ESP_OK;
+    auto &ctx = *static_cast<Context *>(event->user_data);
+    ctx.timing.record(event->event_id);
+    if (event->event_id != HTTP_EVENT_ON_DATA || event->data_len <= 0) return ESP_OK;
+    if (ctx.error->code[0]) return ESP_FAIL;
+    if (!allowed(ctx.continue_callback, ctx.callback_ctx))
+        return abort_response(event, *ctx.error, "url_cancelled");
+    if (esp_http_client_get_status_code(event->client) != 200) return ESP_OK;
+    return receive_data(ctx, event);
+}
+
+template<class Context>
+bool receive(const char *url, Context &ctx) {
+    Error &error = *ctx.error;
+    if (!allowed(ctx.continue_callback, ctx.callback_ctx)) {
+        set_error(error, "url_cancelled");
+        return false;
+    }
+
+    esp_http_client_handle_t client = create_client(url, HTTP_METHOD_GET, http_event<Context>, &ctx);
+    if (!client) {
+        set_error(error, "url_client_alloc_failed");
+        return false;
+    }
+
+    if (ctx.timing.enabled) ctx.timing.perform = millis() - ctx.timing.start;
+    const esp_err_t result = esp_http_client_perform(client);
+    if (ctx.timing.enabled) ctx.timing.returned = millis() - ctx.timing.start;
+    error.http_status = esp_http_client_get_status_code(client);
+    if (!error.code[0]) {
+        if (!allowed(ctx.continue_callback, ctx.callback_ctx)) set_error(error, "url_cancelled");
+        else if (result != ESP_OK) capture_transport_error(client, result, error);
+        else if (error.http_status != 200)
+            snprintf(error.code, sizeof(error.code), "url_http_%d", error.http_status);
+        else if (!ctx.size_checked || ctx.offset != ctx.expected_size)
+            set_error(error, "url_incomplete_response");
+    }
+    esp_http_client_cleanup(client);
+    ctx.timing.report(error.http_status);
+    return !error.code[0];
 }
 
 }  // namespace
@@ -242,7 +291,7 @@ bool stream(const char *url, size_t expected_size,
     context.continue_callback = continue_callback;
     context.callback_ctx = callback_ctx;
     context.error = &error;
-    return receive(url, stream_event, context);
+    return receive(url, context);
 }
 
 bool fetch(const char *url, uint8_t *&buffer, size_t capacity, size_t &length,
@@ -262,7 +311,7 @@ bool fetch(const char *url, uint8_t *&buffer, size_t capacity, size_t &length,
     context.continue_callback = continue_callback;
     context.callback_ctx = callback_ctx;
     context.error = &error;
-    if (!receive(url, fetch_event, context)) {
+    if (!receive(url, context)) {
         heap_caps_free(context.buffer);
         return false;
     }

@@ -3,6 +3,10 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#ifndef AB_TLS_PROFILE_ENABLED
+#define AB_TLS_PROFILE_ENABLED 0
+#endif
+
 namespace aircannect {
 
 struct TlsMemoryStatus {
@@ -34,6 +38,22 @@ namespace TlsMemory {
 bool begin();
 TlsMemoryStatus status();
 TlsMemoryAdmission admission();
+
+#if AB_TLS_PROFILE_ENABLED
+class Measurement {
+public:
+    Measurement() = default;
+    ~Measurement();
+    Measurement(const Measurement &) = delete;
+    Measurement &operator=(const Measurement &) = delete;
+
+    void start(const char *owner);
+    void stop();
+
+private:
+    const char *owner_ = nullptr;
+};
+#endif
 
 }  // namespace TlsMemory
 }  // namespace aircannect

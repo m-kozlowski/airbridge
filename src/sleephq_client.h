@@ -8,6 +8,7 @@
 #include "background_operation_control.h"
 #include "large_text_buffer.h"
 #include "sleephq_protocol.h"
+#include "tls_memory.h"
 
 namespace aircannect {
 
@@ -180,6 +181,9 @@ private:
 
     SleepHqConfig config_;
     esp_http_client_handle_t client_ = nullptr;
+#if AB_TLS_PROFILE_ENABLED
+    TlsMemory::Measurement tls_measurement_;
+#endif
     size_t header_capacity_ = 0;
     uint32_t tls_connections_ = 0, requests_sent_ = 0;
     const BackgroundOperationControl *operation_ = nullptr;

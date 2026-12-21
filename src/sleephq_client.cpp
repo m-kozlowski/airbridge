@@ -93,6 +93,9 @@ void SleepHqClient::disconnect() {
         client_ = nullptr;
     }
     header_capacity_ = 0;
+#if AB_TLS_PROFILE_ENABLED
+    tls_measurement_.stop();
+#endif
 }
 
 bool SleepHqClient::tls_heap_available() {
@@ -198,8 +201,12 @@ bool SleepHqClient::open_request(
         config.max_authorization_retries = -1;
         config.event_handler = http_event;
         config.user_data = this;
+#if AB_TLS_PROFILE_ENABLED
+        tls_measurement_.start("shq");
+#endif
         client_ = esp_http_client_init(&config);
         if (!client_) {
+            disconnect();
             set_error("http_client_alloc_failed");
             return false;
         }

@@ -87,6 +87,29 @@ static SemaphoreHandle_t mutex = nullptr;
 static char work_url[OtaRelease::URL_MAX] = {};
 static OtaRelease::Artifact available_artifact;
 static OtaImage::Writer image_writer;
+
+// Only the check worker advances the trace between dispatch and suspension.
+struct CheckTiming {
+    const char *phase = nullptr;
+    uint32_t started = 0, entered = 0;
+
+    void enter(const char *next, bool done = false) {
+        if (Log::get_cat_level(CAT_OTA) < LOG_DEBUG) {
+            phase = nullptr;
+            return;
+        }
+        if (phase && !strcmp(phase, next)) return;
+        const uint32_t now = millis();
+        if (!phase) started = entered = now;
+        Log::logf(CAT_OTA, LOG_DEBUG, "check phase=%s previous=%s ms=%u total_ms=%u\n",
+                  next, phase ? phase : "queued", unsigned(now - entered), unsigned(now - started));
+        entered = now;
+        phase = done ? nullptr : next;
+    }
+};
+
+static CheckTiming check_timing;
+
 struct ReleaseCheck {
     TaskHandle_t task = nullptr;
     uint32_t generation = 0;
@@ -161,14 +184,18 @@ bool check_interrupted_locked() {
     return check->interrupted;
 }
 
-bool automatic_check_due_locked() {
+bool automatic_check_due_locked(const char *blocked = nullptr) {
     check_interrupted_locked();
     const uint32_t now = millis();
     if (runtime.resume_checks_ms && deadline_due(now, runtime.resume_checks_ms))
         runtime.resume_checks_ms = 0;
-    return runtime.enabled && runtime.operation == OP_NONE && !runtime.reboot_pending &&
-           !runtime.therapy_active && !runtime.resume_checks_ms &&
-           deadline_due(now, runtime.next_check_ms) && !ExportSync::busy();
+    if (!runtime.enabled || runtime.operation != OP_NONE || runtime.reboot_pending ||
+        !deadline_due(now, runtime.next_check_ms)) return false;
+    if (runtime.therapy_active) blocked = "waiting_therapy";
+    else if (runtime.resume_checks_ms) blocked = "waiting_post_therapy";
+    else if (ExportSync::busy()) blocked = "waiting_export";
+    if (blocked) check_timing.enter(blocked);
+    return !blocked;
 }
 
 bool operation_allowed(void *context) {
@@ -203,6 +230,7 @@ std::shared_ptr<ReleaseNotes> fetch_release_notes(const char *manifest_url,
     if (!notes) return {};
 
     OtaUrl::Error error;
+    check_timing.enter("release_notes");
     if (!OtaUrl::fetch(url, notes->text, RELEASE_NOTES_MAX_BYTES, notes->size,
                        error, operation_allowed, &generation, RELEASE_NOTES_INTERNAL_BYTES)) {
         Log::logf(CAT_OTA, LOG_DEBUG, "Release notes unavailable: %s\n", error.code);
@@ -216,9 +244,11 @@ bool fetch_manifest(const char *url, uint32_t &generation, OtaRelease::Manifest 
     uint8_t *buffer = nullptr;
     size_t length = 0;
     OtaUrl::Error transport_error;
+    check_timing.enter(migration ? "manifest" : "migration_probe");
     bool ok = OtaUrl::fetch(url, buffer, MANIFEST_MAX_BYTES, length, transport_error,
                             operation_allowed, &generation);
     if (ok) {
+        check_timing.enter("parse");
         ok = OtaRelease::parse_manifest(reinterpret_cast<char *>(buffer), length,
                                         AB_OTA_RELEASE_TARGET, manifest, error, url, migration);
     } else {
@@ -271,12 +301,17 @@ void check_release(ReleaseCheck &result) {
     }
 
     // Pico needs the idle BLE stack's memory before the TLS check can pass.
+    check_timing.enter("worker_started");
     const bool pause = !result.external_stack;
     if (pause && !OxiBle::release_memory(BLE_PAUSE_TIMEOUT_MS)) {
         strcpy(result.error, "ble_memory_busy");
         return;
     }
     const bool https = !strncasecmp(work_url, "https://", 8);
+#if AB_TLS_PROFILE_ENABLED
+    aircannect::TlsMemory::Measurement tls_measurement;
+    if (https) tls_measurement.start("ota_check");
+#endif
     if (pause && https && !aircannect::TlsMemory::admission().available) {
         if (result.manual) strcpy(result.error, "tls_heap_guard");
         else result.deferred = true;
@@ -296,6 +331,7 @@ void check_release(ReleaseCheck &result) {
 
 void check_task(void *argument) {
     check_release(*static_cast<ReleaseCheck *>(argument));
+    check_timing.enter("worker_done");
     check_done.store(true, std::memory_order_release);
     vTaskSuspend(nullptr);
 }
@@ -303,20 +339,29 @@ void check_task(void *argument) {
 // Called with the OTA mutex held and OP_CHECK reserved.
 const char *launch_check(bool manual) {
     if (!manual && ExportSync::busy()) return "background_work_active";
+    check_timing.enter(manual ? "manual" : "scheduled");
     const auto tls = aircannect::TlsMemory::status();
     const bool external = tls.installed && tls.psram_enabled;
     if (external && !strncasecmp(work_url, "https://", 8) &&
-        !aircannect::TlsMemory::admission().available) return "tls_heap_guard";
+        !aircannect::TlsMemory::admission().available) {
+        check_timing.enter("waiting_tls_heap", manual);
+        return "tls_heap_guard";
+    }
 
     check.reset(new(std::nothrow) ReleaseCheck);
-    if (!check) return "update_task_alloc_failed";
+    if (!check) {
+        check_timing.enter("allocation_failed", true);
+        return "update_task_alloc_failed";
+    }
     check->generation = ++check_generation;
     check->manual = manual;
     check->external_stack = external;
     const auto caps = external ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
+    check_timing.enter("task_dispatch");
     if (xTaskCreatePinnedToCoreWithCaps(check_task, "ota_check", TASK_STACK_BYTES,
             check.get(), tskIDLE_PRIORITY, &check->task, 0, caps | MALLOC_CAP_8BIT) != pdPASS) {
         check.reset();
+        check_timing.enter("task_failed", true);
         return "update_task_alloc_failed";
     }
     return nullptr;
@@ -333,6 +378,7 @@ void finish_check() {
     check_done.store(false, std::memory_order_relaxed);
     unlock();
     vTaskDeleteWithCaps(result->task);
+    check_timing.enter("publish");
 
     // Keep OP_CHECK until cleanup. NVS writes need the loop's internal stack.
     if (!result->interrupted && !result->error[0] && result->migration[0]) {
@@ -356,9 +402,10 @@ void finish_check() {
     if (result->generation != check_generation || result->deferred ||
         (result->interrupted && strcmp(result->error, "ble_restore_failed"))) {
         if (result->generation == check_generation) {
+            check_timing.enter(result->deferred ? "waiting_tls_heap" : "interrupted");
             runtime.next_check_ms = millis() + (result->deferred ? HEAP_RETRY_MS : 0);
             if (!runtime.next_check_ms) runtime.next_check_ms = 1;
-        }
+        } else check_timing.enter("invalidated", true);
         unlock(true);
         return;
     }
@@ -378,6 +425,7 @@ void finish_check() {
     runtime.release_notes_id = published_notes ? published_notes->id : 0;
     runtime.error[0] = 0;
     if (failed) set_error_locked(result->error);
+    check_timing.enter(failed ? "failed" : "finished", true);
     unlock(true);
     if (failed) {
         Log::logf(CAT_OTA, LOG_WARN, "Release check failed: %s\n", result->error);
@@ -749,15 +797,13 @@ void handle() {
     bool reboot = false;
     bool (*prepare)() = nullptr;
     bool auto_check = false;
-    const char *blocked = "ota_unavailable";
     if (lock(pdMS_TO_TICKS(10))) {
         expire_upload_locked();
         initialized = runtime.initialized;
         reboot = runtime.operation == OP_NONE && runtime.reboot_pending &&
                  deadline_due(millis(), runtime.reboot_at_ms);
         if (reboot) prepare = runtime.reboot_prepare;
-        auto_check = automatic_check_due_locked();
-        blocked = cached_start_blocked();
+        auto_check = automatic_check_due_locked(cached_start_blocked());
         unlock();
     }
     if (reboot) {
@@ -780,9 +826,9 @@ void handle() {
         return;
     }
     if (!initialized) return;
-    if (auto_check && !blocked) {
+    if (auto_check) {
         if (!start_check(false, nullptr) && lock(pdMS_TO_TICKS(10))) {
-            if (automatic_check_due_locked() && !start_blocked())
+            if (automatic_check_due_locked(start_blocked()))
                 runtime.next_check_ms = millis() + RETRY_INTERVAL_MS;
             unlock();
         }
