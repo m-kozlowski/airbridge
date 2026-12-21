@@ -339,10 +339,11 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             if (receipt==Read::Error) return false;
             if (receipt==Read::Ok && confirmed==f.stamp) continue;
             unsent = check_only;
-            if (!visit(f) || (!check_only && !save(sd,path,f.stamp,&receipts))) return false;
+            if (!visit(f)) return false;
+            if (!check_only && (!save(sd,path,f.stamp,&receipts) || !receipts.finish())) return false;
         }
         if (!complete || unsent) progress->pending_smb(day);
-        return check_only || receipts.finish();
+        return true;
     };
     if (!progress->full) {
         if (check_only && progress->count>1)
