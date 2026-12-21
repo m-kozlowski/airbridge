@@ -202,9 +202,16 @@ void notify_files_changed(const char *path = nullptr, const char *destination = 
 // must also be invalidated if that later catalog commit fails.
 void notify_str_changed();
 
-// Recorder/recovery only. Waits for current local I/O, never for a network
-// consumer; acquisition invalidates all previously admitted background work.
+// Recording only. Revoke stale sessions and pin the mount until release().
+// Submit one synchronous SD operation at a time. The caller retains its
+// buffers until the executor returns the operation's result.
 bool acquire();
+bool record(bool (*operation)(fs::FS &, void *), void *context);
+template <typename F> bool record(F &&operation) {
+    return record([](fs::FS &, void *context) {
+        return (*static_cast<typename std::remove_reference<F>::type *>(context))();
+    }, &operation);
+}
 // Maintenance never revokes an auxiliary session. reserve_next keeps the next
 // free slot for this caller after a miss. Finish each admitted local SD step
 // before UART work; an ungranted reservation remains for retry of that step.

@@ -232,7 +232,7 @@ void set_bus_status(const sdmmc_card_t *card) {
 #endif
 
 struct Request {
-    enum Kind { Run, Acquire, TryAcquire, Release, Close, Begin, End, Mount, UsbIo } kind;
+    enum Kind { Run, Acquire, Record, TryAcquire, Release, Close, Begin, End, Mount, UsbIo } kind;
     bool idle_only;
     bool (*operation)(fs::FS &, void *);
     void *context;
@@ -254,6 +254,7 @@ struct Request {
 void mount_card(bool known_usb_return = false);
 void advance_usb();
 
+QueueHandle_t recording_requests = nullptr;
 QueueHandle_t requests = nullptr;
 QueueHandle_t interactive_requests = nullptr;
 QueueHandle_t background_requests = nullptr;
@@ -507,13 +508,13 @@ ExclusiveBlock background_block(bool recording_active) {
 }
 
 bool background_allowed() {
-    // The scheduler checks direct_owner separately, including during recorder release.
-    return background_block(false) == ExclusiveBlock::None;
+    return exclusive_block() == ExclusiveBlock::None;
 }
 
 bool firmware_allowed() {
     const auto state = Arbiter::get_state();
-    return local_access_allowed() && !__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE) &&
+    return local_access_allowed() && !__atomic_load_n(&recording_owner, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE) &&
         ResmedOta::is_active() && (state == SYS_IDLE || state == SYS_OTA_AIRSENSE);
 }
 
@@ -572,8 +573,13 @@ bool read_blocked(const char *root) {
 void process_request(Request &value) {
     Request *request = &value;
     request->success = false;
-    if (request->kind == Request::Mount) {
-        if (local_access_allowed() && !direct_owner && !active_sessions) mount_card();
+    if (request->kind == Request::Record) {
+        // A stop can race a USB handoff or media loss. The recorder still
+        // has to close its descriptors before we can unmount.
+        if (recording_owner && recording_owner == request->caller)
+            request->success = request->operation(storage_card, request->context);
+    } else if (request->kind == Request::Mount) {
+        if (local_access_allowed() && !direct_owner && !recording_owner && !active_sessions) mount_card();
         request->success = mounted();
 #if AB_USB_MSC_ENABLED
     } else if (request->kind == Request::UsbIo) {
@@ -687,13 +693,14 @@ void process_request(Request &value) {
         request->success = true;
     } else if (request->kind == Request::Acquire || request->kind == Request::TryAcquire) {
         const bool idle = request->kind == Request::TryAcquire && request->idle_only;
-        if (local_access_allowed() && mounted() && !direct_owner &&
+        if (local_access_allowed() && mounted() && !direct_owner && !recording_owner &&
             (request->kind == Request::Acquire || !active_sessions) &&
             (!idle || idle_acquire_allowed())) {
             // Maintenance must leave queued peers registered for release wakeups.
             // Therapy acquisition, USB and card loss still revoke their demand.
             if (!idle) revoke_sessions(request->kind == Request::TryAcquire && background_allowed());
-            __atomic_store_n(&direct_owner, request->caller, __ATOMIC_RELEASE);
+            auto &owner = request->kind == Request::Acquire ? recording_owner : direct_owner;
+            __atomic_store_n(&owner, request->caller, __ATOMIC_RELEASE);
             request->success = true;
         }
     } else if (request->kind == Request::Close) {
@@ -701,8 +708,9 @@ void process_request(Request &value) {
         if (file) file->close();
         request->success = true;
     } else if (request->kind == Request::Release) {
-        if (direct_owner == request->caller) {
-            __atomic_store_n(&direct_owner, nullptr, __ATOMIC_RELEASE);
+        auto &owner = recording_owner ? recording_owner : direct_owner;
+        if (owner == request->caller) {
+            __atomic_store_n(&owner, nullptr, __ATOMIC_RELEASE);
             request->success = true;
         }
     } else if (!direct_owner && background_allowed(request->generation) && mounted()) {
@@ -718,6 +726,7 @@ void process_request(Request &value) {
 
 Request *next_request() {
     Request *request = nullptr;
+    if (xQueueReceive(recording_requests, &request, 0) == pdTRUE) return request;
     if (xQueueReceive(requests, &request, 0) == pdTRUE) return request;
     Request *background = nullptr;
     const bool background_pending = xQueuePeek(background_requests, &background, 0) == pdTRUE;
@@ -757,7 +766,7 @@ void release_lost_card() {
         notify_files_changed();
         revoke_sessions();
     }
-    if (__atomic_load_n(&direct_owner, __ATOMIC_ACQUIRE)) return;
+    if (direct_owner || recording_owner) return;
     portENTER_CRITICAL(&status_mux);
     clear_bus_status();
     local_epoch = 0;
@@ -768,7 +777,8 @@ void release_lost_card() {
     __atomic_store_n(&media_lost, false, __ATOMIC_RELEASE);
 }
 
-constexpr size_t IO_TASK_STACK = 6144;
+// Includes recording startup and the verified catalog commit at close.
+constexpr size_t IO_TASK_STACK = 8192;
 
 void io_task(void *) {
     uint32_t logged_stack_minimum = UINT32_MAX;
@@ -797,10 +807,11 @@ void io_task(void *) {
 
 bool init_worker() {
     if (worker) return true;
+    if (!recording_requests) recording_requests = xQueueCreate(1, sizeof(Request *));
     if (!requests) requests = xQueueCreate(4, sizeof(Request *));
     if (!interactive_requests) interactive_requests = xQueueCreate(4, sizeof(Request *));
     if (!background_requests) background_requests = xQueueCreate(4, sizeof(Request *));
-    if (!requests || !interactive_requests || !background_requests) return false;
+    if (!recording_requests || !requests || !interactive_requests || !background_requests) return false;
     BaseType_t created = pdFAIL;
     if (aircannect::Memory::psram_available())
         created = xTaskCreatePinnedToCoreWithCaps(io_task, "sd_io", IO_TASK_STACK,
@@ -813,22 +824,12 @@ bool init_worker() {
 }
 
 bool direct_request(Request &request) {
-    // No executor means no auxiliary handles; keep the same ownership token.
-    if (request.kind == Request::Acquire || request.kind == Request::TryAcquire) {
-        if (!local_access_allowed() || !mounted()) return false;
-        if (request.kind == Request::TryAcquire && request.idle_only && !idle_acquire_allowed()) return false;
-        TaskHandle_t expected = nullptr;
-        return __atomic_compare_exchange_n(&direct_owner, &expected, request.caller,
-            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    }
-    if (request.kind == Request::Release) {
-        TaskHandle_t expected = request.caller;
-        const bool released = __atomic_compare_exchange_n(&direct_owner, &expected, nullptr,
-            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-        if (released) release_lost_card();
-        return released;
-    }
-    return false;
+    // Recorder-only fallback when the executor could not be created.
+    if (request.kind != Request::Acquire && request.kind != Request::TryAcquire &&
+        request.kind != Request::Record && request.kind != Request::Release) return false;
+    process_request(request);
+    if (request.success && request.kind == Request::Release) release_lost_card();
+    return request.success;
 }
 
 bool dispatch(Request &request, bool control) {
@@ -839,7 +840,9 @@ bool dispatch(Request &request, bool control) {
     request.done = xSemaphoreCreateBinaryStatic(&done_state);
     request.success = false;
     Request *pointer = &request;
-    QueueHandle_t queue = control ? requests : background_slot(request.access)
+    // Only the recorder submits records, and it waits for each completion.
+    QueueHandle_t queue = request.kind == Request::Record ? recording_requests :
+        control ? requests : background_slot(request.access)
         ? background_requests : interactive_requests;
     const bool queued = xQueueSend(queue, &pointer, control ? portMAX_DELAY : 0) == pdTRUE;
     if (queued) {
@@ -1447,7 +1450,7 @@ void advance_usb() {
     const Mode mode = __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE);
     if (mode == Mode::ToUsb) {
         revoke_sessions();
-        if (__atomic_load_n(&direct_owner, __ATOMIC_ACQUIRE)) return;
+        if (direct_owner || recording_owner) return;
         // Covers an update/reboot admitted just before the handoff request.
         if (OtaManager::busy()) {
             mount_error("update or reboot active");
@@ -1905,10 +1908,23 @@ bool acquire() {
     Request request = {};
     request.kind = Request::Acquire;
     const bool taken = dispatch(request, true);
-    if (taken) __atomic_store_n(&recording_owner, request.caller, __ATOMIC_RELEASE);
     cancel_acquire();
     __atomic_sub_fetch(&recorder_waiting, 1, __ATOMIC_ACQ_REL);
     return taken;
+#else
+    return false;
+#endif
+}
+
+bool record(bool (*operation)(fs::FS &, void *), void *context) {
+#if AB_STORAGE_HAS_SDCARD
+    if (!operation || __atomic_load_n(&recording_owner, __ATOMIC_ACQUIRE) != xTaskGetCurrentTaskHandle())
+        return false;
+    Request request = {};
+    request.kind = Request::Record;
+    request.operation = operation;
+    request.context = context;
+    return dispatch(request, true);
 #else
     return false;
 #endif
@@ -1985,7 +2001,8 @@ bool maintenance_ready() {
     const TaskHandle_t waiting = __atomic_load_n(&maintenance_waiter, __ATOMIC_ACQUIRE);
     return !waiting || (waiting == xTaskGetCurrentTaskHandle() &&
         !__atomic_load_n(&active_sessions, __ATOMIC_ACQUIRE) &&
-        !__atomic_load_n(&direct_owner, __ATOMIC_ACQUIRE));
+        !__atomic_load_n(&direct_owner, __ATOMIC_ACQUIRE) &&
+        !__atomic_load_n(&recording_owner, __ATOMIC_ACQUIRE));
 #else
     return false;
 #endif
@@ -1995,11 +2012,7 @@ void release() {
 #if AB_STORAGE_HAS_SDCARD
     Request request = {};
     request.kind = Request::Release;
-    if (dispatch(request, true)) {
-        TaskHandle_t expected = request.caller;
-        __atomic_compare_exchange_n(&recording_owner, &expected, nullptr,
-            false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-    } else {
+    if (!dispatch(request, true)) {
         Log::logf(CAT_STORAGE, LOG_ERROR, "release by non-owner\n");
     }
 #endif

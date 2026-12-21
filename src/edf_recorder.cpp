@@ -2624,11 +2624,13 @@ static bool open_output(OutputFile &output, const Air10Edf::Schema &schema) {
     t.header_size = header_len;
     t.record_size = Air10Edf::record_size(schema);
     memcpy(t.sector, header_buffer, sizeof(t.sector));
-    if (!segment_template(index, t, true)) return false;
-    output.fd = open_segment_file(path, O_WRONLY | O_CREAT | O_EXCL);
-    if (output.fd < 0) return false;
-    output.created = true;
-    if (!write_synced(output.fd, header_buffer, header_len)) return false;
+    if (!SdStorage::record([&] {
+        if (!segment_template(index, t, true)) return false;
+        output.fd = open_segment_file(path, O_WRONLY | O_CREAT | O_EXCL);
+        if (output.fd < 0) return false;
+        output.created = true;
+        return write_synced(output.fd, header_buffer, header_len);
+    })) return false;
     memcpy(output.fixed, header_buffer, 256);
     output.rest_crc = crc32_ieee_update(
         crc32_ieee_initial(), header_buffer + 256, header_len - 256);
@@ -2650,14 +2652,19 @@ static bool append_output_record(OutputFile &output,
     if (output.failed || !output.open) return false;
     uint32_t started = millis();
     const off_t offset = Air10Edf::header_size(*output.schema) + output.records * len;
-    if (::lseek(output.fd, offset, SEEK_SET) != offset ||
-        !write_synced(output.fd, data, len) ||
-        !Air10Edf::set_fixed_record_count(output.fixed, output.records + 1) ||
-        ::lseek(output.fd, 0, SEEK_SET) != 0 ||
-        !write_synced(output.fd, output.fixed, 256)) {
-        output.failed = true;
+    // Keep the sample buffer until both the payload and count are durable.
+    const bool saved = SdStorage::record([&] {
+        if (::lseek(output.fd, offset, SEEK_SET) == offset &&
+            write_synced(output.fd, data, len) &&
+            Air10Edf::set_fixed_record_count(output.fixed, output.records + 1) &&
+            ::lseek(output.fd, 0, SEEK_SET) == 0 &&
+            write_synced(output.fd, output.fixed, 256)) return true;
         ::close(output.fd);
         output.fd = -1;
+        return false;
+    });
+    if (!saved) {
+        output.failed = true;
         output.open = false;
         status_error("SD record write failed", output.schema->suffix);
         return false;
@@ -2700,13 +2707,16 @@ static bool finalize_output(OutputFile &output) {
 }
 
 static void close_output(OutputFile &output, bool remove_partial) {
-    if (output.fd >= 0) ::close(output.fd);
-    aircannect::Memory::free(output.fixed);
-    if (remove_partial && output.created && storage) {
-        char path[128];
-        output_path(output, "edf", path);
-        SdStorage::remove_file(path);
+    if (output.fd >= 0 || (remove_partial && output.created)) {
+        SdStorage::record([&] {
+            if (output.fd >= 0) ::close(output.fd);
+            if (!remove_partial || !output.created) return true;
+            char path[128];
+            output_path(output, "edf", path);
+            return SdStorage::remove_file(path);
+        });
     }
+    aircannect::Memory::free(output.fixed);
     output = {};
 }
 
@@ -3536,8 +3546,7 @@ static void discard_pending() {
     }
 }
 
-static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
-                                 const Air10Edf::Schema &pld_schema) {
+static bool claim_segment() {
     SdStorage::invalidate_directory_cursor("/DATALOG");
     if (!storage->exists("/DATALOG") && !storage->mkdir("/DATALOG")) {
         status_error("cannot create DATALOG");
@@ -3577,10 +3586,22 @@ static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
         (void)save_segment_state("", "", segment_state.audit);
         return false;
     }
-    if (allocate_session_buffers(brp_schema, pld_schema)) return true;
+    return true;
+}
+
+static void abandon_segment() {
     clear_session_memory(true);
-    discard_pending();
-    (void)save_segment_state("", "", segment_state.audit);
+    SdStorage::record([] {
+        discard_pending();
+        return save_segment_state("", "", segment_state.audit);
+    });
+}
+
+static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
+                                const Air10Edf::Schema &pld_schema) {
+    if (!SdStorage::record([] { return claim_segment(); })) return false;
+    if (allocate_session_buffers(brp_schema, pld_schema)) return true;
+    abandon_segment();
     return false;
 }
 
@@ -3612,10 +3633,13 @@ static EdfCatalog::SessionMetadata session_metadata(uint8_t finalized_mask = 0) 
                 // file rather than pretending it has only complete records.
                 char path[128];
                 output_path(*output, "edf", path);
-                fs::File file = storage->open(path, FILE_READ);
-                if (!file || file.isDirectory()) { ++i; continue; }
-                size = file.size();
-                file.close();
+                if (!SdStorage::record([&] {
+                    fs::File file = storage->open(path, FILE_READ);
+                    if (!file || file.isDirectory()) return false;
+                    size = file.size();
+                    file.close();
+                    return true;
+                })) { ++i; continue; }
             }
             metadata.files_mask |= bit;
             metadata.file_sizes[i] = size;
@@ -3682,7 +3706,6 @@ static void start_session(const ControlEvent &event) {
     if (!begin_segment_files(brp_layout, pld_layout)) {
         status_error("session buffer or file initialization failed");
         release_streams();
-        clear_session_memory(true);
         recording_storage_owned = false;
         SdStorage::release();
         return;
@@ -3695,9 +3718,7 @@ static void start_session(const ControlEvent &event) {
     if (!same_therapy || !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) ||
         Arbiter::get_state() != SYS_THERAPY || AirSenseState::rop() != 1) {
         release_streams();
-        clear_session_memory(true);
-        discard_pending();
-        (void)save_segment_state("", "", segment_state.audit);
+        abandon_segment();
         recording_storage_owned = false;
         SdStorage::release();
         return;
@@ -3750,7 +3771,7 @@ static void close_segment(uint32_t captured_ms) {
     // Attempt every finalization even after an earlier output failed.
     uint8_t finalized_mask = 0, bit = 1;
     for (OutputFile *output : {&brp.output, &pld.output, &sad.output, &eve, &csl}) {
-        if (finalize_output(*output)) finalized_mask |= bit;
+        if (SdStorage::record([&] { return finalize_output(*output); })) finalized_mask |= bit;
         else complete = false;
         bit <<= 1;
     }
@@ -3763,8 +3784,10 @@ static void close_segment(uint32_t captured_ms) {
     clear_session_memory(false);
 
     EdfCatalog::Entry catalog_entry;
-    complete = complete && commit_session_catalog(false, false, catalog_entry) &&
-        save_segment_state("", "", segment_state.audit);
+    complete = complete && SdStorage::record([&] {
+        return commit_session_catalog(false, false, catalog_entry) &&
+            save_segment_state("", "", segment_state.audit);
+    });
     auto published = metadata;
     published.closed = complete;
     if (!complete) published.end_seconds = 0;
@@ -3805,7 +3828,6 @@ static bool advance_segment(uint32_t captured_ms) {
     if (!opened) {
         capture_active = false;
         release_streams();
-        clear_session_memory(true);
         portENTER_CRITICAL(&status_mux);
         status.active = false;
         portEXIT_CRITICAL(&status_mux);
@@ -3842,8 +3864,10 @@ static void stop_session(const ControlEvent &event) {
     status.post_processing = true;
     portEXIT_CRITICAL(&status_mux);
     OxiLive::end_segment(event.captured_ms);
-    SdStorage::refresh_usage();
-    if (recording_storage_owned) SdStorage::release();
+    if (recording_storage_owned) {
+        SdStorage::record([] { SdStorage::refresh_usage(); return true; });
+        SdStorage::release();
+    }
     recording_storage_owned = false;
     next_pending_ms = 0;
     pending_retry_delay_ms = 0;
@@ -4720,9 +4744,7 @@ static void recorder_task(void *) {
         }
         if (status.active) {
             update_record_status();
-            if (recording_storage_owned && !uxQueueMessagesWaiting(raw_queue) &&
-                !uxQueueMessagesWaiting(control_queue)) OxiLive::drain(*storage);
-            trace_recorder_step(step_started, "status_and_oximetry");
+            trace_recorder_step(step_started, "record_status");
         } else if (have_storage) {
             step_started = millis();
             reconcile_in_standby();

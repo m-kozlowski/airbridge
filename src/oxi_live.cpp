@@ -9,7 +9,6 @@
 #include "sd_storage.h"
 #include "wifi_setup.h"
 #include <FS.h>
-#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <freertos/queue.h>
@@ -53,77 +52,8 @@ Segment segment_at(uint32_t tick) {
 }
 std::atomic<bool> recorder{false};
 TaskHandle_t worker;
-uint32_t media = UINT32_MAX; // Owned by the CSV task, frozen while a chunk is pending.
-// Only the CSV task submits a chunk. Its paths and buffer stay alive until
-// the recorder acknowledges the write, or the task withdraws it unclaimed.
-struct Chunk {
-    const std::string &part, &final;
-    const char *bytes; // null publishes the finished file
-    size_t count;
-    uint32_t offset;
-    bool &created;
-    uint32_t &unconfirmed_end;
-    bool ok = false;
-    std::atomic<bool> done{false};
-
-    bool direct(fs::FS &fs) {
-        if (mount_revision() != media) return false;
-        if (!bytes) return false; // Only the background session publishes a final name.
-        if (!created && (fs.exists(part.c_str()) || fs.exists(final.c_str()))) return false;
-        auto f = fs.open(part.c_str(), created ? "r+" : "w", !created);
-        if (!f) return false;
-        created = true;
-        // A failed flush may have left part of this very chunk on disk.
-        if (f.size() < offset || f.size() > std::max(offset, unconfirmed_end) || !f.seek(offset)) return false;
-        unconfirmed_end = offset + count;
-        if (!write_exact(f, reinterpret_cast<const uint8_t *>(bytes), count)) return false;
-        f.flush();
-        return !f.getWriteError() && f.size() == offset + count;
-    }
-    bool background(Session &sd) {
-        if (!bytes)
-            return sd.ensure_parent(final.c_str()) &&
-                   !sd.publish_file(part.c_str(), final.c_str(), false, nullptr);
-        Writer w;
-        if (!created) {
-            if (!sd.ensure_parent(part.c_str()) || !sd.run([&](fs::FS &fs) {
-                    return !fs.exists(part.c_str()) && !fs.exists(final.c_str());
-                }) ||
-                !w.open(sd, part.c_str()))
-                return false;
-            created = true;
-        } else {
-            const bool retry_prefix = unconfirmed_end || !offset;
-            if (retry_prefix) {
-                Reader part_file;
-                if (!part_file.open(sd, part.c_str()) || part_file.size() > unconfirmed_end) return false;
-            }
-            if (!w.open(sd, part.c_str(), offset, retry_prefix)) return false;
-        }
-        unconfirmed_end = offset + count;
-        return w.write(reinterpret_cast<const uint8_t *>(bytes), count) && w.finish(offset + count);
-    }
-};
-std::atomic<Chunk *> pending{nullptr};
+uint32_t media = UINT32_MAX;
 enum class Result { Idle, More, Busy, Retry, Error };
-Result submit(Chunk &chunk) {
-    if (!recorder.load()) {
-        Session sd;
-        const bool granted = sd.begin(Access::LiveOximetry);
-        const bool ok = granted && media == mount_revision() && chunk.background(sd);
-        const bool error = !ok && sd.valid();
-        sd.end();
-        return ok ? Result::Idle : error ? Result::Error : Result::Busy;
-    }
-    pending.store(&chunk);
-    while (!chunk.done.load()) {
-        Chunk *expected = &chunk;
-        if (!recorder.load() && pending.compare_exchange_strong(expected, nullptr)) return Result::Busy;
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
-    }
-    return chunk.ok ? Result::Idle : Result::Error;
-}
-
 bool awaiting_publish = false; // Owned by oxi_csv; the directory survives reset.
 struct Recording {
     std::string part, final;
@@ -141,10 +71,42 @@ struct Recording {
         aircannect::Memory::free(buf);
         *this = {};
     }
+    bool write_chunk(Session &sd) {
+        Writer w;
+        if (!created) {
+            if (!sd.ensure_parent(part.c_str()) || !sd.run([&](fs::FS &fs) {
+                    return !fs.exists(part.c_str()) && !fs.exists(final.c_str());
+                }) ||
+                !w.open(sd, part.c_str()))
+                return false;
+            created = true;
+        } else {
+            const bool retry_prefix = unconfirmed_end || !committed;
+            if (retry_prefix) {
+                Reader part_file;
+                if (!part_file.open(sd, part.c_str()) || part_file.size() > unconfirmed_end) return false;
+            }
+            if (!w.open(sd, part.c_str(), committed, retry_prefix)) return false;
+        }
+        unconfirmed_end = committed + used;
+        return w.write(reinterpret_cast<const uint8_t *>(buf), used) && w.finish(committed + used);
+    }
+    Result submit(bool publish) {
+        Session sd;
+        if (!sd.begin(Access::LiveOximetry)) {
+            sd.end();
+            return Result::Busy;
+        }
+        const bool ok = media == mount_revision() && (publish
+            ? sd.ensure_parent(final.c_str()) && !sd.publish_file(part.c_str(), final.c_str(), false, nullptr)
+            : write_chunk(sd));
+        const bool error = !ok && sd.valid();
+        sd.end();
+        return ok ? Result::Idle : error ? Result::Error : Result::Busy;
+    }
     Result flush() {
         if (!used) return Result::Idle;
-        Chunk chunk{part, final, buf, used, committed, created, unconfirmed_end};
-        auto result = submit(chunk);
+        const auto result = submit(false);
         if (result != Result::Idle) return result;
         unconfirmed_end = 0;
         committed += used;
@@ -155,17 +117,10 @@ struct Recording {
         auto result = flush();
         if (result != Result::Idle) return result;
         if (!recorder.load()) {
-            // Do not hand a rename to drain() if a new EDF segment starts.
-            Session sd;
-            if (!sd.begin(Access::LiveOximetry)) return Result::Busy;
-            Chunk publish{part, final, nullptr, 0, committed, created, unconfirmed_end};
-            const bool ok = media == mount_revision() && publish.background(sd);
-            const bool error = !ok && sd.valid();
-            sd.end();
-            if (!ok) return error ? Result::Error : Result::Busy;
+            result = submit(true);
+            if (result != Result::Idle) return result;
         } else {
-            // flush() already closed the complete prefix in PendingDir.
-            // No marker, rename or extra sync on the EDF recorder's lease.
+            // Defer final names and archive updates until capture ends.
             awaiting_publish = true;
         }
         clear();
@@ -352,15 +307,6 @@ void end_segment(uint32_t tick) {
     recorder.store(false);
     portEXIT_CRITICAL(&segment_mux);
     if (worker) xTaskNotifyGive(worker);
-}
-
-void drain(fs::FS &card) {
-    if (!pending.load()) return;
-    if (auto *chunk = pending.exchange(nullptr)) {
-        chunk->ok = chunk->direct(card);
-        chunk->done.store(true);
-        if (worker) xTaskNotifyGive(worker);
-    }
 }
 
 bool open_partial(const char *path) {
