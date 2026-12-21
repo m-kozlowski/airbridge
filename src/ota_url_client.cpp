@@ -53,6 +53,14 @@ bool allowed(ContinueCallback callback, void *ctx) {
     return !callback || callback(ctx);
 }
 
+esp_err_t abort_response(esp_http_client_event_t *event, Error &error, const char *code) {
+    if (!error.code[0]) set_error(error, code);
+    // IDF ignores ON_DATA's return value. Close the transport now, but
+    // keep the client alive until esp_http_client_perform returns.
+    esp_http_client_close(event->client);
+    return ESP_FAIL;
+}
+
 esp_http_client_handle_t create_client(const char *url,
                                        esp_http_client_method_t method,
                                        http_event_handle_cb handler,
@@ -114,47 +122,63 @@ void capture_transport_error(esp_http_client_handle_t client,
     else set_error(error, "url_transport_failed");
 }
 
+template<class Context>
+bool receive(const char *url, http_event_handle_cb handler, Context &ctx) {
+    Error &error = *ctx.error;
+    if (!allowed(ctx.continue_callback, ctx.callback_ctx)) {
+        set_error(error, "url_cancelled");
+        return false;
+    }
+
+    esp_http_client_handle_t client = create_client(url, HTTP_METHOD_GET, handler, &ctx);
+    if (!client) {
+        set_error(error, "url_client_alloc_failed");
+        return false;
+    }
+
+    const esp_err_t result = esp_http_client_perform(client);
+    error.http_status = esp_http_client_get_status_code(client);
+    if (!error.code[0]) {
+        if (!allowed(ctx.continue_callback, ctx.callback_ctx)) set_error(error, "url_cancelled");
+        else if (result != ESP_OK) capture_transport_error(client, result, error);
+        else if (error.http_status != 200)
+            snprintf(error.code, sizeof(error.code), "url_http_%d", error.http_status);
+        else if (!ctx.size_checked || ctx.offset != ctx.expected_size)
+            set_error(error, "url_incomplete_response");
+    }
+    esp_http_client_cleanup(client);
+    return !error.code[0];
+}
+
 esp_err_t stream_event(esp_http_client_event_t *event) {
     if (!event || !event->user_data || event->event_id != HTTP_EVENT_ON_DATA ||
         event->data_len <= 0) return ESP_OK;
     StreamContext &ctx = *(StreamContext *)event->user_data;
     if (ctx.error->code[0]) return ESP_FAIL;
+    if (!allowed(ctx.continue_callback, ctx.callback_ctx))
+        return abort_response(event, *ctx.error, "url_cancelled");
     if (esp_http_client_get_status_code(event->client) != 200) return ESP_OK;
-    if (!allowed(ctx.continue_callback, ctx.callback_ctx)) {
-        set_error(*ctx.error, "url_cancelled");
-        return ESP_FAIL;
-    }
     if (!ctx.size_checked) {
         int64_t length = esp_http_client_get_content_length(event->client);
         if (!ctx.expected_size) {
-            if (length <= 0) {
-                set_error(*ctx.error, "url_content_length_missing");
-                return ESP_FAIL;
-            }
-            if (uint64_t(length) > SIZE_MAX) {
-                set_error(*ctx.error, "url_response_too_large");
-                return ESP_FAIL;
-            }
+            if (length <= 0)
+                return abort_response(event, *ctx.error, "url_content_length_missing");
+            if (uint64_t(length) > SIZE_MAX)
+                return abort_response(event, *ctx.error, "url_response_too_large");
             ctx.expected_size = size_t(length);
         }
-        if (length > 0 && (uint64_t)length != ctx.expected_size) {
-            set_error(*ctx.error, "url_size_changed");
-            return ESP_FAIL;
-        }
+        if (length > 0 && (uint64_t)length != ctx.expected_size)
+            return abort_response(event, *ctx.error, "url_size_changed");
         if (ctx.response_size) *ctx.response_size = ctx.expected_size;
         ctx.size_checked = true;
     }
 
     size_t len = (size_t)event->data_len;
-    if (ctx.offset > ctx.expected_size || len > ctx.expected_size - ctx.offset) {
-        set_error(*ctx.error, "url_response_too_large");
-        return ESP_FAIL;
-    }
+    if (ctx.offset > ctx.expected_size || len > ctx.expected_size - ctx.offset)
+        return abort_response(event, *ctx.error, "url_response_too_large");
     if (!ctx.write_callback || !ctx.write_callback(
-            ctx.callback_ctx, ctx.offset, (const uint8_t *)event->data, len)) {
-        if (!ctx.error->code[0]) set_error(*ctx.error, "url_ota_write_failed");
-        return ESP_FAIL;
-    }
+            ctx.callback_ctx, ctx.offset, (const uint8_t *)event->data, len))
+        return abort_response(event, *ctx.error, "url_ota_write_failed");
     ctx.offset += len;
     return ESP_OK;
 }
@@ -164,35 +188,24 @@ esp_err_t fetch_event(esp_http_client_event_t *event) {
         event->data_len <= 0) return ESP_OK;
     FetchContext &ctx = *(FetchContext *)event->user_data;
     if (ctx.error->code[0]) return ESP_FAIL;
+    if (!allowed(ctx.continue_callback, ctx.callback_ctx))
+        return abort_response(event, *ctx.error, "url_cancelled");
     if (esp_http_client_get_status_code(event->client) != 200) return ESP_OK;
-    if (!allowed(ctx.continue_callback, ctx.callback_ctx)) {
-        set_error(*ctx.error, "url_cancelled");
-        return ESP_FAIL;
-    }
     if (!ctx.size_checked) {
         int64_t length = esp_http_client_get_content_length(event->client);
-        if (length <= 0) {
-            set_error(*ctx.error, "url_content_length_missing");
-            return ESP_FAIL;
-        }
-        if ((uint64_t)length > ctx.capacity) {
-            set_error(*ctx.error, "url_response_too_large");
-            return ESP_FAIL;
-        }
+        if (length <= 0)
+            return abort_response(event, *ctx.error, "url_content_length_missing");
+        if ((uint64_t)length > ctx.capacity)
+            return abort_response(event, *ctx.error, "url_response_too_large");
         ctx.expected_size = (size_t)length;
         ctx.buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(
             ctx.expected_size, ctx.expected_size <= ctx.internal_fallback_limit));
-        if (!ctx.buffer) {
-            set_error(*ctx.error, "manifest_alloc_failed");
-            return ESP_FAIL;
-        }
+        if (!ctx.buffer) return abort_response(event, *ctx.error, "manifest_alloc_failed");
         ctx.size_checked = true;
     }
     size_t len = (size_t)event->data_len;
-    if (ctx.offset > ctx.expected_size || len > ctx.expected_size - ctx.offset) {
-        set_error(*ctx.error, "url_response_too_large");
-        return ESP_FAIL;
-    }
+    if (ctx.offset > ctx.expected_size || len > ctx.expected_size - ctx.offset)
+        return abort_response(event, *ctx.error, "url_response_too_large");
     memcpy(ctx.buffer + ctx.offset, event->data, len);
     ctx.offset += len;
     return ESP_OK;
@@ -229,23 +242,7 @@ bool stream(const char *url, size_t expected_size,
     context.continue_callback = continue_callback;
     context.callback_ctx = callback_ctx;
     context.error = &error;
-    esp_http_client_handle_t client = create_client(
-        url, HTTP_METHOD_GET, stream_event, &context);
-    if (!client) {
-        set_error(error, "url_client_alloc_failed");
-        return false;
-    }
-
-    esp_err_t result = esp_http_client_perform(client);
-    int status = esp_http_client_get_status_code(client);
-    error.http_status = status;
-    if (result != ESP_OK) capture_transport_error(client, result, error);
-    else if (status != 200) snprintf(error.code, sizeof(error.code), "url_http_%d", status);
-    else if (!context.size_checked || context.offset != context.expected_size)
-        set_error(error, "url_incomplete_response");
-    esp_http_client_cleanup(client);
-    return result == ESP_OK && status == 200 && !error.code[0] &&
-        context.size_checked && context.offset == context.expected_size;
+    return receive(url, stream_event, context);
 }
 
 bool fetch(const char *url, uint8_t *&buffer, size_t capacity, size_t &length,
@@ -265,25 +262,13 @@ bool fetch(const char *url, uint8_t *&buffer, size_t capacity, size_t &length,
     context.continue_callback = continue_callback;
     context.callback_ctx = callback_ctx;
     context.error = &error;
-    esp_http_client_handle_t client = create_client(
-        url, HTTP_METHOD_GET, fetch_event, &context);
-    if (!client) {
-        set_error(error, "url_client_alloc_failed");
+    if (!receive(url, fetch_event, context)) {
+        heap_caps_free(context.buffer);
         return false;
     }
-
-    esp_err_t result = esp_http_client_perform(client);
-    int status = esp_http_client_get_status_code(client);
-    error.http_status = status;
-    if (result != ESP_OK) capture_transport_error(client, result, error);
-    else if (status != 200) snprintf(error.code, sizeof(error.code), "url_http_%d", status);
-    else if (!context.size_checked || context.offset != context.expected_size)
-        set_error(error, "url_incomplete_response");
-    else if (!error.code[0]) length = context.offset;
-    esp_http_client_cleanup(client);
-    if (length) buffer = context.buffer;
-    else heap_caps_free(context.buffer);
-    return length > 0;
+    buffer = context.buffer;
+    length = context.offset;
+    return true;
 }
 
 }  // namespace OtaUrl
