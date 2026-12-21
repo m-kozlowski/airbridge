@@ -1545,7 +1545,9 @@ static String buildExportsJson(bool full = true, uint8_t smb_fields = EXPORT_ALL
         if (shq_fields & EXPORT_RUN) {
             jsonAddUInt32(json, "failed_days", sleephq.failed_days);
             jsonAddString(json, "first_failed_day", sleephq.first_failed_day);
-            jsonAddString(json, "warning", sleephq.failed_days ? "import_failed" : "");
+            jsonAddUInt32(json, "invalid_journals", sleephq.invalid_journals);
+            jsonAddString(json, "first_invalid_day", sleephq.first_invalid_day);
+            jsonAddString(json, "warning", sleephq.warning());
             jsonAddUInt32(json, "files_attached", sleephq.files_attached);
             jsonAddUInt32(json, "import_id", sleephq.import_id);
             jsonAddString(json, "import_status", sleephq.import_status);
@@ -1602,6 +1604,8 @@ static void publishExports() {
         uint8_t fields[] = {exportChanges(smb, last->smb), exportChanges(shq, last->shq)};
         if (shq.failed_days != last->shq.failed_days ||
             strcmp(shq.first_failed_day, last->shq.first_failed_day) ||
+            shq.invalid_journals != last->shq.invalid_journals ||
+            strcmp(shq.first_invalid_day, last->shq.first_invalid_day) ||
             shq.files_attached != last->shq.files_attached ||
             shq.import_id != last->shq.import_id || strcmp(shq.import_status, last->shq.import_status) ||
             shq.retry_pending != last->shq.retry_pending || shq.retry_at_epoch != last->shq.retry_at_epoch)

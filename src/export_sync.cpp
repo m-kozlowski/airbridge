@@ -1363,6 +1363,12 @@ static void publish_sleephq_retry(uint32_t delay_ms = 0) {
 }
 
 static void reset_sleephq_retry(uint32_t revision) {
+    if (sleephq_retry.config_revision != revision) {
+        portENTER_CRITICAL(&sleephq_status_mux);
+        sleephq_status.invalid_journals = 0;
+        sleephq_status.first_invalid_day[0] = 0;
+        portEXIT_CRITICAL(&sleephq_status_mux);
+    }
     sleephq_retry = {};
     sleephq_retry.config_revision = revision;
     publish_sleephq_retry();
@@ -1506,9 +1512,14 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         }
     };
     const bool supplement = sleephq_retry.supplement;
-    char held_day[9]{};
+    const bool full_catalog = !supplement && !single_day && !request.from_day[0];
+    const auto includes = [&](const char *day) {
+        if (single_day) return !strcmp(day, request.entry.therapy_day);
+        return full_catalog || (strcmp(day, request.from_day) >= 0 && strcmp(day, request.to_day) <= 0);
+    };
+    char first_failed_day[9]{}, first_invalid_day[9]{};
     bool processing_pending = false;
-    uint32_t failed_days = 0;
+    uint32_t failed_days = 0, invalid_journals = 0;
     auto continue_after_date = [&](bool ok) {
         if (ok) return true;
         if (single_day && !strcmp(error, "day_not_found")) {
@@ -1520,9 +1531,13 @@ static bool run_sleephq(const Request &request, RunContext &run) {
             error[0] = 0;
             return true;
         }
-        if (strcmp(error, "import_failed")) return false;
-        ++failed_days;
-        if (!held_day[0]) copy_text(held_day, sizeof(held_day), progress.current_day);
+        if (!strcmp(error, "day_journal_invalid")) {
+            ++invalid_journals;
+            if (!first_invalid_day[0]) copy_text(first_invalid_day, sizeof(first_invalid_day), progress.current_day);
+        } else if (!strcmp(error, "import_failed")) {
+            ++failed_days;
+            if (!first_failed_day[0]) copy_text(first_failed_day, sizeof(first_failed_day), progress.current_day);
+        } else return false;
         Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Day %s pending: %s\n", progress.current_day, error);
         error[0] = 0;
         return true;
@@ -1561,8 +1576,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
             ++waiting_sessions;
             continue;
         }
-        if (request.from_day[0] && (strcmp(entry.therapy_day, request.from_day) < 0 ||
-                                   strcmp(entry.therapy_day, request.to_day) > 0)) continue;
+        if (!includes(entry.therapy_day)) continue;
         if (sync.visited(i - 1)) continue;
         run.progress_step = uint64_t(catalog.entries - i + 1) << 32;
         progress.checkpoint_step = 0;
@@ -1586,7 +1600,8 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     if (success && !single_day) success = step([&] {
         return shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
     });
-    if (backlog_changed || failed_days || processing_pending) {
+    const bool pending_dates = failed_days || invalid_journals || processing_pending;
+    if (backlog_changed || pending_dates) {
         portENTER_CRITICAL(&sleephq_status_mux);
         sleephq_status.backlog = {};
         portEXIT_CRITICAL(&sleephq_status_mux);
@@ -1608,16 +1623,22 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     }
 
     // A range repair proves only its selected days, never the global queue.
-    const Backlog completed = failed_days || processing_pending || supplement || single_day || request.from_day[0] ? Backlog{} :
+    const Backlog completed = pending_dates || !full_catalog ? Backlog{} :
         completed_backlog(run, catalog, files_revision, waiting_sessions);
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(&sleephq_status_mux);
     sleephq_status.last_sync_epoch = epoch;
     sleephq_status.current_day[0] = 0;
-    if (!request.from_day[0] && !failed_days && !processing_pending) sleephq_status.backlog = completed;
+    if (!request.from_day[0] && !pending_dates) sleephq_status.backlog = completed;
     if (!supplement) {
         sleephq_status.failed_days = failed_days;
-        copy_text(sleephq_status.first_failed_day, sizeof(sleephq_status.first_failed_day), held_day);
+        copy_text(sleephq_status.first_failed_day, sizeof(sleephq_status.first_failed_day), first_failed_day);
+        // Syncing an unrelated date cannot clear a journal warning.
+        if (invalid_journals || full_catalog ||
+            (sleephq_status.invalid_journals == 1 && includes(sleephq_status.first_invalid_day))) {
+            sleephq_status.invalid_journals = invalid_journals;
+            copy_text(sleephq_status.first_invalid_day, sizeof(sleephq_status.first_invalid_day), first_invalid_day);
+        }
     }
     sleephq_status.last_error[0] = 0;
     capture_run_outcome(sleephq_status.last_run, sleephq_status, true, epoch);

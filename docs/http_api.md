@@ -335,9 +335,15 @@ returns a string-valued `ok` and a `result`.
 and `{"supported":false}` on builds without SD. On SD builds, the `exports` event on
 `/events` gives the initial export state and then patches to each destination. Each destination reports `state`, `last_sync_epoch`,
 `backlog_state`, `backlog_sessions`, `backlog_files` and `error`. Read backlog
-counts when `backlog_state` is `"ready"`. SleepHQ can complete a pass with
-`warning: "import_failed"`. `failed_days` counts rejected dates and
-`first_failed_day` identifies the first one (`YYYYMMDD`).
+counts when `backlog_state` is `"ready"`. SleepHQ can finish with dates pending.
+
+| `warning` | Count | First affected date (`YYYYMMDD`) |
+|---|---|---|
+| `import_failed` | `failed_days` dates rejected by SleepHQ | `first_failed_day` |
+| `day_journal_invalid` | `invalid_journals` dates skipped because saved import progress is damaged | `first_invalid_day` |
+
+If both counts are positive, `warning` is `day_journal_invalid`.
+REPAIR also skips dates with damaged import progress.
 
 Read `activity.phase`, `activity.wait` and `activity.file` for progress,
 `last_run` and `sync_blocked` for sync status, and `check_state` and

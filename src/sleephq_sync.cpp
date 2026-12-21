@@ -38,6 +38,7 @@ using aircannect::sleephq_classify_import_status;
 constexpr uint8_t JOURNAL_VERSION = 1;
 constexpr size_t JOURNAL_SIZE = 64;
 constexpr size_t JOURNAL_CRC_OFFSET = JOURNAL_SIZE - 4;
+constexpr size_t DAY_JOURNAL_SIZE = 64;
 constexpr size_t MARKER_SIZE = 20;
 constexpr size_t FILE_COUNT = 13;
 constexpr uint8_t PHASE_UPLOADING = 1;
@@ -75,6 +76,7 @@ enum class JournalLoad : uint8_t {
     Missing,
     Valid,
     Invalid,
+    MalformedDay,
 };
 
 struct StatePaths {
@@ -573,12 +575,14 @@ static bool day_paths(const StatePaths &account, const char *day, StatePaths &pa
 
 static JournalLoad load_day(SdStorage::Session &storage, const StatePaths &paths,
                             const char *day, DayState &state, ExportRecords::SessionReceipts *receipts = nullptr) {
-    uint8_t b[64]; size_t size = 0;
+    // Read the whole row so an oversized payload is distinct from a broken bank.
+    uint8_t b[sizeof(ExportRecords::Table::Row::data)]; size_t size = 0;
     const auto loaded = receipts ? receipts->find(storage, paths.journal, b, sizeof(b), size)
                                  : ExportRecords::read(storage, paths.journal, b, sizeof(b), size);
     if (loaded == ExportRecords::State::Failed) return JournalLoad::Unavailable;
     if (loaded == ExportRecords::State::Missing) return JournalLoad::Missing;
-    if (loaded != ExportRecords::State::Ready || size != sizeof(b)) return JournalLoad::Invalid;
+    if (loaded != ExportRecords::State::Ready) return JournalLoad::Invalid;
+    if (size != DAY_JOURNAL_SIZE) return JournalLoad::MalformedDay;
     const auto result = static_cast<ProcessResult>(b[6]);
     const bool valid = !memcmp(b, "ABHD", 4) && b[4] == 1 && b[5] <= 2 &&
         (result == ProcessResult::None ||
@@ -595,7 +599,7 @@ static JournalLoad load_day(SdStorage::Session &storage, const StatePaths &paths
         state.fingerprint = SdStorage::get_le32(b + 16);
         memcpy(state.processed_at, b + 20, sizeof(state.processed_at));
     }
-    return valid ? JournalLoad::Valid : JournalLoad::Invalid;
+    return valid ? JournalLoad::Valid : JournalLoad::MalformedDay;
 }
 
 static bool day_confirmed(SdStorage::Session &storage, const StatePaths &account,
@@ -609,7 +613,7 @@ static bool day_confirmed(SdStorage::Session &storage, const StatePaths &account
 
 static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
                       const char *day, const DayState &state) {
-    uint8_t b[64] = {};
+    uint8_t b[DAY_JOURNAL_SIZE] = {};
     memcpy(b, "ABHD", 4);
     b[4] = 1;
     b[5] = state.phase;
@@ -1169,6 +1173,12 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         if (loaded == JournalLoad::Unavailable || old == JournalLoad::Unavailable) {
             set_error(error, error_size, "storage_unavailable");
+            return false;
+        }
+        if (loaded == JournalLoad::MalformedDay) {
+            // Even REPAIR cannot safely replace a possibly unprocessed import.
+            ExportRecords::shq_changes.mark(ExportRecords::ChangedMonths::index(day));
+            set_error(error, error_size, "day_journal_invalid");
             return false;
         }
         work.migrating = old == JournalLoad::Valid && !strcmp(legacy.therapy_day, day);

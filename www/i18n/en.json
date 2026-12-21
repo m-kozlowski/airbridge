@@ -1102,6 +1102,7 @@
   "sync.device": "Device {id}",
   "sync.endpoint": "Endpoint",
   "sync.failedDays": "Days pending after processing failed: {count}. First: {date}.",
+  "sync.invalidJournals": "Damaged import records: {count}. First skipped date: {date}.",
   "sync.failed": "Sync failed",
   "sync.fileCount": "Files",
   "sync.import": "Import {id}",

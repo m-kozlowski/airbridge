@@ -6563,8 +6563,15 @@ function syncCardStatus(id, state, fresh, requestError) {
     }
   }
   if (state.retry_pending) return result('sync.waitingRetry');
-  if (state.state === 'idle' && state.warning === 'import_failed')
-    return result('sync.failedDays', '', {count:state.failed_days, date:state.first_failed_day});
+  if (state.state === 'idle' && state.warning) {
+    const warnings = [];
+    if (state.invalid_journals)
+      warnings.push(result('sync.invalidJournals', '', {count:state.invalid_journals, date:state.first_invalid_day}));
+    if (state.failed_days)
+      warnings.push(result('sync.failedDays', '', {count:state.failed_days, date:state.first_failed_day}));
+    if (warnings.length === 1) return warnings[0];
+    if (warnings.length) return result('common.value', '', {value:{items:warnings.map(w => w.message), separator:' '}});
+  }
   if (state.state === 'pending') return result('sync.state.pending');
   if (state.backlog_state === 'confirming') return result('sync.awaitingConfirmation');
   if (state.backlog_state === 'ready') {
