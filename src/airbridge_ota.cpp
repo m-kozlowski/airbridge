@@ -7,6 +7,7 @@
 #include "export_sync.h"
 #include "ota_release_manifest.h"
 #include "ota_url_client.h"
+#include "tls_memory.h"
 #include "resmed_ota.h"
 #include "oxi_arbiter.h"
 #include "oxi_ble.h"
@@ -36,6 +37,7 @@ static constexpr size_t RELEASE_NOTES_INTERNAL_BYTES = 4 * 1024;
 static constexpr uint32_t INITIAL_CHECK_DELAY_MS = 60 * 1000;
 static constexpr uint32_t CHECK_INTERVAL_MS = 24UL * 60 * 60 * 1000;
 static constexpr uint32_t RETRY_INTERVAL_MS = 60UL * 60 * 1000;
+static constexpr uint32_t HEAP_RETRY_MS = 10000;
 static constexpr uint32_t REBOOT_DELAY_MS = 1500;
 static constexpr uint32_t TASK_STACK_BYTES = 8192;
 static constexpr uint32_t BLE_PAUSE_TIMEOUT_MS = 5000;
@@ -82,6 +84,23 @@ static SemaphoreHandle_t mutex = nullptr;
 static char work_url[OtaRelease::URL_MAX] = {};
 static OtaRelease::Artifact available_artifact;
 static OtaImage::Writer image_writer;
+struct ReleaseCheck {
+    TaskHandle_t task = nullptr;
+    uint32_t generation = 0;
+    bool manual = false;
+    bool external_stack = false;
+    bool deferred = false;
+    bool comparable = true;
+    bool available = false;
+    char version[OtaRelease::VERSION_MAX] = {};
+    char error[OtaRelease::ERROR_MAX] = {};
+    char migration[OtaRelease::URL_MAX] = {};
+    OtaRelease::Artifact artifact;
+    std::shared_ptr<ReleaseNotes> notes;
+};
+
+static std::unique_ptr<ReleaseCheck> check;
+static std::atomic<bool> check_done{false};
 static uint32_t check_generation = 0;
 static uint32_t notes_generation = 0;
 static std::shared_ptr<const ReleaseNotes> published_notes;
@@ -131,47 +150,6 @@ bool operation_allowed(void *context) {
                    *static_cast<uint32_t *>(context) == check_generation;
     unlock();
     return allowed;
-}
-
-void finish_check(uint32_t generation, const OtaRelease::Manifest *manifest,
-                  const OtaRelease::Artifact *artifact,
-                  bool update_available,
-                  const char *error, bool version_comparable = true,
-                  std::shared_ptr<const ReleaseNotes> notes = {}) {
-    if (!lock()) return;
-    if (runtime.operation != OP_CHECK) {
-        unlock();
-        return;
-    }
-    if (generation != check_generation) {
-        runtime.operation = OP_NONE;
-        unlock(true);
-        return;
-    }
-    runtime.result = update_available ? State::Available : State::Current;
-    runtime.last_check_ms = millis();
-    runtime.next_check_ms = runtime.last_check_ms +
-        (error ? RETRY_INTERVAL_MS : CHECK_INTERVAL_MS);
-    runtime.operation = OP_NONE;
-    available_artifact = {};
-    runtime.update_version[0] = '\0';
-    runtime.error[0] = '\0';
-    runtime.version_comparable = version_comparable;
-    published_notes = !error ? std::move(notes) : nullptr;
-    runtime.release_notes_id = published_notes ? published_notes->id : 0;
-    if (manifest) {
-        snprintf(runtime.update_version, sizeof(runtime.update_version), "%s",
-                 manifest->version);
-    }
-    if (artifact && !error) available_artifact = *artifact;
-    if (error) set_error_locked(error);
-    unlock(true);
-    if (error) {
-        Log::logf(CAT_OTA, LOG_WARN, "Release check failed: %s\n", error);
-    } else {
-        Log::logf(CAT_OTA, update_available ? LOG_INFO : LOG_DEBUG, "Release check: latest=%s available=%d\n",
-                  manifest ? manifest->version : "?", update_available);
-    }
 }
 
 std::shared_ptr<ReleaseNotes> fetch_release_notes(const char *manifest_url,
@@ -239,64 +217,101 @@ bool usable_destination(const char *url, uint32_t &generation) {
     return OtaRelease::resolve_artifact_url(url, probe->artifact.url, resolved, sizeof(resolved));
 }
 
-void check_release(uint32_t generation) {
-    char url[sizeof(work_url)] = {};
-    if (lock()) {
-        snprintf(url, sizeof(url), "%s", work_url);
-        unlock();
-    }
-    if (!operation_allowed(&generation)) {
-        finish_check(generation, nullptr, nullptr, false, nullptr);
-        return;
-    }
-
-    if (!OxiBle::release_memory(BLE_PAUSE_TIMEOUT_MS)) {
-        finish_check(generation, nullptr, nullptr, false, "ble_memory_busy");
-        return;
-    }
-
+void read_release(ReleaseCheck &result) {
+    auto &generation = result.generation;
     OtaRelease::Manifest manifest;
-    char manifest_error[OtaRelease::ERROR_MAX] = {};
-    char migration[OtaRelease::URL_MAX] = {};
-    bool parsed = fetch_manifest(url, generation, manifest, manifest_error, &migration);
-    OtaRelease::Artifact resolved = manifest.artifact;
-    const char *invalid = parsed ? nullptr : manifest_error;
-    if (parsed && !OtaRelease::resolve_artifact_url(
-            url, manifest.artifact.url, resolved.url, sizeof(resolved.url))) {
-        invalid = "artifact_url_invalid";
+    if (!fetch_manifest(work_url, generation, manifest, result.error, &result.migration)) return;
+    result.artifact = manifest.artifact;
+    snprintf(result.version, sizeof(result.version), "%s", manifest.version);
+    if (!OtaRelease::resolve_artifact_url(work_url, manifest.artifact.url,
+                                         result.artifact.url, sizeof(result.artifact.url))) {
+        strcpy(result.error, "artifact_url_invalid");
+        return;
     }
-    const bool migrate = !invalid && migration[0] && usable_destination(migration, generation);
-
+    if (result.migration[0] && !usable_destination(result.migration, generation))
+        result.migration[0] = 0;
     bool newer = false;
-    const bool comparable = parsed && OtaRelease::is_newer(airbridge_version(), manifest.version, newer);
-    // Unknown local versions permit an explicit install, never an automatic one.
-    const bool available = parsed && (newer || !comparable);
-    auto notes = parsed ? fetch_release_notes(url, manifest, generation) : nullptr;
+    result.comparable = OtaRelease::is_newer(airbridge_version(), manifest.version, newer);
+    result.available = newer || !result.comparable;
+    result.notes = fetch_release_notes(work_url, manifest, generation);
+}
 
-    // Both HTTP clients and the manifest buffer are gone before BLE allocates again.
-    bool restored = OxiBle::restore_memory(BLE_PAUSE_TIMEOUT_MS);
-    if (!restored && notes) {
-        notes.reset();
-        restored = OxiBle::restore_memory(BLE_PAUSE_TIMEOUT_MS);
-    }
-    if (!restored) {
-        notes.reset();
-        finish_check(generation, nullptr, nullptr, false,
-                     "ble_restore_failed");
+void check_release(ReleaseCheck &result) {
+    if (!operation_allowed(&result.generation)) {
+        strcpy(result.error, "url_cancelled");
         return;
     }
 
-    if (invalid) {
-        finish_check(generation, parsed ? &manifest : nullptr, nullptr, false, invalid);
+    // Pico needs the idle BLE stack's memory before the TLS check can pass.
+    const bool pause = !result.external_stack;
+    if (pause && !OxiBle::release_memory(BLE_PAUSE_TIMEOUT_MS)) {
+        strcpy(result.error, "ble_memory_busy");
         return;
     }
-    if (migrate) {
+    const bool https = !strncasecmp(work_url, "https://", 8);
+    if (pause && https && !aircannect::TlsMemory::admission().available) {
+        if (result.manual) strcpy(result.error, "tls_heap_guard");
+        else result.deferred = true;
+    } else {
+        read_release(result);
+    }
+
+    if (pause && !OxiBle::restore_memory(BLE_PAUSE_TIMEOUT_MS)) {
+        if (result.notes) {
+            result.notes.reset();
+            if (OxiBle::restore_memory(BLE_PAUSE_TIMEOUT_MS)) return;
+        }
+        result.deferred = false;
+        strcpy(result.error, "ble_restore_failed");
+    }
+}
+
+void check_task(void *argument) {
+    check_release(*static_cast<ReleaseCheck *>(argument));
+    check_done.store(true, std::memory_order_release);
+    vTaskSuspend(nullptr);
+}
+
+// Called with the OTA mutex held and OP_CHECK reserved.
+const char *launch_check(bool manual) {
+    const auto tls = aircannect::TlsMemory::status();
+    const bool external = tls.installed && tls.psram_enabled;
+    if (external && !strncasecmp(work_url, "https://", 8) &&
+        !aircannect::TlsMemory::admission().available) return "tls_heap_guard";
+
+    check.reset(new(std::nothrow) ReleaseCheck);
+    if (!check) return "update_task_alloc_failed";
+    check->generation = ++check_generation;
+    check->manual = manual;
+    check->external_stack = external;
+    const auto caps = external ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
+    if (xTaskCreatePinnedToCoreWithCaps(check_task, "ota_check", TASK_STACK_BYTES,
+            check.get(), 1, &check->task, 0, caps | MALLOC_CAP_8BIT) != pdPASS) {
+        check.reset();
+        return "update_task_alloc_failed";
+    }
+    return nullptr;
+}
+
+void finish_check() {
+    if (!check_done.load(std::memory_order_acquire) || !lock()) return;
+    if (eTaskGetState(check->task) != eSuspended) {
+        unlock();
+        return;
+    }
+    auto result = std::move(check);
+    check_done.store(false, std::memory_order_relaxed);
+    unlock();
+    vTaskDeleteWithCaps(result->task);
+
+    // Keep OP_CHECK until cleanup. NVS writes need the loop's internal stack.
+    if (!result->error[0] && result->migration[0]) {
         Config::Guard guard;
-        if (operation_allowed(&generation) && Config::get().update_url == url) {
-            if (Config::migrate_update_url(url, migration)) {
+        if (operation_allowed(&result->generation) && Config::get().update_url == work_url) {
+            if (Config::migrate_update_url(work_url, result->migration)) {
                 config_changed();
-                const auto from = url_for_log(url);
-                const auto to = url_for_log(migration);
+                const auto from = url_for_log(work_url);
+                const auto to = url_for_log(result->migration);
                 Log::logf(CAT_OTA, LOG_INFO, "update URL migrated from=%.*s to=%.*s\n",
                           static_cast<int>(from.size()), from.data(),
                           static_cast<int>(to.size()), to.data());
@@ -305,15 +320,37 @@ void check_release(uint32_t generation) {
             }
         }
     }
-    const auto *partition = esp_ota_get_next_update_partition(nullptr);
-    const bool fits = partition && resolved.image_size <= partition->size;
-    finish_check(generation, &manifest, &resolved, available, fits ? nullptr : "artifact_too_large",
-                 comparable, std::move(notes));
-}
 
-void check_task(void *argument) {
-    check_release(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(argument)));
-    vTaskDelete(nullptr);
+    if (!lock()) return;
+    runtime.operation = OP_NONE;
+    if (result->generation != check_generation || result->deferred) {
+        if (result->generation == check_generation) runtime.next_check_ms = millis() + HEAP_RETRY_MS;
+        unlock(true);
+        return;
+    }
+    if (!result->error[0]) {
+        const auto *partition = esp_ota_get_next_update_partition(nullptr);
+        if (!partition || result->artifact.image_size > partition->size)
+            strcpy(result->error, "artifact_too_large");
+    }
+    const bool failed = result->error[0];
+    runtime.result = result->available ? State::Available : State::Current;
+    runtime.last_check_ms = millis();
+    runtime.next_check_ms = runtime.last_check_ms + (failed ? RETRY_INTERVAL_MS : CHECK_INTERVAL_MS);
+    available_artifact = failed ? OtaRelease::Artifact{} : result->artifact;
+    snprintf(runtime.update_version, sizeof(runtime.update_version), "%s", result->version);
+    runtime.version_comparable = result->comparable;
+    published_notes = failed ? nullptr : std::move(result->notes);
+    runtime.release_notes_id = published_notes ? published_notes->id : 0;
+    runtime.error[0] = 0;
+    if (failed) set_error_locked(result->error);
+    unlock(true);
+    if (failed) {
+        Log::logf(CAT_OTA, LOG_WARN, "Release check failed: %s\n", result->error);
+    } else {
+        Log::logf(CAT_OTA, result->available ? LOG_INFO : LOG_DEBUG, "Release check: latest=%s available=%d\n",
+                  result->version, result->available);
+    }
 }
 
 void abort_install(const char *error) {
@@ -638,7 +675,42 @@ void expire_upload_locked() {
     }
 }
 
+static bool start_check(bool manual, const char **error) {
+    Config::Guard guard;
+    auto &cfg = Config::get();
+    if (error) *error = nullptr;
+    if (!mutex || !lock()) {
+        if (error) *error = "ota_unavailable";
+        return false;
+    }
+    const char *rejected = start_blocked();
+    if (!runtime.enabled) rejected = "update_check_disabled";
+    else if (cfg.update_url.length() >= sizeof(work_url) ||
+             !OtaUrl::supported(cfg.update_url.c_str()))
+        rejected = "update_url_invalid";
+    if (!rejected) {
+        runtime.operation = OP_CHECK;
+        snprintf(work_url, sizeof(work_url), "%s", cfg.update_url.c_str());
+        rejected = launch_check(manual);
+        if (!rejected) {
+            unlock(true);
+            return true;
+        }
+        runtime.operation = OP_NONE;
+        if (!strcmp(rejected, "tls_heap_guard")) {
+            if (!manual) runtime.next_check_ms = millis() + HEAP_RETRY_MS;
+        } else {
+            set_error_locked(rejected);
+            status_revision.fetch_add(1);
+        }
+    }
+    unlock();
+    if (error) *error = rejected;
+    return false;
+}
+
 void handle() {
+    finish_check();
     bool initialized = false;
     bool reboot = false;
     bool (*prepare)() = nullptr;
@@ -677,7 +749,7 @@ void handle() {
     }
     if (!initialized) return;
     if (auto_check && !blocked) {
-        if (!request_check() && lock(pdMS_TO_TICKS(10))) {
+        if (!start_check(false, nullptr) && lock(pdMS_TO_TICKS(10))) {
             if (deadline_due(millis(), runtime.next_check_ms))
                 runtime.next_check_ms = millis() + RETRY_INTERVAL_MS;
             unlock();
@@ -686,36 +758,7 @@ void handle() {
 }
 
 bool request_check(const char **error) {
-    Config::Guard guard;
-    auto &cfg = Config::get();
-    if (error) *error = nullptr;
-    if (!mutex || !lock()) {
-        if (error) *error = "ota_unavailable";
-        return false;
-    }
-    const char *rejected = start_blocked();
-    if (!runtime.enabled) rejected = "update_check_disabled";
-    else if (cfg.update_url.length() >= sizeof(work_url) ||
-             !OtaUrl::supported(cfg.update_url.c_str()))
-        rejected = "update_url_invalid";
-    if (!rejected) {
-        snprintf(work_url, sizeof(work_url), "%s", cfg.update_url.c_str());
-        runtime.operation = OP_CHECK;
-        runtime.error[0] = '\0';
-        const uint32_t generation = ++check_generation;
-        unlock(true);
-        if (start_worker(check_task, "ota_check", reinterpret_cast<void *>(uintptr_t(generation)))) return true;
-        if (lock()) {
-            runtime.operation = OP_NONE;
-            set_error_locked("update_task_alloc_failed");
-            unlock(true);
-        }
-        if (error) *error = "update_task_alloc_failed";
-        return false;
-    }
-    unlock();
-    if (error) *error = rejected;
-    return false;
+    return start_check(true, error);
 }
 
 bool request_install(const char **error, const char *url) {
