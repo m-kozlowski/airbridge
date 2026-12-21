@@ -135,6 +135,7 @@ const char *engine_name(Engine engine);
 void request_backlog_refresh(bool files_changed = false);
 uint32_t revision();
 PublicationStamp publication_stamp();
+// Includes queued exports and connection tests. Only active transfers block manual OTA.
 bool busy();
 bool transfer_active();
 void get_status(Status &out);

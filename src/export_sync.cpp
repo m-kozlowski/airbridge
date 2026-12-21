@@ -2351,8 +2351,7 @@ static bool take_sleephq_retry(Request &request) {
         static_cast<int32_t>(millis() - sleephq_retry.due_ms) < 0 ||
         !Config::get().sleephq_enabled || !AirSenseState::device_standby() ||
         WiFi.status() != WL_CONNECTED || !SdStorage::mounted() ||
-        !SdStorage::local_access_allowed() || busy() ||
-        __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) return false;
+        !SdStorage::local_access_allowed() || busy()) return false;
     if (sleephq_retry.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
         set_sleephq_retry(SleepHqRetry::HeapCheckMs);
         return false;
@@ -2436,8 +2435,7 @@ static bool take_idle_backfill(Request &request) {
     if (!backfill[0].pending && !backfill[1].pending) return false;
     if (!AirSenseState::device_standby() || WiFi.status() != WL_CONNECTED ||
         !SdStorage::local_access_allowed() || !SdStorage::mounted() || OtaManager::esp_busy() ||
-        SdStorage::waiting_for_readers() || LiveStream::is_active() || busy() ||
-        __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) {
+        SdStorage::waiting_for_readers() || LiveStream::is_active() || busy()) {
         backfill_idle = false;
         return false;
     }
@@ -2488,6 +2486,14 @@ static bool take_idle_backfill(Request &request) {
     return false;
 }
 
+// Announce first, so whichever owner starts second sees the first.
+static bool claim_transfer() {
+    __atomic_store_n(&running_transfer, true, __ATOMIC_RELEASE);
+    if (!OtaManager::esp_busy()) return true;
+    __atomic_store_n(&running_transfer, false, __ATOMIC_RELEASE);
+    return false;
+}
+
 static void export_task(void *) {
     while (true) {
         const uint32_t shq_revision = Config::revision(Config::Section::SleepHq);
@@ -2522,7 +2528,14 @@ static void export_task(void *) {
             continue;
         }
         if (request.action == Action::Check) {
-            run_check(request);
+            while (!generation_aborted(request.generation)) {
+                if (claim_transfer()) {
+                    run_check(request);
+                    __atomic_store_n(&running_transfer, false, __ATOMIC_RELEASE);
+                    break;
+                }
+                vTaskDelay(pdMS_TO_TICKS(100));
+            }
             continue;
         }
         while (request.kind != RequestKind::IdleBackfill && (WiFi.status() != WL_CONNECTED ||
@@ -2575,11 +2588,7 @@ static void export_task(void *) {
                     vTaskDelay(pdMS_TO_TICKS(100));
                     continue;
                 }
-                // Announce before checking the OTA reservation: whichever starts
-                // second sees the first, even if the next job is already queued.
-                __atomic_store_n(&running_transfer, true, __ATOMIC_RELEASE);
-                if (OtaManager::esp_busy()) {
-                    __atomic_store_n(&running_transfer, false, __ATOMIC_RELEASE);
+                if (!claim_transfer()) {
                     storage.end();
                     if (selected.kind == RequestKind::IdleBackfill) break;
                     do {
@@ -2775,6 +2784,7 @@ bool transfer_active() {
 }
 
 bool busy() {
+    if (__atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) return true;
     for (const auto &engine : engines) {
         const State state = __atomic_load_n(engine.state, __ATOMIC_ACQUIRE);
         if (state == State::Pending || state == State::Working) return true;
@@ -2822,7 +2832,7 @@ const char *action_blocked(Engine id, Action action) {
     if (!AirSenseState::device_standby()) return "not_idle";
     if (WiFi.status() != WL_CONNECTED) return "offline";
     if (!request_queue) return "unavailable";
-    if (busy() || __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) return "busy";
+    if (busy()) return "busy";
     return nullptr;
 }
 

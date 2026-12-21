@@ -38,6 +38,7 @@ static constexpr uint32_t INITIAL_CHECK_DELAY_MS = 60 * 1000;
 static constexpr uint32_t CHECK_INTERVAL_MS = 24UL * 60 * 60 * 1000;
 static constexpr uint32_t RETRY_INTERVAL_MS = 60UL * 60 * 1000;
 static constexpr uint32_t HEAP_RETRY_MS = 10000;
+static constexpr uint32_t POST_THERAPY_MS = 60000;
 static constexpr uint32_t REBOOT_DELAY_MS = 1500;
 static constexpr uint32_t TASK_STACK_BYTES = 8192;
 static constexpr uint32_t BLE_PAUSE_TIMEOUT_MS = 5000;
@@ -62,6 +63,8 @@ struct RuntimeStatus {
     size_t total_size = 0;
     uint32_t last_check_ms = 0;
     uint32_t next_check_ms = 0;
+    bool therapy_active = false;
+    uint32_t resume_checks_ms = 0;
     uint32_t reboot_at_ms = 0;
     bool manual_image_started = false;
     bool upload_preparing = false, upload_prepared = false;
@@ -89,6 +92,7 @@ struct ReleaseCheck {
     uint32_t generation = 0;
     bool manual = false;
     bool external_stack = false;
+    bool interrupted = false;
     bool deferred = false;
     bool comparable = true;
     bool available = false;
@@ -144,10 +148,34 @@ const char *reboot_image_blocked() {
     return running->address != boot->address ? "different_boot_image_selected" : nullptr;
 }
 
+// Observe transitions from the main loop even while HTTPS is blocked in a read.
+bool check_interrupted_locked() {
+    const bool therapy = Arbiter::get_state() == SYS_THERAPY;
+    if (runtime.therapy_active && !therapy) {
+        runtime.resume_checks_ms = millis() + POST_THERAPY_MS;
+        if (!runtime.resume_checks_ms) runtime.resume_checks_ms = 1;
+    }
+    runtime.therapy_active = therapy;
+    if (!check) return false;
+    if (therapy || (!check->manual && ExportSync::busy())) check->interrupted = true;
+    return check->interrupted;
+}
+
+bool automatic_check_due_locked() {
+    check_interrupted_locked();
+    const uint32_t now = millis();
+    if (runtime.resume_checks_ms && deadline_due(now, runtime.resume_checks_ms))
+        runtime.resume_checks_ms = 0;
+    return runtime.enabled && runtime.operation == OP_NONE && !runtime.reboot_pending &&
+           !runtime.therapy_active && !runtime.resume_checks_ms &&
+           deadline_due(now, runtime.next_check_ms) && !ExportSync::busy();
+}
+
 bool operation_allowed(void *context) {
     if (!lock(pdMS_TO_TICKS(50))) return false;
     bool allowed = runtime.operation == OP_CHECK &&
-                   *static_cast<uint32_t *>(context) == check_generation;
+                   *static_cast<uint32_t *>(context) == check_generation &&
+                   !check_interrupted_locked();
     unlock();
     return allowed;
 }
@@ -274,6 +302,7 @@ void check_task(void *argument) {
 
 // Called with the OTA mutex held and OP_CHECK reserved.
 const char *launch_check(bool manual) {
+    if (!manual && ExportSync::busy()) return "background_work_active";
     const auto tls = aircannect::TlsMemory::status();
     const bool external = tls.installed && tls.psram_enabled;
     if (external && !strncasecmp(work_url, "https://", 8) &&
@@ -299,13 +328,14 @@ void finish_check() {
         unlock();
         return;
     }
+    check_interrupted_locked();
     auto result = std::move(check);
     check_done.store(false, std::memory_order_relaxed);
     unlock();
     vTaskDeleteWithCaps(result->task);
 
     // Keep OP_CHECK until cleanup. NVS writes need the loop's internal stack.
-    if (!result->error[0] && result->migration[0]) {
+    if (!result->interrupted && !result->error[0] && result->migration[0]) {
         Config::Guard guard;
         if (operation_allowed(&result->generation) && Config::get().update_url == work_url) {
             if (Config::migrate_update_url(work_url, result->migration)) {
@@ -323,8 +353,12 @@ void finish_check() {
 
     if (!lock()) return;
     runtime.operation = OP_NONE;
-    if (result->generation != check_generation || result->deferred) {
-        if (result->generation == check_generation) runtime.next_check_ms = millis() + HEAP_RETRY_MS;
+    if (result->generation != check_generation || result->deferred ||
+        (result->interrupted && strcmp(result->error, "ble_restore_failed"))) {
+        if (result->generation == check_generation) {
+            runtime.next_check_ms = millis() + (result->deferred ? HEAP_RETRY_MS : 0);
+            if (!runtime.next_check_ms) runtime.next_check_ms = 1;
+        }
         unlock(true);
         return;
     }
@@ -697,7 +731,7 @@ static bool start_check(bool manual, const char **error) {
             return true;
         }
         runtime.operation = OP_NONE;
-        if (!strcmp(rejected, "tls_heap_guard")) {
+        if (!strcmp(rejected, "tls_heap_guard") || !strcmp(rejected, "background_work_active")) {
             if (!manual) runtime.next_check_ms = millis() + HEAP_RETRY_MS;
         } else {
             set_error_locked(rejected);
@@ -722,9 +756,7 @@ void handle() {
         reboot = runtime.operation == OP_NONE && runtime.reboot_pending &&
                  deadline_due(millis(), runtime.reboot_at_ms);
         if (reboot) prepare = runtime.reboot_prepare;
-        auto_check = runtime.enabled && runtime.operation == OP_NONE &&
-                     !runtime.reboot_pending &&
-                     deadline_due(millis(), runtime.next_check_ms);
+        auto_check = automatic_check_due_locked();
         blocked = cached_start_blocked();
         unlock();
     }
@@ -750,7 +782,7 @@ void handle() {
     if (!initialized) return;
     if (auto_check && !blocked) {
         if (!start_check(false, nullptr) && lock(pdMS_TO_TICKS(10))) {
-            if (deadline_due(millis(), runtime.next_check_ms))
+            if (automatic_check_due_locked() && !start_blocked())
                 runtime.next_check_ms = millis() + RETRY_INTERVAL_MS;
             unlock();
         }
