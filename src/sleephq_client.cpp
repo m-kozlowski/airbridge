@@ -324,7 +324,9 @@ bool SleepHqClient::append_body(SleepHqHttpResponse &out,
         set_error("response_too_large");
         return false;
     }
-    return out.body.append(data, len);
+    if (out.body.append(data, len)) return true;
+    set_error("response_alloc_failed");
+    return false;
 }
 
 bool SleepHqClient::consume_body(
@@ -552,7 +554,7 @@ bool SleepHqClient::parse_token(const SleepHqHttpResponse &response) {
     JsonDocument doc(&allocator);
     DeserializationError err = deserializeJson(doc, response.body.c_str());
     if (err) {
-        set_error("token_json_parse");
+        set_error(err == DeserializationError::NoMemory ? "response_alloc_failed" : "token_json_parse");
         return false;
     }
     const char *token = doc["access_token"] | "";
@@ -592,7 +594,7 @@ bool SleepHqClient::parse_team_id(const SleepHqHttpResponse &response,
     JsonDocument doc(&allocator);
     DeserializationError err = deserializeJson(doc, response.body.c_str());
     if (err) {
-        set_error("team_json_parse");
+        set_error(err == DeserializationError::NoMemory ? "response_alloc_failed" : "team_json_parse");
         return false;
     }
 

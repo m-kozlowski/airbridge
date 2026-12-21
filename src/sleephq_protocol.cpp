@@ -216,12 +216,13 @@ bool SleepHqRemoteFileListStreamParser::publish_item() {
     JsonAllocator allocator;
     JsonDocument doc(&allocator);
     const DeserializationError err = deserializeJson(doc, item_.c_str());
-    if (err) return fail("file_list_json_parse");
+    if (err) return fail(err == DeserializationError::NoMemory ? "response_alloc_failed" : "file_list_json_parse");
 
     if (import_callback_) {
         SleepHqImportInfo import;
-        if (!parse_import_item(doc.as<JsonVariantConst>(), import) ||
-            !import_callback_(ctx_, import)) return fail("import_list_item_failed");
+        if (!parse_import_item(doc.as<JsonVariantConst>(), import))
+            return fail(import.id ? "response_alloc_failed" : "import_list_item_failed");
+        if (!import_callback_(ctx_, import)) return fail("import_list_item_failed");
     } else {
         SleepHqRemoteFile file;
         parse_remote_file_item(doc.as<JsonVariantConst>(), file);
@@ -241,8 +242,8 @@ bool SleepHqRemoteFileListStreamParser::feed_capture_item(char ch) {
         if (ch == ']') ignored_array_depth_ = 0;
     }
     if (!ignored_array_depth_) {
-        if (item_.length() >= SLEEPHQ_REMOTE_FILE_ITEM_MAX || !item_.append(&ch, 1))
-            return fail("file_list_item_too_large");
+        if (item_.length() >= SLEEPHQ_REMOTE_FILE_ITEM_MAX) return fail("file_list_item_too_large");
+        if (!item_.append(&ch, 1)) return fail("file_list_item_alloc");
         if (import_callback_ && !in_string_ && ch == '[')
             ignored_array_depth_ = item_depth_ + 1;
     }
@@ -358,9 +359,11 @@ SleepHqImportStatusKind sleephq_classify_import_status(const char *status) {
 
 bool sleephq_parse_devices_page(const char *json, uint32_t &ring_id,
                                 size_t &count, char *error, size_t error_size) {
-    JsonDocument doc;
-    if (deserializeJson(doc, json) || !doc["data"].is<JsonArrayConst>()) {
-        set_error(error, error_size, "device_list_invalid");
+    JsonAllocator allocator;
+    JsonDocument doc(&allocator);
+    const auto err = deserializeJson(doc, json);
+    if (err || !doc["data"].is<JsonArrayConst>()) {
+        set_error(error, error_size, err == DeserializationError::NoMemory ? "response_alloc_failed" : "device_list_invalid");
         return false;
     }
 
@@ -382,8 +385,8 @@ bool sleephq_parse_import_json(const char *json, SleepHqImportInfo &out,
                               char *error, size_t error_size) {
     JsonAllocator allocator;
     JsonDocument doc(&allocator);
-    if (deserializeJson(doc, json)) {
-        set_error(error, error_size, "import_json_parse");
+    if (const auto err = deserializeJson(doc, json)) {
+        set_error(error, error_size, err == DeserializationError::NoMemory ? "response_alloc_failed" : "import_json_parse");
         return false;
     }
     if (!parse_import_item(doc["data"], out)) {
@@ -413,7 +416,7 @@ bool sleephq_parse_machine_list_json(const char *json,
     JsonDocument doc(&allocator);
     DeserializationError err = deserializeJson(doc, json);
     if (err) {
-        set_error(error, error_size, "machine_list_json_parse");
+        set_error(error, error_size, err == DeserializationError::NoMemory ? "response_alloc_failed" : "machine_list_json_parse");
         return false;
     }
     JsonArrayConst data = doc["data"].as<JsonArrayConst>();

@@ -1341,7 +1341,7 @@ static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt,
             "catalog_not_ready", "catalog_read", "storage_unavailable", "state_directory",
             "local_open", "local_read_short", "inflight_write", "inflight_remove",
             "done_marker_write", "source_changed", "source_read_failed", "day_not_ready",
-            "remote_inventory_changed", "hash_buffer_alloc",
+            "remote_inventory_changed", "hash_buffer_alloc", "day_inventory_alloc", "file_list_item_alloc",
         };
         for (const char *value : transient)
             if (strcmp(error, value) == 0) { retryable = true; break; }

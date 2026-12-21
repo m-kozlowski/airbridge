@@ -502,6 +502,7 @@ struct DayFile {
 };
 
 struct DayFiles {
+    static constexpr size_t Limit = 4096;
     DayFile *items = nullptr;
     size_t count = 0, capacity = 0;
     ~DayFiles() { free(items); }
@@ -515,7 +516,7 @@ struct DayFiles {
     bool append(const DayFile &file) {
         if (count == capacity) {
             const size_t next = capacity ? capacity * 2 : 16;
-            if (next > 4096) return false;
+            if (next > Limit) return false;
             void *grown = aircannect::Memory::realloc_large(
                 items, next * sizeof(DayFile), next * sizeof(DayFile) <= 8192);
             if (!grown) return false;
@@ -736,7 +737,8 @@ static bool snapshot_day(SdStorage::Session &storage, const char *day,
             file.optional_crc = spec.optional_crc;
             file.source_epoch = entry.finalized_epoch;
             if (!snapshot.files.append(file)) {
-                set_error(error, error_size, "day_inventory_alloc");
+                set_error(error, error_size,
+                          snapshot.files.count == DayFiles::Limit ? "request_too_large" : "day_inventory_alloc");
                 return false;
             }
         }
