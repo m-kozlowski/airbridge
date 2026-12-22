@@ -7,7 +7,6 @@
 namespace EdfReport::Paths {
 
 constexpr char root[] = "/airbridge/report-v2";
-constexpr char index[] = "/airbridge/report-v2/index";
 constexpr char dataset[] = "/airbridge/report-v2/dataset";
 constexpr char rebuild[] = "/airbridge/report-v2/rebuild";
 

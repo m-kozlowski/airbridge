@@ -122,14 +122,11 @@ struct Document {
 // key forbids fallback to a publication of different sources.
 Lookup document_lookup(const SdStorage::Session &session, const char *prefix,
                        const uint8_t *key, Document &out, Document *heads = nullptr);
-// Retention traverses both committed generations, never just the newest one.
-Lookup document_slot(const SdStorage::Session &session, const char *prefix,
-                     unsigned slot, Document &out, size_t *read_bytes = nullptr);
 bool document_read(const SdStorage::Session &session, const char *prefix,
                    Document &document, aircannect::LargeTextBuffer &out,
                    const uint8_t *key, bool fallback = true,
                    bool (*cancelled)(void *) = nullptr, void *context = nullptr,
-                   bool resume = false, size_t *read_bytes = nullptr); // Resume only the same immutable body, without fallback.
+                   bool resume = false); // Resume only the same immutable body, without fallback.
 // Resolve a temporary document's cross-directory rename alias before removal.
 // Takes the exact temporary path (including an SFN left by interrupted rename)
 // and caller-owned read scratch. Missing temporary is already complete.
@@ -139,24 +136,12 @@ bool document_publish(const SdStorage::Session &session, const char *prefix,
                       const uint8_t key[32], const uint8_t *data, size_t length,
                       Document &out);
 
-// Root index only. Return the displaced head after a successful commit; the
-// report owner retires it separately, excluding active byte-read admissions.
-bool index_publish(const SdStorage::Session &session, const uint8_t key[32],
-                   const uint8_t *data, size_t length, Document &out, Document &retired, bool refresh_backup = false,
-                   uint32_t *prior_generation = nullptr);
-// Never removes content referenced by either index, dataset or rebuild head.
-// Caller proves the candidate is an index. Its optional cancellation predicate
-// rechecks owner pins inside the serialized mutation, without I/O or waits.
-bool index_discard(const SdStorage::Session &session, const uint8_t digest[32],
-                   bool (*cancelled)(void *) = nullptr, void *context = nullptr);
-// Read an unreferenced root body once, verifying its content hash. Missing
-// means protected by a head; Invalid means malformed, Failed means retry.
-// The owner must still establish that this body is an index before removal.
-// Resume retains a prefix only for the same digest/bytes; the caller pins that
-// identity. Current root heads are rechecked on every call and before deletion.
-Lookup index_candidate(const SdStorage::Session &session, const uint8_t digest[32],
-                       uint32_t bytes, aircannect::LargeTextBuffer &out,
-                       bool (*cancelled)(void *) = nullptr, void *context = nullptr, bool resume = false);
+// Check both dataset and rebuild heads again inside the cleanup path.
+bool rebuild_discard(const SdStorage::Session &session, const uint8_t digest[32],
+                     bool (*cancelled)(void *) = nullptr, void *context = nullptr);
+// Only obsolete, unreferenced four-byte rebuild counters may be removed.
+Lookup rebuild_candidate(const SdStorage::Session &session, const uint8_t digest[32],
+                         uint32_t current, bool (*cancelled)(void *), void *context);
 
 // One source, one record traversal, all selected tracks. Scratch lives in PSRAM
 // and is independent of duration. Each input record closes pyramid cells
