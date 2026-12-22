@@ -57,6 +57,9 @@ enum class RunResult : uint8_t { Finished, Next, Yielded };
 struct TransferSteps {
     virtual ~TransferSteps() = default;
     virtual Step step() = 0;
+    // A peer may take over only between complete operations. Forced
+    // suspension and cancellation do not consult this checkpoint.
+    virtual bool can_yield_to_peer() const { return false; }
     virtual bool pause() = 0;
     virtual void release_transport() {}
     uint32_t wait_ms = 0;

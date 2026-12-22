@@ -57,9 +57,9 @@ constexpr Operation manual_sync{Action::Sync, RequestKind::Manual, Priority::Int
 constexpr Operation manual_check{Action::Check, RequestKind::Manual, Priority::Interactive};
 constexpr Operation startup_check{Action::Check, RequestKind::Startup, Priority::Normal};
 constexpr Operation automatic_sync{Action::Sync, RequestKind::PostTherapy, Priority::Urgent};
-constexpr Operation catch_up{Action::Sync, RequestKind::IdleBackfill, Priority::Idle};
-constexpr Operation sync_oximetry{Action::Sync, RequestKind::Oximetry, Priority::Normal};
-constexpr Operation retry_sync{Action::Sync, RequestKind::Retry, Priority::Urgent};
+constexpr Operation catch_up{Action::Sync, RequestKind::IdleBackfill, Priority::Idle, false, true};
+constexpr Operation sync_oximetry{Action::Sync, RequestKind::Oximetry, Priority::Normal, false, true};
+constexpr Operation retry_sync{Action::Sync, RequestKind::Retry, Priority::Urgent, false, true};
 
 constexpr Operation smb_operations[] = {
     manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_oximetry,
@@ -67,7 +67,7 @@ constexpr Operation smb_operations[] = {
 constexpr Operation sleephq_operations[] = {
     manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_oximetry, retry_sync,
     {Action::Repair, RequestKind::Manual, Priority::Interactive, true},
-    {Action::Repair, RequestKind::Retry, Priority::Urgent, true},
+    {Action::Repair, RequestKind::Retry, Priority::Urgent, true, true},
 };
 
 constexpr EngineAdapter engines[] = {

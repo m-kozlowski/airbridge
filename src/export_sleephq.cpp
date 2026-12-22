@@ -271,6 +271,10 @@ struct SleepHqTransfer final : TransferSteps {
 
     void release_transport() override { sync.release_transport(); }
 
+    bool can_yield_to_peer() const override {
+        return !progress.waiting_sd && !sync.upload_active();
+    }
+
     bool pause() override {
         receipts.clear();
         return sync.pause_for_yield(storage);

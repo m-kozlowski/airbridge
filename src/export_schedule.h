@@ -16,8 +16,7 @@ enum class RequestKind : uint8_t {
     Retry,
 };
 
-// All network transfers are exclusive. Priority describes which other
-// work may postpone them. Live and recording always win.
+// Lower values run first. Live and recording always win.
 enum class Priority : uint8_t { Interactive, Urgent, Normal, Idle };
 
 struct Operation {
@@ -25,6 +24,15 @@ struct Operation {
     RequestKind reason;
     Priority priority;
     bool accepts_range = false;
+    bool preemptible = false;
+    bool exclusive = true;
+
+    // Both operations must allow sharing to alternate at equal priority.
+    // The active protocol can still veto a switch until its next checkpoint.
+    constexpr bool yields_to(const Operation &incoming) const {
+        return (preemptible && incoming.priority < priority) ||
+               (!exclusive && !incoming.exclusive);
+    }
 };
 
 struct Operations {

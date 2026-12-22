@@ -79,6 +79,7 @@ public:
         return next;
     }
     bool has_transport() const;
+    bool upload_active() const { return upload_.id != 0; }
     void disconnect();
     // On a reused connection the last write may have run without a reply.
     bool reply_lost() const { return drop_ == Drop::BeforeReply; }

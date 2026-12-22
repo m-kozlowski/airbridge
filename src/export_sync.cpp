@@ -326,8 +326,10 @@ bool resume_export_storage(const Request *request, RunContext &run) {
         return !cancelled() && AirSenseState::device_standby() &&
                run.mount == SdStorage::mount_revision() && run.epoch == SdStorage::card_epoch();
     };
-    if (current() && (run.off_card || !request || (!uxQueueMessagesWaiting(request_queue) &&
-        coordinator.can_start(request->priority, scheduling_conditions(), millis())))) {
+    // Only the dispatcher can decide whether a queued command may interrupt
+    // this transfer. A routine SD handoff must preserve its writer.
+    if (current() && (run.off_card || !request ||
+        coordinator.can_start(request->priority, scheduling_conditions(), millis()))) {
         check_export_progress(run);
         if (!storage.begin()) {
             run.awaiting_sd = true;
@@ -381,7 +383,8 @@ static bool run_check(TransferSlot &slot) {
         run.network_only = true;
         run.config_revision = request.config_revision;
         run.section = engine.section;
-        run.operation.started_ms = request.queued_ms;
+        // Waiting behind a protected transfer spends no connection timeout.
+        run.operation.started_ms = slot.queued;
         run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
         run.operation.should_abort = run_aborted;
         run.operation.ctx = &run;
@@ -1476,6 +1479,16 @@ struct Dispatcher {
         for (const auto &slot : transfers) {
             if (slot.pending && (command.engine == Engine::Count || slot.request.engine == command.engine))
                 return false;
+        }
+        if (running != Engine::Count) {
+            const auto &active = transfers[size_t(running)];
+            const auto &run = active.context;
+            if (run.off_card || run.awaiting_sd || run.reply_ready || !active.cursor->can_yield_to_peer())
+                return false;
+            const auto &request = active.request;
+            const auto *current = engine_adapter(running)->operations.find(request.action, request.kind);
+            const auto *incoming = engine_adapter(command.engine)->operations.find(command.action, command.kind);
+            if (!current || !incoming || !current->yields_to(*incoming)) return false;
         }
         if (!xQueueReceive(request_queue, &command, 0)) return false;
         submit(command);

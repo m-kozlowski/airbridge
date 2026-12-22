@@ -500,6 +500,8 @@ struct SmbRecordings {
 };
 
 struct SmbTransfer final : TransferSteps {
+    static constexpr unsigned SessionFiles = 2 * (sizeof(SESSION_SUFFIXES) / sizeof(*SESSION_SUFFIXES));
+
     const Request &request;
     RunContext &run;
     EdfCatalog::Status catalog;
@@ -531,6 +533,13 @@ struct SmbTransfer final : TransferSteps {
     bool session = false, uploading = false, closing = false;
 
     ~SmbTransfer() override { release_transport(); }
+
+    bool can_yield_to_peer() const override {
+        // The next local step commits the last session or oximetry file.
+        if ((session && index == SessionFiles) || (!uploading && !recordings.selected.local.empty()))
+            return false;
+        return !closing && file.phase == SmbFile::Phase::Inspect;
+    }
 
     void release_transport() override {
         client.abort_connection();
@@ -565,7 +574,7 @@ struct SmbTransfer final : TransferSteps {
             return connection.connect(client, config, run, error, sizeof(error));
 
         if (session) {
-            if (index < 2 * (sizeof(SESSION_SUFFIXES) / sizeof(*SESSION_SUFFIXES))) {
+            if (index < SessionFiles) {
                 const bool crc = index % 2;
                 snprintf(path, sizeof(path), "/DATALOG/%s/%s_%s.%s", entry.therapy_day,
                          entry.file_prefix, SESSION_SUFFIXES[index / 2], crc ? "crc" : "edf");
