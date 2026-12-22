@@ -189,6 +189,8 @@ void setup() {
     Log::logf(CAT_ARB, LOG_DEBUG, "Initialization returned\n");
     AirSenseState::poll();
 
+    // Startup can fill the local queue before loop() first runs.
+    Log::poll_local();
     SdStorage::init();
     ResmedFirmwareRepository::init();
     FileUpload::init();
@@ -197,6 +199,7 @@ void setup() {
     LiveTce::register_parser();
 
     bool wifi_ok = WiFiSetup::init();
+    Log::poll_local();
 
     TcpBridge::init();
 
@@ -211,6 +214,7 @@ void setup() {
 
     // If NTP didn't sync, fall back to resmed device clock
     if (!WiFiSetup::time_synced()) Air10Clock::pull_time();
+    Log::poll_local();
 
     OxiArbiter::init();
 #if AB_STORAGE_HAS_SDCARD

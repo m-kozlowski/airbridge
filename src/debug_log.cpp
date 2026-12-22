@@ -152,7 +152,8 @@ static size_t format_record(const SyslogRecord &record, char *line, size_t capac
         record.text[0] == '[' ? "" : " ", record.text);
 }
 
-static void poll_local() {
+void Log::poll_local() {
+    if (!log_mutex) return;
     static char serial_pending[160];
     static size_t serial_pos = 0, serial_len = 0;
     for (size_t i = 0; i < SYSLOG_SEND_BUDGET; i++) {

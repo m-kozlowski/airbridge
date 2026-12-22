@@ -4,6 +4,10 @@
 
 #define LOG_MAX_OUTPUTS 4
 
+#ifndef AB_EDF_PROFILE_ENABLED
+#define AB_EDF_PROFILE_ENABLED 0
+#endif
+
 typedef enum {
     LOG_ERROR = 0,
     LOG_WARN  = 1,
@@ -51,6 +55,8 @@ namespace Log {
 
     bool configure_syslog(bool enabled, const char *host, uint16_t port,
                           const char *hostname);
+    // Both run on the Arduino loop task. Setup drains local outputs only.
+    void poll_local();
     void poll();
 
     void logf(log_cat_t cat, log_level_t lvl, const char *fmt, ...);
@@ -64,7 +70,7 @@ namespace Log {
     const char *level_name(log_level_t lvl);
     const char *cat_name(log_cat_t cat);
 
-    // Sinks run from poll(), must not wait for transport capacity.
+    // Sinks run from poll_local() and must not wait for transport capacity.
     void add_output(Print *out);
     void remove_output(Print *out);
 }
