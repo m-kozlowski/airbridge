@@ -223,6 +223,18 @@ void publish_change();
 void publish_inventory(const EngineAdapter &engine, Backlog &total,
                        uint32_t oximetry_files = 0, uint32_t deadline = 0);
 void copy_text(char *dst, size_t capacity, const char *src);
+// The caller holds Config::Guard until all fields have been copied.
+template<class Profile, class Target>
+bool profile_current(const Profile &profile, Target &out, uint32_t revision,
+                     char *error, size_t capacity, bool require_enabled) {
+    if (revision != Config::revision(profile.section)) {
+        copy_text(error, capacity, "configuration_changed");
+        return false;
+    }
+    out.destination = profile.id;
+    return !require_enabled || Config::get().*profile.enabled;
+}
+
 bool request_aborted(const Request &request);
 bool run_aborted(void *context);
 bool run_interrupted(const RunContext &run);

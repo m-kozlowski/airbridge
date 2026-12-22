@@ -82,15 +82,21 @@ struct Status {
             ((state == State::Pending || state == State::Working) && !(manual && maintenance));
     }
 
+    void start_transfer() {
+        files_seen = files_uploaded = files_skipped = 0;
+        bytes_uploaded = 0;
+        current_day[0] = 0;
+    }
+
     bool bind_results(uint32_t revision) {
         if (result_revision == revision) return false;
         const bool changed = result_revision != 0;
         result_revision = revision;
         if (!changed) return false;
         last_run = {};
-        last_sync_epoch = files_seen = files_skipped = files_uploaded = 0;
-        bytes_uploaded = 0;
-        last_error[0] = current_day[0] = 0;
+        start_transfer();
+        last_sync_epoch = 0;
+        last_error[0] = 0;
         activity = {};
         state = State::Idle;
         return true;

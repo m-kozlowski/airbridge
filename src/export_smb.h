@@ -11,6 +11,7 @@ struct SmbConfig {
     char user[aircannect::AC_STORAGE_SMB_USER_MAX];
     char password[aircannect::AC_STORAGE_SMB_PASSWORD_MAX];
     bool daily_verify;
+    Engine destination;
 };
 
 struct RootFileState {
@@ -25,7 +26,24 @@ struct RootFileState {
     uint32_t crc = 0;
 };
 
-struct SmbInventory final : MonthlyTarget {
+struct SmbState {
+    Status status{true, State::Disabled};
+    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    MaintenanceStamp verification;
+    bool roots_cached = false;
+    uint32_t roots_pending = 0, roots_endpoint = 0, roots_catalog_generation = 0;
+};
+
+struct SmbProfile {
+    Engine id;
+    Config::Section section;
+    SmbState &state;
+    bool AirBridgeConfig::*enabled, AirBridgeConfig::*automatic, AirBridgeConfig::*daily_verify;
+    EndpointStatus::Field endpoint, user, password;
+};
+
+struct SmbInventory : MonthlyTarget {
+    const SmbProfile &profile;
     ExportRecords::SessionReceipts receipts;
     ExportRecords::SessionReceipts &monthly_rows() override { return receipts; }
 
@@ -43,7 +61,7 @@ struct SmbInventory final : MonthlyTarget {
         OxiExport::SmbListings listings;
     };
     unsigned root_index = 0, pending = 0;
-    SmbInventory() : MonthlyTarget(Engine::Smb), cpap{} {}
+    explicit SmbInventory(const SmbProfile &owner) : MonthlyTarget(owner.id), profile(owner), cpap{} {}
 
     bool configure() override;
 
@@ -55,11 +73,8 @@ struct SmbInventory final : MonthlyTarget {
     void finish(RunContext &run, int &identification_crc) override;
 };
 
-extern Status smb_status;
-extern MaintenanceStamp smb_verification;
-extern portMUX_TYPE smb_status_mux;
-ConnectionCheck *check_smb(RunContext &);
-bool start_smb(TransferSlot &);
+ConnectionCheck *check_smb(const SmbProfile &, RunContext &);
+bool start_smb(const SmbProfile &, TransferSlot &);
 uint32_t smb_retry_delay(const char *, uint8_t);
 
 }  // namespace ExportSync::Worker

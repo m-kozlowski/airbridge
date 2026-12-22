@@ -2,6 +2,7 @@
 
 #include <assert.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 namespace ExportSync {
@@ -62,6 +63,14 @@ struct ReceiptColumns {
     }
 };
 inline constexpr ReceiptColumns receipt_columns{};
+
+inline bool account_directory(Engine id, uint32_t hash, char *out, size_t capacity) {
+    if (id >= Engine::Count) return false;
+    const auto &key = destination_keys[unsigned(id)];
+    if (!key.prefix[0]) return false;
+    const int n = snprintf(out, capacity, "/airbridge/%s_%08lx", key.prefix, (unsigned long)hash);
+    return n > 0 && size_t(n) < capacity;
+}
 
 inline const DestinationKey *account_key(const char *name) {
     for (const auto &key : destination_keys)

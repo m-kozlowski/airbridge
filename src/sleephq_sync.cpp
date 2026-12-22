@@ -203,15 +203,12 @@ static uint32_t config_hash(const Config &config) {
 
 static bool build_state_paths(const Config &config, StatePaths &paths) {
     const uint32_t hash = config_hash(config);
-    const int directory_length = snprintf(
-        paths.directory, sizeof(paths.directory), "/airbridge/shq_%08lx",
-        static_cast<unsigned long>(hash));
+    if (!ExportSync::account_directory(config.destination, hash, paths.directory, sizeof(paths.directory)))
+        return false;
     const int journal_length = snprintf(
         paths.journal, sizeof(paths.journal), "%s/inflight.bin",
         paths.directory);
-    return directory_length > 0 &&
-           static_cast<size_t>(directory_length) < sizeof(paths.directory) &&
-           journal_length > 0 &&
+    return journal_length > 0 &&
            static_cast<size_t>(journal_length) < sizeof(paths.journal);
 }
 
@@ -1488,7 +1485,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         if (loaded == JournalLoad::MalformedDay) {
             // Even REPAIR cannot safely replace a possibly unprocessed import.
-            ExportRecords::changes_for(ExportSync::Engine::SleepHq).mark(ExportRecords::ChangedMonths::index(day));
+            ExportRecords::changes_for(config_.destination).mark(ExportRecords::ChangedMonths::index(day));
             set_error(error, error_size, "day_journal_invalid");
             return false;
         }

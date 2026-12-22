@@ -5,6 +5,7 @@
 
 #include "background_operation_control.h"
 #include "edf_catalog.h"
+#include "export_destination.h"
 #include "export_progress.h"
 #include "sleephq_client.h"
 #include "sleephq_oximetry_journal.h"
@@ -14,7 +15,9 @@ namespace ExportRecords { class SessionReceipts; }
 
 namespace SleepHqSync {
 
-using Config = aircannect::SleepHqConfig;
+struct Config : aircannect::SleepHqConfig {
+    ExportSync::Engine destination = ExportSync::Engine::SleepHq;
+};
 
 struct Progress : ExportSync::TransferProgress {
     uint32_t files_seen;

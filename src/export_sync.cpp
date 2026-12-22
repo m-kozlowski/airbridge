@@ -595,10 +595,8 @@ Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::St
 }
 
 std::string ox_account(Engine id, uint32_t hash) {
-    if (!destination_keys[unsigned(id)].prefix[0]) return {};
     char dir[32];
-    snprintf(dir, sizeof(dir), "/airbridge/%s_%08lx", destination_keys[unsigned(id)].prefix, (unsigned long)hash);
-    return dir;
+    return account_directory(id, hash, dir, sizeof(dir)) ? dir : "";
 }
 
 bool skip_complete_month(uint32_t &remaining, uint32_t &first, Engine id,
@@ -986,7 +984,7 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
 
 template <typename T>
 static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
-                            void (*snapshot)(T &), bool generic_error) {
+                            const T &status, bool generic_error) {
     const auto &request = slot.request;
     auto &context = slot.context;
     const char *name = engine_name(request.engine);
@@ -1033,7 +1031,9 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     storage.set_io_observer(nullptr, nullptr);
     check_export_progress(context);
     T result;
-    snapshot(result);
+    portENTER_CRITICAL(engine.published.mux);
+    result = status;
+    portEXIT_CRITICAL(engine.published.mux);
     record_backfill_outcome(request, success, run_interrupted(context), slot.supplement, result.last_error);
     const bool retry_pending = retry && retry->job.pending;
     if (!success && !run_interrupted(context) && result.state == State::Error &&

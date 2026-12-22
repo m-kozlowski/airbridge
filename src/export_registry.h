@@ -13,12 +13,10 @@ namespace ExportSync::Worker {
 static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContext &run);
 template <typename T>
 static RunResult run_logged(TransferSlot &, bool (*)(TransferSlot &),
-                            void (*)(T &), bool generic_error = true);
+                            const T &, bool generic_error = true);
 
 static Step refresh_backlog(LocalBudget &budget);
 
-constexpr RetryHooks sleephq_hooks{sleephq_retry, reset_sleephq_retry,
-                                    prepare_sleephq_retry, sleephq_resource_wait};
 constexpr Operation manual_sync{Action::Sync, RequestKind::Manual, Priority::Interactive};
 constexpr Operation manual_check{Action::Check, RequestKind::Manual, Priority::Interactive};
 constexpr Operation startup_check{Action::Check, RequestKind::Startup, Priority::Normal};
@@ -67,31 +65,75 @@ struct Registry {
     constexpr Registry(Entries... entries) : adapters{entries.bind()...}, valid((entries.valid() && ...)) {}
 };
 
+// A protocol binds its own settings, mutable state and receipt namespace.
+// The worker only dispatches the resulting callbacks.
+template<class Target, const auto &profile>
+struct BoundTarget final : Target {
+    BoundTarget() : Target(profile) {}
+};
+
+template<const SmbProfile &profile>
+constexpr auto smb_destination() {
+    return Destination<BoundTarget<SmbInventory, profile>>{{
+        profile.id, profile.section, smb_operations, profile.enabled, profile.automatic,
+        [](const auto &cfg) { return !(cfg.*profile.endpoint).isEmpty(); },
+        {profile.state.status, profile.state.mux, nullptr, profile.endpoint},
+        [](RunContext &run) { return check_smb(profile, run); },
+        [](TransferSlot &slot) {
+            return run_logged(slot, [](TransferSlot &s) { return start_smb(profile, s); }, profile.state.status);
+        },
+        {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All,
+         true, &profile.state.verification}}};
+}
+
+template<const SleepHqProfile &profile>
+inline constexpr RetryHooks sleephq_hooks{
+    profile.state.retry,
+    [](uint32_t revision) { reset_sleephq_retry(profile, revision); },
+    [](Request &request) { return prepare_sleephq_retry(profile, request); },
+    sleephq_resource_wait};
+
+template<const SleepHqProfile &profile>
+constexpr auto sleephq_destination() {
+    return Destination<BoundTarget<SleepHqInventory, profile>>{{
+        profile.id, profile.section, sleephq_operations, profile.enabled, profile.automatic,
+        [](const auto &cfg) { return !(cfg.*profile.client_id).isEmpty() && !(cfg.*profile.client_secret).isEmpty(); },
+        {profile.state.status, profile.state.mux, profile.name, nullptr, profile.team, profile.device},
+        [](RunContext &run) { return check_sleephq(profile, run); },
+        [](TransferSlot &slot) {
+            return run_logged(slot, [](TransferSlot &s) { return start_sleephq(profile, s); },
+                              profile.state.status, false);
+        },
+        {PostScope::Session, sleephq_retry_delay, nullptr, &sleephq_hooks<profile>, OximetryScope::Selected}}};
+}
+
+inline SmbState smb_state{};
+inline SleepHqState sleephq_state{};
+inline constexpr SmbProfile smb_profile{
+    Engine::Smb, Config::Section::Smb, smb_state,
+    &AirBridgeConfig::smb_enabled, &AirBridgeConfig::smb_auto_after_therapy, &AirBridgeConfig::smb_daily_verify,
+    &AirBridgeConfig::smb_endpoint, &AirBridgeConfig::smb_user, &AirBridgeConfig::smb_password};
+inline constexpr SleepHqProfile sleephq_profile{
+    Engine::SleepHq, Config::Section::SleepHq, sleephq_state,
+    &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy, &AirBridgeConfig::sleephq_prefer_bin,
+    &AirBridgeConfig::sleephq_client_id, &AirBridgeConfig::sleephq_client_secret, &AirBridgeConfig::sleephq_team_id,
+    &AirBridgeConfig::sleephq_device_id, &AirBridgeConfig::sleephq_oximetry_source, "SleepHQ"};
+
 constexpr Registry registry{
-    Destination<SmbInventory>{{Engine::Smb, Config::Section::Smb, smb_operations,
-     &AirBridgeConfig::smb_enabled, &AirBridgeConfig::smb_auto_after_therapy,
-     [](const auto &cfg) { return !cfg.smb_endpoint.isEmpty(); },
-     {smb_status, smb_status_mux, "SMB", &AirBridgeConfig::smb_endpoint}, check_smb,
-     [](TransferSlot &slot) { return run_logged(slot, start_smb, get_status); },
-     {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All, true,
-      &smb_verification}}},
-    Destination<SleepHqInventory>{{Engine::SleepHq, Config::Section::SleepHq, sleephq_operations,
-     &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy,
-     [](const auto &cfg) { return !cfg.sleephq_client_id.isEmpty() && !cfg.sleephq_client_secret.isEmpty(); },
-     {sleephq_status, sleephq_status_mux, "SleepHQ", nullptr,
-      &AirBridgeConfig::sleephq_team_id, &AirBridgeConfig::sleephq_device_id}, check_sleephq,
-     [](TransferSlot &slot) {
-         return run_logged(slot, start_sleephq, get_sleephq_status, false);
-     },
-     {PostScope::Session, sleephq_retry_delay, nullptr, &sleephq_hooks, OximetryScope::Selected}}},
+    smb_destination<smb_profile>(),
+    sleephq_destination<sleephq_profile>(),
 };
 constexpr decltype(registry.adapters) engines = registry.adapters;
 static_assert(registry.valid, "Choose one catalog target or both independent inventory callbacks");
-static_assert([] {
-    for (size_t i = 0; i < size_t(Engine::Count); ++i)
+constexpr bool valid_registry() {
+    for (size_t i = 0; i < size_t(Engine::Count); ++i) {
         if (size_t(engines[i].id) != i || !engines[i].valid()) return false;
+        for (size_t j = 0; j < i; ++j)
+            if (&engines[i].published.value == &engines[j].published.value) return false;
+    }
     return true;
-}(), "Register each export destination once in Engine order");
+}
+static_assert(valid_registry(), "Register each destination with its own status in Engine order");
 
 // Keep only a suspended pass. Normal status wakes and short counts
 // need no allocation, and starting a transfer releases the month rows.
