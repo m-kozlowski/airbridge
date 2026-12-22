@@ -1759,7 +1759,8 @@ struct Dispatcher {
             storage.end();
             if (state.tasks.background_paused()) discard_inventory();
         }
-        if (!deferred && state.local && state.mounted) {
+        const bool can_count = !deferred && state.local && state.mounted;
+        if (can_count) {
             const bool counting = recount;
             const bool settled = refresh_inventories(next_inventory, wait_ms, catalog_deferred, recount);
             if (commands_waiting() && accept_command(nullptr)) return;
@@ -1778,7 +1779,7 @@ struct Dispatcher {
             else if (!pending && take_maintenance(request, wait_ms)) return submit(request);
         }
         if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
-        wait_for_work(deferred ? wait_ms : backlog_wait(wait_ms));
+        wait_for_work(can_count ? backlog_wait(wait_ms) : wait_ms);
     }
 };
 
