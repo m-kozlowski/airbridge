@@ -224,11 +224,16 @@ static void publish_activity(Engine engine, const char *phase, const char *wait,
     publish_change();
 }
 
-void EngineAdapter::set_state(State state, const char *error, bool maintenance) const {
+void EngineAdapter::set_state(State state, const char *error, const Request *pending) const {
     auto &out = published.value;
     portENTER_CRITICAL(published.mux);
+    // Therapy can drain the FIFO before a producer publishes Pending.
+    if (pending && pending->generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
+        portEXIT_CRITICAL(published.mux);
+        return;
+    }
     __atomic_store_n(&out.state, state, __ATOMIC_RELEASE);
-    if (state != State::Working) out.maintenance = maintenance;
+    if (state != State::Working) out.maintenance = pending && pending->kind == RequestKind::Maintenance;
     if (state == State::Pending) out.activity = {};
     if (error) copy_text(out.last_error, sizeof(out.last_error), error);
     else if (state != State::Error) out.last_error[0] = 0;
@@ -1168,7 +1173,7 @@ static bool take_retry(Request &request, uint32_t &wait_ms,
         request.config_revision = job.config_revision;
         request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         request.queued_ms = millis();
-        engine.set_state(State::Pending, nullptr);
+        engine.set_state(State::Pending, nullptr, &request);
         return true;
     }
     return false;
@@ -1481,7 +1486,7 @@ struct Dispatcher {
                 *published.imports = {};
             portEXIT_CRITICAL(published.mux);
             begin_export_progress(selected).queued = true;
-            engine.set_state(State::Pending, nullptr, request.kind == RequestKind::Maintenance);
+            engine.set_state(State::Pending, nullptr, &request);
         }
         const auto state = TaskCoordination::conditions();
         publish_slots(state);
@@ -1998,7 +2003,8 @@ static const char *enqueue_request(Engine id, Action action,
     copy_text(request.from_day, sizeof(request.from_day), from);
     copy_text(request.to_day, sizeof(request.to_day), to);
     if (check) set_check(id, request.generation, CheckState::Pending, request.config_revision);
-    else engine->set_state(State::Pending, nullptr);
+    else engine->set_state(State::Pending, nullptr, &request);
+    if (generation_aborted(request.generation)) return "not_idle";
     TaskCoordination::runtime.queue_manual();
     if (xQueueSend(request_queues[size_t(id)], &request, 0) != pdTRUE) {
         TaskCoordination::runtime.dequeue_manual();

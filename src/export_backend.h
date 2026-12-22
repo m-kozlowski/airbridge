@@ -141,7 +141,7 @@ struct EngineAdapter {
     // card handoffs. They cannot register operations that access SD.
     bool card_inventory = true;
 
-    void set_state(State state, const char *error = nullptr, bool maintenance = false) const;
+    void set_state(State state, const char *error = nullptr, const Request *pending = nullptr) const;
 
     struct Settings {
         uint32_t revision;
