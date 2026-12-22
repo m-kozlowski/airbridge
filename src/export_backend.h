@@ -1,0 +1,136 @@
+#pragma once
+
+#include <Arduino.h>
+#include <type_traits>
+
+#include "app_config.h"
+#include "background_operation_control.h"
+#include "export_progress.h"
+#include "export_schedule.h"
+#include "job_progress_watch.h"
+#include "sd_storage.h"
+
+namespace ExportSync::Worker {
+
+using aircannect::BackgroundOperationControl;
+using aircannect::BackgroundOperationTimeoutPolicy;
+
+constexpr uint32_t OPERATION_IDLE_TIMEOUT_MS = 60000;
+
+struct ExportProgress {
+    aircannect::JobProgressWatch watch;
+    uint32_t generation = 0, config_revision = 0, queued_ms = 0;
+    Engine engine = Engine::Count;
+    Action action = Action::Sync;
+    char from_day[9] = {}, to_day[9] = {};
+    const char *phase = "admission";
+    const char *reason = "queued";
+    bool active = false;
+    bool queued = false;
+};
+
+struct RunContext {
+    uint32_t generation;
+    BackgroundOperationControl operation;
+    bool network_only;
+    uint32_t config_revision;
+    Config::Section section;
+    // Reservation expiry cannot undo cancellation already observed by I/O.
+    bool storage_yielded;
+    ExportProgress *progress;
+    uint64_t progress_step;
+    const TransferProgress *transfer_progress;
+    const Request *request;
+    bool off_card;
+    uint32_t mount, released_at;
+    uint64_t epoch, network_us;
+    bool trace_sd;
+    SdStorage::Session::YieldReason yield_reason;
+    const char *sd_phase, *yield_phase;
+};
+
+enum class RunResult : uint8_t { Finished, Yielded };
+
+// Bind all publication fields and their lock as one unit. An adapter
+// cannot accidentally report a failed run in another destination's slot.
+struct EndpointStatus {
+    Status &value;
+    portMUX_TYPE *mux;
+    ImportStatus *imports = nullptr;
+
+    constexpr EndpointStatus(Status &owner, portMUX_TYPE &lock)
+        : value(owner), mux(&lock) {}
+    template<class T, std::enable_if_t<std::is_base_of<ImportStatus, T>::value, int> = 0>
+    constexpr EndpointStatus(T &owner, portMUX_TYPE &lock)
+        : value(owner), mux(&lock), imports(&owner) {}
+};
+
+struct EngineAdapter {
+    Engine id;
+    Config::Section section;
+    uint8_t actions;
+    bool AirBridgeConfig::*enabled;
+    bool AirBridgeConfig::*automatic;
+    bool (*configured)(const AirBridgeConfig &);
+    EndpointStatus published;
+    bool (*check_connection)(RunContext &, char *, size_t);
+    RunResult (*run)(const Request &);
+    Schedule schedule;
+    bool (*inventory)();
+
+    void set_state(State state, const char *error = nullptr) const;
+
+    struct Settings {
+        uint32_t revision;
+        bool enabled, automatic, configured;
+
+        bool scheduled() const { return enabled && automatic && configured; }
+    };
+
+    Settings settings() const {
+        Config::Guard guard;
+        const auto &cfg = Config::get();
+        return {Config::revision(section), cfg.*enabled, cfg.*automatic, configured(cfg)};
+    }
+
+    bool accepts_post(const EdfCatalog::Entry &entry, uint32_t *revision = nullptr) const {
+        if (!supports(Action::Sync) || schedule.post == PostScope::None ||
+            (!entry.file_prefix[0] && schedule.post != PostScope::SessionAndStr)) return false;
+        const auto cfg = settings();
+        if (revision) *revision = cfg.revision;
+        return cfg.scheduled();
+    }
+
+    constexpr bool supports(Action action) const {
+        return action <= Action::Repair && (actions & (1u << unsigned(action)));
+    }
+};
+
+extern const EngineAdapter engines[size_t(Engine::Count)];
+inline const EngineAdapter *engine_adapter(Engine id) {
+    return id < Engine::Count ? &engines[size_t(id)] : nullptr;
+}
+
+// Only the export worker calls backend operations. A request never owns
+// the storage session past its turn.
+extern SdStorage::Session storage;
+extern ExportProgress export_progress[size_t(Engine::Count)];
+extern time_t ox_deadline;
+
+void note_export_progress(ExportProgress &progress, const char *phase,
+                          const char *reason, bool paused = false,
+                          const aircannect::JobProgressPoint *point = nullptr,
+                          const char *file = nullptr);
+void check_export_progress(RunContext &run, const char *wait_reason = nullptr,
+                           const SdStorage::IoEvent *io_event = nullptr);
+void advance_export(RunContext &run, uint64_t units, const char *phase,
+                     const char *file = nullptr);
+void publish_change();
+void copy_text(char *dst, size_t capacity, const char *src);
+bool request_aborted(const Request &request);
+bool run_aborted(void *context);
+bool run_interrupted(const RunContext &run);
+bool export_storage_access(void *context, bool acquire);
+bool resume_export_storage(const Request *request, RunContext &run);
+
+}  // namespace ExportSync::Worker

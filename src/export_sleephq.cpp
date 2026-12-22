@@ -1,0 +1,516 @@
+#include "board.h"
+
+#if AB_STORAGE_HAS_SDCARD
+
+#include "export_sleephq.h"
+
+#include <algorithm>
+
+#include "crc.h"
+#include "debug_log.h"
+#include "memory_manager.h"
+#include "oxi_export.h"
+#include "oxi_ble.h"
+#include "sleephq_oximetry.h"
+#include "tls_memory.h"
+
+namespace ExportSync::Worker {
+
+constexpr uint32_t SLEEPHQ_IDLE_TIMEOUT_MS = 5 * 60 * 1000UL;
+
+SleepHqStatus sleephq_status = {{true, State::Disabled}, {}};
+portMUX_TYPE sleephq_status_mux = portMUX_INITIALIZER_UNLOCKED;
+
+ExportRetry sleephq_retry = {};
+
+static void publish_sleephq_progress(
+    void *context, const SleepHqSync::Progress &progress) {
+    portENTER_CRITICAL(&sleephq_status_mux);
+    sleephq_status.files_seen = progress.files_seen;
+    sleephq_status.files_uploaded = progress.files_uploaded;
+    sleephq_status.files_skipped = progress.files_skipped;
+    sleephq_status.files_attached = progress.files_attached;
+    sleephq_status.bytes_uploaded = progress.bytes_uploaded;
+    sleephq_status.import_id = progress.import_id;
+    copy_text(sleephq_status.current_day,
+              sizeof(sleephq_status.current_day), progress.current_day);
+    copy_text(sleephq_status.import_status,
+              sizeof(sleephq_status.import_status), progress.import_status);
+    portEXIT_CRITICAL(&sleephq_status_mux);
+    publish_change();
+    auto *run = static_cast<RunContext *>(context);
+    if (run && run->progress) {
+        run->progress->phase = progress.phase ? progress.phase : "inventory";
+        check_export_progress(*run);
+    }
+}
+
+static bool snapshot_sleephq_config(SleepHqSync::Config &out,
+                                    uint32_t revision, char *error, size_t error_size, bool require_enabled = true) {
+    Config::Guard guard;
+    if (revision != Config::revision(Config::Section::SleepHq)) {
+        copy_text(error, error_size, "configuration_changed");
+        return false;
+    }
+    const AirBridgeConfig &config = Config::get();
+    if (require_enabled && !config.sleephq_enabled) return false;
+    if (config.sleephq_client_id.isEmpty() ||
+        config.sleephq_client_secret.isEmpty()) {
+        copy_text(error, error_size, "credentials_missing");
+        return false;
+    }
+    if (config.sleephq_client_id.length() >= sizeof(out.client_id) ||
+        config.sleephq_client_secret.length() >= sizeof(out.client_secret) ||
+        config.sleephq_team_id.length() >= sizeof(out.team_id) ||
+        config.sleephq_device_id.length() >= sizeof(out.device_id) ||
+        config.sleephq_oximetry_source.length() >= sizeof(out.oximetry_source)) {
+        copy_text(error, error_size, "configuration_too_long");
+        return false;
+    }
+    copy_text(out.client_id, sizeof(out.client_id),
+              config.sleephq_client_id.c_str());
+    copy_text(out.client_secret, sizeof(out.client_secret),
+              config.sleephq_client_secret.c_str());
+    copy_text(out.team_id, sizeof(out.team_id),
+              config.sleephq_team_id.c_str());
+    copy_text(out.device_id, sizeof(out.device_id),
+              config.sleephq_device_id.c_str());
+    out.prefer_bin = config.sleephq_prefer_bin;
+    copy_text(out.oximetry_source, sizeof(out.oximetry_source), config.sleephq_oximetry_source.c_str());
+    return true;
+}
+
+uint32_t sleephq_retry_delay(const char *error, uint8_t attempt) {
+    bool retryable = false;
+    if (strncmp(error, "http_", 5) == 0) {
+        unsigned code = 0;
+        char extra = 0;
+        retryable = sscanf(error, "http_%u%c", &code, &extra) == 1 &&
+            (code == 404 || code == 408 || code == 429 || (code >= 500 && code <= 599));
+    } else {
+        static const char *const transient[] = {
+            "connect_failed", "write_failed", "response_header_failed",
+            "response_incomplete", "operation_timeout", "import_process_timeout",
+            "import_missing", "import_closed_before_upload",
+            "http_client_alloc_failed", "request_alloc_failed", "token_alloc_failed",
+            "request_header_alloc_failed", "response_alloc_failed", "upload_buffer_alloc",
+            "catalog_not_ready", "catalog_read", "storage_unavailable", "state_directory",
+            "local_open", "local_read_short", "inflight_write", "inflight_remove",
+            "done_marker_write", "source_changed", "source_read_failed", "day_not_ready",
+            "remote_inventory_changed", "hash_buffer_alloc", "day_inventory_alloc", "file_list_item_alloc",
+        };
+        for (const char *value : transient)
+            if (strcmp(error, value) == 0) { retryable = true; break; }
+    }
+    return retryable ? export_retry_delay(attempt) : 0;
+}
+
+void set_sleephq_retry(uint32_t delay_ms = 0) {
+    sleephq_retry.pending = delay_ms != 0;
+    sleephq_retry.due_ms = millis() + delay_ms;
+    const uint32_t retry_at = delay_ms
+        ? static_cast<uint32_t>(time(nullptr)) + delay_ms / 1000 : 0;
+    portENTER_CRITICAL(&sleephq_status_mux);
+    sleephq_status.retry_pending = delay_ms != 0;
+    sleephq_status.retry_at_epoch = retry_at;
+    portEXIT_CRITICAL(&sleephq_status_mux);
+    publish_change();
+}
+
+void reset_sleephq_retry(uint32_t revision) {
+    if (sleephq_retry.config_revision != revision) {
+        portENTER_CRITICAL(&sleephq_status_mux);
+        sleephq_status.failed_days = 0;
+        sleephq_status.first_failed_day[0] = 0;
+        sleephq_status.invalid_journals = 0;
+        sleephq_status.first_invalid_day[0] = 0;
+        sleephq_status.failed_oximetry_files = 0;
+        sleephq_status.first_failed_oximetry_day[0] = 0;
+        portEXIT_CRITICAL(&sleephq_status_mux);
+    }
+    sleephq_retry = {};
+    sleephq_retry.config_revision = revision;
+    set_sleephq_retry();
+}
+
+static void sleephq_failed(const char *error, const SleepHqSync::Progress &progress = {},
+                           const char *request = "") {
+    sleephq_retry.waiting_for_heap = !strcmp(error, "tls_heap_guard");
+    const uint32_t delay_ms = sleephq_retry.waiting_for_heap
+        ? ExportRetry::HeapCheckMs : sleephq_retry_delay(error, sleephq_retry.attempt);
+    if (delay_ms && !sleephq_retry.waiting_for_heap && sleephq_retry.attempt < UINT8_MAX)
+        ++sleephq_retry.attempt;
+    sleephq_retry.blocked = !delay_ms;
+    auto &diagnostics = export_progress[size_t(Engine::SleepHq)];
+    if (diagnostics.active)
+        note_export_progress(diagnostics, progress.phase ? progress.phase : "admission",
+                             delay_ms ? "retry_backoff" : "failed", delay_ms != 0);
+    engine_adapter(Engine::SleepHq)->set_state(State::Error, error);
+    set_sleephq_retry(delay_ms);
+    Log::logf(CAT_EXPORT, delay_ms ? LOG_WARN : LOG_ERROR,
+              "[SLEEPHQ] Sync %s: %s phase=%s import=%lu retry=%lus request=%s file=%s\n",
+              sleephq_retry.waiting_for_heap ? "deferred" : "failed", error,
+              progress.phase ? progress.phase : "admission",
+              (unsigned long)progress.import_id, (unsigned long)(delay_ms / 1000),
+              request[0] ? request : "-", progress.file[0] ? progress.file : "-");
+}
+
+template<class Visit>
+static bool selected_oximetry(const std::string &account, const char *preference, const char *from,
+                         const char *to, bool prefer_bin, bool count_only, Visit visit, RunContext &run,
+                         char *error = nullptr, size_t error_size = 0,
+                         const SleepHqOximetry::CheckUpload &check_upload = {}) {
+    if (!*preference) {
+        if (count_only) ox_deadline = 0;
+        return true;
+    }
+    time_t deadline;
+    bool ready;
+    const auto policy = OxiBle::recordings_revision();
+    const auto ok = SleepHqOximetry::sync(storage, account, preference, from, to, count_only, visit,
+        [&] { return OxiBle::recordings_revision() != policy ||
+                     (run_aborted(&run) && !resume_export_storage(run.request, run)); },
+        OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy, check_upload);
+    if (!ready && error) copy_text(error, error_size, "catalog_not_ready");
+    if (ok && count_only) ox_deadline = deadline;
+    return ok;
+}
+
+static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sync,
+                         const Request &request, RunContext &run, SleepHqSync::Progress &progress,
+                         char *error, size_t error_size) {
+    using SleepHqOximetry::VisitResult;
+    // A resumed SD lease walks the pending files again.
+    progress.failed_oximetry_files = 0;
+    progress.first_failed_oximetry_day[0] = 0;
+    return selected_oximetry(ox_account(Engine::SleepHq, SleepHqSync::account_hash(config)),
+        config.oximetry_source, request.from_day, request.to_day, config.prefer_bin, false, [&](const OxiExport::File &f) {
+            const auto journal = f.receipt + ".import";
+            if (!storage.ensure_parent(journal.c_str(), false)) return VisitResult::Error;
+            if (sync.sync_oximetry_file(storage, f.local.c_str(), f.ring_number, f.csv_local_start,
+                    f.size, journal.c_str(), f.stamp.modified, f.stamp.prefix, run.operation, progress,
+                    publish_sleephq_progress, &run, error, error_size, request.action == Action::Repair))
+                return VisitResult::Confirmed;
+            if (strcmp(error, "import_failed")) return VisitResult::Error;
+            if (!progress.failed_oximetry_files)
+                copy_text(progress.first_failed_oximetry_day, sizeof(progress.first_failed_oximetry_day), progress.current_day);
+            ++progress.failed_oximetry_files;
+            Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Oximetry pending: %s import=%lu\n",
+                      f.relative.c_str(), (unsigned long)progress.import_id);
+            error[0] = 0;
+            return VisitResult::Rejected;
+        }, run, error, error_size, [&](const char *name, const auto &prior, bool &found) {
+            return sync.oximetry_uploaded(name, prior, found, run.operation, progress, error, error_size);
+        });
+}
+
+bool run_sleephq(const Request &request, RunContext &run) {
+    const auto &engine = *engine_adapter(request.engine);
+    portENTER_CRITICAL(&sleephq_status_mux);
+    sleephq_status.files_seen = 0;
+    sleephq_status.files_uploaded = 0;
+    sleephq_status.files_skipped = 0;
+    sleephq_status.files_attached = 0;
+    sleephq_status.bytes_uploaded = 0;
+    sleephq_status.import_id = 0;
+    sleephq_status.import_status[0] = 0;
+    copy_text(sleephq_status.current_day,
+              sizeof(sleephq_status.current_day),
+              request.entry.therapy_day);
+    portEXIT_CRITICAL(&sleephq_status_mux);
+    publish_change();
+
+    const uint32_t config_revision = run.config_revision;
+    if (request.kind == RequestKind::Manual ||
+        (request.kind == RequestKind::PostTherapy && sleephq_retry.pending) ||
+        sleephq_retry.config_revision != config_revision)
+        reset_sleephq_retry(config_revision);
+    sleephq_retry.waiting_for_heap = false;
+    sleephq_retry.action = request.action;
+    sleephq_retry.supplement = request.kind == RequestKind::Oximetry ||
+        (request.kind == RequestKind::Retry && sleephq_retry.supplement);
+    copy_text(sleephq_retry.from_day, sizeof(sleephq_retry.from_day), request.from_day);
+    copy_text(sleephq_retry.to_day, sizeof(sleephq_retry.to_day), request.to_day);
+    const bool single_day = request.kind == RequestKind::PostTherapy ||
+        (request.kind == RequestKind::Retry && request.entry.therapy_day[0]);
+    copy_text(sleephq_retry.therapy_day, sizeof(sleephq_retry.therapy_day),
+              single_day ? request.entry.therapy_day : "");
+    set_sleephq_retry();
+    char error[96] = {};
+    SleepHqSync::Config config = {};
+    if (!snapshot_sleephq_config(config, run.config_revision, error, sizeof(error))) {
+        if (error[0]) sleephq_failed(error);
+        else engine.set_state(State::Disabled);
+        return !error[0];
+    }
+    if (!aircannect::TlsMemory::status().installed) {
+        sleephq_failed("tls_allocator_install");
+        return false;
+    }
+
+    engine.set_state(State::Working);
+    advance_export(run, 0, "catalog");
+
+    const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
+    EdfCatalog::Status catalog;
+    EdfCatalog::get_status(catalog);
+    if (!catalog.ready) {
+        sleephq_failed("catalog_not_ready");
+        return false;
+    }
+
+    run.operation.started_ms = millis();
+    run.operation.last_progress_ms = run.operation.started_ms;
+    run.operation.timeout_ms = SLEEPHQ_IDLE_TIMEOUT_MS;
+    run.operation.timeout_policy = BackgroundOperationTimeoutPolicy::NoProgress;
+    run.operation.should_abort = run_aborted;
+    run.operation.ctx = &run;
+
+    SleepHqSync::Progress progress = {};
+    run.transfer_progress = &progress;
+    ExportRecords::SessionReceipts receipts;
+    SleepHqSync::Run sync(config, export_storage_access, &run, single_day ? nullptr : &receipts);
+    SleepHqSync::BacklogChanges changes = {};
+    auto step = [&](auto &&action) {
+        for (;;) {
+            if (action()) return true;
+            if (sync.refresh_pending() && !run.storage_yielded &&
+                storage.valid() && !request_aborted(request)) {
+                sync.clear_refresh();
+                error[0] = 0;
+                continue;
+            }
+            if (!run.storage_yielded || !sync.pause_for_yield(storage) ||
+                !resume_export_storage(&request, run)) return false;
+            error[0] = 0;
+        }
+    };
+    const bool supplement = sleephq_retry.supplement;
+    const bool full_catalog = !supplement && !single_day && !request.from_day[0];
+    const auto includes = [&](const char *day) {
+        if (single_day) return !strcmp(day, request.entry.therapy_day);
+        return full_catalog || (strcmp(day, request.from_day) >= 0 && strcmp(day, request.to_day) <= 0);
+    };
+    char first_failed_day[9]{}, first_invalid_day[9]{};
+    bool processing_pending = false;
+    uint32_t failed_days = 0, invalid_journals = 0;
+    auto continue_after_date = [&](bool ok) {
+        if (ok) return true;
+        if (single_day && !strcmp(error, "day_not_found")) {
+            error[0] = 0;
+            return true;
+        }
+        if (!strcmp(error, "import_still_processing")) {
+            processing_pending = true;
+            error[0] = 0;
+            return true;
+        }
+        if (!strcmp(error, "day_journal_invalid")) {
+            ++invalid_journals;
+            if (!first_invalid_day[0]) copy_text(first_invalid_day, sizeof(first_invalid_day), progress.current_day);
+        } else if (!strcmp(error, "import_failed")) {
+            ++failed_days;
+            if (!first_failed_day[0]) copy_text(first_failed_day, sizeof(first_failed_day), progress.current_day);
+        } else return false;
+        Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Day %s pending: %s\n", progress.current_day, error);
+        error[0] = 0;
+        return true;
+    };
+    bool success = single_day || supplement || request.action == Action::Repair || continue_after_date(step([&] {
+        return sync.resume(storage, run.operation, progress,
+            publish_sleephq_progress, &run, error, sizeof(error), &changes);
+    }));
+    bool backlog_changed = changes.other_entries;
+    auto sync_date = [&](const char *day) {
+        return continue_after_date(step([&] {
+            const bool ok = sync.sync_day(storage, day, request.action == Action::Repair,
+                run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes);
+            backlog_changed |= changes.other_entries;
+            return ok;
+        }));
+    };
+    if (single_day) success = sync_date(request.entry.therapy_day);
+    const auto account = SleepHqSync::account_hash(config);
+    uint32_t selected_days = 0, waiting_sessions = 0;
+    uint32_t first = catalog.entries;
+    for (uint32_t i = supplement || single_day ? 0 : catalog.entries; success && i > 0; i--) {
+        if (!step([&] { return !run_aborted(&run); })) {
+            success = false;
+            break;
+        }
+        if (request.action != Action::Repair && skip_complete_month(i, first, request.engine,
+                account, catalog.generation, receipts)) continue;
+        EdfCatalog::Entry entry;
+        if (!storage.run([&](fs::FS &) { return EdfCatalog::read(i - 1, entry); })) {
+            copy_text(error, sizeof(error), "catalog_read");
+            success = false;
+            break;
+        }
+        if (!entry.recording_ready()) {
+            ++waiting_sessions;
+            continue;
+        }
+        if (!includes(entry.therapy_day)) continue;
+        if (sync.visited(i - 1)) continue;
+        run.progress_step = uint64_t(catalog.entries - i + 1) << 32;
+        progress.checkpoint_step = 0;
+        progress.checkpoint_units = 0;
+        progress.phase = "day_inventory";
+        advance_export(run, 0, "day_inventory");
+        if (request.action != Action::Repair) {
+            SleepHqSync::PendingFiles files;
+            bool incomplete;
+            if (!SleepHqSync::pending_files(storage, config, entry, files, incomplete,
+                                            error, sizeof(error), &receipts)) {
+                success = false;
+                break;
+            }
+            if (!incomplete) continue;
+        }
+        ++selected_days;
+        success = sync_date(entry.therapy_day);
+    }
+    receipts.clear();
+    if (success && !single_day) success = step([&] {
+        return shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
+    });
+    const bool pending_dates = failed_days || invalid_journals || processing_pending || progress.failed_oximetry_files;
+    if (backlog_changed || pending_dates) {
+        portENTER_CRITICAL(&sleephq_status_mux);
+        sleephq_status.backlog = {};
+        portEXIT_CRITICAL(&sleephq_status_mux);
+        request_backlog_refresh();
+        publish_change();
+    }
+
+    if (success && request.action == Action::Repair && !selected_days && !progress.files_seen) {
+        copy_text(error, sizeof(error), "day_not_found");
+        success = false;
+    }
+
+    if (!success || run_interrupted(run)) {
+        if (run_interrupted(run)) engine.set_state(State::Idle);
+        else sleephq_failed(error[0] ? error : "sleephq_sync_failed",
+                            progress, sync.last_request());
+        run.transfer_progress = nullptr;
+        return false;
+    }
+
+    // A range repair proves only its selected days, never the global queue.
+    const Backlog completed = pending_dates || !full_catalog ? Backlog{} :
+        completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
+    const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
+    portENTER_CRITICAL(&sleephq_status_mux);
+    sleephq_status.last_sync_epoch = epoch;
+    sleephq_status.current_day[0] = 0;
+    if (!request.from_day[0] && !pending_dates) sleephq_status.backlog = completed;
+    if (!single_day && (!request.from_day[0] || progress.failed_oximetry_files ||
+        (sleephq_status.failed_oximetry_files == 1 && includes(sleephq_status.first_failed_oximetry_day)))) {
+        sleephq_status.failed_oximetry_files = progress.failed_oximetry_files;
+        copy_text(sleephq_status.first_failed_oximetry_day, sizeof(sleephq_status.first_failed_oximetry_day),
+                  progress.first_failed_oximetry_day);
+    }
+    if (!supplement) {
+        // A successful partial run can clear a warning only if it covered the sole affected date.
+        const auto update_dates = [&](uint32_t &count, char (&first_day)[9], uint32_t found, const char *day) {
+            if (found || full_catalog || (count == 1 && includes(first_day))) {
+                count = found;
+                copy_text(first_day, sizeof(first_day), day);
+            }
+        };
+        update_dates(sleephq_status.failed_days, sleephq_status.first_failed_day, failed_days, first_failed_day);
+        update_dates(sleephq_status.invalid_journals, sleephq_status.first_invalid_day, invalid_journals, first_invalid_day);
+    }
+    sleephq_status.last_error[0] = 0;
+    capture_run_outcome(sleephq_status.last_run, sleephq_status, true, epoch);
+    __atomic_store_n(&sleephq_status.state, State::Idle, __ATOMIC_RELEASE);
+    portEXIT_CRITICAL(&sleephq_status_mux);
+    publish_change();
+    reset_sleephq_retry(config_revision);
+    run.transfer_progress = nullptr;
+    return true;
+}
+
+bool check_sleephq(RunContext &run, char *error, size_t error_size) {
+    SleepHqSync::Config config = {};
+    if (!aircannect::TlsMemory::status().installed) {
+        copy_text(error, error_size, "tls_allocator_install");
+        return false;
+    }
+    return snapshot_sleephq_config(config, run.config_revision, error, error_size, false) &&
+        SleepHqSync::check_account(config, run.operation, error, error_size);
+}
+
+bool SleepHqInventory::configure() {
+    if (!snapshot_sleephq_config(config, total.config_revision, total.error, sizeof(total.error), false)) return false;
+    account = SleepHqSync::account_hash(config);
+    return true;
+}
+
+Receipt SleepHqInventory::inspect(const EdfCatalog::Entry &entry) {
+    bool incomplete = false;
+    SleepHqSync::PendingFiles files{};
+    total.known = SleepHqSync::pending_files(storage, config, entry, files, incomplete,
+                                            total.error, sizeof(total.error), &receipts);
+    if (!total.known) return Receipt::Unknown;
+    if (!incomplete) return Receipt::Complete;
+    if (files == SleepHqSync::PendingFiles::Recording) return Receipt::Recording;
+    return files == SleepHqSync::PendingFiles::Roots ? Receipt::Roots : Receipt::Confirming;
+}
+
+// Catalog ordinals can move when a session is retired. Group by the same
+// therapy date as sync_day, even if sessions are not adjacent in the catalog.
+bool SleepHqInventory::count_root_dates(uint32_t generation, uint32_t &count, Backlog &shq) {
+    if (count < 2) return true;
+    auto *dates = static_cast<uint32_t *>(aircannect::Memory::alloc_large(
+        count * sizeof(uint32_t), count <= 128));
+    if (!dates) {
+        copy_text(shq.error, sizeof(shq.error), "backlog_alloc");
+        return false;
+    }
+    auto *next = dates;
+    const auto *end = dates + count;
+    const bool ok = EdfCatalog::visit_loaded(generation, [this, &next, end](uint32_t i, const EdfCatalog::Entry &entry) {
+        const auto receipt = at(i);
+        if (receipt != Receipt::Recording && receipt != Receipt::Roots) return true;
+        if (next == end) return false;
+        *next++ = strtoul(entry.therapy_day, nullptr, 10);
+        return true;
+    }) && next == end;
+    if (ok) {
+        std::sort(dates, next);
+        count = std::unique(dates, next) - dates;
+    } else {
+        copy_text(shq.error, sizeof(shq.error), "catalog_read");
+    }
+    aircannect::Memory::free(dates);
+    return ok;
+}
+
+void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
+    if (!count_root_dates(total.catalog_generation, uploads, total)) {
+        total.known = false;
+        return;
+    }
+    if (uploads && identification_crc < 0) {
+        SdStorage::Reader root;
+        identification_crc = root.open(storage, "/Identification.crc");
+        if (!identification_crc && !root.missing()) {
+            fail("local_open:/Identification.crc");
+            return;
+        }
+    }
+    total.files += uploads * (2 + identification_crc);
+    run.sd_phase = "sleephq_oximetry";
+    auto pending = [&](const OxiExport::File &) {
+        ++oximetry_files;
+        return SleepHqOximetry::VisitResult::Confirmed;
+    };
+    if (!selected_oximetry(ox_account(Engine::SleepHq, account), config.oximetry_source, "", "",
+                            config.prefer_bin, true, pending, run)) fail("oximetry_inventory");
+    total.files += oximetry_files;
+}
+
+}  // namespace ExportSync::Worker
+
+#endif

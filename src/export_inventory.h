@@ -1,0 +1,96 @@
+#pragma once
+
+#include <initializer_list>
+#include <string>
+
+#include "export_backend.h"
+#include "export_month.h"
+
+namespace ExportSync::Worker {
+
+// A receipt is scoped to a destination. Only the observed file count is
+// shared. Unknown must remain zero for newly allocated and invalidated rows.
+enum class Receipt : uint8_t { Unknown, Waiting, Complete, Confirming, Roots, Recording };
+
+// These objects live for a single catalog walk. Each destination provides
+// its receipt lookup and counts files outside the session. A destination
+// without monthly banks can participate without fabricating a bank path.
+struct CatalogTarget {
+    const EngineAdapter &engine;
+    Backlog total{};
+    uint32_t oximetry_files = 0, uploads = 0;
+    ExportRecords::ChangedMonths *const changes;
+    const bool journal_dates;
+    bool invalidate = false;
+
+    explicit CatalogTarget(Engine id, ExportRecords::ChangedMonths *months = nullptr, bool journal = false)
+        : engine(*engine_adapter(id)), changes(months), journal_dates(journal) {}
+    virtual bool configure() = 0;
+    virtual Receipt inspect(const EdfCatalog::Entry &) = 0;
+    virtual void finish(RunContext &, int &) {}
+    virtual void restore(uint32_t) {}
+    virtual void seal(uint32_t, bool) {}
+    virtual void invalidate_files() {}
+    virtual void release() {}
+
+    bool changed(const EdfCatalog::Entry &entry) const {
+        return changes && (changes->contains(entry.file_prefix) ||
+                           (journal_dates && changes->contains(entry.therapy_day)));
+    }
+
+    Receipt &at(uint32_t i) const;
+
+    void fail(const char *error) {
+        total.known = false;
+        if (error) copy_text(total.error, sizeof(total.error), error);
+    }
+
+    void publish();
+};
+
+// The two existing bank layouts use different catalog keys. The journal
+// date can precede the file month for recordings started before noon.
+struct MonthlyTarget : CatalogTarget {
+    uint32_t account = 0;
+    ExportRecords::MonthProof proof;
+    ExportRecords::SessionReceipts receipts;
+
+    explicit MonthlyTarget(Engine id)
+        : CatalogTarget(id, &ExportRecords::changes_for(id), destination_keys[unsigned(id)].therapy_dates) {}
+
+    void restore(uint32_t index) override;
+
+    void seal(uint32_t index, bool interrupted) override;
+
+    void release() override { receipts.clear(); }
+};
+
+using CatalogTargets = std::initializer_list<CatalogTarget *>;
+
+void invalidate_backlog_entry(uint32_t index, Engine id);
+Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::Status &catalog,
+                          uint32_t files_revision, uint32_t waiting_sessions);
+std::string ox_account(Engine id, uint32_t hash);
+bool skip_complete_month(uint32_t &remaining, uint32_t &first, Engine id,
+                         uint32_t account, uint32_t generation,
+                         ExportRecords::SessionReceipts &receipts);
+
+template <typename T>
+static void capture_run_outcome(RunOutcome &finished, const T &result,
+                                bool success, uint32_t epoch) {
+    finished = {};
+    finished.available = true;
+    finished.success = success;
+    finished.finished_epoch = epoch;
+    finished.files_uploaded = result.files_uploaded;
+    finished.files_skipped = result.files_skipped;
+    finished.bytes_uploaded = result.bytes_uploaded;
+    if (!success) copy_text(finished.error, sizeof(finished.error), result.last_error);
+    if constexpr (std::is_base_of<ImportStatus, T>::value) {
+        finished.files_attached = result.files_attached;
+        finished.import_id = result.import_id;
+        copy_text(finished.import_status, sizeof(finished.import_status), result.import_status);
+    }
+}
+
+}  // namespace ExportSync::Worker

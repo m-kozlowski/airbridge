@@ -5,6 +5,7 @@
 
 #include "background_operation_control.h"
 #include "edf_catalog.h"
+#include "export_progress.h"
 #include "sleephq_client.h"
 #include "sd_storage.h"
 
@@ -15,7 +16,7 @@ namespace SleepHqSync {
 
 using Config = aircannect::SleepHqConfig;
 
-struct Progress {
+struct Progress : ExportSync::TransferProgress {
     uint32_t files_seen;
     uint32_t files_uploaded;
     uint32_t files_skipped;
@@ -26,13 +27,6 @@ struct Progress {
     uint32_t failed_oximetry_files = 0;
     char first_failed_oximetry_day[9]{};
     char import_status[aircannect::AC_SLEEPHQ_STATUS_MAX];
-    const char *phase;
-    char file[128];
-    // Attempt-local traversal cursor; the export owner retains its high-water.
-    uint32_t checkpoint_step = 0;
-    uint64_t checkpoint_units = 0;
-    // A bounded response must finish; hard cancellation is never deferred.
-    bool network_request = false;
     class Run *transfer = nullptr;
 };
 
