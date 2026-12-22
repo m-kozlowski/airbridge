@@ -13,14 +13,16 @@ enum ExportFields : uint8_t {
 
 struct Destination {
     Status status{};
+    ImportStatus imports{};
+    const char *name = nullptr;
+    String endpoint, team, device;
+    bool has_endpoint = false, has_imports = false;
     bool enabled = false, configured = false, automatic = false;
     const char *sync_blocked = nullptr, *check_blocked = nullptr, *backlog_state = nullptr;
 };
 
 struct Snapshot {
     std::array<Destination, size_t(Engine::Count)> destinations;
-    ImportStatus imports{};
-    String endpoint, team, device;
     uint32_t config_revision = 0;
     bool mounted = false, idle = false, online = false;
 

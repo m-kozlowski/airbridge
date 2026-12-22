@@ -96,11 +96,16 @@ struct EndpointStatus {
     portMUX_TYPE *mux;
     ImportStatus *imports = nullptr;
 
-    constexpr EndpointStatus(Status &owner, portMUX_TYPE &lock)
-        : value(owner), mux(&lock) {}
-    template<class T, std::enable_if_t<std::is_base_of<ImportStatus, T>::value, int> = 0>
-    constexpr EndpointStatus(T &owner, portMUX_TYPE &lock)
-        : value(owner), mux(&lock), imports(&owner) {}
+    using Field = String AirBridgeConfig::*;
+    const char *name;
+    Field endpoint, team, device;
+
+    template<class T>
+    constexpr EndpointStatus(T &owner, portMUX_TYPE &lock, const char *label = nullptr,
+                             Field address = nullptr, Field team_id = nullptr, Field device_id = nullptr)
+        : value(owner), mux(&lock), name(label), endpoint(address), team(team_id), device(device_id) {
+        if constexpr (std::is_base_of_v<ImportStatus, T>) imports = &owner;
+    }
 };
 
 struct EngineAdapter {

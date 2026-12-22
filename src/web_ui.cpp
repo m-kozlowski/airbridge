@@ -1396,7 +1396,7 @@ static void handlePostConfig(AsyncWebServerRequest *request) {
 
 #if AB_STORAGE_HAS_SDCARD
 static void appendExportStatus(String &json, const ExportSync::Destination &target,
-                               ExportSync::Engine engine, const char *endpoint, bool full, uint8_t fields) {
+                               bool full, uint8_t fields) {
     using namespace ExportSync;
     const auto &status = target.status;
     json += '{';
@@ -1413,7 +1413,15 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
                  static_cast<unsigned long long>(status.bytes_uploaded));
         json += bytes;
     }
-    if ((fields & EXPORT_META) && (engine == Engine::Smb || full)) jsonAddString(json, "endpoint", endpoint);
+    if (fields & EXPORT_META) {
+        jsonAddString(json, "name", target.name);
+        if (target.has_endpoint) jsonAddString(json, "endpoint", target.endpoint.c_str());
+        else if (full) jsonAddString(json, "endpoint", target.name);
+        if (target.has_imports) {
+            jsonAddString(json, "team_id", target.team.c_str());
+            jsonAddString(json, "device_id", target.device.c_str());
+        }
+    }
     if (fields & EXPORT_ACTIONS) {
         jsonAddString(json, "sync_blocked", target.sync_blocked);
         jsonAddString(json, "check_blocked", target.check_blocked);
@@ -1461,28 +1469,20 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         jsonAddUInt32(json, "backlog_waiting", status.backlog.waiting_sessions);
         jsonAddString(json, "backlog_error", status.backlog.error);
     }
-}
-
-static void appendSleepHqFields(String &json, const ExportSync::Snapshot &snapshot, uint8_t fields) {
-    using namespace ExportSync;
-    const auto &sleephq = snapshot.imports;
-    if (fields & EXPORT_META) {
-        jsonAddString(json, "team_id", snapshot.team.c_str());
-        jsonAddString(json, "device_id", snapshot.device.c_str());
-    }
-    if (fields & EXPORT_RUN) {
-        jsonAddUInt32(json, "failed_days", sleephq.failed_days);
-        jsonAddString(json, "first_failed_day", sleephq.first_failed_day);
-        jsonAddUInt32(json, "invalid_journals", sleephq.invalid_journals);
-        jsonAddString(json, "first_invalid_day", sleephq.first_invalid_day);
-        jsonAddUInt32(json, "failed_oximetry_files", sleephq.failed_oximetry_files);
-        jsonAddString(json, "first_failed_oximetry_day", sleephq.first_failed_oximetry_day);
-        jsonAddString(json, "warning", sleephq.warning());
-        jsonAddUInt32(json, "files_attached", sleephq.files_attached);
-        jsonAddUInt32(json, "import_id", sleephq.import_id);
-        jsonAddString(json, "import_status", sleephq.import_status);
-        jsonAddBool(json, "retry_pending", sleephq.retry_pending);
-        jsonAddUInt32(json, "retry_at_epoch", sleephq.retry_at_epoch);
+    if ((fields & EXPORT_RUN) && target.has_imports) {
+        const auto &imports = target.imports;
+        jsonAddUInt32(json, "failed_days", imports.failed_days);
+        jsonAddString(json, "first_failed_day", imports.first_failed_day);
+        jsonAddUInt32(json, "invalid_journals", imports.invalid_journals);
+        jsonAddString(json, "first_invalid_day", imports.first_invalid_day);
+        jsonAddUInt32(json, "failed_oximetry_files", imports.failed_oximetry_files);
+        jsonAddString(json, "first_failed_oximetry_day", imports.first_failed_oximetry_day);
+        jsonAddString(json, "warning", imports.warning());
+        jsonAddUInt32(json, "files_attached", imports.files_attached);
+        jsonAddUInt32(json, "import_id", imports.import_id);
+        jsonAddString(json, "import_status", imports.import_status);
+        jsonAddBool(json, "retry_pending", imports.retry_pending);
+        jsonAddUInt32(json, "retry_at_epoch", imports.retry_at_epoch);
     }
 }
 
@@ -1505,10 +1505,7 @@ static String exportsJson(const ExportSync::Snapshot &snapshot, bool full,
         key.toLowerCase();
         jsonQuote(json, key.c_str());
         json += ':';
-        const char *endpoint = id == Engine::Smb ? snapshot.endpoint.c_str() :
-                               id == Engine::SleepHq ? "SleepHQ" : engine_name(id);
-        appendExportStatus(json, snapshot.destinations[i], id, endpoint, full, fields);
-        if (id == Engine::SleepHq) appendSleepHqFields(json, snapshot, fields);
+        appendExportStatus(json, snapshot.destinations[i], full, fields);
         json += '}';
     }
     json += '}';

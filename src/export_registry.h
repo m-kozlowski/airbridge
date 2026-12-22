@@ -68,13 +68,14 @@ constexpr Registry registry{
     Destination<SmbInventory>{{Engine::Smb, Config::Section::Smb, smb_operations,
      &AirBridgeConfig::smb_enabled, &AirBridgeConfig::smb_auto_after_therapy,
      [](const auto &cfg) { return !cfg.smb_endpoint.isEmpty(); },
-     {smb_status, smb_status_mux}, check_smb,
+     {smb_status, smb_status_mux, "SMB", &AirBridgeConfig::smb_endpoint}, check_smb,
      [](TransferSlot &slot) { return run_logged(slot, start_smb, get_status); },
      {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All, true}}},
     Destination<SleepHqInventory>{{Engine::SleepHq, Config::Section::SleepHq, sleephq_operations,
      &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy,
      [](const auto &cfg) { return !cfg.sleephq_client_id.isEmpty() && !cfg.sleephq_client_secret.isEmpty(); },
-     {sleephq_status, sleephq_status_mux}, check_sleephq,
+     {sleephq_status, sleephq_status_mux, "SleepHQ", nullptr,
+      &AirBridgeConfig::sleephq_team_id, &AirBridgeConfig::sleephq_device_id}, check_sleephq,
      [](TransferSlot &slot) {
          return run_logged(slot, start_sleephq, get_sleephq_status, false);
      },

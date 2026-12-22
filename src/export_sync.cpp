@@ -1976,12 +1976,16 @@ void Snapshot::capture() {
     idle = conditions.standby;
     online = conditions.online;
     config_revision = Config::revision();
-    endpoint = cfg.smb_endpoint;
-    team = cfg.sleephq_team_id;
-    device = cfg.sleephq_device_id;
     for (const auto &engine : engines) {
         auto &target = destinations[size_t(engine.id)];
-        read_status(engine, target.status, &imports);
+        const auto &fields = engine.published;
+        target.name = fields.name ? fields.name : engine_name(engine.id);
+        target.has_endpoint = fields.endpoint != nullptr;
+        target.has_imports = fields.imports != nullptr;
+        if (fields.endpoint) target.endpoint = cfg.*fields.endpoint;
+        if (fields.team) target.team = cfg.*fields.team;
+        if (fields.device) target.device = cfg.*fields.device;
+        read_status(engine, target.status, &target.imports);
         target.enabled = cfg.*engine.enabled;
         target.automatic = cfg.*engine.automatic;
         target.configured = engine.configured(cfg);
@@ -2034,14 +2038,13 @@ void Publication::refresh() {
     Snapshot next;
     next.capture();
     Fields delta{};
-    if (next.endpoint != snapshot.endpoint) delta[size_t(Engine::Smb)] |= EXPORT_META;
-    if (next.team != snapshot.team || next.device != snapshot.device) delta[size_t(Engine::SleepHq)] |= EXPORT_META;
-    if (import_changes(next.imports, snapshot.imports)) delta[size_t(Engine::SleepHq)] |= EXPORT_RUN;
     bool changed = false;
     for (size_t i = 0; i < delta.size(); ++i) {
         const auto &a = next.destinations[i];
         const auto &b = snapshot.destinations[i];
-        delta[i] |= status_changes(a.status, b.status);
+        delta[i] = status_changes(a.status, b.status);
+        if (a.endpoint != b.endpoint || a.team != b.team || a.device != b.device) delta[i] |= EXPORT_META;
+        if (a.has_imports && import_changes(a.imports, b.imports)) delta[i] |= EXPORT_RUN;
         if (a.sync_blocked != b.sync_blocked || a.check_blocked != b.check_blocked) delta[i] |= EXPORT_ACTIONS;
         if (a.backlog_state != b.backlog_state) delta[i] |= EXPORT_BACKLOG;
         changed |= delta[i] != 0;

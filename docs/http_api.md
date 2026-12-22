@@ -333,7 +333,7 @@ returns a string-valued `ok` and a `result`.
 
 `GET /api/export` returns `smb` and `sleephq` status objects on SD builds
 and `{"supported":false}` on builds without SD. On SD builds, the `exports` event on
-`/events` gives the initial export state and then patches to each destination. Each destination reports `state`, `last_sync_epoch`,
+`/events` gives the initial export state and then patches to each destination. Each destination reports `name`, `state`, `last_sync_epoch`,
 `backlog_state`, `backlog_sessions`, `backlog_files` and `error`. Read backlog
 counts when `backlog_state` is `"ready"`. SleepHQ can finish with dates pending.
 
