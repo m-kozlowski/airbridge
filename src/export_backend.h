@@ -131,6 +131,7 @@ bool request_aborted(const Request &request);
 bool run_aborted(void *context);
 bool run_interrupted(const RunContext &run);
 bool export_storage_access(void *context, bool acquire);
+bool drive_steps(RunContext &run, TransferSteps steps);
 bool resume_export_storage(const Request *request, RunContext &run);
 
 }  // namespace ExportSync::Worker

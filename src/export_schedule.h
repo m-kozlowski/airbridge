@@ -16,6 +16,26 @@ enum class RequestKind : uint8_t {
     Retry,
 };
 
+// The worker borrows a protocol cursor for the lifetime of one request.
+// Next commits a cursor advance. Paused repeats only the unfinished step.
+enum class Step : uint8_t { Next, Paused, Done, Failed };
+
+struct TransferSteps {
+    template<class Next, class Save>
+    TransferSteps(Next &next, Save &save)
+        : cursor(&next), state(&save),
+          advance([](void *p) { return (*static_cast<Next *>(p))(); }),
+          checkpoint([](void *p) { return (*static_cast<Save *>(p))(); }) {}
+
+    Step step() const { return advance(cursor); }
+    bool pause() const { return checkpoint(state); }
+
+private:
+    void *cursor, *state;
+    Step (*advance)(void *);
+    bool (*checkpoint)(void *);
+};
+
 struct Request {
     uint32_t mount;
     RequestKind kind;

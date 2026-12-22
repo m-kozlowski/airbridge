@@ -272,20 +272,6 @@ bool run_sleephq(const Request &request, RunContext &run) {
     ExportRecords::SessionReceipts receipts;
     SleepHqSync::Run sync(config, export_storage_access, &run, single_day ? nullptr : &receipts);
     SleepHqSync::BacklogChanges changes = {};
-    auto step = [&](auto &&action) {
-        for (;;) {
-            if (action()) return true;
-            if (sync.refresh_pending() && !run.storage_yielded &&
-                storage.valid() && !request_aborted(request)) {
-                sync.clear_refresh();
-                error[0] = 0;
-                continue;
-            }
-            if (!run.storage_yielded || !sync.pause_for_yield(storage) ||
-                !resume_export_storage(&request, run)) return false;
-            error[0] = 0;
-        }
-    };
     const bool supplement = sleephq_retry.supplement;
     const bool full_catalog = !supplement && !single_day && !request.from_day[0];
     const auto includes = [&](const char *day) {
@@ -317,43 +303,63 @@ bool run_sleephq(const Request &request, RunContext &run) {
         error[0] = 0;
         return true;
     };
-    bool success = single_day || supplement || request.action == Action::Repair || continue_after_date(step([&] {
-        return sync.resume(storage, run.operation, progress,
-            publish_sleephq_progress, &run, error, sizeof(error), &changes);
-    }));
-    bool backlog_changed = changes.other_entries;
-    auto sync_date = [&](const char *day) {
-        return continue_after_date(step([&] {
-            const bool ok = sync.sync_day(storage, day, request.action == Action::Repair,
-                run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes);
-            backlog_changed |= changes.other_entries;
-            return ok;
-        }));
-    };
-    if (single_day) success = sync_date(request.entry.therapy_day);
+    enum class Phase { Resume, Catalog, Day, Oximetry };
+    Phase phase = single_day ? Phase::Day : supplement ? Phase::Oximetry :
+        request.action == Action::Repair ? Phase::Catalog : Phase::Resume;
+    bool backlog_changed = false;
+    char date[9]{};
+    if (single_day) copy_text(date, sizeof(date), request.entry.therapy_day);
     const auto account = SleepHqSync::account_hash(config);
     uint32_t selected_days = 0, waiting_sessions = 0;
     uint32_t first = catalog.entries;
-    for (uint32_t i = supplement || single_day ? 0 : catalog.entries; success && i > 0; i--) {
-        if (!step([&] { return !run_aborted(&run); })) {
-            success = false;
-            break;
+    uint32_t remaining = catalog.entries;
+    auto save = [&] { return sync.pause_for_yield(storage); };
+    auto next = [&]() -> Step {
+        error[0] = 0;
+        // Hold the date across yields. A resumed upload must not pass
+        // through visited() or the receipt check a second time.
+        if (phase == Phase::Catalog && !remaining) phase = Phase::Oximetry;
+        if (phase != Phase::Catalog) {
+            const bool ox = phase == Phase::Oximetry;
+            bool ok;
+            if (ox) {
+                receipts.clear();
+                ok = shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
+            } else if (phase == Phase::Resume) {
+                ok = sync.resume(storage, run.operation, progress,
+                    publish_sleephq_progress, &run, error, sizeof(error), &changes);
+            } else {
+                ok = sync.sync_day(storage, date, request.action == Action::Repair,
+                    run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes);
+            }
+            backlog_changed |= changes.other_entries;
+            if (!ok && run.storage_yielded) return Step::Paused;
+            if (!ok && sync.refresh_pending()) {
+                sync.clear_refresh();
+                return Step::Next;
+            }
+            if (ox) return ok ? Step::Done : Step::Failed;
+            if (!continue_after_date(ok)) return Step::Failed;
+            phase = Phase::Catalog;
+            return single_day ? Step::Done : Step::Next;
         }
-        if (request.action != Action::Repair && skip_complete_month(i, first, request.engine,
-                account, catalog.generation, receipts)) continue;
+        if (request.action != Action::Repair && skip_complete_month(remaining, first, request.engine,
+                account, catalog.generation, receipts)) {
+            --remaining;
+            return Step::Next;
+        }
+        const uint32_t ordinal = --remaining;
         EdfCatalog::Entry entry;
-        if (!storage.run([&](fs::FS &) { return EdfCatalog::read(i - 1, entry); })) {
+        if (!storage.run([&](fs::FS &) { return EdfCatalog::read(ordinal, entry); })) {
             copy_text(error, sizeof(error), "catalog_read");
-            success = false;
-            break;
+            return Step::Failed;
         }
         if (!entry.recording_ready()) {
             ++waiting_sessions;
-            continue;
+            return Step::Next;
         }
-        if (!includes(entry.therapy_day)) continue;
-        if (sync.visited(i - 1)) continue;
-        run.progress_step = uint64_t(catalog.entries - i + 1) << 32;
+        if (!includes(entry.therapy_day) || sync.visited(ordinal)) return Step::Next;
+        run.progress_step = uint64_t(catalog.entries - ordinal) << 32;
         progress.checkpoint_step = 0;
         progress.checkpoint_units = 0;
         progress.phase = "day_inventory";
@@ -362,19 +368,15 @@ bool run_sleephq(const Request &request, RunContext &run) {
             SleepHqSync::PendingFiles files;
             bool incomplete;
             if (!SleepHqSync::pending_files(storage, config, entry, files, incomplete,
-                                            error, sizeof(error), &receipts)) {
-                success = false;
-                break;
-            }
-            if (!incomplete) continue;
+                                            error, sizeof(error), &receipts)) return Step::Failed;
+            if (!incomplete) return Step::Next;
         }
         ++selected_days;
-        success = sync_date(entry.therapy_day);
-    }
-    receipts.clear();
-    if (success && !single_day) success = step([&] {
-        return shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
-    });
+        phase = Phase::Day;
+        copy_text(date, sizeof(date), entry.therapy_day);
+        return Step::Next;
+    };
+    bool success = drive_steps(run, {next, save});
     const bool pending_dates = failed_days || invalid_journals || processing_pending || progress.failed_oximetry_files;
     if (backlog_changed || pending_dates) {
         portENTER_CRITICAL(&sleephq_status_mux);

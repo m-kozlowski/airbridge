@@ -580,9 +580,6 @@ static bool smb_oximetry(const SmbConfig &config, StorageSmbClient &client, uint
         }, run, error, error_size, pending);
 }
 
-// A hit advances over a contiguous catalog span. Late imports can make a
-// month noncontiguous; the same proof covers every span of that month.
-
 bool run_smb(const Request &request, RunContext &run) {
     const auto &engine = *engine_adapter(request.engine);
     portENTER_CRITICAL(&smb_status_mux);
@@ -639,68 +636,67 @@ bool run_smb(const Request &request, RunContext &run) {
     if (success) run.operation.note_progress(millis());
 
     uint32_t waiting_sessions = 0;
+    ExportRecords::SessionReceipts receipts;
+    const bool single = request.kind == RequestKind::PostTherapy;
+    bool roots = request.kind != RequestKind::Oximetry;
+    uint32_t first = catalog.entries;
+    uint32_t remaining = !roots ? 0 : single ? unsigned(request.entry.file_prefix[0] != 0) : catalog.entries;
+    const auto account = endpoint_hash(config);
     run.sd_phase = "sessions";
-    if (success && request.kind != RequestKind::Oximetry) {
-        ExportRecords::SessionReceipts receipts;
-        const bool single = request.kind == RequestKind::PostTherapy;
-        uint32_t first = catalog.entries;
-        const uint32_t candidates = single ? unsigned(request.entry.file_prefix[0] != 0) : catalog.entries;
-        for (uint32_t i = candidates; success && i > 0; i--) {
-            SmbSource checkpoint{nullptr, false};
-            bool changed = false;
-            if (!checkpoint.checkpoint(run, nullptr, changed, error, sizeof(error))) {
-                success = false;
-                break;
+    auto next = [&]() -> Step {
+        if (!remaining) {
+            if (roots) {
+                receipts.clear();
+                run.sd_phase = "smb_roots";
+                run.progress_step = uint64_t(catalog.entries + 1) << 32;
+                if (!sync_root_files(client, config, buffer, buffer_size, run, error, sizeof(error)))
+                    return Step::Failed;
+                roots = false;
+                return single ? Step::Done : Step::Next;
             }
-            if (!single && skip_complete_month(i, first, request.engine, endpoint_hash(config),
-                                               catalog.generation, receipts)) continue;
-            uint32_t ordinal = i - 1;
-            EdfCatalog::Entry entry = {};
-            run.progress_step = uint64_t(single ? 1 : catalog.entries - i + 1) << 32;
-            if (!storage.run([&](fs::FS &) {
-                if (!single) return EdfCatalog::read(ordinal, entry);
-                // USB may have removed the queued session; still check the shared roots.
-                return EdfCatalog::lookup(request.entry.file_prefix, &entry, &ordinal) != EdfCatalog::Lookup::Unavailable;
-            })) {
-                copy_text(error, sizeof(error), "catalog_read");
-                success = false;
-                break;
-            }
-            advance_export(run, 0, "catalog");
-            if (!entry.recording_ready()) {
-                ++waiting_sessions;
-                continue;
-            }
-            if (state_marker_exists(config, entry, single ? nullptr : &receipts)) continue;
-            invalidate_backlog_entry(ordinal, request.engine);
-            portENTER_CRITICAL(&smb_status_mux);
-            copy_text(smb_status.current_day, sizeof(smb_status.current_day), entry.therapy_day);
-            portEXIT_CRITICAL(&smb_status_mux);
-            publish_change();
-            success = sync_session_files(client, entry, buffer, buffer_size,
-                                         run, error, sizeof(error));
-            if (success && files_revision != SdStorage::files_revision(SdStorage::FileScope::Export)) {
-                copy_text(error, sizeof(error), "source_changed");
-                success = false;
-            }
-            if (success && !write_state_marker(config, entry)) {
-                copy_text(error, sizeof(error), "state_marker_write");
-                success = false;
-            }
+            run.sd_phase = "smb_oximetry";
+            return smb_oximetry(config, client, buffer, buffer_size, run, error, sizeof(error))
+                ? Step::Done : Step::Failed;
         }
-        receipts.clear();
-        if (success) {
-            run.sd_phase = "smb_roots";
-            run.progress_step = uint64_t(catalog.entries + 1) << 32;
-            success = sync_root_files(client, config, buffer, buffer_size, run,
-                                      error, sizeof(error));
+        if (!single && skip_complete_month(remaining, first, request.engine, account, catalog.generation, receipts)) {
+            --remaining;
+            return Step::Next;
         }
-    }
-
-    if (success && request.kind != RequestKind::PostTherapy) {
-        run.sd_phase = "smb_oximetry";
-        success = smb_oximetry(config, client, buffer, buffer_size, run, error, sizeof(error));
-    }
+        uint32_t ordinal = --remaining;
+        EdfCatalog::Entry entry = {};
+        run.progress_step = uint64_t(single ? 1 : catalog.entries - remaining) << 32;
+        if (!storage.run([&](fs::FS &) {
+            if (!single) return EdfCatalog::read(ordinal, entry);
+            return EdfCatalog::lookup(request.entry.file_prefix, &entry, &ordinal) != EdfCatalog::Lookup::Unavailable;
+        })) {
+            copy_text(error, sizeof(error), "catalog_read");
+            return Step::Failed;
+        }
+        advance_export(run, 0, "catalog");
+        if (!entry.recording_ready()) {
+            ++waiting_sessions;
+            return Step::Next;
+        }
+        if (state_marker_exists(config, entry, single ? nullptr : &receipts)) return Step::Next;
+        invalidate_backlog_entry(ordinal, request.engine);
+        portENTER_CRITICAL(&smb_status_mux);
+        copy_text(smb_status.current_day, sizeof(smb_status.current_day), entry.therapy_day);
+        portEXIT_CRITICAL(&smb_status_mux);
+        publish_change();
+        if (!sync_session_files(client, entry, buffer, buffer_size, run, error, sizeof(error)))
+            return Step::Failed;
+        if (files_revision != SdStorage::files_revision(SdStorage::FileScope::Export)) {
+            copy_text(error, sizeof(error), "source_changed");
+            return Step::Failed;
+        }
+        if (!write_state_marker(config, entry)) {
+            copy_text(error, sizeof(error), "state_marker_write");
+            return Step::Failed;
+        }
+        return Step::Next;
+    };
+    auto save = [] { return true; }; // Open file offsets belong to SmbSource.
+    if (success) success = drive_steps(run, {next, save});
     if (client.connected()) disconnect(client, run);
     else client.abort_connection();
     heap_caps_free(buffer);

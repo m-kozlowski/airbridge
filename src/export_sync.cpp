@@ -488,6 +488,28 @@ static bool acquire_transfer(const Request &request, RunContext *resume) {
     return false;
 }
 
+// The cursor and protocol client stay on the worker stack. Check ownership
+// between steps even for a destination without any I/O abort callbacks.
+bool drive_steps(RunContext &run, TransferSteps steps) {
+    const auto &request = *run.request;
+    for (;;) {
+        if (request_aborted(request) || !storage.valid()) return false;
+        if (!run_aborted(&run)) {
+            const auto state = scheduling_conditions();
+            if (coordinator.can_start(request.kind, state, millis())) {
+                switch (steps.step()) {
+                case Step::Next: continue;
+                case Step::Done: return true;
+                case Step::Failed: return false;
+                case Step::Paused: break;
+                }
+            }
+            run.storage_yielded = true;
+        }
+        if (!run.storage_yielded || !steps.pause() || !resume_export_storage(&request, run)) return false;
+    }
+}
+
 static bool take_oximetry_request(Request &request, uint32_t &wait_ms) {
     if (!coordinator.can_start(RequestKind::Oximetry, scheduling_conditions(), millis(), &wait_ms)) return false;
     for (const auto &engine : engines) {
