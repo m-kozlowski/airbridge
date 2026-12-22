@@ -1555,16 +1555,20 @@ void advance_usb() {
     const Mode mode = __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE);
     if (mode == Mode::ToUsb) {
         revoke_sessions();
-        if (direct_owner || recording_owner || TaskCoordination::media_release.load()) return;
+        if (direct_owner || recording_owner) return;
+        // ToUsb becomes visible before request_usb finishes registering
+        // the export hold. Check it after acquiring the publisher's lock.
+        portENTER_CRITICAL(&status_mux);
+        const bool releasing = TaskCoordination::media_release.load();
+        const bool recording_closed = local_epoch && local_epoch == recorder_checked_epoch;
+        portEXIT_CRITICAL(&status_mux);
+        if (releasing) return;
         // Covers an update/reboot admitted just before the handoff request.
         if (OtaManager::busy()) {
             mount_error("update or reboot active");
             publish_mode(Mode::Local);
             return;
         }
-        portENTER_CRITICAL(&status_mux);
-        const bool recording_closed = local_epoch && local_epoch == recorder_checked_epoch;
-        portEXIT_CRITICAL(&status_mux);
         if (!recording_closed) {
             mount_error("EDF recovery pending");
             publish_mode(Mode::Local);
