@@ -26,6 +26,7 @@ typedef enum {
 static wifi_state_t wf_state = WF_OFF;
 static std::atomic<uint32_t> status_revision{0};
 static std::atomic<uint32_t> sta_address{0}, ap_address{0};
+static std::atomic<uint32_t> sta_since_ms{0};
 static std::atomic<bool> ap_address_pending{false};
 static String active_ap_ssid;
 static uint32_t state_entered_ms = 0;
@@ -186,7 +187,10 @@ static void wifi_event_cb(WiFiEvent_t event, WiFiEventInfo_t info) {
         }
         break;
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-        sta_address.store(info.got_ip.ip_info.ip.addr);
+        if (sta_address.load() != info.got_ip.ip_info.ip.addr) {
+            sta_since_ms.store(millis());
+            sta_address.store(info.got_ip.ip_info.ip.addr);
+        }
         got_ip = true;
         hint_refresh_pending = true;
         status_revision.fetch_add(1);
@@ -1034,6 +1038,13 @@ void WiFiSetup::suspend_roaming() { roaming_suspended = true; }
 void WiFiSetup::resume_roaming()  { roaming_suspended = false; }
 
 uint32_t WiFiSetup::revision() { return status_revision.load(); }
+
+bool WiFiSetup::station_ipv4_age(uint32_t &age_ms) {
+    if (!sta_address.load()) return false;
+    const auto since = sta_since_ms.load();
+    age_ms = millis() - since;
+    return true;
+}
 
 void WiFiSetup::addresses(uint32_t &sta, uint32_t &ap) {
     sta = sta_address.load();

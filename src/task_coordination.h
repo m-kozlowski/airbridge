@@ -148,6 +148,7 @@ inline Runtime runtime;
 struct ExportConditions {
     bool standby, local, online, readers, mounted;
     Activity tasks = runtime.activity();
+    uint32_t online_ms = UINT32_MAX;
 
     bool network_ready() const { return standby && online && !tasks.foreground(false); }
     bool can_sync() const { return network_ready() && local && mounted; }

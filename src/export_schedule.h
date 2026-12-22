@@ -221,6 +221,11 @@ struct Coordinator {
                    uint32_t now, uint32_t *wait_ms = nullptr) const {
         if (!state.can_sync()) return false;
         if (priority == Priority::Interactive) return true;
+        constexpr uint32_t settle_ms = 15000;
+        if (state.online_ms < settle_ms) {
+            if (wait_ms) *wait_ms = std::min(*wait_ms, settle_ms - state.online_ms);
+            return false;
+        }
         if (foreground_busy(state.tasks, now)) {
             if (wait_ms && startup_until && int32_t(startup_until - now) > 0)
                 *wait_ms = std::min(*wait_ms, startup_until - now);

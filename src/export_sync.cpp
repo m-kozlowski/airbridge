@@ -118,9 +118,11 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
 
 static TaskCoordination::ExportConditions export_conditions(
         TaskCoordination::ReportActivity reports = TaskCoordination::ReportActivity()) {
+    uint32_t age = 0;
+    const bool online = WiFi.status() == WL_CONNECTED && WiFiSetup::station_ipv4_age(age);
     return {AirSenseState::device_standby(), SdStorage::local_access_allowed(),
-            WiFi.status() == WL_CONNECTED, SdStorage::waiting_for_readers(), SdStorage::mounted(),
-            TaskCoordination::runtime.activity(reports)};
+            online, SdStorage::waiting_for_readers(), SdStorage::mounted(),
+            TaskCoordination::runtime.activity(reports), age};
 }
 
 static void check_waiting_exports(const TaskCoordination::ExportConditions &conditions) {
@@ -386,7 +388,7 @@ static void run_check(const Request &request) {
         copy_text(error, sizeof(error), "preempted_or_timed_out");
     } else if (Config::revision(run.section) != request.config_revision) {
         copy_text(error, sizeof(error), "configuration_changed");
-    } else if (WiFi.status() != WL_CONNECTED) {
+    } else if (!export_conditions().online) {
         copy_text(error, sizeof(error), "wifi_disconnected");
     } else if (!AirSenseState::device_standby()) {
         copy_text(error, sizeof(error), "standby_required");
@@ -405,7 +407,7 @@ static void run_check(const Request &request) {
         copy_text(error, sizeof(error), "preempted");
     } else {
         coordinator.backfill[size_t(engine.id)].checked(engine.schedule, request, success,
-                                             WiFi.status() == WL_CONNECTED, error, millis());
+                                             export_conditions().online, error, millis());
     }
     set_check(request.engine, request.generation, success ? CheckState::Passed : CheckState::Failed,
               request.config_revision, success ? "" : error[0] ? error : "check_failed");
@@ -1323,7 +1325,7 @@ static void export_task(void *) {
             continue;
         }
         const auto offline = [&] {
-            return (WiFi.status() != WL_CONNECTED || AirSenseState::rop() < 0) && !request_aborted(request);
+            return (!export_conditions().online || AirSenseState::rop() < 0) && !request_aborted(request);
         };
         if (request.kind != RequestKind::IdleBackfill && offline()) {
             do {
