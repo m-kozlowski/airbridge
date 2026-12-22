@@ -7,6 +7,7 @@
 #include "live_stream.h"
 #include "edf_recorder.h"
 #include "export_sync.h"
+#include "task_coordination.h"
 #include "web_ui.h"
 #include "debug_log.h"
 #include <atomic>
@@ -96,7 +97,7 @@ static void accept_rop(const char *text, Arbiter::VarResult result,
             mhr_requested = true;
         }
         if (new_rop != prev_rop) {
-            ExportSync::wake();
+            TaskCoordination::changed();
             WebUI::push_status_event();
         }
         health_requested |= new_rop != prev_rop;

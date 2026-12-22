@@ -1,5 +1,5 @@
 #include "airbridge_ota.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 #include "sd_storage.h"
 
 #include "app_config.h"
@@ -85,7 +85,6 @@ struct RuntimeStatus {
 
 static RuntimeStatus runtime;
 static std::atomic<uint32_t> status_revision{0};
-static std::atomic<bool> export_waiting{false};
 static const char *last_blocked = nullptr;
 static const char *last_upload_blocked = nullptr;
 static SemaphoreHandle_t mutex = nullptr;
@@ -157,9 +156,8 @@ bool lock(TickType_t timeout = portMAX_DELAY) {
 
 void unlock(bool changed = false) {
     if (changed) status_revision.fetch_add(1);
-    const bool available = !esp_busy_locked();
+    if (!esp_busy_locked()) TaskCoordination::network.end_update();
     if (mutex) xSemaphoreGiveRecursive(mutex);
-    if (available && export_waiting.exchange(false)) ExportSync::wake();
 }
 
 uint8_t progress_percent(size_t bytes, size_t total) {
@@ -185,14 +183,11 @@ const char *reboot_image_blocked() {
 
 // Never move the original deadline on interruption or a TLS memory retry.
 // A stalled report must not hide an update that could fix it.
-const char *report_delay_locked(bool starting) {
-    const auto reports = EdfReport::activity();
-    if (reports.recent_request) return "waiting_reader";
-    if (runtime.report_wait_since_ms &&
-        uint32_t(millis() - runtime.report_wait_since_ms) >= REPORT_WAIT_MS) return nullptr;
-    if (reports.foreground_pending) return "waiting_report";
-    if (starting && !runtime.last_check_ms && reports.background) return "waiting_startup";
-    return nullptr;
+const char *automatic_delay_locked(bool starting) {
+    if (TaskCoordination::network.export_ready()) return "waiting_export";
+    const bool within_budget = !runtime.report_wait_since_ms ||
+        uint32_t(millis() - runtime.report_wait_since_ms) < REPORT_WAIT_MS;
+    return EdfReport::activity().delay(within_budget, starting && !runtime.last_check_ms);
 }
 
 // Observe transitions from the main loop even while HTTPS is blocked in a read.
@@ -204,7 +199,7 @@ bool check_interrupted_locked() {
     }
     runtime.therapy_active = therapy;
     if (!check) return false;
-    if (therapy || (!check->manual && (ExportSync::work_ready() || report_delay_locked(false))))
+    if (therapy || (!check->manual && automatic_delay_locked(false)))
         check->interrupted = true;
     return check->interrupted;
 }
@@ -219,8 +214,7 @@ bool automatic_check_due_locked(const char *blocked = nullptr) {
     if (!runtime.report_wait_since_ms) runtime.report_wait_since_ms = runtime.next_check_ms;
     if (runtime.therapy_active) blocked = "waiting_therapy";
     else if (runtime.resume_checks_ms) blocked = "waiting_post_therapy";
-    else if (ExportSync::work_ready()) blocked = "waiting_export";
-    else if (!blocked) blocked = report_delay_locked(true);
+    else if (!blocked) blocked = automatic_delay_locked(true);
     if (blocked) check_timing.enter(blocked);
     return !blocked;
 }
@@ -365,7 +359,8 @@ void check_task(void *argument) {
 
 // Called with the OTA mutex held and OP_CHECK reserved.
 const char *launch_check(bool manual) {
-    if (!manual && (ExportSync::work_ready() || report_delay_locked(true))) return "background_work_active";
+    if ((!manual && automatic_delay_locked(true)) || !TaskCoordination::network.try_update(manual))
+        return "background_work_active";
     check_timing.enter(manual ? "manual" : "scheduled");
     const auto tls = aircannect::TlsMemory::status();
     const bool external = tls.installed && tls.psram_enabled;
@@ -660,7 +655,7 @@ bool start_worker(TaskFunction_t function, const char *name, void *argument = nu
 }
 
 bool background_work_idle() {
-    return SdStorage::local_access_allowed() && !OxiArbiter::is_feeding() && !ExportSync::transfer_active();
+    return SdStorage::local_access_allowed() && !OxiArbiter::is_feeding() && !TaskCoordination::network.transferring();
 }
 
 const char *manual_start_blocked() {
@@ -763,6 +758,7 @@ bool request_reboot(bool (*prepare)()) {
     }
     const bool changed = !runtime.reboot_pending;
     if (changed) {
+        TaskCoordination::network.reboot_pending();
         runtime.reboot_pending = true;
         runtime.reboot_at_ms = millis() + REBOOT_DELAY_MS;
         runtime.reboot_prepare = prepare;
@@ -882,6 +878,7 @@ bool request_install(const char **error, const char *url) {
     if (!rejected && !url && ((runtime.result != State::Available && runtime.result != State::Current) ||
                      !available_artifact.size))
         rejected = "update_not_available";
+    if (!rejected && !TaskCoordination::network.try_update(true)) rejected = "background_work_active";
     if (!rejected) {
         snprintf(work_url, sizeof(work_url), "%s", url ? url : "");
         runtime.operation = OP_INSTALL;
@@ -1040,7 +1037,8 @@ bool begin_manual_upload(const char **error, bool resmed_staging) {
     if (error) *error = "ota_unavailable";
     if (!lock()) return false;
     const char *blocked = manual_start_blocked();
-    if (!blocked && resmed_staging && ExportSync::busy()) blocked = "background_work_active";
+    if (!blocked && (resmed_staging ? ExportSync::busy() : !TaskCoordination::network.try_update(true)))
+        blocked = "background_work_active";
     const bool allowed = !blocked;
     if (allowed) {
         runtime.operation = OP_MANUAL;
@@ -1157,17 +1155,6 @@ void cancel_resmed_flash_claim() {
 bool busy() {
     if (!lock(pdMS_TO_TICKS(20))) return true;
     bool result = runtime.operation != OP_NONE || runtime.reboot_pending;
-    unlock();
-    return result;
-}
-
-bool esp_busy() {
-    // Arm before trying the mutex. A lock timeout also means busy and
-    // must not miss the release even if no OTA operation was running.
-    export_waiting = true;
-    if (!lock(pdMS_TO_TICKS(20))) return true;
-    const bool result = esp_busy_locked();
-    export_waiting = result;
     unlock();
     return result;
 }

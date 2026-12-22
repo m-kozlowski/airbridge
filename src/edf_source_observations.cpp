@@ -1,5 +1,5 @@
 #include "edf_source_observations.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 #include "board.h"
 
 #include <algorithm>
@@ -129,7 +129,7 @@ void reset() {
 }
 void invalidate() {
     __atomic_add_fetch(&requested, 1u, __ATOMIC_ACQ_REL);
-    ExportSync::wake();
+    TaskCoordination::changed();
 }
 void force_recheck() {
     __atomic_add_fetch(&forced, 1u, __ATOMIC_ACQ_REL);
@@ -139,7 +139,7 @@ bool failed() { return __atomic_load_n(&scan_failed, __ATOMIC_ACQUIRE); }
 void fail() {
     __atomic_store_n(&scan_failed, true, __ATOMIC_RELEASE);
     __atomic_add_fetch(&completed, 1u, __ATOMIC_ACQ_REL);
-    ExportSync::wake();
+    TaskCoordination::changed();
 }
 // Called with publication_mux held. Each bit certifies EOF for one directory.
 static uint16_t date_bit(uint32_t date) {
@@ -449,7 +449,7 @@ bool finish(const SdStorage::Session &session, bool full_listing) {
     __atomic_add_fetch(&completed, 1u, __ATOMIC_ACQ_REL);
     scan.active = false;
     __atomic_store_n(&scan_failed, false, __ATOMIC_RELEASE);
-    ExportSync::wake();
+    TaskCoordination::changed();
     Log::logf(CAT_EDF, LOG_DEBUG,
         "Source observations verified sessions=%lu write_attempts=%lu completed_bytes=%lu\n",
         (unsigned long)catalog.entries, (unsigned long)scan.write_attempts,

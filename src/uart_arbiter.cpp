@@ -1,5 +1,5 @@
 #include "uart_arbiter.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 #include "app_config.h"
 #include "debug_log.h"
 #include "live_stream.h"
@@ -1602,7 +1602,7 @@ system_state_t Arbiter::get_state()         { return sys_state; }
 void Arbiter::set_state(system_state_t s) {
     if (sys_state == s) return;
     sys_state = s;
-    ExportSync::wake();
+    TaskCoordination::changed();
 }
 
 bool Arbiter::wait_idle(uint16_t timeout_ms) {

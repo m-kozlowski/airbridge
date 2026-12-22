@@ -1,5 +1,5 @@
 #include "edf_report.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 #include "work_progress.h"
 #include "report_paths.h"
 #include "board.h"
@@ -858,7 +858,7 @@ void publish(State state, const char *error = "") {
         ++status.revision;
     }
     portEXIT_CRITICAL(&status_mux);
-    if (changed) ExportSync::wake();
+    if (changed) TaskCoordination::changed();
 }
 
 void unlock_jobs() {
@@ -867,7 +867,7 @@ void unlock_jobs() {
     portENTER_CRITICAL(&status_mux);
     ++status.jobs.retry_revision;
     portEXIT_CRITICAL(&status_mux);
-    ExportSync::wake();
+    TaskCoordination::changed();
 }
 
 bool reusable(const Job &job) {
@@ -887,7 +887,7 @@ bool reset_job(Job &job) {
     if (job.state == JobState::Complete && job.code == 200 &&
         (job.request.action == Action::Days || job.request.action == Action::Prepare))
         ++cleanup_result_revision;
-    if (job.id) ExportSync::wake();
+    if (job.id) TaskCoordination::changed();
     job.~Job();
     new (&job) Job;
     return true;
@@ -931,7 +931,7 @@ void complete_job(Job &job, uint32_t generation) {
     else status.jobs.ready |= uint32_t(1) << slot;
     ++status.revision;
     portEXIT_CRITICAL(&status_mux);
-    ExportSync::wake();
+    TaskCoordination::changed();
 }
 
 // Calendar discovery and native zoom are short interactive reads. They can
@@ -6535,7 +6535,7 @@ bool work_once() {
     // Keep background work visible between consecutive turns, including when a
     // turn publishes Ready but the inventory or collector still has work.
     const bool more = work_turn();
-    if (!more && background_turn.exchange(false)) ExportSync::wake();
+    if (!more && background_turn.exchange(false)) TaskCoordination::changed();
     return more;
 }
 
@@ -6580,7 +6580,7 @@ void worker(void *) {
 
 void artifact_read_released() {
     foreground_activity();
-    if (!__atomic_sub_fetch(&artifact_reads, 1, __ATOMIC_ACQ_REL)) ExportSync::wake();
+    if (!__atomic_sub_fetch(&artifact_reads, 1, __ATOMIC_ACQ_REL)) TaskCoordination::changed();
     if (wake) xSemaphoreGive(wake);
 }
 
@@ -7017,7 +7017,7 @@ void Result::reset() {
     auto *readers = std::exchange(readers_, nullptr);
     data_ = nullptr;
     length_ = 0;
-    if (readers->fetch_sub(1, std::memory_order_release) == 1) ExportSync::wake();
+    if (readers->fetch_sub(1, std::memory_order_release) == 1) TaskCoordination::changed();
     if (xSemaphoreTake(mutex, 0) == pdTRUE) {
         for (auto &job : jobs) if (job.id == released) {
             if (reusable(job)) reset_job(job);

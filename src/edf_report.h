@@ -5,6 +5,7 @@
 #include <atomic>
 #include "board.h"
 #include "storage_browser.h"
+#include "task_coordination.h"
 
 // Local EDF ownership is independent of the UART/ClinicalJobs report path.
 namespace EdfReport {
@@ -59,11 +60,7 @@ struct Status {
 };
 
 // Scheduling hints only. Ready results can coexist with an unfinished GC.
-struct Activity {
-    bool recent_request = false;
-    bool foreground_pending = false;  // Queued or running requests and unreleased readers.
-    bool background = false;
-};
+using Activity = TaskCoordination::ReportActivity;
 
 Activity activity();
 void set_manual_update_check(bool active);

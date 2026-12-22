@@ -1,0 +1,78 @@
+#pragma once
+
+#include <atomic>
+#include <stdint.h>
+
+namespace TaskCoordination {
+
+// One worker schedules all destinations. Owners publish changes after updating
+// their own state. The notification carries no pointers, I/O or work queue.
+inline std::atomic<void (*)()> notify_worker{nullptr};
+
+inline void changed() {
+    if (auto notify = notify_worker.load()) notify();
+}
+
+// A request in the export queue holds nothing. Only runnable work can
+// interrupt an automatic check. A manual check can get ahead of runnable
+// work, but neither side can enter a transfer held by the other.
+class Network {
+public:
+    bool export_ready() const { return state.load() & (Demand | Transfer); }
+    bool transferring() const { return state.load() & Transfer; }
+    bool updating() const { return state.load() & Update; }
+
+    // Only the export worker calls these. Publish demand even when the
+    // update wins the race so that the next HTTPS checkpoint sees it.
+    bool try_export(bool ready) {
+        uint32_t current = state.load();
+        do {
+            if (current & Transfer) return false;
+            uint32_t next = current & Update;
+            if (ready) next |= Demand;
+            if (!(current & Update)) next |= Transfer;
+            if (state.compare_exchange_weak(current, next)) return next & Transfer;
+        } while (true);
+    }
+
+    void end_export() { state.fetch_and(Update); }
+
+    // Update starts and releases are serialized by the OTA owner.
+    bool try_update(bool manual) {
+        const uint32_t blocked = Update | Transfer | (manual ? 0u : Demand);
+        uint32_t current = state.load();
+        while (!(current & blocked)) {
+            if (state.compare_exchange_weak(current, current | Update)) return true;
+        }
+        return false;
+    }
+
+    // A reboot may already be requested during a transfer. Prevent new work.
+    void reboot_pending() { state.fetch_or(Update); }
+
+    void end_update() {
+        if (state.fetch_and(~Update) & Update) changed();
+    }
+
+private:
+    static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4;
+    std::atomic<uint32_t> state{0};
+};
+
+inline Network network;
+
+struct ReportActivity {
+    bool recent_request = false;
+    bool foreground_pending = false;
+    bool background = false;
+
+    // New reader activity keeps priority even after a stalled job's deadline.
+    const char *delay(bool within_budget, bool startup) const {
+        if (recent_request) return "waiting_reader";
+        if (!within_budget) return nullptr;
+        if (foreground_pending) return "waiting_report";
+        return startup && background ? "waiting_startup" : nullptr;
+    }
+};
+
+}  // namespace TaskCoordination

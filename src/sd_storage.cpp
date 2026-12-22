@@ -1,5 +1,5 @@
 #include "sd_storage.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 #include "oxi_export_path.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "fatfs_cursor.h"
@@ -475,7 +475,7 @@ void revoke_sessions(bool preserve_waiters = false) {
     if (!preserve_waiters) {
         const bool revoked = background_waiters[0].token;
         for (auto &waiting : background_waiters) waiting = {};
-        if (revoked) ExportSync::wake();
+        if (revoked) TaskCoordination::changed();
         background_queue_full = false;
         __atomic_store_n(&first_background_waiter, 0, __ATOMIC_RELEASE);
     }
@@ -506,7 +506,7 @@ void refresh_background_waiters(uint32_t remove = 0) {
     portEXIT_CRITICAL(&status_mux);
     // Expired callbacks no longer own their context. The export task has
     // process lifetime and can safely retry after losing a ticket.
-    if (expired || space) ExportSync::wake();
+    if (expired || space) TaskCoordination::changed();
 }
 
 bool request_background_turn(Request &request) {
@@ -860,7 +860,7 @@ void io_task(void *) {
         if (__atomic_load_n(&background_send_blocked, __ATOMIC_ACQUIRE) &&
             uxQueueSpacesAvailable(background_requests)) {
             __atomic_store_n(&background_send_blocked, false, __ATOMIC_RELEASE);
-            ExportSync::wake();
+            TaskCoordination::changed();
         }
         const bool available = local_access_allowed() && mounted() && !recording_owner;
         const bool blocked = waiting_for_readers();
@@ -868,7 +868,7 @@ void io_task(void *) {
             local = available;
             readers = blocked;
             mount = mount_revision();
-            ExportSync::wake();
+            TaskCoordination::changed();
         }
         if (!request) {
             if (Log::get_cat_level(CAT_STORAGE) >= LOG_DEBUG) {
@@ -1984,7 +1984,7 @@ void notify_files_changed(const char *path, const char *destination) {
     if (changed && (mask & (1u << unsigned(FileScope::SessionFiles))))
         changed(path, destination, revision);
     if (mask & ((1u << unsigned(FileScope::SessionFiles)) | (1u << unsigned(FileScope::Export)) |
-                (1u << unsigned(FileScope::OximetryExport)))) ExportSync::wake();
+                (1u << unsigned(FileScope::OximetryExport)))) TaskCoordination::changed();
 }
 
 void notify_str_changed() {
@@ -2010,7 +2010,7 @@ bool acquire(uint16_t first_day) {
     const bool taken = dispatch(request, true);
     cancel_acquire();
     __atomic_sub_fetch(&recorder_waiting, 1, __ATOMIC_ACQ_REL);
-    if (!taken) ExportSync::wake();
+    if (!taken) TaskCoordination::changed();
     return taken;
 #else
     (void)first_day;

@@ -42,7 +42,6 @@
 #include "uart_arbiter.h"
 #include "airsense_state.h"
 #include "air10_clock.h"
-#include "airbridge_ota.h"
 #include "wifi_setup.h"
 
 namespace ExportSync {
@@ -229,11 +228,6 @@ static uint32_t startup_until = 0;
 
 // Worker-owned diagnostics survive cooperative retries without retaining I/O.
 static ExportProgress export_progress[size_t(Engine::Count)];
-
-// Only the export worker advances this state. A queued request alone has
-// no claim on the network while it waits for standby, a report or the card.
-enum class Transfer : uint8_t { Waiting, Ready, Active };
-static std::atomic<Transfer> transfer{Transfer::Waiting};
 
 static void publish_activity(Engine engine, const char *phase, const char *wait,
                              const char *file = nullptr);
@@ -2521,7 +2515,7 @@ static bool network_ready() {
 }
 
 static bool foreground_busy() {
-    if (OtaManager::esp_busy() || LiveStream::is_active()) return true;
+    if (TaskCoordination::network.updating() || LiveStream::is_active()) return true;
     // A stalled startup job may still have a consumer. Fresh requests
     // restart the quiet interval even after the startup deadline.
     return (!startup_until || int32_t(startup_until - millis()) > 0) &&
@@ -2635,17 +2629,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
 }
 
 static bool claim_transfer() {
-    // Let a scheduled check yield without claiming an active transfer.
-    // A connection test can also reach this point to report lost standby.
-    const auto intent = network_ready() ? Transfer::Ready : Transfer::Waiting;
-    transfer = intent;
-    if (OtaManager::esp_busy()) return false;
-
-    // A manual update can still start between the check and the reservation.
-    transfer = Transfer::Active;
-    if (!OtaManager::esp_busy()) return true;
-    transfer = intent;
-    return false;
+    return TaskCoordination::network.try_export(network_ready());
 }
 
 static uint32_t backlog_wait(uint32_t wait_ms) {
@@ -2656,8 +2640,8 @@ static uint32_t backlog_wait(uint32_t wait_ms) {
 }
 
 static void export_task(void *) {
-    notify_worker.store([] { xTaskNotifyGive(export_task_handle); });
-    storage.set_admission_notify([](void *) { wake(); });
+    TaskCoordination::notify_worker.store([] { xTaskNotifyGive(export_task_handle); });
+    storage.set_admission_notify([](void *) { TaskCoordination::changed(); });
 
     while (true) {
         const uint32_t shq_revision = Config::revision(Config::Section::SleepHq);
@@ -2711,7 +2695,7 @@ static void export_task(void *) {
                 }
                 wait_for_work();
             }
-            transfer = Transfer::Waiting;
+            TaskCoordination::network.end_export();
             continue;
         }
         const auto offline = [&] {
@@ -2776,14 +2760,14 @@ static void export_task(void *) {
                             wait_for_work();
                         } while (!request_aborted(selected) && network_ready() &&
                                  SdStorage::local_access_allowed() && SdStorage::mounted() &&
-                                 OtaManager::esp_busy());
+                                 TaskCoordination::network.updating());
                     }
-                    transfer = Transfer::Waiting;
+                    TaskCoordination::network.end_export();
                     if (idle) break;
                     continue;
                 }
                 const RunResult result = engine.run(selected);
-                transfer = Transfer::Waiting;
+                TaskCoordination::network.end_export();
                 const bool yielded = result == RunResult::Yielded && storage.valid() &&
                     !request_aborted(selected);
                 storage.end();
@@ -2875,7 +2859,7 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
         portEXIT_CRITICAL(engine.mux);
     }
     publish_change();
-    wake();
+    TaskCoordination::changed();
     return true;
 }
 
@@ -2909,7 +2893,7 @@ static const char *enqueue_request(Engine id, Action action,
         } else engine->set_state(State::Error, "queue_full");
         return "queue_full";
     }
-    wake();
+    TaskCoordination::changed();
     return nullptr;
 }
 
@@ -2936,7 +2920,7 @@ bool request_manual(Engine engine, Action action, const char *from, const char *
 void request_backlog_refresh(bool files_changed) {
     if (files_changed) __atomic_store_n(&backlog_files_changed, true, __ATOMIC_RELEASE);
     __atomic_store_n(&backlog_refresh, true, __ATOMIC_RELEASE);
-    wake();
+    TaskCoordination::changed();
 }
 
 static void validate_backlog(Backlog &out, Config::Section section) {
@@ -2959,14 +2943,6 @@ PublicationStamp publication_stamp() {
         SdStorage::mounted(), SdStorage::local_access_allowed(),
         __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE),
         __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)};
-}
-
-bool work_ready() {
-    return transfer.load() != Transfer::Waiting;
-}
-
-bool transfer_active() {
-    return transfer.load() == Transfer::Active;
 }
 
 bool busy() {
@@ -3045,8 +3021,6 @@ void init() {}
 uint32_t revision() { return 0; }
 PublicationStamp publication_stamp() { return {}; }
 bool busy() { return false; }
-bool work_ready() { return false; }
-bool transfer_active() { return false; }
 void therapy_started() {}
 bool request_post_therapy(const EdfCatalog::Entry &) { return false; }
 bool request_manual(Engine, Action, const char *, const char *, const char **error) {

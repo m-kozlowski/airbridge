@@ -90,5 +90,4 @@ namespace OtaManager {
     void end_resmed_flash();
     void cancel_resmed_flash_claim();
     bool busy();
-    bool esp_busy();
 }
