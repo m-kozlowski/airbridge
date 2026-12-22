@@ -23,6 +23,7 @@
 #include "edf_recorder.h"
 #include "edf_catalog.h"
 #include "export_sync.h"
+#include "export_publication.h"
 #include "oxi_sources.h"
 #include "airbridge_ota.h"
 #include "custom_settings.h"
@@ -1393,23 +1394,17 @@ static void handlePostConfig(AsyncWebServerRequest *request) {
 }
 
 
-enum ExportFields : uint8_t {
-    EXPORT_RUN = 1, EXPORT_CHECK = 2, EXPORT_BACKLOG = 4,
-    EXPORT_META = 8, EXPORT_ACTIONS = 16, EXPORT_ACTIVITY = 32,
-    EXPORT_LAST_RUN = 64, EXPORT_ALL = 127,
-};
-
 #if AB_STORAGE_HAS_SDCARD
-template <typename T>
-static void appendExportStatus(String &json, const T &status, bool enabled,
-                               bool configured, bool automatic, const char *endpoint,
-                               bool smb, bool full, uint8_t fields = EXPORT_ALL) {
+static void appendExportStatus(String &json, const ExportSync::Destination &target,
+                               ExportSync::Engine engine, const char *endpoint, bool full, uint8_t fields) {
+    using namespace ExportSync;
+    const auto &status = target.status;
     json += '{';
     jsonAddString(json, "state", ExportSync::state_name(status.state), false);
     if (full) {
-        jsonAddBool(json, "configured", configured);
-        jsonAddBool(json, "enabled", enabled);
-        jsonAddBool(json, "automatic", automatic);
+        jsonAddBool(json, "configured", target.configured);
+        jsonAddBool(json, "enabled", target.enabled);
+        jsonAddBool(json, "automatic", target.automatic);
         jsonAddUInt32(json, "files_seen", status.files_seen);
         jsonAddString(json, "current_day", status.current_day);
         jsonAddBool(json, "backlog_known", status.backlog.known);
@@ -1418,11 +1413,10 @@ static void appendExportStatus(String &json, const T &status, bool enabled,
                  static_cast<unsigned long long>(status.bytes_uploaded));
         json += bytes;
     }
-    if ((fields & EXPORT_META) && (smb || full)) jsonAddString(json, "endpoint", endpoint);
+    if ((fields & EXPORT_META) && (engine == Engine::Smb || full)) jsonAddString(json, "endpoint", endpoint);
     if (fields & EXPORT_ACTIONS) {
-        const auto engine = smb ? ExportSync::Engine::Smb : ExportSync::Engine::SleepHq;
-        jsonAddString(json, "sync_blocked", ExportSync::action_blocked(engine, ExportSync::Action::Sync));
-        jsonAddString(json, "check_blocked", ExportSync::action_blocked(engine, ExportSync::Action::Check));
+        jsonAddString(json, "sync_blocked", target.sync_blocked);
+        jsonAddString(json, "check_blocked", target.check_blocked);
     }
     if (fields & EXPORT_RUN) {
         jsonAddBool(json, "has_files", status.has_files);
@@ -1461,7 +1455,7 @@ static void appendExportStatus(String &json, const T &status, bool enabled,
         jsonAddString(json, "check_error", status.check.error);
     }
     if (fields & EXPORT_BACKLOG) {
-        jsonAddString(json, "backlog_state", ExportSync::backlog_state(status.backlog, smb));
+        jsonAddString(json, "backlog_state", target.backlog_state);
         jsonAddUInt32(json, "backlog_files", status.backlog.files);
         jsonAddUInt32(json, "backlog_sessions", status.backlog.sessions);
         jsonAddUInt32(json, "backlog_waiting", status.backlog.waiting_sessions);
@@ -1469,97 +1463,64 @@ static void appendExportStatus(String &json, const T &status, bool enabled,
     }
 }
 
-struct ExportPublication {
-    ExportSync::PublicationStamp stamp = {};
-    bool observed = false;
-    ExportSync::Status smb = {};
-    ExportSync::SleepHqStatus shq = {};
-    String endpoint, team, device;
-    const char *blocked[4] = {};
-    const char *backlog[2] = {};
-    uint32_t revision = 1;
-    uint8_t fields[2] = {EXPORT_ALL, EXPORT_ALL};
-};
-
-template <typename T>
-static uint8_t exportChanges(const T &a, const T &b) {
-    uint8_t fields = 0;
-    if (a.state != b.state || a.has_files != b.has_files ||
-        a.files_uploaded != b.files_uploaded || a.files_skipped != b.files_skipped ||
-        a.last_sync_epoch != b.last_sync_epoch ||
-        strcmp(a.last_error, b.last_error)) fields |= EXPORT_RUN;
-    if (strcmp(a.activity.phase, b.activity.phase) ||
-        strcmp(a.activity.wait, b.activity.wait) || strcmp(a.activity.file, b.activity.file))
-        fields |= EXPORT_ACTIVITY;
-    const auto &x = a.last_run;
-    const auto &y = b.last_run;
-    if (x.available != y.available || x.success != y.success ||
-        x.finished_epoch != y.finished_epoch || x.files_uploaded != y.files_uploaded ||
-        x.files_skipped != y.files_skipped || x.files_attached != y.files_attached ||
-        x.bytes_uploaded != y.bytes_uploaded || x.import_id != y.import_id ||
-        strcmp(x.import_status, y.import_status) || strcmp(x.error, y.error))
-        fields |= EXPORT_LAST_RUN;
-    if (a.check.state != b.check.state || strcmp(a.check.error, b.check.error))
-        fields |= EXPORT_CHECK;
-    if (a.backlog.files != b.backlog.files ||
-        a.backlog.sessions != b.backlog.sessions ||
-        a.backlog.waiting_sessions != b.backlog.waiting_sessions ||
-        strcmp(a.backlog.error, b.backlog.error)) fields |= EXPORT_BACKLOG;
-    return fields;
+static void appendSleepHqFields(String &json, const ExportSync::Snapshot &snapshot, uint8_t fields) {
+    using namespace ExportSync;
+    const auto &sleephq = snapshot.imports;
+    if (fields & EXPORT_META) {
+        jsonAddString(json, "team_id", snapshot.team.c_str());
+        jsonAddString(json, "device_id", snapshot.device.c_str());
+    }
+    if (fields & EXPORT_RUN) {
+        jsonAddUInt32(json, "failed_days", sleephq.failed_days);
+        jsonAddString(json, "first_failed_day", sleephq.first_failed_day);
+        jsonAddUInt32(json, "invalid_journals", sleephq.invalid_journals);
+        jsonAddString(json, "first_invalid_day", sleephq.first_invalid_day);
+        jsonAddUInt32(json, "failed_oximetry_files", sleephq.failed_oximetry_files);
+        jsonAddString(json, "first_failed_oximetry_day", sleephq.first_failed_oximetry_day);
+        jsonAddString(json, "warning", sleephq.warning());
+        jsonAddUInt32(json, "files_attached", sleephq.files_attached);
+        jsonAddUInt32(json, "import_id", sleephq.import_id);
+        jsonAddString(json, "import_status", sleephq.import_status);
+        jsonAddBool(json, "retry_pending", sleephq.retry_pending);
+        jsonAddUInt32(json, "retry_at_epoch", sleephq.retry_at_epoch);
+    }
 }
-#endif
 
-static String buildExportsJson(bool full = true, uint8_t smb_fields = EXPORT_ALL,
-                               uint8_t shq_fields = EXPORT_ALL) {
-#if AB_STORAGE_HAS_SDCARD
-    ExportSync::Status smb;
-    ExportSync::SleepHqStatus sleephq;
-    ExportSync::get_status(smb);
-    ExportSync::get_sleephq_status(sleephq);
-    const auto &cfg = Config::get();
-    String json = full || (smb_fields == EXPORT_ALL && shq_fields == EXPORT_ALL)
-        ? "{\"supported\":true" : "{";
+static String exportsJson(const ExportSync::Snapshot &snapshot, bool full,
+                          const ExportSync::Publication::Fields *delta = nullptr) {
+    using namespace ExportSync;
+    String json = delta ? "{" : "{\"supported\":true";
     if (full) {
-        jsonAddBool(json, "sd_mounted", SdStorage::mounted());
-        jsonAddBool(json, "idle", AirSenseState::device_standby());
-        jsonAddBool(json, "online", WiFi.status() == WL_CONNECTED);
-        jsonAddUInt32(json, "config_revision", Config::revision());
+        jsonAddBool(json, "sd_mounted", snapshot.mounted);
+        jsonAddBool(json, "idle", snapshot.idle);
+        jsonAddBool(json, "online", snapshot.online);
+        jsonAddUInt32(json, "config_revision", snapshot.config_revision);
     }
-    if (smb_fields) {
+    for (size_t i = 0; i < snapshot.destinations.size(); ++i) {
+        const uint8_t fields = delta ? (*delta)[i] : uint8_t(EXPORT_ALL);
+        if (!fields) continue;
+        const auto id = Engine(i);
         if (json.length() > 1) json += ',';
-        json += "\"smb\":";
-        appendExportStatus(json, smb, cfg.smb_enabled, !cfg.smb_endpoint.isEmpty(),
-                           cfg.smb_auto_after_therapy, cfg.smb_endpoint.c_str(), true, full, smb_fields);
-        json += '}';
-    }
-    if (shq_fields) {
-        if (json.length() > 1) json += ',';
-        json += "\"sleephq\":";
-        appendExportStatus(json, sleephq, cfg.sleephq_enabled,
-                           !cfg.sleephq_client_id.isEmpty() && !cfg.sleephq_client_secret.isEmpty(),
-                           cfg.sleephq_auto_after_therapy, "SleepHQ", false, full, shq_fields);
-        if (shq_fields & EXPORT_META) {
-            jsonAddString(json, "team_id", cfg.sleephq_team_id.c_str());
-            jsonAddString(json, "device_id", cfg.sleephq_device_id.c_str());
-        }
-        if (shq_fields & EXPORT_RUN) {
-            jsonAddUInt32(json, "failed_days", sleephq.failed_days);
-            jsonAddString(json, "first_failed_day", sleephq.first_failed_day);
-            jsonAddUInt32(json, "invalid_journals", sleephq.invalid_journals);
-            jsonAddString(json, "first_invalid_day", sleephq.first_invalid_day);
-            jsonAddUInt32(json, "failed_oximetry_files", sleephq.failed_oximetry_files);
-            jsonAddString(json, "first_failed_oximetry_day", sleephq.first_failed_oximetry_day);
-            jsonAddString(json, "warning", sleephq.warning());
-            jsonAddUInt32(json, "files_attached", sleephq.files_attached);
-            jsonAddUInt32(json, "import_id", sleephq.import_id);
-            jsonAddString(json, "import_status", sleephq.import_status);
-            jsonAddBool(json, "retry_pending", sleephq.retry_pending);
-            jsonAddUInt32(json, "retry_at_epoch", sleephq.retry_at_epoch);
-        }
+        String key = engine_name(id);
+        key.toLowerCase();
+        jsonQuote(json, key.c_str());
+        json += ':';
+        const char *endpoint = id == Engine::Smb ? snapshot.endpoint.c_str() :
+                               id == Engine::SleepHq ? "SleepHQ" : engine_name(id);
+        appendExportStatus(json, snapshot.destinations[i], id, endpoint, full, fields);
+        if (id == Engine::SleepHq) appendSleepHqFields(json, snapshot, fields);
         json += '}';
     }
     json += '}';
     return json;
+}
+#endif
+
+static String buildExportsJson(bool full = true) {
+#if AB_STORAGE_HAS_SDCARD
+    ExportSync::Snapshot snapshot;
+    snapshot.capture();
+    return exportsJson(snapshot, full);
 #else
     return "{\"supported\":false}";
 #endif
@@ -1591,66 +1552,15 @@ static void handleExportStatus(AsyncWebServerRequest *request) {
 
 #if AB_STORAGE_HAS_SDCARD
 static void publishExports() {
-    static ExportPublication *last = nullptr;
+    static ExportSync::Publication *last = nullptr;
     if (!last) {
-        void *memory = aircannect::Memory::alloc_large(sizeof(ExportPublication));
+        void *memory = aircannect::Memory::alloc_large(sizeof(ExportSync::Publication));
         if (!memory) return;
-        last = new (memory) ExportPublication;
+        last = new (memory) ExportSync::Publication;
     }
-    const auto stamp = ExportSync::publication_stamp();
-    if (!last->observed || !(stamp == last->stamp)) {
-        ExportSync::Status smb;
-        ExportSync::SleepHqStatus shq;
-        ExportSync::get_status(smb);
-        ExportSync::get_sleephq_status(shq);
-        uint8_t fields[] = {exportChanges(smb, last->smb), exportChanges(shq, last->shq)};
-        if (shq.failed_days != last->shq.failed_days ||
-            strcmp(shq.first_failed_day, last->shq.first_failed_day) ||
-            shq.invalid_journals != last->shq.invalid_journals ||
-            strcmp(shq.first_invalid_day, last->shq.first_invalid_day) ||
-            shq.failed_oximetry_files != last->shq.failed_oximetry_files ||
-            strcmp(shq.first_failed_oximetry_day, last->shq.first_failed_oximetry_day) ||
-            shq.files_attached != last->shq.files_attached ||
-            shq.import_id != last->shq.import_id || strcmp(shq.import_status, last->shq.import_status) ||
-            shq.retry_pending != last->shq.retry_pending || shq.retry_at_epoch != last->shq.retry_at_epoch)
-            fields[1] |= EXPORT_RUN;
-        const auto &cfg = Config::get();
-        if (last->endpoint != cfg.smb_endpoint) {
-            last->endpoint = cfg.smb_endpoint;
-            fields[0] |= EXPORT_META;
-        }
-        if (last->team != cfg.sleephq_team_id || last->device != cfg.sleephq_device_id) {
-            last->team = cfg.sleephq_team_id;
-            last->device = cfg.sleephq_device_id;
-            fields[1] |= EXPORT_META;
-        }
-        for (uint8_t i = 0; i < 4; ++i) {
-            const char *reason = ExportSync::action_blocked(
-                i < 2 ? ExportSync::Engine::Smb : ExportSync::Engine::SleepHq,
-                i % 2 ? ExportSync::Action::Check : ExportSync::Action::Sync);
-            if (reason == last->blocked[i]) continue;
-            last->blocked[i] = reason;
-            fields[i / 2] |= EXPORT_ACTIONS;
-        }
-        const char *backlog[] = {ExportSync::backlog_state(smb.backlog, true),
-                                 ExportSync::backlog_state(shq.backlog, false)};
-        for (uint8_t i = 0; i < 2; ++i) {
-            if (backlog[i] == last->backlog[i]) continue;
-            last->backlog[i] = backlog[i];
-            fields[i] |= EXPORT_BACKLOG;
-        }
-        if (fields[0] || fields[1]) {
-            last->smb = smb;
-            last->shq = shq;
-            memcpy(last->fields, fields, sizeof(fields));
-            if (!++last->revision) ++last->revision;
-        }
-        last->stamp = stamp;
-        last->observed = true;
-    }
+    last->refresh();
     publishState(EventTopic::Exports, last->revision, "exports", [&](bool full) {
-        return buildExportsJson(false, full ? EXPORT_ALL : last->fields[0],
-                                full ? EXPORT_ALL : last->fields[1]);
+        return exportsJson(last->snapshot, false, full ? nullptr : &last->fields);
     });
 }
 #endif

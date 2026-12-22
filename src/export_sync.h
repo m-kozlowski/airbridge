@@ -68,27 +68,17 @@ struct Status {
     uint64_t bytes_uploaded;
     uint32_t last_sync_epoch;
     char current_day[9];
-    char last_error[64];
+    char last_error[96];
     Activity activity;
     RunOutcome last_run;
     CheckStatus check;
     Backlog backlog;
 };
 
-struct SleepHqStatus {
-    bool supported;
-    State state;
-    uint32_t files_seen;
-    bool has_files;
-    uint32_t files_uploaded;
-    uint32_t files_skipped;
+struct ImportStatus {
     uint32_t files_attached;
-    uint64_t bytes_uploaded;
     uint32_t import_id;
-    uint32_t last_sync_epoch;
-    char current_day[9];
     char import_status[32];
-    char last_error[96];
     uint32_t failed_days;
     char first_failed_day[9];
     uint32_t invalid_journals;
@@ -97,10 +87,6 @@ struct SleepHqStatus {
     char first_failed_oximetry_day[9];
     bool retry_pending;
     uint32_t retry_at_epoch;
-    Activity activity;
-    RunOutcome last_run;
-    CheckStatus check;
-    Backlog backlog;
 
     const char *warning() const {
         if (invalid_journals) return "day_journal_invalid";
@@ -108,6 +94,8 @@ struct SleepHqStatus {
         return failed_oximetry_files ? "oximetry_import_failed" : "";
     }
 };
+
+struct SleepHqStatus : Status, ImportStatus {};
 
 struct PublicationStamp {
     uint32_t exports, catalog, files, network;
@@ -142,7 +130,6 @@ bool busy();             // Includes queued exports and connection tests.
 void get_status(Status &out);
 void get_sleephq_status(SleepHqStatus &out);
 const char *action_blocked(Engine engine, Action action);
-const char *backlog_state(const Backlog &backlog, bool smb);
 const char *state_name(State state);
 const char *check_state_name(CheckState state);
 

@@ -9,10 +9,12 @@
 #if AB_STORAGE_HAS_SDCARD
 
 #include "export_schedule.h"
+#include "export_publication.h"
 
 #include <algorithm>
 #include <atomic>
 #include <initializer_list>
+#include <utility>
 #include <Arduino.h>
 #include <FS.h>
 #include <WiFi.h>
@@ -105,17 +107,14 @@ enum class RunResult : uint8_t { Finished, Yielded };
 // Bind all publication fields and their lock as one unit. An adapter
 // cannot accidentally report a failed run in another destination's slot.
 struct EndpointStatus {
-    State &state;
-    CheckStatus &check;
-    Activity &activity;
-    RunOutcome &outcome;
-    Backlog &backlog;
+    Status &value;
     portMUX_TYPE *mux;
+    ImportStatus *imports = nullptr;
 
-    template<class T>
-    constexpr EndpointStatus(T &owner, portMUX_TYPE &lock)
-        : state(owner.state), check(owner.check), activity(owner.activity),
-          outcome(owner.last_run), backlog(owner.backlog), mux(&lock) {}
+    constexpr EndpointStatus(Status &owner, portMUX_TYPE &lock)
+        : value(owner), mux(&lock) {}
+    constexpr EndpointStatus(SleepHqStatus &owner, portMUX_TYPE &lock)
+        : value(owner), mux(&lock), imports(&owner) {}
 };
 
 struct EngineAdapter {
@@ -159,7 +158,7 @@ struct SmbConfig {
 
 static Status status = {true, State::Disabled};
 static portMUX_TYPE status_mux = portMUX_INITIALIZER_UNLOCKED;
-static SleepHqStatus sleephq_status = {true, State::Disabled};
+static SleepHqStatus sleephq_status = {{true, State::Disabled}, {}};
 static portMUX_TYPE sleephq_status_mux = portMUX_INITIALIZER_UNLOCKED;
 static QueueHandle_t request_queue = nullptr;
 static TaskHandle_t export_task_handle = nullptr;
@@ -315,7 +314,7 @@ static void set_check(Engine id, uint32_t generation, CheckState state, uint32_t
                       const char *error = "") {
     const auto &engine = *engine_adapter(id);
     portMUX_TYPE *mux = engine.published.mux;
-    CheckStatus &check = engine.published.check;
+    CheckStatus &check = engine.published.value.check;
     portENTER_CRITICAL(mux);
     if (generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
         portEXIT_CRITICAL(mux);
@@ -361,7 +360,7 @@ static void copy_text(char *dst, size_t capacity, const char *src) {
 static void publish_activity(Engine engine, const char *phase, const char *wait,
                              const char *file) {
     const auto &adapter = *engine_adapter(engine);
-    auto &activity = adapter.published.activity;
+    auto &activity = adapter.published.value.activity;
     auto *mux = adapter.published.mux;
     const bool file_phase = !strcmp(phase, "upload") || !strcmp(phase, "attach") ||
         !strcmp(phase, "hash") || !strcmp(phase, "root_inventory") ||
@@ -409,7 +408,7 @@ static void settle_request(const Request &request) {
             progress.active = false;
         }
         portENTER_CRITICAL(engine.published.mux);
-        if (engine.published.state == State::Pending) engine.published.state = State::Idle;
+        if (engine.published.value.state == State::Pending) engine.published.value.state = State::Idle;
         portEXIT_CRITICAL(engine.published.mux);
     }
     publish_change();
@@ -1869,9 +1868,9 @@ struct CatalogTarget {
     void publish() {
         const auto &published = engine.published;
         portENTER_CRITICAL(published.mux);
-        const Backlog previous = published.backlog;
+        const Backlog previous = published.value.backlog;
         retain_backlog_counts(total, previous);
-        published.backlog = total;
+        published.value.backlog = total;
         portEXIT_CRITICAL(published.mux);
         ox_queue.pending[size_t(engine.id)] = total.known ? oximetry_files : 0;
         log_backlog_result(engine_name(engine.id), previous, total);
@@ -2268,7 +2267,7 @@ static bool refresh_backlog() {
 template <typename T>
 static void publish_run_outcome(const EngineAdapter &engine, const T &result, bool success) {
     auto *mux = engine.published.mux;
-    auto &finished = engine.published.outcome;
+    auto &finished = engine.published.value.last_run;
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(mux);
     capture_run_outcome(finished, result, success, epoch);
@@ -2419,7 +2418,7 @@ static void refresh_retries() {
             progress.active = false;
             const bool failed = job.pending || job.blocked;
             retry->reset(revision);
-            if (failed && __atomic_load_n(&engine.published.state, __ATOMIC_ACQUIRE) == State::Error)
+            if (failed && __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE) == State::Error)
                 engine.set_state(State::Idle, nullptr);
         }
         if (!progress.active || !job.pending) continue;
@@ -2602,7 +2601,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
         if (!work.allows(engine.schedule, RequestKind::IdleBackfill, revision)) continue;
         if (!work.due(now, wait_ms)) continue;
         portENTER_CRITICAL(engine.published.mux);
-        Backlog counts = engine.published.backlog;
+        Backlog counts = engine.published.value.backlog;
         portEXIT_CRITICAL(engine.published.mux);
         validate_backlog(counts, engine.section);
         if (!counts.known || counts.error[0]) {
@@ -2817,9 +2816,9 @@ void therapy_started() {
     const bool checking = __atomic_exchange_n(&check_pending, false, __ATOMIC_ACQ_REL);
     for (const auto &engine : engines) {
         portENTER_CRITICAL(engine.published.mux);
-        const CheckStatus check = engine.published.check;
-        if (engine.published.state == State::Pending || engine.published.state == State::Working)
-            engine.published.state = State::Idle;
+        const CheckStatus check = engine.published.value.check;
+        if (engine.published.value.state == State::Pending || engine.published.value.state == State::Working)
+            engine.published.value.state = State::Idle;
         portEXIT_CRITICAL(engine.published.mux);
         if (checking && (check.state == CheckState::Pending || check.state == CheckState::Working))
             set_check(engine.id, generation, CheckState::Failed, check.config_revision, "preempted");
@@ -2857,7 +2856,7 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
         if (request.engine != Engine::Count && request.engine != engine.id) continue;
         if (!engine.accepts_post(entry)) continue;
         portENTER_CRITICAL(engine.published.mux);
-        if (engine.published.state != State::Error) engine.published.state = State::Pending;
+        if (engine.published.value.state != State::Error) engine.published.value.state = State::Pending;
         portEXIT_CRITICAL(engine.published.mux);
     }
     publish_change();
@@ -2952,7 +2951,7 @@ PublicationStamp publication_stamp() {
 bool busy() {
     if (__atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) return true;
     for (const auto &engine : engines) {
-        const State state = __atomic_load_n(&engine.published.state, __ATOMIC_ACQUIRE);
+        const State state = __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE);
         if (state == State::Pending || state == State::Working) return true;
     }
     return false;
@@ -2964,47 +2963,134 @@ static State configured_state(State state, bool enabled) {
     return state == State::Disabled ? State::Idle : state;
 }
 
-void get_status(Status &out) {
-    portENTER_CRITICAL(&status_mux);
-    out = status;
-    portEXIT_CRITICAL(&status_mux);
-    out.state = configured_state(out.state, Config::get().smb_enabled);
+static void read_status(const EngineAdapter &engine, Status &out, ImportStatus *imports = nullptr) {
+    const auto &published = engine.published;
+    portENTER_CRITICAL(published.mux);
+    out = published.value;
+    if (imports && published.imports) *imports = *published.imports;
+    portEXIT_CRITICAL(published.mux);
+    out.state = configured_state(out.state, Config::get().*engine.enabled);
     out.has_files = out.state == State::Working || out.last_sync_epoch ||
         out.files_seen || out.files_uploaded || out.files_skipped;
-    if (out.check.config_revision != Config::revision(Config::Section::Smb)) out.check = {};
-    validate_backlog(out.backlog, Config::Section::Smb);
+    if (out.check.config_revision != Config::revision(engine.section)) out.check = {};
+    validate_backlog(out.backlog, engine.section);
+}
+
+void get_status(Status &out) {
+    read_status(*engine_adapter(Engine::Smb), out);
 }
 
 void get_sleephq_status(SleepHqStatus &out) {
-    portENTER_CRITICAL(&sleephq_status_mux);
-    out = sleephq_status;
-    portEXIT_CRITICAL(&sleephq_status_mux);
-    out.state = configured_state(out.state, Config::get().sleephq_enabled);
-    out.has_files = out.state == State::Working || out.last_sync_epoch ||
-        out.files_seen || out.files_uploaded || out.files_skipped;
-    if (out.check.config_revision != Config::revision(Config::Section::SleepHq)) out.check = {};
-    validate_backlog(out.backlog, Config::Section::SleepHq);
+    read_status(*engine_adapter(Engine::SleepHq), out, &out);
+}
+
+static const char *action_reason(const EngineAdapter &engine, Action action,
+                                 const TaskCoordination::ExportConditions &conditions,
+                                 bool enabled, bool configured, bool occupied) {
+    if (!engine.supports(action)) return "unsupported_action";
+    if (action != Action::Check && !enabled) return "disabled";
+    if (auto reason = conditions.blocked(configured)) return reason;
+    if (!request_queue) return "unavailable";
+    return occupied ? "busy" : nullptr;
 }
 
 const char *action_blocked(Engine id, Action action) {
     const auto *engine = engine_adapter(id);
     if (!engine) return "invalid_engine";
-    if (!engine->supports(action)) return "unsupported_action";
-    const auto &cfg = Config::get();
-    if (action != Action::Check && !(cfg.*engine->enabled)) return "disabled";
-    if (auto reason = export_conditions().blocked(engine->configured())) return reason;
-    if (!request_queue) return "unavailable";
-    if (busy()) return "busy";
-    return nullptr;
+    return action_reason(*engine, action, export_conditions(), Config::get().*engine->enabled,
+                         engine->configured(), busy());
 }
 
-const char *backlog_state(const Backlog &backlog, bool smb) {
-    const auto &cfg = Config::get();
-    if (smb ? cfg.smb_endpoint.isEmpty() :
-        cfg.sleephq_client_id.isEmpty() || cfg.sleephq_client_secret.isEmpty())
-        return "unconfigured";
+static const char *backlog_state(const Backlog &backlog, bool configured) {
+    if (!configured) return "unconfigured";
     if (!backlog.known) return backlog.error[0] ? "error" : "unknown";
     return !backlog.files && backlog.sessions ? "confirming" : "ready";
+}
+
+void Snapshot::capture() {
+    const auto &cfg = Config::get();
+    const auto conditions = export_conditions();
+    const bool occupied = busy();
+    mounted = conditions.mounted;
+    idle = conditions.standby;
+    online = conditions.online;
+    config_revision = Config::revision();
+    endpoint = cfg.smb_endpoint;
+    team = cfg.sleephq_team_id;
+    device = cfg.sleephq_device_id;
+    for (const auto &engine : engines) {
+        auto &target = destinations[size_t(engine.id)];
+        read_status(engine, target.status, &imports);
+        target.enabled = cfg.*engine.enabled;
+        target.automatic = cfg.*engine.automatic;
+        target.configured = engine.configured();
+        target.sync_blocked = action_reason(engine, Action::Sync, conditions, target.enabled, target.configured, occupied);
+        target.check_blocked = action_reason(engine, Action::Check, conditions, target.enabled, target.configured, occupied);
+        target.backlog_state = backlog_state(target.status.backlog, target.configured);
+    }
+}
+
+static uint8_t status_changes(const Status &a, const Status &b) {
+    uint8_t fields = 0;
+    if (a.state != b.state || a.has_files != b.has_files ||
+        a.files_uploaded != b.files_uploaded || a.files_skipped != b.files_skipped ||
+        a.last_sync_epoch != b.last_sync_epoch ||
+        strcmp(a.last_error, b.last_error)) fields |= EXPORT_RUN;
+    if (strcmp(a.activity.phase, b.activity.phase) ||
+        strcmp(a.activity.wait, b.activity.wait) || strcmp(a.activity.file, b.activity.file))
+        fields |= EXPORT_ACTIVITY;
+    const auto &x = a.last_run;
+    const auto &y = b.last_run;
+    if (x.available != y.available || x.success != y.success ||
+        x.finished_epoch != y.finished_epoch || x.files_uploaded != y.files_uploaded ||
+        x.files_skipped != y.files_skipped || x.files_attached != y.files_attached ||
+        x.bytes_uploaded != y.bytes_uploaded || x.import_id != y.import_id ||
+        strcmp(x.import_status, y.import_status) || strcmp(x.error, y.error))
+        fields |= EXPORT_LAST_RUN;
+    if (a.check.state != b.check.state || strcmp(a.check.error, b.check.error))
+        fields |= EXPORT_CHECK;
+    if (a.backlog.files != b.backlog.files ||
+        a.backlog.sessions != b.backlog.sessions ||
+        a.backlog.waiting_sessions != b.backlog.waiting_sessions ||
+        strcmp(a.backlog.error, b.backlog.error)) fields |= EXPORT_BACKLOG;
+    return fields;
+}
+
+static bool import_changes(const ImportStatus &a, const ImportStatus &b) {
+    return a.failed_days != b.failed_days || strcmp(a.first_failed_day, b.first_failed_day) ||
+        a.invalid_journals != b.invalid_journals || strcmp(a.first_invalid_day, b.first_invalid_day) ||
+        a.failed_oximetry_files != b.failed_oximetry_files ||
+        strcmp(a.first_failed_oximetry_day, b.first_failed_oximetry_day) ||
+        a.files_attached != b.files_attached || a.import_id != b.import_id ||
+        strcmp(a.import_status, b.import_status) || a.retry_pending != b.retry_pending ||
+        a.retry_at_epoch != b.retry_at_epoch;
+}
+
+void Publication::refresh() {
+    const auto current = publication_stamp();
+    if (observed && current == stamp) return;
+    Snapshot next;
+    next.capture();
+    Fields delta{};
+    if (next.endpoint != snapshot.endpoint) delta[size_t(Engine::Smb)] |= EXPORT_META;
+    if (next.team != snapshot.team || next.device != snapshot.device) delta[size_t(Engine::SleepHq)] |= EXPORT_META;
+    if (import_changes(next.imports, snapshot.imports)) delta[size_t(Engine::SleepHq)] |= EXPORT_RUN;
+    bool changed = false;
+    for (size_t i = 0; i < delta.size(); ++i) {
+        const auto &a = next.destinations[i];
+        const auto &b = snapshot.destinations[i];
+        delta[i] |= status_changes(a.status, b.status);
+        if (a.sync_blocked != b.sync_blocked || a.check_blocked != b.check_blocked) delta[i] |= EXPORT_ACTIONS;
+        if (a.backlog_state != b.backlog_state) delta[i] |= EXPORT_BACKLOG;
+        changed |= delta[i] != 0;
+    }
+    if (changed || !observed) {
+        snapshot = std::move(next);
+        fields = delta;
+        if (!++revision) ++revision;
+    }
+    stamp = current;
+    observed = true;
 }
 
 }  // namespace ExportSync
@@ -3014,7 +3100,6 @@ const char *backlog_state(const Backlog &backlog, bool smb) {
 namespace ExportSync {
 
 const char *action_blocked(Engine, Action) { return "unsupported"; }
-const char *backlog_state(const Backlog &, bool) { return "unsupported"; }
 
 const char *state_name(State) { return "unsupported"; }
 void init() {}
