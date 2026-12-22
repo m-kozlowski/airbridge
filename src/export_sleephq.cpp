@@ -557,7 +557,7 @@ ConnectionCheck *check_sleephq(const SleepHqProfile &profile, RunContext &run) {
 }
 
 bool SleepHqInventory::configure() {
-    auto &config = std::get<Cpap>(work).config;
+    SleepHqSync::Config config{};
     if (!snapshot_sleephq_config(profile, config, total.config_revision, total.error, sizeof(total.error), false)) return false;
     account = SleepHqSync::account_hash(config);
     memcpy(source, config.oximetry_source, sizeof(source));
@@ -566,11 +566,10 @@ bool SleepHqInventory::configure() {
 }
 
 Receipt SleepHqInventory::inspect(const EdfCatalog::Entry &entry) {
-    auto &cpap = std::get<Cpap>(work);
     bool incomplete = false;
     SleepHqSync::PendingFiles files{};
-    total.known = SleepHqSync::pending_files(storage, cpap.config, entry, files, incomplete,
-                                            total.error, sizeof(total.error), &cpap.receipts);
+    total.known = SleepHqSync::pending_receipts(storage, {engine.id, account}, entry, files, incomplete,
+                                               total.error, sizeof(total.error), &monthly_rows());
     if (!total.known) return Receipt::Unknown;
     if (!incomplete) return Receipt::Complete;
     if (files == SleepHqSync::PendingFiles::Recording) return Receipt::Recording;
@@ -578,7 +577,7 @@ Receipt SleepHqInventory::inspect(const EdfCatalog::Entry &entry) {
 }
 
 void SleepHqInventory::release() {
-    if (std::holds_alternative<Cpap>(work)) work.emplace<SleepHqOximetry::Cursor>();
+    if (std::holds_alternative<Rows>(work)) work.emplace<SleepHqOximetry::Cursor>();
 }
 
 // Catalog ordinals can move when a session is retired. Group by the same

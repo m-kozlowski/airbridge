@@ -32,13 +32,8 @@ struct SleepHqProfile {
 
 struct SleepHqInventory : MonthlyTarget {
     const SleepHqProfile &profile;
-    // After the catalog pass only the source preference and account hash
-    // survive. The archive cursor reuses the space for credentials and rows.
-    struct Cpap {
-        SleepHqSync::Config config;
-        ExportRecords::SessionReceipts receipts;
-    };
-    std::variant<Cpap, SleepHqOximetry::Cursor> work;
+    using Rows = ExportRecords::SessionReceipts;
+    std::variant<Rows, SleepHqOximetry::Cursor> work;
     char source[sizeof(SleepHqSync::Config::oximetry_source)]{};
     bool prefer_bin = false;
     std::unique_ptr<uint32_t, decltype(&aircannect::Memory::free)> dates{nullptr, aircannect::Memory::free};
@@ -48,7 +43,7 @@ struct SleepHqInventory : MonthlyTarget {
 
     explicit SleepHqInventory(const SleepHqProfile &owner) : MonthlyTarget(owner.id), profile(owner) {}
 
-    ExportRecords::SessionReceipts &monthly_rows() override { return std::get<Cpap>(work).receipts; }
+    Rows &monthly_rows() override { return std::get<Rows>(work); }
     void release() override;
     bool configure() override;
 

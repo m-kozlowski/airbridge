@@ -31,6 +31,7 @@ struct CatalogTarget {
     virtual void restore(uint32_t) {}
     virtual void seal(uint32_t, bool) {}
     virtual void invalidate_files() {}
+    virtual void retain_month(bool, size_t &) {}
     virtual void release() {}
     virtual uint32_t next_oximetry() const { return 0; }
 
@@ -68,6 +69,9 @@ struct MonthlyTarget : CatalogTarget {
 
     void seal(uint32_t index, bool interrupted) override;
 
+    void retain_month(bool recent, size_t &available) override {
+        monthly_rows().retain_month(recent, available);
+    }
     void release() override { monthly_rows().clear(); }
 };
 

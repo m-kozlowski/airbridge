@@ -250,6 +250,13 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     using namespace OxiDayRegistry::V6;
     deadline = 0;
     if (pref.empty()) return true;
+    // Only a deferred remote operation needs a copy outside CatalogWork.
+    // Reserve it before the first upload can change the remote account.
+    if (resume && !count_only && !resume->checkpoint) {
+        auto *memory = aircannect::Memory::alloc_large(sizeof(Cursor::Checkpoint), false);
+        if (!memory) return false;
+        resume->checkpoint.reset(new (memory) Cursor::Checkpoint{});
+    }
     std::unique_ptr<CatalogWork, Cursor::Free> work;
     if (resume && resume->local && resume->archive == id.id &&
         resume->version == id.version && resume->files == files)
@@ -318,7 +325,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     auto &key = work->key;
     const bool restoring = !continuing && resume && resume->archive == id.id && resume->version == id.version &&
         resume->files == files && resume->generation == progress.generation && resume->full == progress.full &&
-        resume->checkpoint.policy == progress.checkpoint.policy;
+        resume->checkpoint && resume->checkpoint->policy == progress.checkpoint.policy;
     if (!restoring && !work->selected && pref != "auto" && (continuing || progress.full || !*selected)) {
         auto &ambiguous = work->ambiguous;
         for (;;) {
@@ -358,7 +365,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     if (resume) resume->restored = continuing || restoring;
     if (restoring) {
         key = resume->before;
-        progress.checkpoint = resume->checkpoint;
+        progress.checkpoint = *resume->checkpoint;
         progress.overflow = resume->overflow;
         date_index = resume->date_index;
         complete = resume->complete;
@@ -410,11 +417,11 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                 c.remember = resume->remember;
             }
             auto defer = [&](bool upload) {
-                if (resume && !stale() && (!sd.valid() || records.finish())) {
+                if (resume && resume->checkpoint && !stale() && (!sd.valid() || records.finish())) {
                     resume->before = before;
                     resume->date_index = before_index;
                     resume->complete = complete;
-                    resume->checkpoint = progress.checkpoint;
+                    *resume->checkpoint = progress.checkpoint;
                     resume->overflow = progress.overflow;
                     resume->full = progress.full;
                     resume->generation = progress.generation;

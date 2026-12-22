@@ -67,6 +67,10 @@ struct AccountCheck {
 bool complete(SdStorage::Session &storage, const Config &config,
               const EdfCatalog::Entry &entry);
 enum class PendingFiles : uint8_t { None, Roots, Recording };
+bool pending_receipts(SdStorage::Session &storage, ExportSync::ReceiptAccount account,
+                      const EdfCatalog::Entry &entry, PendingFiles &files,
+                      bool &incomplete, char *error, size_t error_size,
+                      ExportRecords::SessionReceipts *receipts);
 bool pending_files(SdStorage::Session &storage, const Config &config,
                    const EdfCatalog::Entry &entry, PendingFiles &files,
                    bool &incomplete, char *error, size_t error_size,

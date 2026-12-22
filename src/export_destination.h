@@ -64,6 +64,11 @@ struct ReceiptColumns {
 };
 inline constexpr ReceiptColumns receipt_columns{};
 
+struct ReceiptAccount {
+    Engine destination;
+    uint32_t hash;
+};
+
 inline bool account_directory(Engine id, uint32_t hash, char *out, size_t capacity) {
     if (id >= Engine::Count) return false;
     const auto &key = destination_keys[unsigned(id)];

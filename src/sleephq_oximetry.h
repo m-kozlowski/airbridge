@@ -15,7 +15,8 @@ struct Cursor {
     struct Free { void operator()(CatalogWork *) const; };
     std::unique_ptr<CatalogWork, Free> local;
     OxiDayRegistry::V6::RecordingRow before{};
-    OxiExport::Progress::Checkpoint checkpoint{};
+    using Checkpoint = OxiExport::Progress::Checkpoint;
+    std::unique_ptr<Checkpoint, decltype(&aircannect::Memory::free)> checkpoint{nullptr, aircannect::Memory::free};
     unsigned overlap = 0;
     bool checked = false, reserved = false, counterpart = false, remember = false;
     bool visiting = false;

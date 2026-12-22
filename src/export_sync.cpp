@@ -901,10 +901,18 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     // No single profile owns the shared rows. Each target validates its
     // own credentials before finishing and again before publication.
     run.shared_catalog = true;
+    const auto more_rows = [&] {
+        // During the handoff the archive writer can run alongside parked
+        // uploads. Keep at most 14 KiB of verified month rows in total.
+        size_t available = 14 * 1024;
+        for (bool recent : {true, false})
+            for (auto *target : targets) target->retain_month(recent, available);
+        return more();
+    };
     for (auto &i = pass.row; i < catalog.entries && counting(); ++i) {
         if (!run.budget.take()) {
             observations.close();
-            return more();
+            return more_rows();
         }
         uint32_t rate;
         if (progress.sample(millis(), i, rate))
@@ -914,7 +922,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             return interrupted();
         if (run_aborted(&run)) {
             observations.close();
-            return run.storage_yielded && storage.valid() ? more() : interrupted();
+            return run.storage_yielded && storage.valid() ? more_rows() : interrupted();
         }
         count_session(targets, i, observations);
         const bool aborted = run_aborted(&run);
@@ -924,7 +932,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             observations.close();
             if (!run.storage_yielded || !storage.valid()) return interrupted();
             ++i;
-            return more();
+            return more_rows();
         }
     }
     observations.close();

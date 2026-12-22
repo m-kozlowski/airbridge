@@ -527,7 +527,8 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
     const auto root = std::string(Root) + "/" + source;
     // Parse original clock JSONs once per source. If more BINs follow this
     // window, replay just the validated facts, preserving observation order.
-    constexpr size_t Batch = 128;
+    // Leave room for suspended transfers while a new recording is indexed.
+    constexpr size_t Batch = 64;
     Items<Bin> bins;
     SourceIdentity identity{strlen(source) != 12 || strspn(source, "0123456789abcdefABCDEF") != 12};
     auto *index=visit ? ReportOximetry::scan_clocks() : nullptr;

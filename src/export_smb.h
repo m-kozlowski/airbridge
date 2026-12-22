@@ -4,6 +4,8 @@
 #include "oxi_export.h"
 #include "storage_smb_client.h"
 
+#include <variant>
+
 namespace ExportSync::Worker {
 
 struct SmbConfig {
@@ -44,24 +46,17 @@ struct SmbProfile {
 
 struct SmbInventory : MonthlyTarget {
     const SmbProfile &profile;
-    ExportRecords::SessionReceipts receipts;
-    ExportRecords::SessionReceipts &monthly_rows() override { return receipts; }
-
-    // Oximetry starts after the last CPAP receipt and root check. Only
-    // the account hash is needed from then on, including after a yield.
-    struct Cpap {
-        SmbConfig config{};
-        RootFileState root;
-    };
-    static_assert(sizeof(OxiExport::SmbListings) <= sizeof(Cpap));
-    // Keep the 8-byte aligned union after the cursor to fit InventoryWalk.
+    // Catalog receipts, root checks and recording listings never overlap.
+    using Rows = ExportRecords::SessionReceipts;
+    std::variant<Rows, RootFileState, OxiExport::SmbListings> work;
     OxiExport::SmbCursor cursor;
-    union {
-        Cpap cpap;
-        OxiExport::SmbListings listings;
-    };
     unsigned root_index = 0, pending = 0;
-    explicit SmbInventory(const SmbProfile &owner) : MonthlyTarget(owner.id), profile(owner), cpap{} {}
+    explicit SmbInventory(const SmbProfile &owner) : MonthlyTarget(owner.id), profile(owner) {}
+
+    Rows &monthly_rows() override { return std::get<Rows>(work); }
+    void release() override {
+        if (std::holds_alternative<Rows>(work)) work.emplace<RootFileState>();
+    }
 
     bool configure() override;
 

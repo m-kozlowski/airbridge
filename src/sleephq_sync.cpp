@@ -201,15 +201,18 @@ static uint32_t config_hash(const Config &config) {
     return crc32_ieee_finish(crc);
 }
 
-static bool build_state_paths(const Config &config, StatePaths &paths) {
-    const uint32_t hash = config_hash(config);
-    if (!ExportSync::account_directory(config.destination, hash, paths.directory, sizeof(paths.directory)))
+static bool build_state_paths(ExportSync::ReceiptAccount account, StatePaths &paths) {
+    if (!ExportSync::account_directory(account.destination, account.hash, paths.directory, sizeof(paths.directory)))
         return false;
     const int journal_length = snprintf(
         paths.journal, sizeof(paths.journal), "%s/inflight.bin",
         paths.directory);
     return journal_length > 0 &&
            static_cast<size_t>(journal_length) < sizeof(paths.journal);
+}
+
+static bool build_state_paths(const Config &config, StatePaths &paths) {
+    return build_state_paths({config.destination, config_hash(config)}, paths);
 }
 
 static bool valid_digits(const char *text, size_t length) {
@@ -432,10 +435,24 @@ bool pending_files(SdStorage::Session &storage, const Config &config,
                    const EdfCatalog::Entry &entry, PendingFiles &files,
                    bool &incomplete, char *error, size_t error_size,
                    ExportRecords::SessionReceipts *receipts) {
+    if (!configured(config)) {
+        files = PendingFiles::None;
+        incomplete = false;
+        set_error(error, error_size, "not_configured");
+        return false;
+    }
+    return pending_receipts(storage, {config.destination, config_hash(config)}, entry,
+                            files, incomplete, error, error_size, receipts);
+}
+
+bool pending_receipts(SdStorage::Session &storage, ExportSync::ReceiptAccount account,
+                      const EdfCatalog::Entry &entry, PendingFiles &files,
+                      bool &incomplete, char *error, size_t error_size,
+                      ExportRecords::SessionReceipts *receipts) {
     files = PendingFiles::None;
     incomplete = false;
     StatePaths paths = {};
-    if (!configured(config) || !build_state_paths(config, paths)) {
+    if (!build_state_paths(account, paths)) {
         set_error(error, error_size, "not_configured");
         return false;
     }
@@ -515,6 +532,24 @@ struct DayFiles {
     DayFile *items = nullptr;
     size_t count = 0, capacity = 0;
     ~DayFiles() { free(items); }
+
+    // Once processing starts only the root hashes (next day) and their
+    // presence mask (rejection) are still needed. Confirmation uses entries.
+    void retain_roots() {
+        // The manifest fingerprint sorts by name, mixing roots and details.
+        if (!count) return;
+        count = std::remove_if(items, items + count,
+            [](const DayFile &file) { return !file.root_bit; }) - items;
+        if (count == capacity) return;
+        if (!count) {
+            free(items);
+            items = nullptr;
+            capacity = 0;
+        } else if (auto *smaller = aircannect::Memory::realloc_large(items, count * sizeof(DayFile))) {
+            items = static_cast<DayFile *>(smaller);
+            capacity = count;
+        }
+    }
 
     DayFile *find(const char *name) {
         for (size_t i = 0; i < count; ++i)
@@ -1872,6 +1907,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         return progress.again();
     }
     if (work.phase == Phase::WaitProcess) {
+        snapshot.files.retain_roots();
         if (!wait_for_day(state.processed_at)) return false;
         work.advance(Phase::Confirm);
         return progress.again();

@@ -330,15 +330,15 @@ bool collect_month(const SdStorage::Session &sd, const char *month, Table::Work 
 
 // Scoped to one account and catalog pass. A SleepHQ marker and its therapy-day
 // journal can straddle a month boundary. Keep both months through that run
-// of sessions, with no open files. The two exporters together use at most
-// 86 KiB in PSRAM, released before counting oximetry.
+// of sessions, with no open files. Share the 86 KiB row budget across
+// catalog participants. Larger months use the ordinary direct lookup.
 class SessionReceipts {
     struct Record {
         char key[21];
         uint8_t size;
         uint8_t data[64];
     };
-    static constexpr unsigned Limit = 256;
+    static constexpr unsigned Limit = 512 / std::max(2u, unsigned(ExportSync::receipt_columns.count));
     struct Month {
         std::unique_ptr<Record, decltype(&aircannect::Memory::free)> rows{nullptr, aircannect::Memory::free};
         char path[64]{};
@@ -414,6 +414,15 @@ public:
     void clear() {
         discard_months();
         inflight_path[0] = 0;
+    }
+
+    // Keep hot months first across all accounts. Eviction only affects
+    // reuse. A later miss must load and verify the bank again.
+    void retain_month(bool recent, size_t &available) {
+        auto &slot = slots[next ^ unsigned(recent)];
+        const size_t bytes = slot.capacity * sizeof(Record);
+        if (bytes <= available) available -= bytes;
+        else slot = {};
     }
 
     Month *load(const SdStorage::Session &sd, const char *path, Table::Work &work, bool selected) {

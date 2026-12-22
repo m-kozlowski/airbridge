@@ -155,12 +155,15 @@ static uint32_t endpoint_hash(const SmbConfig &config) {
     return crc32_ieee_finish(crc);
 }
 
-static bool state_marker_path(const SmbConfig &config,
+static ReceiptAccount smb_account(const SmbConfig &config) {
+    return {config.destination, endpoint_hash(config)};
+}
+
+static bool state_marker_path(ReceiptAccount account,
                               const char *name,
                               char *directory, size_t directory_size,
                               char *path, size_t path_size) {
-    const uint32_t hash = endpoint_hash(config);
-    if (!account_directory(config.destination, hash, directory, directory_size)) return false;
+    if (!account_directory(account.destination, account.hash, directory, directory_size)) return false;
     const int path_len = snprintf(path, path_size, "%s/%s.done",
                                   directory, name);
     return path_len > 0 && static_cast<size_t>(path_len) < path_size;
@@ -177,7 +180,7 @@ static bool verification_stamp(MaintenanceStamp &stamp, const SmbConfig &config,
     const auto mount = SdStorage::mount_revision();
     if (!completed && stamp.current(revision, mount)) return true;
     char directory[48], path[80];
-    if (!state_marker_path(config, "verify", directory, sizeof(directory), path, sizeof(path))) return false;
+    if (!state_marker_path(smb_account(config), "verify", directory, sizeof(directory), path, sizeof(path))) return false;
     uint8_t marker[8] = {'A','B','S','V'};
     if (completed) {
         if (completed < MaintenanceStamp::MinEpoch || completed == UINT32_MAX) return false;
@@ -194,23 +197,23 @@ static bool verification_stamp(MaintenanceStamp &stamp, const SmbConfig &config,
     return true;
 }
 
-static bool write_state_marker(const SmbConfig &config,
+static bool write_state_marker(ReceiptAccount account,
                                const EdfCatalog::Entry &entry) {
     char directory[48];
     char path[80];
-    if (!state_marker_path(config, entry.file_prefix, directory, sizeof(directory),
+    if (!state_marker_path(account, entry.file_prefix, directory, sizeof(directory),
                            path, sizeof(path))) return false;
     uint8_t marker[12] = {'A', 'B', 'S', 'M', 1, entry.flags, 0, 0};
     SdStorage::put_le32(marker + 8, entry.finalized_epoch);
     return write_smb_marker(directory, path, marker, sizeof(marker));
 }
 
-static bool state_marker_exists(const SmbConfig &config,
+static bool state_marker_exists(ReceiptAccount account,
                                 const EdfCatalog::Entry &entry,
                                 ExportRecords::SessionReceipts *receipts = nullptr) {
     char directory[48];
     char path[80];
-    if (!state_marker_path(config, entry.file_prefix, directory, sizeof(directory),
+    if (!state_marker_path(account, entry.file_prefix, directory, sizeof(directory),
                            path, sizeof(path))) return false;
     uint8_t marker[12]; size_t size = 0;
     const auto result = receipts ? receipts->find(storage, path, marker, sizeof(marker), size)
@@ -226,7 +229,7 @@ static bool state_marker_exists(const SmbConfig &config,
     return valid;
 }
 
-static bool read_root_state(const SmbConfig &config, const char *path,
+static bool read_root_state(ReceiptAccount account, const char *path,
                              uint8_t *buffer, size_t buffer_size,
                              RootFileState &out, char *error, size_t error_size,
                              RunContext &run) {
@@ -235,7 +238,7 @@ static bool read_root_state(const SmbConfig &config, const char *path,
     if (run_aborted(&run)) return false;
     out.confirmed = false;
     out.reading = true;
-    if (!state_marker_path(config, path + 1, out.directory, sizeof(out.directory),
+    if (!state_marker_path(account, path + 1, out.directory, sizeof(out.directory),
                            out.path, sizeof(out.path))) return false;
     SdStorage::Reader input;
     out.exists = input.open(storage, path);
@@ -314,7 +317,7 @@ struct SmbFile {
             }
             if (root && (root->reading || root->files_revision != SdStorage::files_revision(SdStorage::FileScope::Export) ||
                          root->catalog_revision != EdfCatalog::revision())) {
-                if (!config || !read_root_state(*config, path, buffer, capacity, *root, error, n, run))
+                if (!config || !read_root_state(smb_account(*config), path, buffer, capacity, *root, error, n, run))
                     return run.budget.more ? Step::Next : Step::Failed;
                 if (!root->exists) return Step::Done;
             }
@@ -603,7 +606,7 @@ struct SmbTransfer final : TransferSteps {
                 copy_text(error, sizeof(error), "source_changed");
                 return Step::Failed;
             }
-            if (!verifying && !write_state_marker(config, entry)) {
+            if (!verifying && !write_state_marker(smb_account(config), entry)) {
                 copy_text(error, sizeof(error), "state_marker_write");
                 return Step::Failed;
             }
@@ -618,7 +621,7 @@ struct SmbTransfer final : TransferSteps {
                 run.progress_step = (uint64_t(catalog.entries + 1) << 32) + index;
                 const auto *name = ROOT_FILES[index];
                 if (file.phase == SmbFile::Phase::Inspect &&
-                    !read_root_state(config, name, buffer, buffer_size, root, error, sizeof(error), run))
+                    !read_root_state(smb_account(config), name, buffer, buffer_size, root, error, sizeof(error), run))
                     return run.budget.more ? Step::Next : Step::Failed;
                 if (root.exists) {
                     const auto result = file.step(profile, client, name, &root, buffer, buffer_size, run,
@@ -670,7 +673,7 @@ struct SmbTransfer final : TransferSteps {
             return Step::Next;
         }
         if (!verifying) {
-            if (state_marker_exists(config, entry, single ? nullptr : &receipts)) return Step::Next;
+            if (state_marker_exists(smb_account(config), entry, single ? nullptr : &receipts)) return Step::Next;
             invalidate_backlog_entry(ordinal, request.engine);
         }
         portENTER_CRITICAL(&profile.state.mux);
@@ -825,16 +828,17 @@ void SmbInventory::invalidate_files() {
 }
 
 bool SmbInventory::configure() {
-    if (!snapshot_smb_config(profile, cpap.config, total.config_revision, total.error, sizeof(total.error), false)) return false;
-    account = endpoint_hash(cpap.config);
-    if (!cpap.config.daily_verify) profile.state.verification = {};
-    else if (!verification_stamp(profile.state.verification, cpap.config, total.config_revision))
+    SmbConfig config{};
+    if (!snapshot_smb_config(profile, config, total.config_revision, total.error, sizeof(total.error), false)) return false;
+    account = endpoint_hash(config);
+    if (!config.daily_verify) profile.state.verification = {};
+    else if (!verification_stamp(profile.state.verification, config, total.config_revision))
         Log::logf(CAT_EXPORT, LOG_WARN, "[SMB] Could not read last verification time\n");
     return true;
 }
 
 Receipt SmbInventory::inspect(const EdfCatalog::Entry &entry) {
-    return state_marker_exists(cpap.config, entry, &receipts) ? Receipt::Complete : Receipt::Recording;
+    return state_marker_exists({engine.id, account}, entry, &monthly_rows()) ? Receipt::Complete : Receipt::Recording;
 }
 
 bool SmbInventory::roots(RunContext &run, int &identification_crc) {
@@ -842,7 +846,7 @@ bool SmbInventory::roots(RunContext &run, int &identification_crc) {
     if (state.roots_cached && state.roots_endpoint == account && state.roots_catalog_generation == total.catalog_generation)
         return true;
     run.sd_phase = "smb_roots";
-    auto &root = cpap.root;
+    auto &root = std::get<RootFileState>(work);
     auto *buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
     if (!buffer) {
         fail("backlog_alloc");
@@ -850,7 +854,7 @@ bool SmbInventory::roots(RunContext &run, int &identification_crc) {
     }
     for (; root_index < sizeof(ROOT_FILES) / sizeof(*ROOT_FILES); ++root_index) {
         const auto *path = ROOT_FILES[root_index];
-        if (!read_root_state(cpap.config, path, buffer, SdStorage::READ_CHUNK_BYTES,
+        if (!read_root_state({engine.id, account}, path, buffer, SdStorage::READ_CHUNK_BYTES,
                              root, total.error, sizeof(total.error), run)) {
             if (run.storage_yielded) run.budget.more = true;
             if (!run.budget.more) total.known = false;
@@ -870,11 +874,12 @@ bool SmbInventory::roots(RunContext &run, int &identification_crc) {
 }
 
 void SmbInventory::finish(RunContext &run, int &identification_crc) {
-    if (!cursor.progress) {
+    if (std::holds_alternative<RootFileState>(work)) {
         if (!roots(run, identification_crc)) return;
-        new (&listings) OxiExport::SmbListings{};
+        work.emplace<OxiExport::SmbListings>();
     }
     run.sd_phase = "smb_oximetry";
+    auto &listings = std::get<OxiExport::SmbListings>(work);
     if (!walk_smb_recordings(engine.id, account, true, [](const OxiExport::File &) { return true; },
                              run, total.error, sizeof(total.error), oximetry_files, &cursor, &listings)) {
         if (!run.budget.more && !run.storage_yielded) fail("oximetry_inventory");
