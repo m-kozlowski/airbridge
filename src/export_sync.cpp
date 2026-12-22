@@ -35,7 +35,7 @@
 #include "wifi_setup.h"
 
 namespace ExportSync {
-static void validate_backlog(Backlog &, Config::Section);
+static void validate_backlog(Backlog &, Config::Section, bool (*)(const Backlog &));
 
 namespace Worker {
 
@@ -104,8 +104,10 @@ static ExportProgress &begin_export_progress(const Request &request) {
 
 static bool select_export_request(const Request &request, const EngineAdapter &engine,
                                    Request &selected) {
-    if (!engine.supports(request.action)) return false;
+    const auto *rule = engine.operations.find(request.action, request.kind);
+    if (!rule) return false;
     selected = request;
+    selected.priority = rule->priority;
     if (request.kind == RequestKind::PostTherapy) {
         if (request.engine != Engine::Count && request.engine != engine.id) return false;
         if (!engine.accepts_post(request.entry, &selected.config_revision)) return false;
@@ -450,11 +452,11 @@ static TaskCoordination::ExportConditions scheduling_conditions() {
 // never a reservation, while another owner uses the card or the network.
 static bool acquire_transfer(const Request &request, RunContext *resume) {
     auto &runtime = TaskCoordination::runtime;
-    const bool optional = !resume && request.kind == RequestKind::IdleBackfill;
+    const bool optional = !resume && request.priority == Priority::Idle;
     while (!request_aborted(request)) {
         uint32_t delay = UINT32_MAX;
         const auto state = scheduling_conditions();
-        const bool ready = coordinator.can_start(request.kind, state, millis(), &delay);
+        const bool ready = coordinator.can_start(request.priority, state, millis(), &delay);
         if (resume) {
             if (!state.local || !state.mounted || resume->epoch != SdStorage::card_epoch()) break;
             check_export_progress(*resume);
@@ -471,14 +473,14 @@ static bool acquire_transfer(const Request &request, RunContext *resume) {
             continue;
         }
         if (request_aborted(request) || (resume && resume->epoch != SdStorage::card_epoch())) break;
-        if (!coordinator.can_start(request.kind, scheduling_conditions(), millis())) {
+        if (!coordinator.can_start(request.priority, scheduling_conditions(), millis())) {
             storage.end();
             continue;
         }
         if (runtime.try_export(true)) return true;
         storage.end();
         while (!optional && !request_aborted(request) && runtime.updating()) {
-            if (!coordinator.can_start(request.kind, scheduling_conditions(), millis())) break;
+            if (!coordinator.can_start(request.priority, scheduling_conditions(), millis())) break;
             wait_for_work();
         }
         runtime.end_export();
@@ -496,7 +498,7 @@ bool drive_steps(RunContext &run, TransferSteps steps) {
         if (request_aborted(request) || !storage.valid()) return false;
         if (!run_aborted(&run)) {
             const auto state = scheduling_conditions();
-            if (coordinator.can_start(request.kind, state, millis())) {
+            if (coordinator.can_start(request.priority, state, millis())) {
                 switch (steps.step()) {
                 case Step::Next: continue;
                 case Step::Done: return true;
@@ -510,13 +512,13 @@ bool drive_steps(RunContext &run, TransferSteps steps) {
     }
 }
 
-static bool take_oximetry_request(Request &request, uint32_t &wait_ms) {
-    if (!coordinator.can_start(RequestKind::Oximetry, scheduling_conditions(), millis(), &wait_ms)) return false;
+static bool take_oximetry_request(Request &request, uint32_t &wait_ms, bool catalog_deferred = false) {
     for (const auto &engine : engines) {
         const auto i = size_t(engine.id);
         auto &work = coordinator.backfill[i];
-        if (!engine.supports(Action::Sync) || engine.schedule.oximetry == OximetryScope::None ||
-            work.check_on_start || !ox_queue.pending[i]) continue;
+        if (work.check_on_start || !ox_queue.pending[i] || (catalog_deferred && !engine.inventory_current)) continue;
+        const auto *rule = engine.operations.find(Action::Sync, RequestKind::Oximetry);
+        if (!rule || !coordinator.can_start(rule->priority, scheduling_conditions(), millis(), &wait_ms)) continue;
         const auto settings = engine.settings();
         const auto config = settings.revision;
         if (!settings.scheduled() || !work.allows(engine.schedule, RequestKind::Oximetry, config)) continue;
@@ -991,13 +993,14 @@ static RunResult run_logged(const Request &request,
     return !success && context.storage_yielded ? RunResult::Yielded : RunResult::Finished;
 }
 
-static bool refresh_inventories() {
+static bool refresh_inventories(bool catalog_deferred = false) {
+    bool complete = !catalog_deferred;
     for (const auto &engine : engines) {
         const bool shared = std::any_of(std::begin(engines), &engine,
             [&](const auto &prior) { return prior.inventory == engine.inventory; });
-        if (!shared && !engine.inventory()) return false;
+        if (!shared && (!catalog_deferred || engine.inventory_current) && !engine.inventory()) complete = false;
     }
-    return true;
+    return complete;
 }
 
 static void refresh_retries() {
@@ -1033,8 +1036,10 @@ static bool take_retry(Request &request, uint32_t &wait_ms) {
             continue;
         }
         const auto settings = engine.settings();
-        if (job.mount != SdStorage::mount_revision() || !engine.supports(job.action) || !settings.enabled || settings.revision != job.config_revision ||
-            busy() || !coordinator.can_start(RequestKind::Retry, scheduling_conditions(), millis(), &wait_ms)) continue;
+        const auto *rule = engine.operations.find(job.action, RequestKind::Retry);
+        if (!rule || job.mount != SdStorage::mount_revision() || !settings.enabled ||
+            settings.revision != job.config_revision || busy() ||
+            !coordinator.can_start(rule->priority, scheduling_conditions(), millis(), &wait_ms)) continue;
         if (job.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
             retry.postpone(ExportRetry::HeapCheckMs);
             wait_ms = std::min(wait_ms, ExportRetry::HeapCheckMs);
@@ -1142,9 +1147,9 @@ static void schedule_destinations(bool startup = false) {
         work.revision = settings.revision;
         if (startup || __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE) == State::Error)
             engine.set_state(settings.enabled ? State::Idle : State::Disabled);
-        if (!settings.scheduled() || !engine.supports(Action::Sync)) continue;
-        work.pending = true;
-        work.check_on_start = engine.supports(Action::Check);
+        if (!settings.scheduled()) continue;
+        work.pending = engine.supports(Action::Sync, RequestKind::IdleBackfill);
+        work.check_on_start = engine.supports(Action::Check, RequestKind::Startup);
         if (startup && !coordinator.startup_until) coordinator.start(millis());
     }
 }
@@ -1156,13 +1161,15 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms) {
         if (work.revision != Config::revision(engine.section)) continue;
         if (work.blocked || !work.due(millis(), wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-        if (busy() || !coordinator.can_start(RequestKind::Startup, scheduling_conditions(), millis(), &wait_ms)) return false;
+        const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
+        if (!rule || busy() || !coordinator.can_start(rule->priority, scheduling_conditions(), millis(), &wait_ms)) continue;
         if (__atomic_exchange_n(&check_pending, true, __ATOMIC_ACQ_REL)) return false;
         if (generation_aborted(generation)) {
             __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
             return false;
         }
         request = {};
+        request.priority = rule->priority;
         request.kind = RequestKind::Startup;
         request.action = Action::Check;
         request.engine = engine.id;
@@ -1175,23 +1182,40 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms) {
     return false;
 }
 
-static bool defer_startup_inventory(const TaskCoordination::Activity &tasks, uint32_t &wait_ms) {
+static bool defer_startup_inventory(const TaskCoordination::Activity &tasks, uint32_t &wait_ms,
+                                    bool &catalog_deferred) {
     if (!coordinator.startup_until) return false;
-    const bool ready = EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed();
-    return coordinator.defer_inventory(tasks.reports, ready, millis(), wait_ms);
+    const auto now = millis();
+    if (coordinator.defer_inventory(tasks.reports, now, wait_ms)) return true;
+    if (!coordinator.startup_until || int32_t(coordinator.startup_until - now) <= 0 ||
+        EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed()) return false;
+    bool independent = false;
+    for (const auto &engine : engines) {
+        if (!engine.settings().enabled) continue;
+        if (engine.inventory_current) independent = true;
+        else catalog_deferred = true;
+    }
+    if (!catalog_deferred) return false;
+    wait_ms = std::min(wait_ms, coordinator.startup_until - now);
+    if (!independent) coordinator.idle = false;
+    return !independent;
 }
 
-static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
+static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog_deferred = false) {
     if (!coordinator.has_backfill()) return false;
     const auto state = scheduling_conditions();
     const uint32_t now = millis();
-    const bool eligible = !busy() && coordinator.can_start(RequestKind::IdleBackfill, state, now, &wait_ms);
-    if (!coordinator.quiet(eligible, state.tasks.reports.recent_request, now, wait_ms)) return false;
+    bool eligible = false;
     for (const auto &engine : engines) {
         auto &work = coordinator.backfill[size_t(engine.id)];
-        if (!work.pending || work.check_on_start) continue;
+        if (!work.pending || (catalog_deferred && !engine.inventory_current)) continue;
+        const auto *rule = engine.operations.find(Action::Sync, RequestKind::IdleBackfill);
+        if (!rule || busy() || !coordinator.can_start(rule->priority, state, now, &wait_ms)) continue;
+        if (!eligible && !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) return false;
+        eligible = true;
+        if (work.check_on_start) continue;
         const auto settings = engine.settings();
-        if (!settings.scheduled() || !engine.supports(Action::Sync)) continue;
+        if (!settings.scheduled()) continue;
         const uint32_t revision = settings.revision;
         if (work.revision != revision) continue;
         if (!work.allows(engine.schedule, RequestKind::IdleBackfill, revision)) continue;
@@ -1199,7 +1223,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
         portENTER_CRITICAL(engine.published.mux);
         Backlog counts = engine.published.value.backlog;
         portEXIT_CRITICAL(engine.published.mux);
-        validate_backlog(counts, engine.section);
+        validate_backlog(counts, engine.section, engine.inventory_current);
         if (!counts.known || counts.error[0]) {
             // An unavailable catalog or a pending SD turn will wake us.
             if (counts.error[0]) {
@@ -1225,6 +1249,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
         coordinator.idle = false;
         return true;
     }
+    if (!eligible) coordinator.idle = false;
     return false;
 }
 
@@ -1253,11 +1278,14 @@ static bool next_request(Request &request) {
         wait_for_work(wait_ms);
         return false;
     }
-    const bool deferred = defer_startup_inventory(tasks, wait_ms) || coordinator.foreground_busy(tasks, checked);
-    if (deferred) storage.end();
-    const bool can_retire = !deferred && refresh_inventories();
+    bool catalog_deferred = false;
+    const bool deferred = defer_startup_inventory(tasks, wait_ms, catalog_deferred) ||
+                          coordinator.foreground_busy(tasks, checked);
+    if (deferred || catalog_deferred) storage.end();
+    const bool can_retire = !deferred && refresh_inventories(catalog_deferred);
     if (uxQueueMessagesWaiting(request_queue)) return false;
-    if (!deferred && (take_oximetry_request(request, wait_ms) || take_idle_backfill(request, wait_ms))) return true;
+    if (!deferred && (take_oximetry_request(request, wait_ms, catalog_deferred) ||
+                      take_idle_backfill(request, wait_ms, catalog_deferred))) return true;
     if (can_retire && retire_legacy_receipts()) return false;
     if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
     wait_for_work(deferred ? wait_ms : backlog_wait(wait_ms));
@@ -1280,7 +1308,7 @@ static void export_task(void *) {
         if (request.action == Action::Check) {
             while (!generation_aborted(request.generation)) {
                 const auto state = scheduling_conditions();
-                if (request.kind == RequestKind::Startup && !coordinator.can_start(request.kind, state, millis())) {
+                if (request.kind == RequestKind::Startup && !coordinator.can_start(request.priority, state, millis())) {
                     set_check(request.engine, request.generation, CheckState::NotRun, request.config_revision);
                     __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
                     break;
@@ -1510,8 +1538,10 @@ bool request_manual(Engine engine, Action action, const char *from, const char *
         return Air10Clock::parse_calendar(dac, "000000", calendar);
     };
     Config::Guard guard;
+    const auto *adapter = engine_adapter(engine);
+    const auto *rule = adapter ? adapter->operations.find(action, RequestKind::Manual) : nullptr;
     const char *reason = !valid(from) || !valid(to) || (!from[0] && to[0]) ||
-        strcmp(from, to) > 0 || (action != Action::Repair && (from[0] || to[0]))
+        strcmp(from, to) > 0 || ((from[0] || to[0]) && (!rule || !rule->accepts_range))
         ? "invalid_day_range" : action_blocked(engine, action);
     if (!reason) reason = enqueue_request(engine, action, from, to);
     if (error) *error = reason;
@@ -1524,13 +1554,18 @@ void request_backlog_refresh(bool files_changed) {
     TaskCoordination::changed();
 }
 
-static void validate_backlog(Backlog &out, Config::Section section) {
-    EdfCatalog::Status catalog;
-    EdfCatalog::get_status(catalog);
-    if (!catalog.ready || !SdStorage::mounted() ||
-        out.config_revision != Config::revision(section) ||
-        out.catalog_generation != catalog.generation ||
-        out.files_revision != SdStorage::files_revision(SdStorage::FileScope::Export)) out = {};
+static void validate_backlog(Backlog &out, Config::Section section,
+                             bool (*current)(const Backlog &) = nullptr) {
+    if (!SdStorage::mounted() || out.config_revision != Config::revision(section)) {
+        out = {};
+    } else if (current) {
+        if (!current(out)) out = {};
+    } else {
+        EdfCatalog::Status catalog;
+        EdfCatalog::get_status(catalog);
+        if (!catalog.ready || out.catalog_generation != catalog.generation ||
+            out.files_revision != SdStorage::files_revision(SdStorage::FileScope::Export)) out = {};
+    }
 }
 
 uint32_t revision() {
@@ -1575,7 +1610,7 @@ static void read_status(const EngineAdapter &engine, Status &out, ImportStatus *
     out.has_files = out.state == State::Working || out.last_sync_epoch ||
         out.files_seen || out.files_uploaded || out.files_skipped;
     if (out.check.config_revision != settings.revision) out.check = {};
-    validate_backlog(out.backlog, engine.section);
+    validate_backlog(out.backlog, engine.section, engine.inventory_current);
 }
 
 void get_status(Status &out) {

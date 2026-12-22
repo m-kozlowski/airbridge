@@ -16,6 +16,31 @@ enum class RequestKind : uint8_t {
     Retry,
 };
 
+// All network transfers are exclusive. Priority describes which other
+// work may postpone them. Live and recording always win.
+enum class Priority : uint8_t { Interactive, Urgent, Normal, Idle };
+
+struct Operation {
+    Action action;
+    RequestKind reason;
+    Priority priority;
+    bool accepts_range = false;
+};
+
+struct Operations {
+    const Operation *rules;
+    size_t count;
+
+    template<size_t N>
+    constexpr Operations(const Operation (&entries)[N]) : rules(entries), count(N) {}
+
+    constexpr const Operation *find(Action action, RequestKind reason) const {
+        for (size_t i = 0; i < count; ++i)
+            if (rules[i].action == action && rules[i].reason == reason) return rules + i;
+        return nullptr;
+    }
+};
+
 // The worker borrows a protocol cursor for the lifetime of one request.
 // Next commits a cursor advance. Paused repeats only the unfinished step.
 enum class Step : uint8_t { Next, Paused, Done, Failed };
@@ -39,6 +64,7 @@ private:
 struct Request {
     uint32_t mount;
     RequestKind kind;
+    Priority priority;
     Engine engine;
     Action action;
     EdfCatalog::Entry entry;
@@ -191,23 +217,23 @@ struct Coordinator {
     // Check at selection and again when the SD owner answers. An explicit
     // request can share the card with report readers. Passive work gives
     // way to OTA, whereas a ready command or retry can interrupt a check.
-    bool can_start(RequestKind kind, const TaskCoordination::ExportConditions &state,
+    bool can_start(Priority priority, const TaskCoordination::ExportConditions &state,
                    uint32_t now, uint32_t *wait_ms = nullptr) const {
         if (!state.can_sync()) return false;
-        if (kind == RequestKind::Manual) return true;
+        if (priority == Priority::Interactive) return true;
         if (foreground_busy(state.tasks, now)) {
             if (wait_ms && startup_until && int32_t(startup_until - now) > 0)
                 *wait_ms = std::min(*wait_ms, startup_until - now);
             return false;
         }
-        if (kind == RequestKind::Retry || kind == RequestKind::PostTherapy) return true;
+        if (priority == Priority::Urgent) return true;
         if (state.tasks.updating) return false;
-        return kind != RequestKind::IdleBackfill || !state.readers;
+        return priority != Priority::Idle || !state.readers;
     }
 
     // A report can publish Ready between GC turns. Wait for actual work
     // up to the original deadline, even when a foreground job stalls.
-    bool defer_inventory(const TaskCoordination::ReportActivity &reports, bool catalog_ready,
+    bool defer_inventory(const TaskCoordination::ReportActivity &reports,
                          uint32_t now, uint32_t &wait_ms) {
         if (!startup_until) return false;
         const auto remaining = int32_t(startup_until - now);
@@ -215,7 +241,7 @@ struct Coordinator {
             if (!reports.foreground_pending) startup_until = 0;
             return false;
         }
-        if (!reports.background && !reports.foreground_pending && catalog_ready) return false;
+        if (!reports.background && !reports.foreground_pending) return false;
         idle = false;
         wait_ms = std::min(wait_ms, uint32_t(remaining));
         return true;
@@ -227,11 +253,7 @@ struct Coordinator {
         return false;
     }
 
-    bool quiet(bool eligible, bool recent_reader, uint32_t now, uint32_t &wait_ms) {
-        if (!eligible) {
-            idle = false;
-            return false;
-        }
+    bool quiet(bool recent_reader, uint32_t now, uint32_t &wait_ms) {
         if (!idle || recent_reader) idle_since = now;
         idle = true;
         const uint32_t elapsed = now - idle_since;

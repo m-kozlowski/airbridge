@@ -68,7 +68,7 @@ struct EndpointStatus {
 struct EngineAdapter {
     Engine id;
     Config::Section section;
-    uint8_t actions;
+    Operations operations;
     bool AirBridgeConfig::*enabled;
     bool AirBridgeConfig::*automatic;
     bool (*configured)(const AirBridgeConfig &);
@@ -77,6 +77,8 @@ struct EngineAdapter {
     RunResult (*run)(const Request &);
     Schedule schedule;
     bool (*inventory)();
+    // Independent inventories supply their own freshness test.
+    bool (*inventory_current)(const Backlog &) = nullptr;
 
     void set_state(State state, const char *error = nullptr) const;
 
@@ -94,15 +96,30 @@ struct EngineAdapter {
     }
 
     bool accepts_post(const EdfCatalog::Entry &entry, uint32_t *revision = nullptr) const {
-        if (!supports(Action::Sync) || schedule.post == PostScope::None ||
+        if (!supports(Action::Sync, RequestKind::PostTherapy) ||
             (!entry.file_prefix[0] && schedule.post != PostScope::SessionAndStr)) return false;
         const auto cfg = settings();
         if (revision) *revision = cfg.revision;
         return cfg.scheduled();
     }
 
-    constexpr bool supports(Action action) const {
-        return action <= Action::Repair && (actions & (1u << unsigned(action)));
+    constexpr bool supports(Action action, RequestKind kind = RequestKind::Manual) const {
+        return operations.find(action, kind) != nullptr;
+    }
+
+    constexpr bool valid() const {
+        const auto check = supports(Action::Check) || supports(Action::Check, RequestKind::Startup);
+        if (check != bool(check_connection) ||
+            supports(Action::Sync, RequestKind::PostTherapy) != (schedule.post != PostScope::None) ||
+            supports(Action::Sync, RequestKind::Oximetry) != (schedule.oximetry != OximetryScope::None))
+            return false;
+        for (size_t i = 0; i < operations.count; ++i) {
+            const auto &rule = operations.rules[i];
+            if (operations.find(rule.action, rule.reason) != &rule) return false;
+            if (rule.reason == RequestKind::Retry && !schedule.retry) return false;
+            if (rule.action == Action::Check && rule.accepts_range) return false;
+        }
+        return true;
     }
 };
 
