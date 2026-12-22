@@ -173,6 +173,8 @@ struct EngineAdapter {
 
     constexpr bool valid() const {
         const auto check = supports(Action::Check) || supports(Action::Check, RequestKind::Startup);
+        bool transfer = false;
+        bool delay = supports(Action::Check, RequestKind::Startup);
         if (!card_inventory && (!inventory_current || schedule.verification)) return false;
         if (check != bool(check_connection) ||
             supports(Action::Sync, RequestKind::PostTherapy) != (schedule.post != PostScope::None) ||
@@ -180,6 +182,8 @@ struct EngineAdapter {
             return false;
         for (size_t i = 0; i < operations.count; ++i) {
             const auto &rule = operations.rules[i];
+            transfer |= rule.action != Action::Check;
+            delay |= rule.action == Action::Sync && !schedule.retry;
             if (!card_inventory && !rule.network_only) return false;
             if (operations.find(rule.action, rule.reason) != &rule) return false;
             if (rule.reason == RequestKind::Retry && !schedule.retry) return false;
@@ -195,7 +199,8 @@ struct EngineAdapter {
             if (rule.network_only && (rule.reason == RequestKind::PostTherapy ||
                                       rule.reason == RequestKind::Oximetry)) return false;
         }
-        return true;
+        return enabled && automatic && configured && (!transfer || run) &&
+            (!delay || schedule.retry_delay) && (!schedule.retry || schedule.retry->reset);
     }
 };
 
