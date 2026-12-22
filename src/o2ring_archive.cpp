@@ -784,8 +784,8 @@ void archive_work(unsigned work) {
     if (!remaining) finish_attempt(0);
     else if (Turn::stop == Turn::Stop::Paused) finish_attempt(remaining, Retry::Wait, "foreground");
     else if (Turn::stop == Turn::Stop::NoExecutor) finish_attempt(remaining, Retry::Failure, "no-sd-executor");
-    else if (Turn::stop == Turn::Stop::AccessLost || !mounted() || !local_access_allowed() ||
-             !AirSenseState::local_background_allowed())
+    else if (Turn::stop == Turn::Stop::AccessLost ||
+             TaskCoordination::local_scan() == TaskCoordination::Scan::Unavailable)
         finish_attempt(remaining, Retry::Soon, "sd-unavailable");
     else if (waiting_for_catalog) finish_attempt(remaining, Retry::Wait, "wait-edf");
     else if (metadata_wait.pending()) finish_attempt(remaining, Retry::Wait, "wait-edf-metadata");
@@ -799,10 +799,7 @@ void archive_work(unsigned work) {
 
 void start_archive() {
     static uint32_t files = UINT32_MAX, csv = UINT32_MAX, exports = UINT32_MAX;
-    if (working.load() || TaskCoordination::runtime.activity().background_paused() ||
-        !mounted() || !local_access_allowed() ||
-        !AirSenseState::local_background_allowed())
-        return;
+    if (working.load() || TaskCoordination::local_scan() != TaskCoordination::Scan::Ready) return;
     const auto f = files_revision(FileScope::Oximetry), c = EdfCatalog::revision();
     const auto l = files_revision(FileScope::LiveOximetry);
     const auto e = files_revision(FileScope::OximetryExport);

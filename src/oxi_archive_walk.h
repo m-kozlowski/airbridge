@@ -5,7 +5,7 @@
 #include "sd_storage.h"
 #include "oxi_export_path.h"
 #include "oxi_restart_probe.h"
-#include "task_coordination.h"
+#include "local_work.h"
 #include <Arduino.h>
 #include <FS.h>
 #include <algorithm>
@@ -25,19 +25,20 @@ struct Turn : Session {
         end();
     }
     bool yield_requested() const {
-        return TaskCoordination::runtime.activity().background_paused() || Session::yield_requested();
+        return TaskCoordination::local_scan() != TaskCoordination::Scan::Ready || Session::yield_requested();
     }
     bool acquire() {
         const auto epoch = card_epoch();
         set_admission_notify([](void *task) { xTaskNotifyGive(static_cast<TaskHandle_t>(task)); },
                              xTaskGetCurrentTaskHandle());
-        while (mounted() && local_access_allowed() && AirSenseState::local_background_allowed() &&
-               card_epoch() == epoch) {
-            const bool paused = TaskCoordination::runtime.activity().background_paused();
-            if (paused || begin()) {
-                if (!paused && !TaskCoordination::runtime.activity().background_paused()) return true;
+        using TaskCoordination::Scan;
+        while (card_epoch() == epoch) {
+            auto state = TaskCoordination::local_scan();
+            if (state != Scan::Ready || begin()) {
+                if (state == Scan::Ready) state = TaskCoordination::local_scan();
+                if (state == Scan::Ready && card_epoch() == epoch) return true;
                 end();
-                stop = Stop::Paused;
+                stop = state == Scan::Paused ? Stop::Paused : Stop::AccessLost;
                 return false;
             }
             const auto wait_ms = admission_retry_ms();

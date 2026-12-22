@@ -1101,10 +1101,12 @@ static bool retire_legacy_receipts() {
         account[0] = 0; done = false; select_next = true; revision = current; mount = current_mount;
         if (cleanup) *cleanup = {};
     }
-    if (done || !SdStorage::local_access_allowed() || !AirSenseState::device_standby() ||
-        TaskCoordination::runtime.activity().background_paused()) return false;
-    if (!storage.begin()) return false;
-    if (TaskCoordination::runtime.activity().background_paused() || mount != SdStorage::mount_revision()) {
+    const auto paused = [] {
+        return !SdStorage::local_access_allowed() || !AirSenseState::device_standby() ||
+            TaskCoordination::runtime.activity(EdfReport::activity()).maintenance_paused();
+    };
+    if (done || paused() || !storage.begin()) return false;
+    if (paused() || mount != SdStorage::mount_revision()) {
         storage.end();
         return false;
     }

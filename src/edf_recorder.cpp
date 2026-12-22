@@ -39,7 +39,7 @@
 #include "edf_catalog.h"
 #include "edf_source_observations.h"
 #include "export_sync.h"
-#include "task_coordination.h"
+#include "local_work.h"
 #include "live_stream.h"
 #include "memory_manager.h"
 #include "oxi_arbiter.h"
@@ -283,8 +283,11 @@ static void post_error(const char *message) {
 }
 
 static bool routine_str_paused() {
-    return TaskCoordination::runtime.activity().background_paused() ||
-        Air10Clock::background_work_pending() || Air10Stream::requested_pending();
+    auto tasks = TaskCoordination::runtime.activity();
+    if (tasks.background_paused() || Air10Clock::background_work_pending() ||
+        Air10Stream::requested_pending()) return true;
+    tasks.reports = EdfReport::activity();
+    return tasks.maintenance_paused();
 }
 
 static bool post_processing_cancelled() {
@@ -2163,9 +2166,8 @@ static bool audit_item(const SdStorage::Reader::Entry &entry) {
 }
 
 static bool audit_can_continue() {
-    return !TaskCoordination::runtime.activity().background_paused() &&
+    return TaskCoordination::local_scan() == TaskCoordination::Scan::Ready &&
         !EdfCatalog::Sources::remainder_paused() &&
-        AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
         !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
         !uxQueueMessagesWaiting(raw_queue) && !uxQueueMessagesWaiting(control_queue);
@@ -4518,7 +4520,9 @@ static void cleanup_pending_import() {
         if (work) { work->~Cleanup(); aircannect::Memory::free(work); work = nullptr; }
         files = current_files; mount = current_mount; finished = false;
     }
-    if (finished || journals_deferred || !audit_can_continue() || !SdStorage::try_acquire_idle()) return;
+    if (finished || journals_deferred || !audit_can_continue() ||
+        TaskCoordination::runtime.activity(EdfReport::activity()).maintenance_paused() ||
+        !SdStorage::try_acquire_idle()) return;
     if (!work) {
         void *memory = aircannect::Memory::alloc_large(sizeof(EdfPending::Store::Cleanup));
         if (memory) work = new (memory) EdfPending::Store::Cleanup;
@@ -4650,9 +4654,7 @@ static bool metadata_allowed() {
     const bool idle = !status.active && !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE);
     portEXIT_CRITICAL(&status_mux);
-    return idle && storage_ready && !TaskCoordination::runtime.activity().background_paused() &&
-        AirSenseState::local_background_allowed() &&
-        SdStorage::local_access_allowed() && SdStorage::mounted() &&
+    return idle && storage_ready && TaskCoordination::local_scan() == TaskCoordination::Scan::Ready &&
         !Air10Clock::background_work_pending() && !Air10Stream::requested_pending() &&
         (EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed());
 }

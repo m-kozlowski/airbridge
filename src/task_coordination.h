@@ -46,6 +46,8 @@ void settings_changed(Section section) {
 constexpr uint32_t ReportSettleMs = 60000;
 constexpr uint32_t ReportWaitMs = 120000;
 
+enum class Scan { Ready, Paused, Unavailable };
+
 struct ReportActivity {
     bool recent_request = false;
     bool foreground_pending = false;
@@ -73,6 +75,11 @@ struct Activity {
     }
 
     bool background_paused() const { return live || recording || exporting || updating; }
+
+    // Never make an inventory wait for a report that needs its results.
+    bool maintenance_paused() const {
+        return background_paused() || reports.delay(reports.pending_age_ms < ReportWaitMs, false);
+    }
 
     const char *check_delay(bool within_budget, bool startup) const {
         if (recording) return "waiting_recorder";
