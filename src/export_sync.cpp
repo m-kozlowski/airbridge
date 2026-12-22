@@ -506,7 +506,7 @@ static bool take_oximetry_request(Request &request, uint32_t &wait_ms, bool cata
         const auto settings = engine.settings();
         const auto config = settings.revision;
         if (!settings.scheduled() || !work.allows(engine.schedule, RequestKind::Oximetry, config)) continue;
-        if (!work.ready(config) || !work.due(millis(), wait_ms)) continue;
+        if (!work.ready(config) || !work.transfer.due(millis(), wait_ms)) continue;
         if (recount && ox_queue.unseen(engine)) {
             *recount = true;
             continue;
@@ -944,9 +944,9 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
     const auto settings = engine.settings();
     if (!settings.automatic || !settings.enabled || settings.revision != request.config_revision) return;
     work.completed(engine.schedule, request, success, interrupted, supplement, error, millis());
-    if (!success && !interrupted && !work.blocked && (work.pending || work.retry_oximetry) && work.delay_ms)
+    if (!success && !interrupted && !work.transfer.blocked && (work.pending || work.retry_oximetry) && work.transfer.delay_ms)
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Backfill deferred %lus: %s\n",
-                  engine_name(engine.id), (unsigned long)(work.delay_ms / 1000), error);
+                  engine_name(engine.id), (unsigned long)(work.transfer.delay_ms / 1000), error);
 }
 
 template <typename T>
@@ -1198,6 +1198,9 @@ static void schedule_destinations(bool startup = false) {
         auto &work = coordinator.backfill[size_t(engine.id)];
         if (!startup && !remounted && work.revision == Config::revision(engine.section)) continue;
         const auto settings = engine.settings();
+        const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
+        const bool same_profile = !startup && work.revision == settings.revision;
+        const auto previous = work.check;
         work = {};
         coordinator.maintenance_idle = false;
         const auto i = size_t(engine.id);
@@ -1208,7 +1211,8 @@ static void schedule_destinations(bool startup = false) {
             engine.set_state(settings.enabled ? State::Idle : State::Disabled);
         if (!settings.scheduled()) continue;
         work.pending = engine.supports(Action::Sync, RequestKind::IdleBackfill);
-        work.check_on_start = engine.supports(Action::Check, RequestKind::Startup);
+        if (rule && rule->network_only && same_profile) work.check = previous;
+        else work.check.required = rule != nullptr;
         if (startup && !coordinator.startup_until) coordinator.start(millis());
     }
 }
@@ -1217,10 +1221,10 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms,
                                const Selection &choice = Selection()) {
     for (const auto &engine : engines) {
         auto &work = coordinator.backfill[size_t(engine.id)];
-        if (!work.check_on_start) continue;
+        if (!work.check.required) continue;
         if (work.revision != Config::revision(engine.section)) continue;
         if (!work.allows(engine.schedule, RequestKind::Startup, work.revision) ||
-            !work.due(millis(), wait_ms)) continue;
+            !work.check.due(millis(), wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
         if (!choice.accepts(rule) || !coordinator.can_start(*rule, choice.state, millis(), &wait_ms)) continue;
@@ -1276,7 +1280,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
         if (!settings.scheduled()) continue;
         const uint32_t revision = settings.revision;
         if (!work.ready(revision) || !work.allows(engine.schedule, RequestKind::IdleBackfill, revision)) continue;
-        if (!work.due(now, wait_ms)) continue;
+        if (!work.transfer.due(now, wait_ms)) continue;
         portENTER_CRITICAL(engine.published.mux);
         Backlog counts = engine.published.value.backlog;
         portEXIT_CRITICAL(engine.published.mux);
@@ -1285,9 +1289,9 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
             // An unavailable catalog or a pending SD turn will wake us.
             if (counts.error[0]) {
                 request_backlog_refresh();
-                work.since_ms = now;
-                work.delay_ms = export_retry_delay(0);
-                wait_ms = std::min(wait_ms, work.delay_ms);
+                work.transfer.since_ms = now;
+                work.transfer.delay_ms = export_retry_delay(0);
+                wait_ms = std::min(wait_ms, work.transfer.delay_ms);
             }
             continue;
         }

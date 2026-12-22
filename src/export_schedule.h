@@ -126,22 +126,11 @@ struct Schedule {
     bool retry_pending() const { return retry && retry->job.pending; }
 };
 
-// Owned by export_task. The catalog and receipts survive restart.
-struct IdleBackfill {
-    bool check_on_start = false;
-    bool pending = false;
-    bool blocked = false;
-    bool retry_oximetry = false;
-    bool maintained = false;
-    uint8_t attempts = 0;
-    uint32_t revision = 0;
+struct RetryDelay {
     uint32_t delay_ms = 0;
     uint32_t since_ms = 0;
-    uint32_t maintained_ms = 0;
-
-    bool ready(uint32_t config) const {
-        return revision == config && !check_on_start && !blocked;
-    }
+    uint8_t attempts = 0;
+    bool blocked = false;
 
     bool due(uint32_t now, uint32_t &wait_ms) const {
         const uint32_t elapsed = now - since_ms;
@@ -149,10 +138,28 @@ struct IdleBackfill {
         wait_ms = std::min(wait_ms, delay_ms - elapsed);
         return false;
     }
+};
+
+// The check belongs to the connection profile. The transfer and its
+// retries belong to the current card.
+struct IdleBackfill {
+    struct Check : RetryDelay {
+        bool required = false;
+    } check;
+    RetryDelay transfer;
+    uint32_t revision = 0;
+    uint32_t maintained_ms = 0;
+    bool pending = false;
+    bool retry_oximetry = false;
+    bool maintained = false;
+
+    bool ready(uint32_t config) const {
+        return revision == config && !check.required && !transfer.blocked;
+    }
 
     bool allows(const Schedule &policy, RequestKind kind, uint32_t config) const {
         if (kind == RequestKind::Manual || kind == RequestKind::Retry) return true;
-        if (revision == config && blocked) return false;
+        if (revision == config && (transfer.blocked || check.blocked)) return false;
         if (!policy.retry || policy.retry->job.config_revision != config) return true;
         const auto &job = policy.retry->job;
         // A new recording supersedes a transient retry. Permanent failures
@@ -162,19 +169,18 @@ struct IdleBackfill {
 
     void checked(const Schedule &policy, const Request &request, bool success,
                  bool online, const char *error, uint32_t now) {
-        if (!check_on_start || revision != request.config_revision) return;
+        if (!check.required || revision != request.config_revision) return;
         if (success) {
-            check_on_start = blocked = false;
-            delay_ms = attempts = 0;
+            check = {};
             return;
         }
         if (request.kind != RequestKind::Startup || !online) return;
         const auto *retry = policy.retry;
         const auto wait = retry && retry->resource_wait ? retry->resource_wait(error) : 0;
-        since_ms = now;
-        delay_ms = wait ? wait : policy.retry_delay(error, attempts);
-        blocked = !delay_ms;
-        if (!wait && !blocked && attempts < 2) ++attempts;
+        check.since_ms = now;
+        check.delay_ms = wait ? wait : policy.retry_delay(error, check.attempts);
+        check.blocked = !check.delay_ms;
+        if (!wait && !check.blocked && check.attempts < 2) ++check.attempts;
     }
 
     void completed(const Schedule &policy, const Request &request, bool success,
@@ -198,22 +204,22 @@ struct IdleBackfill {
             return;
         }
         if (!success && policy.access_denied && !strcmp(error, policy.access_denied)) {
-            pending = blocked = true;
+            pending = transfer.blocked = true;
             return;
         }
         if (!full && !post && !ox) return;
-        if (success && full && policy.sync_confirms_readiness) check_on_start = false;
-        blocked = false;
+        if (success && full && policy.sync_confirms_readiness) check = {};
+        transfer.blocked = false;
         if (!ox) pending = !full || !success;
         if (full || ox) retry_oximetry = false;
-        since_ms = now;
+        transfer.since_ms = now;
         if (!success && !policy.retry) {
-            delay_ms = policy.retry_delay(error, attempts);
-            if (ox) retry_oximetry = delay_ms != 0;
-            else pending = delay_ms != 0;
-            if (delay_ms && attempts < 2) ++attempts;
+            transfer.delay_ms = policy.retry_delay(error, transfer.attempts);
+            if (ox) retry_oximetry = transfer.delay_ms != 0;
+            else pending = transfer.delay_ms != 0;
+            if (transfer.delay_ms && transfer.attempts < 2) ++transfer.attempts;
         } else {
-            delay_ms = attempts = 0;
+            transfer.delay_ms = transfer.attempts = 0;
         }
     }
 };
