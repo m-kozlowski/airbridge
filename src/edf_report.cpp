@@ -687,13 +687,15 @@ struct SpaceCleanup {
     uint32_t rest_crc = crc32_ieee_initial(), mount = 0;
 } space_cleanup;
 
+enum class KeyMatch : uint8_t { Unknown, Current, Stale };
 struct CachedPublication {
     // Index serialization and readiness need content identity, not bank order.
     uint8_t digest[32] = {}, key[32] = {};
     uint32_t bytes = 0, alias = 0;
     uint16_t day = 0, period = 0;
     ReportArtifact::Lookup state = ReportArtifact::Lookup::Failed;
-    bool counted_missing = false, inventoried = false, in_root = false;
+    KeyMatch match = KeyMatch::Unknown;
+    bool counted_missing : 1, inventoried : 1, in_root : 1;
 };
 static_assert(sizeof(CachedPublication) == 80, "publication cache must not grow per day");
 CachedPublication *publications = nullptr;
@@ -708,6 +710,10 @@ static_assert(sizeof(IndexedSession) + sizeof(uint16_t) <= 200, "keep the indexe
 uint16_t *day_order = nullptr;
 size_t ordered_sessions = 0;
 uint32_t ordered_days = 0;
+bool ordered_partial = false;
+// Source changes survive a root checkpoint and any intervening STR updates
+// until the worker has checked the affected dates and rolling periods.
+EdfDaySet backfill_dates;
 WorkProgress backfill_log;
 struct {
     uint16_t count = 0;
@@ -716,6 +722,8 @@ struct {
 } unreadable_sources;
 
 struct BuildInventory {
+    EdfDaySet scope;
+    uint16_t last = 0;
     size_t cursor = 0;
     uint32_t revision = 0, missing = 0, unknown = 0, built = 0;
     uint64_t build_us = 0;
@@ -734,7 +742,7 @@ struct IndexScan {
     uint32_t catalog = 0, files = 0, invalidation = 0;
     uint32_t started_ms = 0, resumes = 0;
     size_t next = 0;
-    bool new_dataset = false, reuse_catalog = false;
+    bool new_dataset = false, reuse_catalog = false, append_only = false;
     WorkProgress log{};
 } index_scan;
 bool cache_usage_known = false;
@@ -794,26 +802,50 @@ CachedPublication *publication_entry(uint16_t day, uint16_t period, bool create 
     }
     memmove(publications + slot + 1, publications + slot,
         (publication_count - slot) * sizeof(CachedPublication));
-    auto *entry = new (&publications[slot]) CachedPublication;
+    auto *entry = new (&publications[slot]) CachedPublication{};
     ++publication_count;
     entry->day = day;
     entry->period = period;
     return entry;
 }
 
+void recheck_all_dates() {
+    backfill_dates.full = true;
+    backfill_revision = 0;
+    for (size_t i = 0; i < publication_count; ++i) publications[i].match = KeyMatch::Unknown;
+}
+
+void recheck_date(uint16_t day) {
+    if (!day) return;
+    changed_index_day(day);
+    backfill_dates.add(day);
+    if (auto *entry = publication_entry(day, 0, false)) {
+        entry->match = KeyMatch::Unknown;
+        entry->inventoried = false;
+    }
+    // At most six period heads follow the day entries. Each has its own end.
+    for (size_t i = publication_count; i && publications[i - 1].period; --i) {
+        auto &entry = publications[i - 1];
+        if (day <= entry.day && entry.day - day < entry.period) entry.match = KeyMatch::Unknown;
+    }
+}
+
 void remember_publication(uint16_t day, uint16_t period, const ReportArtifact::Document &document) {
+    changed_index_day(day);
+    cleanup_proof(day, nullptr);
+    // A historical period is not a replacement for the rolling window in the root.
+    if (period && (!ordered_sessions || day != index[day_order[ordered_sessions - 1]].day)) return;
     if (auto *entry = publication_entry(day, period)) {
         memcpy(entry->digest, document.digest, sizeof(entry->digest));
         memcpy(entry->key, document.key, sizeof(entry->key));
         entry->bytes = document.bytes;
         entry->alias = document.alias;
         entry->state = ReportArtifact::Lookup::Ready;
+        entry->match = KeyMatch::Current;
         if (entry->counted_missing && build_inventory.missing) --build_inventory.missing;
         entry->counted_missing = false;
         entry->inventoried = true;
     }
-    changed_index_day(day);
-    cleanup_proof(day, nullptr);
 }
 
 ReportArtifact::Lookup lookup_publication(const SdStorage::Session &session,
@@ -845,6 +877,7 @@ ReportArtifact::Lookup lookup_publication(const SdStorage::Session &session,
         entry->bytes = document.bytes;
         entry->alias = document.alias;
         entry->state = state;
+        entry->match = KeyMatch::Unknown;
     }
     return state;
 }
@@ -1085,7 +1118,7 @@ bool catalog_day(const char *text, uint16_t &out) {
     return true;
 }
 
-bool resize_index(size_t total) {
+bool resize_index(size_t total, bool append = false) {
     index_error = "session_limit";
     if (total > MAX_SESSION_COUNT) return false;
     if (total != index_count) {
@@ -1098,6 +1131,10 @@ bool resize_index(size_t total) {
             if (!grown) { index_error = "index_alloc"; return false; }
             index = static_cast<IndexedSession *>(grown);
         }
+        // The sorted ordinals share the allocation, immediately after the rows.
+        // Move them before constructing the new row over their former address.
+        if (append && ordered_sessions)
+            memmove(reinterpret_cast<uint16_t *>(index + total), index + index_count, ordered_sessions * sizeof(uint16_t));
         if (total > index_count)
             for (size_t i = index_count; i < total; ++i)
                 new (&index[i]) IndexedSession;
@@ -1107,12 +1144,26 @@ bool resize_index(size_t total) {
     return true;
 }
 
-void order_index() {
+void order_index(bool append = false) {
+    if (append) {
+        const auto &added = index[index_count - 1];
+        const auto *prior = ordered_sessions ? &index[day_order[ordered_sessions - 1]] : nullptr;
+        // A live session can replace a stale-only night. In that case the
+        // normal grouping below must drop the absent ordinals first.
+        if ((added.entry.flags & EdfCatalog::ENTRY_LIVE_COMPLETE) && !added.absent &&
+            (!prior || prior->day < added.day || (prior->day == added.day && !prior->absent))) {
+            if (!prior || prior->day != added.day) ++ordered_days;
+            ordered_partial |= added.key.present != 31;
+            day_order[ordered_sessions++] = uint16_t(index_count - 1);
+            return;
+        }
+    }
     ordered_sessions = 0;
     for (size_t i = 0; i < index_count; ++i)
         if (index[i].entry.flags & EdfCatalog::ENTRY_LIVE_COMPLETE) day_order[ordered_sessions++] = uint16_t(i);
     if (ordered_sessions) std::sort(day_order, day_order + ordered_sessions, session_day_before);
     ordered_days = 0;
+    ordered_partial = false;
     size_t kept = 0;
     for (size_t first = 0; first < ordered_sessions;) {
         size_t end = first;
@@ -1123,8 +1174,12 @@ void order_index() {
         } while (end < ordered_sessions && index[day_order[end]].day == index[day_order[first]].day);
         // Keep the stale-only night visible for the existing recovery path.
         // On a surviving night only sessions seen in its directory contribute.
-        for (; first < end; ++first)
-            if (all_absent || !index[day_order[first]].absent) day_order[kept++] = day_order[first];
+        for (; first < end; ++first) {
+            const auto &entry = index[day_order[first]];
+            if (!all_absent && entry.absent) continue;
+            ordered_partial |= entry.key.present != 31;
+            day_order[kept++] = day_order[first];
+        }
         ++ordered_days;
     }
     ordered_sessions = kept;
@@ -1167,7 +1222,10 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
             files == file_revision && changes.catalog.entries >= index_count;
         const bool full = !intact_catalog ||
             (sources_changed && !EdfCatalog::Sources::retains_prefix(source_revision, index_count));
-        if (full) rotation.pending.full = cleanup_due.full = artifact_cleanup.rescan = true;
+        if (full) {
+            rotation.pending.full = cleanup_due.full = artifact_cleanup.rescan = true;
+            recheck_all_dates();
+        }
         if (full && (!index_ready || invalidated || files != file_revision || !incremental)) {
             invalidate_day(); invalidate_str(); dataset_id[0] = 0;
         }
@@ -1176,12 +1234,14 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
             index_error = "dataset_identity"; return false;
         }
         const size_t old_count = index_count;
-        if (!resize_index(changes.catalog.entries)) return false;
+        const bool append = !full && changes.catalog.entries == old_count + 1;
+        if (!resize_index(changes.catalog.entries, append)) return false;
         calendar_only = false;
         index_scan = {true, full, !index_ready || changes.catalog.entries < old_count, false,
                       changes.catalog.generation, files, invalidation, millis(), 0, 0};
         scanning_sources = sources;
         index_scan.new_dataset = old_generation != rebuild_generation;
+        index_scan.append_only = append;
         index_scan.reuse_catalog = full && intact_catalog && changes.count && !index_scan.new_dataset;
         index_ready = false;
     } else ++index_scan.resumes;
@@ -1212,22 +1272,20 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
         if (!catalog_day(next.entry.therapy_day, next.day)) return false;
         // STR/Identification readiness is not a detail-data revision.
         const bool summary_update = index[i].entry.str_digest != next.entry.str_digest ||
-            ((index[i].entry.flags ^ next.entry.flags) & EdfCatalog::ENTRY_STR_READY);
-        if (summary_update) {
-            index_scan.summary_changed = true;
-            changed_index_day(index[i].day);
-            changed_index_day(next.day);
-        }
+            ((index[i].entry.flags ^ next.entry.flags) &
+                (EdfCatalog::ENTRY_STR_READY | EdfCatalog::ENTRY_IDENTIFICATION_READY));
+        index_scan.summary_changed |= summary_update;
         const bool changed = strcmp(index[i].entry.file_prefix, next.entry.file_prefix) ||
             strcmp(index[i].entry.therapy_day, next.entry.therapy_day) ||
             ((index[i].entry.flags ^ next.entry.flags) & EdfCatalog::ENTRY_LIVE_COMPLETE);
+        bool inputs_changed = changed || summary_update;
         if (index_scan.full || changed) {
             index_error = "source_fingerprint";
             if (!EdfCatalog::Sources::read(session, i, next.entry, next.key, &source_reader, 0, &next.absent)) return false;
             const bool key_changed = !(index[i].key == next.key) || next.absent != index[i].absent;
             if (changed || key_changed) {
-                changed_index_day(index[i].day);
-                changed_index_day(next.day);
+                if (i + 1 != index_count) index_scan.append_only = false;
+                inputs_changed = true;
                 if (index[i].day) invalidate_day(index[i].day);
                 invalidate_day(next.day);
             }
@@ -1251,6 +1309,10 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
             next.event_to_ms = index[i].event_to_ms;
             next.bounds_known = index[i].bounds_known;
         }
+        if (inputs_changed && !index_scan.full) {
+            recheck_date(next.day);
+            if (index[i].day != next.day) recheck_date(index[i].day);
+        }
         if (!changed && next.key == index[i].key)
             next.unreadable_file = index[i].unreadable_file;
         index[i] = next;
@@ -1270,7 +1332,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
     catalog_generation = changes.catalog.generation;
     file_revision = files;
     indexed_invalidation = invalidation;
-    order_index();
+    if (index_scan.full || detail_changed) order_index(index_scan.append_only);
     index_ready = true;
     if ((detail_changed || summary_changed) && !invalidated) __atomic_add_fetch(&data_revision, 1, __ATOMIC_RELEASE);
     portENTER_CRITICAL(&status_mux);
@@ -2337,6 +2399,7 @@ bool remember_unreadable_source(IndexedSession &entry, const Job &job) {
         if (strcmp(path, job.issue_path)) continue;
         if (entry.unreadable_file) return true;
         entry.unreadable_file = kind + 1;
+        recheck_date(entry.day);
         ++unreadable_sources.count;
         unreadable_sources.data = job.data_revision;
         unreadable_sources.sources = source_revision;
@@ -2539,9 +2602,16 @@ void period_prefix(const Request &request, char (&path)[96]) {
     publication_prefix(last_day(request), path, request.period);
 }
 
-bool publication_key(const Request &request, uint8_t (&key)[32], uint16_t before = 0) {
-    Payload identity;
+bool publication_key(const Request &request, uint8_t (&key)[32], uint16_t before = 0,
+                     CachedPublication *entry = nullptr) {
     const uint16_t last = last_day(request, before);
+    if (!entry && (request.view == View::Period || request.period == 1))
+        entry = publication_entry(last, request.view == View::Period ? request.period : 0, false);
+    if (entry && entry->state == ReportArtifact::Lookup::Ready && entry->match == KeyMatch::Current) {
+        memcpy(key, entry->key, sizeof(key));
+        return true;
+    }
+    Payload identity;
     const uint16_t first = first_day(request, last);
     identity.print("publication-%u:%s:%u:%u:%u:%lu", request.view == View::Day ? 7u : 4u, dataset_id, first, last, request.period,
                    static_cast<unsigned long>(rebuild_generation));
@@ -2568,8 +2638,11 @@ bool publication_key(const Request &request, uint8_t (&key)[32], uint16_t before
         }
     }
     if (reorder) std::sort(begin, end, session_day_before);
-    return identity.good() && ReportArtifact::fingerprint(
-        reinterpret_cast<const uint8_t *>(identity.c_str()), identity.length(), key);
+    if (!identity.good() || !ReportArtifact::fingerprint(
+        reinterpret_cast<const uint8_t *>(identity.c_str()), identity.length(), key)) return false;
+    if (entry && entry->state == ReportArtifact::Lookup::Ready)
+        entry->match = memcmp(key, entry->key, sizeof(key)) ? KeyMatch::Stale : KeyMatch::Current;
+    return true;
 }
 
 // This optional file only defers collection. Failure discards its hints; it
@@ -3276,17 +3349,22 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         last_row = range.last - day_order;
         if (first_row) bounds.previous = std::max(bounds.previous, index[day_order[first_row - 1]].day);
     }
-    bool partial = calendar_only;
-    for (size_t i = first_row; !partial && i < last_row; ++i) {
-        const auto &key = index[day_order[i]].key;
-        if (key.present != 31) { partial = true; break; }
-    }
+    bool partial = calendar_only || ordered_partial;
+    if (!calendar_only && ordered_partial && (first_row || last_row != ordered_sessions))
+        partial = std::any_of(day_order + first_row, day_order + last_row,
+            [](uint16_t i) { return index[i].key.present != 31; });
     job.body.print(",\"partial\":%s,\"days\":[", partial ? "true" : "false");
     const auto index_reference = [&](const Request &request, uint16_t period, const char *prefix,
-                                     ReportArtifact::Document &document, uint8_t (&key)[32]) {
+                                     ReportArtifact::Document &document, bool &stale) {
         CachedPublication *entry = nullptr;
         const auto state = lookup_publication(session, request.day, period, prefix, document, true, &entry);
-        const bool emitted = state == ReportArtifact::Lookup::Ready && publication_key(request, key);
+        bool emitted = state == ReportArtifact::Lookup::Ready;
+        if (emitted && entry && entry->match != KeyMatch::Unknown) stale = entry->match == KeyMatch::Stale;
+        else if (emitted) {
+            uint8_t key[32];
+            emitted = publication_key(request, key, 0, entry);
+            if (emitted) stale = memcmp(key, document.key, sizeof(key));
+        }
         if (durable) {
             if (!entry || entry->in_root != emitted || state == ReportArtifact::Lookup::Failed)
                 rotation.pending.add(request.day);
@@ -3301,17 +3379,17 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         while (begin > first_row && index[day_order[begin - 1]].day == day) --begin;
         job.body.print("%s{\"day\":%u,\"session_count\":%u", end == last_row ? "" : ",",
                        static_cast<unsigned>(day), static_cast<unsigned>(end - begin));
-        char prefix[96]; uint8_t key[32];
+        char prefix[96]; bool stale = false;
         const bool reference = !calendar_only && (!focused || (!window && day == focus));
         if (reference) publication_prefix(day, prefix);
         Request request; request.day = day;
         ReportArtifact::Document document;
-        if (reference && index_reference(request, 0, prefix, document, key)) {
+        if (reference && index_reference(request, 0, prefix, document, stale)) {
             char digest[65], identity[65];
             aircannect::hex_encode(document.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
             aircannect::hex_encode(document.key, 32, identity, sizeof(identity), aircannect::HexCase::Lower);
             job.body.print(",\"publication\":{\"day\":\"%.8s\",\"digest\":\"%s\",\"bytes\":%u},\"identity\":\"%s\",\"stale\":%s",
-                Paths::day_from_path(prefix), digest, document.bytes, identity, memcmp(key, document.key, 32) ? "true" : "false");
+                Paths::day_from_path(prefix), digest, document.bytes, identity, stale ? "true" : "false");
         }
         job.body.print("}");
         end = begin;
@@ -3326,10 +3404,11 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
         if (window && period != job.request.period) continue;
         if (checkpoint_preempted()) return false;
         Request request; request.view = View::Period; request.period = period; request.day = window ? focus : last_day(request);
-        char prefix[96]; uint8_t key[32];
+        char prefix[96]; bool stale = false;
         period_prefix(request, prefix);
         ReportArtifact::Document document;
         if (window) {
+            uint8_t key[32];
             if (!publication_key(request, key)) return note_issue(job, "publication_key");
             aircannect::hex_encode(key, sizeof(key), window_key, sizeof(window_key), aircannect::HexCase::Lower);
             // Historical ends must not evict the cached head of the current period.
@@ -3337,13 +3416,14 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
                 ? lookup_publication(session, focus, period, prefix, document)
                 : ReportArtifact::document_lookup(session, prefix, key, document);
             if (state != ReportArtifact::Lookup::Ready) continue;
-        } else if (!index_reference(request, period, prefix, document, key)) continue;
+            stale = memcmp(key, document.key, sizeof(key));
+        } else if (!index_reference(request, period, prefix, document, stale)) continue;
         if (durable) *period_end = request.day;
         char digest[65];
         aircannect::hex_encode(document.digest, 32, digest, sizeof(digest), aircannect::HexCase::Lower);
         job.body.print("%s{\"period\":%u,\"day\":\"%.8s\",\"digest\":\"%s\",\"bytes\":%u,\"stale\":%s}",
             period_comma ? "," : "", period, Paths::day_from_path(prefix),
-            digest, document.bytes, memcmp(key, document.key, 32) ? "true" : "false");
+            digest, document.bytes, stale ? "true" : "false");
         period_comma = true;
     }
     job.body.print("]");
@@ -5776,7 +5856,8 @@ bool reindex(const SdStorage::Session &session, Job &job) {
     cleanup_due.full = true;
     index_cleanup.files = UINT32_MAX;
     invalidate_day(); invalidate_str();
-    backfill_revision = 0; backfill_before = UINT16_MAX; backfill_period = 0;
+    recheck_all_dates();
+    backfill_before = UINT16_MAX; backfill_period = 0;
     indexed_invalidation = __atomic_add_fetch(&invalidation_generation, 1, __ATOMIC_RELEASE);
     job.data_revision = __atomic_add_fetch(&data_revision, 1, __ATOMIC_RELEASE);
     published_index_data = 0;
@@ -5814,10 +5895,10 @@ bool check_backfill(const SdStorage::Session &session, const Request &request, b
     const auto day = last_day(request);
     if (!period && unreadable_session(day)) { done = true; return true; }
     publication_prefix(day, prefix, period);
-    if (!publication_key(request, key)) return false;
     ReportArtifact::Document document;
-    auto state = lookup_publication(session, day, period, prefix, document);
-    if (state == ReportArtifact::Lookup::Failed) return false;
+    CachedPublication *entry = nullptr;
+    auto state = lookup_publication(session, day, period, prefix, document, true, &entry);
+    if (state == ReportArtifact::Lookup::Failed || !publication_key(request, key, 0, entry)) return false;
     done = state == ReportArtifact::Lookup::Ready && !memcmp(key, document.key, sizeof(key));
     if (!done) {
         strcat(prefix, ".refused");
@@ -5828,22 +5909,48 @@ bool check_backfill(const SdStorage::Session &session, const Request &request, b
     return true;
 }
 
-bool enqueue_backfill(const SdStorage::Session &session) {
-    if (!backfill_enabled) return false;
-    if (background_retry && int32_t(millis() - background_retry) < 0) return false;
-    const uint32_t current = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
-    if (background_retry || backfill_revision != current) {
-        background_retry = 0; backfill_revision = current;
-        backfill_before = UINT16_MAX; backfill_period = 0;
-        build_inventory = {};
-        build_inventory.revision = current;
+void start_backfill(uint32_t current) {
+    // A second change can arrive before the first set of periods is done.
+    const auto &prior = build_inventory.scope;
+    if (background_retry || backfill_before || backfill_period < std::size(PERIODS)) {
+        if (prior.full) backfill_dates.full = true;
+        for (unsigned i = 0; i < prior.count; ++i) backfill_dates.add(prior.dates[i]);
+    }
+    const auto last = last_day(Request{});
+    if (backfill_dates.full || last != build_inventory.last || background_retry) backfill_period = 0;
+    else {
+        // Keep unfinished periods. All rolling windows share the same end.
+        for (unsigned i = 0; i < backfill_dates.count; ++i) {
+            const auto day = backfill_dates.dates[i];
+            if (day > last) continue;
+            while (backfill_period && last - day < PERIODS[backfill_period - 1]) --backfill_period;
+        }
+    }
+
+    background_retry = 0;
+    backfill_revision = current;
+    backfill_before = UINT16_MAX;
+    backfill_log = {};
+    build_inventory = {};
+    build_inventory.last = last;
+    build_inventory.revision = current;
+    auto &scope = build_inventory.scope;
+    scope = backfill_dates;
+    backfill_dates = {};
+    if (scope.full) {
         build_inventory.cursor = ordered_sessions;
         for (size_t i = 0; i < publication_count; ++i) {
             publications[i].counted_missing = false;
             publications[i].inventoried = false;
         }
-        backfill_log = {};
-    }
+    } else std::sort(scope.dates, scope.dates + scope.count);
+}
+
+bool enqueue_backfill(const SdStorage::Session &session) {
+    if (!backfill_enabled) return false;
+    if (background_retry && int32_t(millis() - background_retry) < 0) return false;
+    const uint32_t current = __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE);
+    if (background_retry || backfill_revision != current) start_backfill(current);
     // Warm passes can run entirely from RAM. Use the same CPU yield and
     // preemption checks as report builds even when no SD read blocks us.
     const auto started = millis();
@@ -5880,11 +5987,18 @@ bool enqueue_backfill(const SdStorage::Session &session) {
     // unknown date once its lookup or build has actually completed.
     uint16_t day = 0;
     bool needs_lookup = true;
-    const size_t remaining = backfill_before ? visible_sessions(backfill_before) : 0;
+    const auto &scope = build_inventory.scope;
+    const size_t remaining = !backfill_before ? 0 : scope.full ? visible_sessions(backfill_before) :
+        std::lower_bound(scope.dates, scope.dates + scope.count, backfill_before) - scope.dates;
     for (size_t end = remaining; end;) {
         if (pause()) return true;
-        const auto candidate = index[day_order[--end]].day;
+        --end;
+        const auto candidate = scope.full ? index[day_order[end]].day : scope.dates[end];
         if (candidate == backfill_before) continue;
+        if (!scope.full && !sessions_between(candidate, candidate).size()) {
+            backfill_before = candidate;
+            continue;
+        }
         const auto *entry = publication_entry(candidate, 0, false);
         const bool known = entry && entry->inventoried;
         if (!known || entry->counted_missing) {
@@ -5899,7 +6013,7 @@ bool enqueue_backfill(const SdStorage::Session &session) {
         // A period can reuse a finished day slot. Start it on the next
         // turn if this one just consumed the last batch of ready days.
         if (remaining) return true;
-        if (!last_day(Request{})) backfill_period = sizeof(PERIODS) / sizeof(PERIODS[0]);
+        if (!build_inventory.last) backfill_period = std::size(PERIODS);
     }
     if (!day && backfill_period >= sizeof(PERIODS) / sizeof(PERIODS[0])) return false;
     if (!dataset(session)) return false;
@@ -6007,10 +6121,13 @@ bool work_turn() {
         (unreadable_sources.data != __atomic_load_n(&data_revision, __ATOMIC_ACQUIRE) ||
          unreadable_sources.sources != EdfCatalog::Sources::revision() ||
          unreadable_sources.card != SdStorage::card_epoch() || unreadable_sources.mount != mount_at_start)) {
-        for (size_t i = 0; i < index_count; ++i) index[i].unreadable_file = 0;
+        for (size_t i = 0; i < index_count; ++i) {
+            if (!index[i].unreadable_file) continue;
+            index[i].unreadable_file = 0;
+            recheck_date(index[i].day);
+        }
         unreadable_sources = {};
         backfill_revision = 0;
-        backfill_before = UINT16_MAX;
         background_retry = 0;
         __atomic_add_fetch(&cache_generation, 1, __ATOMIC_RELEASE);
         __atomic_add_fetch(&eviction_generation, 1, __ATOMIC_RELEASE);
@@ -6155,8 +6272,7 @@ bool work_turn() {
         return false;
     }
     if (!job && !space_cleanup.pending && !dirty() && !index_commit_pending && !retired_index.bytes && !index_cleanup_pending() && !artifact_cleanup_pending() && !legacy_cleanup_pending() && published_index_artifacts == status.artifact_revision &&
-        (!backfill_enabled || (!backfill_before && backfill_period >= sizeof(PERIODS) / sizeof(PERIODS[0])) ||
-        (background_retry && int32_t(millis() - background_retry) < 0))) { session.end(); publish(State::Ready); return false; }
+        !backfill_pending) { session.end(); publish(State::Ready); return false; }
     session.set_io_observer(observe_report_io, job);
     if (!session.begin(before ? SdStorage::Access::ReadOnly : SdStorage::Access::Background, nullptr, before)) {
         maintenance_wait("storage_busy");
