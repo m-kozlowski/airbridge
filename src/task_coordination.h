@@ -46,7 +46,7 @@ struct ReportActivity {
 // grant it. Do not retain this view across an SD turn or a network wait.
 struct Activity {
     ReportActivity reports;
-    bool live, recording, exporting, requested, updating, checking;
+    bool live, recording, exporting, requested, updating, checking, post_therapy;
 
     bool foreground(bool respect_pending) const {
         return live || recording || (respect_pending && reports.foreground_pending);
@@ -58,13 +58,13 @@ struct Activity {
         if (recording) return "waiting_recorder";
         if (live) return "waiting_live";
         if (requested) return "waiting_export";
+        if (post_therapy) return "waiting_post_therapy";
         return reports.delay(within_budget, startup);
     }
 };
 
-// A request in the export queue holds nothing. Only runnable work can
-// interrupt an automatic check. A manual check can get ahead of runnable
-// work, but neither side can enter a transfer held by the other.
+// A post-therapy sequence defers scheduled checks even between grants.
+// Only the transfer itself reserves the network against manual checks.
 class Runtime {
 public:
     enum class Operation { ScheduledCheck, ManualCheck, Firmware };
@@ -72,7 +72,8 @@ public:
     Activity activity(ReportActivity reports = {}) const {
         const auto bits = state.load();
         return {reports, bool(bits & Live), bool(bits & Recording), bool(bits & Transfer),
-                bool(bits & (Demand | Transfer)), bool(bits & Update), bool(bits & Check)};
+                bool(bits & (Demand | Transfer)), bool(bits & Update), bool(bits & Check),
+                bool(bits & PostTherapy)};
     }
 
     bool export_ready() const { return activity().requested; }
@@ -83,13 +84,23 @@ public:
     void live(bool active) { publish(Live, active); }
     void recording(bool active) { publish(Recording, active); }
 
+    // Queue entries are counted before send. The worker publishes the
+    // selected destinations before dropping the queue claim. Neither
+    // representation holds SD or prevents preparing a report.
+    void queue_post() { state.fetch_add(QueuedPost); }
+    void dequeue_post() { state.fetch_sub(QueuedPost); }
+    void post_slots(bool pending) {
+        if (pending) state.fetch_or(PostSlots);
+        else state.fetch_and(~PostSlots);
+    }
+
     // Only the export worker calls these. Publish demand even when the
     // update wins the race so that the next HTTPS checkpoint sees it.
     bool try_export(bool ready) {
         uint32_t current = state.load();
         do {
             if (current & (Transfer | Live | Recording)) return false;
-            uint32_t next = current & (Update | Check);
+            uint32_t next = current & ~Demand;
             if (ready) next |= Demand;
             if (!(current & Update)) next |= Transfer;
             if (state.compare_exchange_weak(current, next)) return next & Transfer;
@@ -103,7 +114,7 @@ public:
     // Update starts and releases are serialized by the OTA owner.
     bool try_update(Operation operation) {
         const uint32_t blocked = Update | Transfer | Recording |
-            (operation == Operation::ScheduledCheck ? Demand | Live : 0u);
+            (operation == Operation::ScheduledCheck ? Demand | Live | PostTherapy : 0u);
         const uint32_t claim = operation == Operation::Firmware ? Update : Update | Check;
         uint32_t current = state.load();
         while (!(current & blocked)) {
@@ -126,6 +137,11 @@ public:
 
 private:
     static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8, Live = 16, Recording = 32;
+
+    // The upper bits count entries in the four-place export queue plus
+    // a producer between reservation and send.
+    static constexpr uint32_t PostSlots = 64, QueuedPost = 128;
+    static constexpr uint32_t PostTherapy = PostSlots | ~(QueuedPost - 1);
 
     static void released() {
         if (auto notify = resume_reports.load()) notify();

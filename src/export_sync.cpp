@@ -1313,6 +1313,12 @@ struct Dispatcher {
     size_t next = 0;
     bool recount = false;  // Finish counting new recordings before resuming idle work.
 
+    void publish_post(const TaskCoordination::ExportConditions &state) const {
+        const bool pending = state.can_sync() && std::any_of(std::begin(transfers), std::end(transfers),
+            [](const auto &s) { return s.pending && s.request.kind == RequestKind::PostTherapy; });
+        TaskCoordination::runtime.post_slots(pending);
+    }
+
     void submit(const Request &request) {
         if (generation_aborted(request.generation)) return;
         coordinator.idle = false;
@@ -1339,7 +1345,9 @@ struct Dispatcher {
                 engine.set_state(State::Pending);
             }
         }
-        check_waiting_exports(export_conditions());
+        const auto state = export_conditions();
+        if (request.kind == RequestKind::PostTherapy) publish_post(state);
+        check_waiting_exports(state);
     }
 
     void release() {
@@ -1364,7 +1372,9 @@ struct Dispatcher {
             if (!adapter.schedule.retry_pending()) export_progress[size_t(request.engine)].active = false;
             settle_request(request);
         }
+        const bool post = request.kind == RequestKind::PostTherapy;
         slot = {};
+        if (post) publish_post(export_conditions());
         release();
     }
 
@@ -1517,6 +1527,7 @@ struct Dispatcher {
         }
         if (!xQueueReceive(request_queue, &command, 0)) return false;
         submit(command);
+        if (command.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
         return true;
     }
 
@@ -1542,6 +1553,7 @@ struct Dispatcher {
         const auto checked = millis();
         uint32_t wait_ms = UINT32_MAX;
         const auto state = scheduling_conditions();
+        if (!active) publish_post(state);
         TransferSlot *chosen = nullptr, *check = nullptr;
         bool pending = false, preparation_wait = false;
         for (size_t i = 0; i < size_t(Engine::Count); ++i) {
@@ -1680,7 +1692,12 @@ void init() {
 
 void therapy_started() {
     const uint32_t generation = __atomic_add_fetch(&abort_generation, 1, __ATOMIC_ACQ_REL);
-    if (request_queue) xQueueReset(request_queue);
+    // Account for each discarded post, including an STR-only request.
+    Request dropped;
+    while (request_queue && xQueueReceive(request_queue, &dropped, 0)) {
+        if (dropped.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
+    }
+    TaskCoordination::runtime.post_slots(false);
     request_backlog_refresh();
     for (const auto &engine : engines) {
         portENTER_CRITICAL(engine.published.mux);
@@ -1729,12 +1746,14 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
     }
     if (!targets) return true;
     if (targets > 1) request.engine = Engine::Count;
+    TaskCoordination::runtime.queue_post();
     if (!request_aborted(request) && xQueueSend(request_queue, &request, 0) == pdTRUE) {
         publish_change();
         TaskCoordination::changed();
         return true;
     }
 
+    TaskCoordination::runtime.dequeue_post();
     for (const auto &engine : engines) {
         const auto prior = previous[size_t(engine.id)];
         if (prior == State::Unsupported) continue;
