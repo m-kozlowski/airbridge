@@ -29,6 +29,7 @@ constexpr Operation retry_sync{Action::Sync, RequestKind::Retry, Priority::Urgen
 
 constexpr Operation smb_operations[] = {
     manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_oximetry,
+    {Action::Reconcile, RequestKind::Maintenance, Priority::Maintenance, false, true, true, 86400000UL},
 };
 constexpr Operation sleephq_operations[] = {
     manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_oximetry, retry_sync,
@@ -72,7 +73,8 @@ constexpr Registry registry{
      [](const auto &cfg) { return !cfg.smb_endpoint.isEmpty(); },
      {smb_status, smb_status_mux, "SMB", &AirBridgeConfig::smb_endpoint}, check_smb,
      [](TransferSlot &slot) { return run_logged(slot, start_smb, get_status); },
-     {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All, true}}},
+     {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All, true,
+      &smb_verification}}},
     Destination<SleepHqInventory>{{Engine::SleepHq, Config::Section::SleepHq, sleephq_operations,
      &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy,
      [](const auto &cfg) { return !cfg.sleephq_client_id.isEmpty() && !cfg.sleephq_client_secret.isEmpty(); },

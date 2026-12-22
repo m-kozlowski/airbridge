@@ -1364,8 +1364,8 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
     return false;
 }
 
-// Maintenance is opt-in. A completed attempt starts a new interval,
-// including a failed attempt. Interruptions restart just the quiet time.
+// A persistent schedule uses the last successful walk on this card.
+// Interruptions restart the quiet time.
 static bool take_maintenance(Request &request, uint32_t &wait_ms) {
     constexpr uint32_t quiet_ms = 5 * 60 * 1000UL;
     const auto now = millis();
@@ -1378,10 +1378,15 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
         const auto cfg = engine.settings();
         if (work.inventory_paused || !cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
             !work.allows(engine.schedule, rule->reason, cfg.revision)) continue;
-        const uint32_t elapsed = now - work.maintained_ms;
-        if (work.maintained && elapsed < rule->interval_ms) {
-            wait_ms = std::min(wait_ms, rule->interval_ms - elapsed);
-            continue;
+        if (const auto *stamp = engine.schedule.verification) {
+            if (!stamp->current(cfg.revision, coordinator.mount) ||
+                !stamp->due(time(nullptr), rule->interval_ms, wait_ms)) continue;
+        } else if (work.maintained) {
+            const uint32_t elapsed = now - work.maintained_ms;
+            if (elapsed < rule->interval_ms) {
+                wait_ms = std::min(wait_ms, rule->interval_ms - elapsed);
+                continue;
+            }
         }
         due = true;
         if (!coordinator.maintenance_idle) coordinator.maintenance_since = now;

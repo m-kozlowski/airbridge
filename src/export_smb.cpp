@@ -182,6 +182,31 @@ static bool write_smb_marker(const char *, const char *path,
     return ExportRecords::write(storage, path, marker, marker_size);
 }
 
+MaintenanceStamp smb_verification;
+
+// Keep the successful walk in the account's banked root table. A
+// verification never substitutes for the individual upload receipts.
+static bool verification_stamp(const SmbConfig &config, uint32_t revision, uint32_t completed = 0) {
+    const auto mount = SdStorage::mount_revision();
+    if (!completed && smb_verification.current(revision, mount)) return true;
+    char directory[48], path[80];
+    if (!state_marker_path(config, "verify", directory, sizeof(directory), path, sizeof(path))) return false;
+    uint8_t marker[8] = {'A','B','S','V'};
+    if (completed) {
+        if (completed < MaintenanceStamp::MinEpoch || completed == UINT32_MAX) return false;
+        SdStorage::put_le32(marker + 4, completed);
+        if (!write_smb_marker(directory, path, marker, sizeof(marker))) return false;
+    } else {
+        size_t size = 0;
+        const auto result = ExportRecords::read(storage, path, marker, sizeof(marker), size);
+        if (result == ExportRecords::State::Failed) return false;
+        if (result == ExportRecords::State::Ready && size == sizeof(marker) && !memcmp(marker, "ABSV", 4))
+            completed = SdStorage::get_le32(marker + 4);
+    }
+    smb_verification = {revision, mount, completed, true};
+    return true;
+}
+
 static bool write_state_marker(const SmbConfig &config,
                                const EdfCatalog::Entry &entry) {
     char directory[48];
@@ -346,7 +371,8 @@ struct SmbFile {
                 }
                 Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] uploaded %s bytes=%llu\n", path,
                           static_cast<unsigned long long>(source.offset));
-            } else if (!rewrite && !archive && (!root || root->confirmed) && match) {
+            } else if (!rewrite && match && ((run.request && run.request->action == Action::Reconcile) ||
+                                             (!archive && (!root || root->confirmed)))) {
                 note_skipped();
             } else {
                 phase = Phase::Directory;
@@ -442,6 +468,7 @@ static bool snapshot_smb_config(SmbConfig &out,
     copy_text(out.endpoint, sizeof(out.endpoint), config.smb_endpoint.c_str());
     copy_text(out.user, sizeof(out.user), config.smb_user.c_str());
     copy_text(out.password, sizeof(out.password), config.smb_password.c_str());
+    out.daily_verify = config.smb_enabled && config.smb_auto_after_therapy && config.smb_daily_verify;
     return true;
 }
 
@@ -463,7 +490,7 @@ static bool walk_smb_recordings(uint32_t endpoint, bool count_only, Visit visit,
         if (!visit(file) || !current()) return false;
         ++pending;
         return true;
-    }, stop, cursor, &run.budget, saved)) return true;
+    }, stop, cursor, &run.budget, saved, !count_only && run.request->action == Action::Reconcile)) return true;
     if (run.storage_yielded && storage.valid()) run.budget.more = true;
     if (stale && cursor) *cursor = {};
     if (!stale || !storage.valid() || run_interrupted(run)) return false;
@@ -514,6 +541,7 @@ struct SmbTransfer final : TransferSteps {
     size_t buffer_size = 0;
     uint8_t *buffer = nullptr;
     const bool single = request.kind == RequestKind::PostTherapy;
+    const bool verifying = request.action == Action::Reconcile;
     bool roots = request.kind != RequestKind::Oximetry;
     uint32_t remaining = !roots ? 0 : single ? unsigned(request.entry.file_prefix[0] != 0) : catalog.entries;
     const uint32_t account = endpoint_hash(config);
@@ -591,7 +619,7 @@ struct SmbTransfer final : TransferSteps {
                 copy_text(error, sizeof(error), "source_changed");
                 return Step::Failed;
             }
-            if (!write_state_marker(config, entry)) {
+            if (!verifying && !write_state_marker(config, entry)) {
                 copy_text(error, sizeof(error), "state_marker_write");
                 return Step::Failed;
             }
@@ -636,7 +664,8 @@ struct SmbTransfer final : TransferSteps {
             closing = true;
             return Step::Next;
         }
-        if (!single && skip_complete_month(remaining, first, request.engine, account, catalog.generation, receipts)) {
+        if (!single && !verifying &&
+            skip_complete_month(remaining, first, request.engine, account, catalog.generation, receipts)) {
             --remaining;
             return Step::Next;
         }
@@ -656,8 +685,10 @@ struct SmbTransfer final : TransferSteps {
             ++waiting_sessions;
             return Step::Next;
         }
-        if (state_marker_exists(config, entry, single ? nullptr : &receipts)) return Step::Next;
-        invalidate_backlog_entry(ordinal, request.engine);
+        if (!verifying) {
+            if (state_marker_exists(config, entry, single ? nullptr : &receipts)) return Step::Next;
+            invalidate_backlog_entry(ordinal, request.engine);
+        }
         portENTER_CRITICAL(&smb_status_mux);
         copy_text(smb_status.current_day, sizeof(smb_status.current_day), entry.therapy_day);
         portEXIT_CRITICAL(&smb_status_mux);
@@ -676,18 +707,34 @@ struct SmbTransfer final : TransferSteps {
             return false;
         }
 
-        const Backlog completed = request.kind == RequestKind::Oximetry || request.kind == RequestKind::PostTherapy ? Backlog{} :
-            completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
         const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
+        if (verifying) {
+            EdfCatalog::Status current;
+            EdfCatalog::get_status(current);
+            if (!current.ready || current.generation != catalog.generation ||
+                files_revision != SdStorage::files_revision(SdStorage::FileScope::Export) ||
+                recordings.files != SdStorage::files_revision(SdStorage::FileScope::OximetryExport)) {
+                engine.set_state(State::Error, "source_changed");
+                return false;
+            }
+            if (!epoch || !verification_stamp(config, request.config_revision, epoch)) {
+                engine.set_state(State::Error, "state_marker_write");
+                return false;
+            }
+        }
+        const Backlog completed = verifying || request.kind == RequestKind::Oximetry ||
+            request.kind == RequestKind::PostTherapy ? Backlog{} :
+            completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
         portENTER_CRITICAL(&smb_status_mux);
-        smb_status.last_sync_epoch = epoch;
+        if (!verifying || smb_status.files_uploaded) smb_status.last_sync_epoch = epoch;
+        smb_status.maintenance = false;
         smb_status.current_day[0] = 0;
-        smb_status.backlog = completed;
+        if (!verifying) smb_status.backlog = completed;
         capture_run_outcome(smb_status.last_run, smb_status, true, epoch);
         __atomic_store_n(&smb_status.state, State::Idle, __ATOMIC_RELEASE);
         smb_status.last_error[0] = 0;
         portEXIT_CRITICAL(&smb_status_mux);
-        if (request.kind != RequestKind::Oximetry) {
+        if (!verifying && request.kind != RequestKind::Oximetry) {
             roots_pending = 0;
             roots_cached = completed.known;
             roots_endpoint = endpoint_hash(config);
@@ -790,11 +837,15 @@ uint32_t smb_retry_delay(const char *error, uint8_t attempt) {
 
 void SmbInventory::invalidate_files() {
     roots_cached = false;
+    smb_verification = {};
 }
 
 bool SmbInventory::configure() {
     if (!snapshot_smb_config(cpap.config, total.config_revision, total.error, sizeof(total.error), false)) return false;
     account = endpoint_hash(cpap.config);
+    if (!cpap.config.daily_verify) smb_verification = {};
+    else if (!verification_stamp(cpap.config, total.config_revision))
+        Log::logf(CAT_EXPORT, LOG_WARN, "[SMB] Could not read last verification time\n");
     return true;
 }
 

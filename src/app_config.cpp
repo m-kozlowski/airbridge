@@ -107,6 +107,7 @@ static const KVEntry kv_table[] = {
     KV_U16("udp_oxi_port", "udp_oxi_port", udp_oxi_port, 8025, Oximetry),
     KV_BOOL("smb_enabled", "smb_enable", smb_enabled, false, Smb),
     KV_BOOL("smb_auto_after_therapy", "smb_auto", smb_auto_after_therapy, true, Smb, "0=Manual", "1=Automatic"),
+    KV_BOOL("smb_daily_verify", "smb_verify", smb_daily_verify, false, Smb),
     KV_STR("smb_endpoint", "smb_ep", smb_endpoint, "", Smb),
     KV_STR("smb_user", "smb_user", smb_user, "", Smb),
     KV_SECRET("smb_password", "smb_pass", smb_password, "", Smb),

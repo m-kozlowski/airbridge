@@ -10,6 +10,7 @@ struct SmbConfig {
     char endpoint[161];
     char user[aircannect::AC_STORAGE_SMB_USER_MAX];
     char password[aircannect::AC_STORAGE_SMB_PASSWORD_MAX];
+    bool daily_verify;
 };
 
 struct RootFileState {
@@ -55,6 +56,7 @@ struct SmbInventory final : MonthlyTarget {
 };
 
 extern Status smb_status;
+extern MaintenanceStamp smb_verification;
 extern portMUX_TYPE smb_status_mux;
 ConnectionCheck *check_smb(RunContext &);
 bool start_smb(TransferSlot &);

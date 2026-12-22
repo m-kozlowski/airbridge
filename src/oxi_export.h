@@ -323,7 +323,7 @@ struct SmbCursor {
 template<class Visit, class Stop>
 bool walk_smb(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop,
               SmbCursor *resume = nullptr, ExportSync::LocalBudget *budget = nullptr,
-              SmbListings *saved = nullptr) {
+              SmbListings *saved = nullptr, bool verify_remote = false) {
     using namespace OxiArchive;
     SmbCursor local;
     auto &cursor = resume ? *resume : local;
@@ -334,8 +334,10 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
         auto *mem=aircannect::Memory::alloc_large(sizeof(Work),sizeof(Work)<=4096);
         if (!mem) return false;
         progress.reset(new(mem) Work{});
-        progress->begin(sd,account,Progress::SmbPolicy,&pending_from);
-        progress->release_changes();
+        if (!verify_remote) {
+            progress->begin(sd,account,Progress::SmbPolicy,&pending_from);
+            progress->release_changes();
+        }
     }
     ExportRecords::Batch receipts(sd);
     auto &month = progress->month;
@@ -372,6 +374,10 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             bool eligible;
             if (!inspect(sd,source,name,kind,false,f,eligible)) return false;
             if (!eligible) { complete=false; continue; }
+            if (verify_remote) {
+                if (!visit(f)) return false;
+                continue;
+            }
             File::Stamp confirmed{};
             const auto path = f.receipt + ".done";
             const auto receipt = check_only ? month.find(sd,source,name,path,confirmed) : read(sd,path,confirmed,&receipts);
@@ -418,6 +424,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             cursor.date=0;
         }
     }
+    if (verify_remote) return !stop();
     const bool already_counted = check_only && !progress->full && progress->checkpoint.generation==progress->generation;
     return !stop() && progress->finish(sd,account,already_counted,pending_from!=0);
 }

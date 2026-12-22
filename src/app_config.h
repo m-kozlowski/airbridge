@@ -63,6 +63,7 @@ struct AirBridgeConfig {
 
     bool        smb_enabled;
     bool        smb_auto_after_therapy;
+    bool        smb_daily_verify;
     String      smb_endpoint;       // //host/share/optional/path
     String      smb_user;
     String      smb_password;

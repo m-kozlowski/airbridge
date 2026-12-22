@@ -122,6 +122,26 @@ struct RetryHooks {
 enum class PostScope : uint8_t { None, Session, SessionAndStr };
 enum class OximetryScope : uint8_t { None, All, Selected };
 
+// Loaded by the destination under its inventory's SD grant. A missing
+// receipt is due immediately. Disabled or unreadable schedules stay idle.
+struct MaintenanceStamp {
+    static constexpr uint32_t MinEpoch = 1609459200; // 2021-01-01 UTC
+    uint32_t revision = 0, mount = 0, epoch = 0;
+    bool loaded = false;
+
+    bool current(uint32_t config, uint32_t media) const {
+        return loaded && revision == config && mount == media;
+    }
+
+    bool due(int64_t now, uint32_t interval_ms, uint32_t &wait_ms) const {
+        if (now < MinEpoch) return false;
+        const int64_t left = (int64_t(epoch) - now) * 1000 + interval_ms;
+        if (!epoch || left <= 0) return true;
+        wait_ms = std::min<int64_t>(wait_ms, std::min<int64_t>(left, interval_ms));
+        return false;
+    }
+};
+
 struct Schedule {
     PostScope post;
     uint32_t (*retry_delay)(const char *error, uint8_t attempt);
@@ -129,6 +149,7 @@ struct Schedule {
     const RetryHooks *retry = nullptr;
     OximetryScope oximetry = OximetryScope::None;
     bool sync_confirms_readiness = false;
+    const MaintenanceStamp *verification = nullptr;
 
     bool retry_pending() const { return retry && retry->job.pending; }
 };
@@ -193,15 +214,16 @@ struct IdleBackfill {
 
     void completed(const Schedule &policy, const Request &request, bool success,
                    bool interrupted, bool supplement, const char *error, uint32_t now) {
-        if (request.kind == RequestKind::Maintenance) {
+        const bool maintenance = request.kind == RequestKind::Maintenance;
+        if (maintenance && !policy.verification) {
             if (!interrupted && revision == request.config_revision) {
                 maintained = true;
                 maintained_ms = now;
             }
             return;
         }
-        if (request.action == Action::Reconcile) return;
-        const bool full = request.action == Action::Sync && request.kind != RequestKind::PostTherapy &&
+        if (!maintenance && request.action == Action::Reconcile) return;
+        const bool full = !maintenance && request.action == Action::Sync && request.kind != RequestKind::PostTherapy &&
             request.kind != RequestKind::Oximetry && !request.entry.therapy_day[0] && !supplement;
         const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
         if (revision != request.config_revision) *this = {};
