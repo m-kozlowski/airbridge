@@ -8,6 +8,8 @@
 
 #if AB_STORAGE_HAS_SDCARD
 
+#include "export_schedule.h"
+
 #include <algorithm>
 #include <atomic>
 #include <Arduino.h>
@@ -65,27 +67,6 @@ constexpr uint16_t EXPORT_TASK_STACK = 12 * 1024;
 static const char *const SESSION_SUFFIXES[] = {"BRP", "PLD", "SAD", "EVE", "CSL"};
 static const char *const ROOT_FILES[] = {"/Identification.tgt", "/Identification.crc", "/STR.edf"};
 
-enum class RequestKind : uint8_t {
-    PostTherapy,
-    Manual,
-    Startup,
-    IdleBackfill,
-    Oximetry,
-    Retry,
-};
-
-struct Request {
-    RequestKind kind;
-    Engine engine;
-    Action action;
-    EdfCatalog::Entry entry;
-    uint32_t generation;
-    uint32_t config_revision;
-    uint32_t queued_ms;
-    char from_day[9];
-    char to_day[9];
-};
-
 struct ExportProgress {
     aircannect::JobProgressWatch watch;
     uint32_t generation = 0, config_revision = 0, queued_ms = 0;
@@ -120,6 +101,22 @@ struct RunContext {
 
 enum class RunResult : uint8_t { Finished, Yielded };
 
+// Bind all publication fields and their lock as one unit. An adapter
+// cannot accidentally report a failed run in another destination's slot.
+struct EndpointStatus {
+    State &state;
+    CheckStatus &check;
+    Activity &activity;
+    RunOutcome &outcome;
+    Backlog &backlog;
+    portMUX_TYPE *mux;
+
+    template<class T>
+    constexpr EndpointStatus(T &owner, portMUX_TYPE &lock)
+        : state(owner.state), check(owner.check), activity(owner.activity),
+          outcome(owner.last_run), backlog(owner.backlog), mux(&lock) {}
+};
+
 struct EngineAdapter {
     Engine id;
     Config::Section section;
@@ -127,23 +124,30 @@ struct EngineAdapter {
     bool AirBridgeConfig::*enabled;
     bool AirBridgeConfig::*automatic;
     bool (*configured)();
-    State *state;
-    CheckStatus *check;
-    portMUX_TYPE *mux;
+    EndpointStatus published;
     void (*set_state)(State, const char *);
     bool (*check_connection)(RunContext &, char *, size_t);
     RunResult (*run)(const Request &);
+    Schedule schedule;
+    bool (*inventory)();
+
+    bool automatic_enabled() const {
+        const auto &cfg = Config::get();
+        return cfg.*enabled && cfg.*automatic;
+    }
+
+    bool accepts_post(const EdfCatalog::Entry &entry) const {
+        return (entry.file_prefix[0] || schedule.standalone_str) && automatic_enabled();
+    }
 
     bool supports(Action action) const {
         return action <= Action::Repair && (actions & (1u << unsigned(action)));
     }
 };
 
-extern const EngineAdapter engines[];
+extern const EngineAdapter engines[size_t(Engine::Count)];
 static const EngineAdapter *engine_adapter(Engine id) {
-    for (size_t i = 0; i < size_t(Engine::Count); ++i)
-        if (engines[i].id == id) return &engines[i];
-    return nullptr;
+    return id < Engine::Count ? &engines[size_t(id)] : nullptr;
 }
 
 struct SmbConfig {
@@ -188,43 +192,8 @@ static uint32_t roots_pending = 0;
 static uint32_t roots_endpoint = 0;
 static uint32_t roots_catalog_generation = 0;
 
-// Only export_task mutates retry policy; published timing lives in its status.
-struct SleepHqRetry {
-    static constexpr uint32_t HeapCheckMs = 10000;
-
-    uint32_t config_revision;
-    uint32_t due_ms;
-    uint8_t attempt;
-    bool waiting_for_heap;
-    bool pending;
-    bool blocked;
-    bool supplement;
-    char therapy_day[9];
-    Action action;
-    char from_day[9];
-    char to_day[9];
-};
-static SleepHqRetry sleephq_retry = {};
-// Owned by export_task. The catalog and receipts survive restart.
-struct IdleBackfill {
-    bool check_on_start = false;
-    bool pending = false;
-    bool blocked = false;
-    uint8_t attempts = 0;
-    uint32_t revision = 0;
-    uint32_t delay_ms = 0;
-    uint32_t since_ms = 0;
-
-    bool due(uint32_t now, uint32_t &wait_ms) const {
-        const uint32_t elapsed = now - since_ms;
-        if (elapsed >= delay_ms) return true;
-        wait_ms = std::min(wait_ms, delay_ms - elapsed);
-        return false;
-    }
-};
-static IdleBackfill backfill[size_t(Engine::Count)];
-static bool backfill_idle = false;
-static uint32_t startup_until = 0;
+static ExportRetry sleephq_retry = {};
+static Coordinator coordinator;
 
 // Worker-owned diagnostics survive cooperative retries without retaining I/O.
 static ExportProgress export_progress[size_t(Engine::Count)];
@@ -278,67 +247,57 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
                                    Request &selected) {
     if (request.kind == RequestKind::PostTherapy) {
         if (request.engine != Engine::Count && request.engine != engine.id) return false;
-        if (!(Config::get().*engine.enabled && Config::get().*engine.automatic)) return false;
+        if (!engine.accepts_post(request.entry)) return false;
     } else if (request.engine != engine.id) return false;
     selected = request;
     selected.engine = engine.id;
     if (request.kind == RequestKind::PostTherapy)
         selected.config_revision = Config::revision(engine.section);
-    if (engine.id == Engine::Smb && selected.kind != RequestKind::Manual &&
-        backfill[size_t(Engine::Smb)].blocked &&
-        backfill[size_t(Engine::Smb)].revision == selected.config_revision) return false;
-    // A therapy stop takes priority over backoff. Permanent errors still need manual intervention.
-    return engine.id != Engine::SleepHq || selected.kind == RequestKind::Manual ||
-        selected.kind == RequestKind::Retry ||
-        sleephq_retry.config_revision != selected.config_revision ||
-        (!sleephq_retry.blocked && (!sleephq_retry.pending || selected.kind == RequestKind::PostTherapy));
+    return coordinator.backfill[size_t(engine.id)].allows(engine.schedule, selected.kind, selected.config_revision);
 }
 
-static void check_waiting_exports() {
-    const bool standby = AirSenseState::device_standby();
-    const bool local = SdStorage::local_access_allowed();
-    const bool network = WiFi.status() == WL_CONNECTED;
-    const bool readers = SdStorage::waiting_for_readers();
+static TaskCoordination::ExportConditions export_conditions() {
+    return {AirSenseState::device_standby(), SdStorage::local_access_allowed(),
+            WiFi.status() == WL_CONNECTED, SdStorage::waiting_for_readers(), SdStorage::mounted()};
+}
+
+static void check_waiting_exports(const TaskCoordination::ExportConditions &conditions) {
+    const char *wait = conditions.wait();
     for (auto &progress : export_progress) {
         if (!progress.active || !progress.queued) continue;
         if (progress.config_revision != Config::revision(engine_adapter(progress.engine)->section)) {
             progress.active = false;
             continue;
         }
-        note_export_progress(progress, "admission",
-            !standby ? "standby" : !local ? "usb" : !network ? "network" : readers ? "sd_reader_wait" : "export_queue",
-            !standby || !local || !network || readers);
+        note_export_progress(progress, "admission", wait ? wait : "export_queue", wait != nullptr);
     }
 }
 
 static void initialize_export_progress(const Request &request) {
-    for (size_t i = 0; i < size_t(Engine::Count); ++i) {
-        const auto &engine = engines[i];
+    for (const auto &engine : engines) {
         Request selected;
         if (!select_export_request(request, engine, selected)) continue;
         begin_export_progress(selected).queued = true;
     }
-    check_waiting_exports();
+    check_waiting_exports(export_conditions());
 }
 
 static void check_export_progress(RunContext &run, const char *wait_reason = nullptr,
                                   const SdStorage::IoEvent *io_event = nullptr) {
-    check_waiting_exports();
+    auto conditions = export_conditions();
+    check_waiting_exports(conditions);
     if (!run.progress) return;
-    const bool standby = AirSenseState::device_standby();
-    const bool local = SdStorage::local_access_allowed();
-    const bool network = WiFi.status() == WL_CONNECTED;
-    const bool actual_sd_wait = io_event && *io_event == SdStorage::IoEvent::Waiting;
-    // A queued request's cause is more precise than another reader's wait or
-    // the network state observed while this local SD operation is blocked.
-    const bool readers = io_event ? *io_event == SdStorage::IoEvent::WaitingForReader : SdStorage::waiting_for_readers();
+    // The SD owner knows whether this particular operation is waiting on
+    // a reader. A loss of Wi-Fi cannot explain a stalled local operation.
+    if (io_event) conditions.readers = *io_event == SdStorage::IoEvent::WaitingForReader;
+    if (io_event && *io_event == SdStorage::IoEvent::Waiting) conditions.online = true;
+    const auto *reason = conditions.wait(wait_reason);
     aircannect::JobProgressPoint point;
     const auto *source = run.sleephq_progress;
     if (source) point = {run.progress_step + source->checkpoint_step, source->checkpoint_units};
     note_export_progress(*run.progress, source && source->phase ? source->phase : run.progress->phase,
-        !standby ? "standby" : !local ? "usb" : wait_reason ? wait_reason :
-        !network ? "network" : readers ? "sd_reader_wait" : run.storage_yielded ? "storage_busy" : "working",
-        !standby || !local || readers || (!network && !actual_sd_wait), source ? &point : nullptr,
+        reason ? reason : run.storage_yielded ? "storage_busy" : "working",
+        conditions.wait() != nullptr, source ? &point : nullptr,
         source ? source->file : nullptr);
 }
 
@@ -356,8 +315,8 @@ static void publish_change() {
 static void set_check(Engine id, uint32_t generation, CheckState state, uint32_t revision,
                       const char *error = "") {
     const auto &engine = *engine_adapter(id);
-    portMUX_TYPE *mux = engine.mux;
-    CheckStatus &check = *engine.check;
+    portMUX_TYPE *mux = engine.published.mux;
+    CheckStatus &check = engine.published.check;
     portENTER_CRITICAL(mux);
     if (generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
         portEXIT_CRITICAL(mux);
@@ -379,10 +338,8 @@ static bool generation_aborted(uint32_t generation) {
 static bool request_aborted(const Request &request) {
     if (generation_aborted(request.generation)) return true;
     if (request.kind == RequestKind::PostTherapy && request.engine == Engine::Count) {
-        for (size_t i = 0; i < size_t(Engine::Count); ++i) {
-            const auto &engine = engines[i];
-            if (Config::get().*engine.enabled && Config::get().*engine.automatic)
-                return false;
+        for (const auto &engine : engines) {
+            if (engine.accepts_post(request.entry)) return false;
         }
         return true;
     }
@@ -404,8 +361,9 @@ static void copy_text(char *dst, size_t capacity, const char *src) {
 
 static void publish_activity(Engine engine, const char *phase, const char *wait,
                              const char *file) {
-    auto &activity = engine == Engine::Smb ? status.activity : sleephq_status.activity;
-    auto *mux = engine == Engine::Smb ? &status_mux : &sleephq_status_mux;
+    const auto &adapter = *engine_adapter(engine);
+    auto &activity = adapter.published.activity;
+    auto *mux = adapter.published.mux;
     const bool file_phase = !strcmp(phase, "upload") || !strcmp(phase, "attach") ||
         !strcmp(phase, "hash") || !strcmp(phase, "root_inventory") ||
         !strcmp(phase, "file_inventory") || !strcmp(phase, "file_complete");
@@ -443,18 +401,17 @@ static void set_sleephq_state(State state, const char *error = nullptr) {
 }
 
 static void settle_request(const Request &request) {
-    for (size_t i = 0; i < size_t(Engine::Count); ++i) {
-        const auto &engine = engines[i];
+    for (const auto &engine : engines) {
         if (request.engine != Engine::Count && request.engine != engine.id) continue;
-        auto &progress = export_progress[i];
+        auto &progress = export_progress[size_t(engine.id)];
         if (progress.queued && progress.queued_ms == request.queued_ms &&
             progress.generation == request.generation) {
             progress.queued = false;
             progress.active = false;
         }
-        portENTER_CRITICAL(engine.mux);
-        if (*engine.state == State::Pending) *engine.state = State::Idle;
-        portEXIT_CRITICAL(engine.mux);
+        portENTER_CRITICAL(engine.published.mux);
+        if (engine.published.state == State::Pending) engine.published.state = State::Idle;
+        portEXIT_CRITICAL(engine.published.mux);
     }
     publish_change();
 }
@@ -1359,11 +1316,6 @@ static bool snapshot_sleephq_config(SleepHqSync::Config &out,
     return true;
 }
 
-static uint32_t export_retry_delay(uint8_t attempt) {
-    constexpr uint32_t delays[] = {15 * 60 * 1000UL, 60 * 60 * 1000UL, 6 * 60 * 60 * 1000UL};
-    return delays[attempt < 3 ? attempt : 2];
-}
-
 static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt) {
     bool retryable = false;
     if (strncmp(error, "http_", 5) == 0) {
@@ -1421,7 +1373,7 @@ static void sleephq_failed(const char *error, const SleepHqSync::Progress &progr
                            const char *request = "") {
     sleephq_retry.waiting_for_heap = !strcmp(error, "tls_heap_guard");
     const uint32_t delay_ms = sleephq_retry.waiting_for_heap
-        ? SleepHqRetry::HeapCheckMs : sleephq_retry_delay(error, sleephq_retry.attempt);
+        ? ExportRetry::HeapCheckMs : sleephq_retry_delay(error, sleephq_retry.attempt);
     if (delay_ms && !sleephq_retry.waiting_for_heap && sleephq_retry.attempt < UINT8_MAX)
         ++sleephq_retry.attempt;
     sleephq_retry.blocked = !delay_ms;
@@ -1753,23 +1705,8 @@ static bool smb_transport_failure(const char *error) {
            !strcmp(error, "host_not_resolved");
 }
 
-static void finish_startup_check(const Request &request, bool success, const char *error) {
-    auto &work = backfill[size_t(request.engine)];
-    if (!work.check_on_start || work.revision != request.config_revision) return;
-    if (success) {
-        work.check_on_start = work.blocked = false;
-        work.delay_ms = work.attempts = 0;
-        return;
-    }
-    if (request.kind != RequestKind::Startup || WiFi.status() != WL_CONNECTED) return;
-    const bool heap = !strcmp(error, "tls_heap_guard");
-    work.since_ms = millis();
-    if (heap) work.delay_ms = SleepHqRetry::HeapCheckMs;
-    else if (request.engine == Engine::Smb)
-        work.delay_ms = smb_transport_failure(error) ? export_retry_delay(work.attempts) : 0;
-    else work.delay_ms = sleephq_retry_delay(error, work.attempts);
-    work.blocked = !work.delay_ms;
-    if (!heap && !work.blocked && work.attempts < 2) ++work.attempts;
+static uint32_t smb_retry_delay(const char *error, uint8_t attempt) {
+    return smb_transport_failure(error) ? export_retry_delay(attempt) : 0;
 }
 
 static void run_check(const Request &request) {
@@ -1802,7 +1739,10 @@ static void run_check(const Request &request) {
     if (run_aborted(&run)) {
         success = false;
         copy_text(error, sizeof(error), "preempted");
-    } else finish_startup_check(request, success, error);
+    } else {
+        coordinator.backfill[size_t(engine.id)].checked(engine.schedule, request, success,
+                                             WiFi.status() == WL_CONNECTED, error, millis());
+    }
     set_check(request.engine, request.generation, success ? CheckState::Passed : CheckState::Failed,
               request.config_revision, success ? "" : error[0] ? error : "check_failed");
     __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
@@ -1880,13 +1820,13 @@ static void count_oximetry(Backlog &b, Engine engine, uint32_t account, const ch
 
 static bool take_oximetry_request(Request &request) {
     if (!AirSenseState::device_standby()) return false;
-    for (size_t i = 0; i < size_t(Engine::Count); ++i) {
-        const auto &engine = engines[i];
+    for (const auto &engine : engines) {
+        const auto i = size_t(engine.id);
         const auto config = Config::revision(engine.section);
-        if (backfill[i].check_on_start || !ox_queue.pending[i] ||
+        if (coordinator.backfill[i].check_on_start || !ox_queue.pending[i] ||
             (ox_queue.sent[i] && ox_queue.requested[i] == ox_queue.observed && ox_queue.config[i] == config) ||
-            !(Config::get().*engine.enabled && Config::get().*engine.automatic)) continue;
-        if (engine.id == Engine::SleepHq && (sleephq_retry.pending || sleephq_retry.blocked)) continue;
+            !engine.automatic_enabled()) continue;
+        if (!coordinator.backfill[i].allows(engine.schedule, RequestKind::Oximetry, config)) continue;
         ox_queue.requested[i] = ox_queue.observed;
         ox_queue.config[i] = config;
         ox_queue.sent[i] = true;
@@ -2255,10 +2195,9 @@ static bool refresh_backlog() {
 }
 
 template <typename T>
-static void publish_run_outcome(const T &result, bool success) {
-    constexpr bool shq = std::is_same<T, SleepHqStatus>::value;
-    auto *mux = shq ? &sleephq_status_mux : &status_mux;
-    auto &finished = shq ? sleephq_status.last_run : status.last_run;
+static void publish_run_outcome(const EngineAdapter &engine, const T &result, bool success) {
+    auto *mux = engine.published.mux;
+    auto &finished = engine.published.outcome;
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(mux);
     capture_run_outcome(finished, result, success, epoch);
@@ -2268,42 +2207,13 @@ static void publish_run_outcome(const T &result, bool success) {
 
 static void record_backfill_outcome(const Request &request, bool success, bool interrupted,
                                     bool supplement, const char *error) {
-    auto &work = backfill[size_t(request.engine)];
+    auto &work = coordinator.backfill[size_t(request.engine)];
     const auto &engine = *engine_adapter(request.engine);
-    if (!(Config::get().*engine.enabled && Config::get().*engine.automatic)) return;
-    const bool full = request.action == Action::Sync && request.kind != RequestKind::PostTherapy &&
-        request.kind != RequestKind::Oximetry && !request.entry.therapy_day[0] &&
-        !supplement;
-    const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
-    if (work.revision != request.config_revision) work = {};
-    work.revision = request.config_revision;
-    if (interrupted) {
-        if (post) work.pending = true;
-        return;
-    }
-    if (request.engine == Engine::Smb && !success && !strcmp(error, "smb_access_denied")) {
-        work.pending = true;
-        work.blocked = true;
-        return;
-    }
-    if (!full && !post) return;
-    work.check_on_start = false;
-    work.pending = !full || !success;
-    work.blocked = false;
-    if (request.engine == Engine::Smb && !success) {
-        if (!smb_transport_failure(error)) {
-            work.pending = false;
-            return;
-        }
-        work.delay_ms = export_retry_delay(work.attempts);
-        if (work.attempts < 2) ++work.attempts;
-        Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] Backfill deferred %lus: %s\n",
-                  (unsigned long)(work.delay_ms / 1000), error);
-    } else {
-        work.delay_ms = 0;
-        work.attempts = 0;
-    }
-    work.since_ms = millis();
+    if (!engine.automatic_enabled()) return;
+    work.completed(engine.schedule, request, success, interrupted, supplement, error, millis());
+    if (!success && !interrupted && !work.blocked && work.pending && work.delay_ms)
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Backfill deferred %lus: %s\n",
+                  engine_name(engine.id), (unsigned long)(work.delay_ms / 1000), error);
 }
 
 template <typename T>
@@ -2311,7 +2221,8 @@ static RunResult run_logged(const Request &request,
                              bool (*run)(const Request &, RunContext &),
                              void (*snapshot)(T &), bool generic_error = true) {
     const char *name = engine_name(request.engine);
-    const auto section = engine_adapter(request.engine)->section;
+    const auto &engine = *engine_adapter(request.engine);
+    const auto section = engine.section;
     const uint32_t config_revision = Config::revision(section);
     if (request_aborted(request)) {
         return RunResult::Finished;
@@ -2333,7 +2244,8 @@ static RunResult run_logged(const Request &request,
     context.progress->watch.attempt();
     note_export_progress(*context.progress, "admission", "working");
     storage.set_io_observer(export_storage_wait, &context);
-    const bool supplement = request.kind == RequestKind::Retry && sleephq_retry.supplement;
+    const auto *retry = engine.schedule.retry;
+    const bool supplement = request.kind == RequestKind::Retry && retry && retry->job.supplement;
     const bool success = run(request, context);
     if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG)
         Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] network without SD=%llums attempt=%lums\n",
@@ -2343,10 +2255,10 @@ static RunResult run_logged(const Request &request,
     T result;
     snapshot(result);
     record_backfill_outcome(request, success, run_interrupted(context), supplement, result.last_error);
-    const bool retry_pending = request.engine == Engine::SleepHq && sleephq_retry.pending;
+    const bool retry_pending = retry && retry->job.pending;
     if (!success && !run_interrupted(context) && result.state == State::Error &&
-        !(retry_pending && sleephq_retry.waiting_for_heap))
-        publish_run_outcome(result, false);
+        !(retry_pending && retry->job.waiting_for_heap))
+        publish_run_outcome(engine, result, false);
     if (success && result.state != State::Disabled) {
         context.progress_step = UINT64_MAX;
         advance_export(context, 0, "complete");
@@ -2387,50 +2299,95 @@ static RunResult run_logged(const Request &request,
     return !success && context.storage_yielded ? RunResult::Yielded : RunResult::Finished;
 }
 
+constexpr RetryHooks sleephq_hooks{sleephq_retry, reset_sleephq_retry, set_sleephq_retry};
 constexpr uint8_t SYNC_CHECK_ACTIONS = (1u << unsigned(Action::Sync)) |
                                       (1u << unsigned(Action::Check));
-const EngineAdapter engines[] = {
+constexpr EngineAdapter engines[] = {
     {Engine::Smb, Config::Section::Smb, SYNC_CHECK_ACTIONS,
      &AirBridgeConfig::smb_enabled, &AirBridgeConfig::smb_auto_after_therapy,
      [] { return !Config::get().smb_endpoint.isEmpty(); },
-     &status.state, &status.check, &status_mux, set_state, check_smb,
-     [](const Request &request) { return run_logged(request, run_smb, get_status); }},
+     {status, status_mux}, set_state, check_smb,
+     [](const Request &request) { return run_logged(request, run_smb, get_status); },
+     {true, smb_retry_delay, "smb_access_denied"}, refresh_backlog},
     {Engine::SleepHq, Config::Section::SleepHq,
      SYNC_CHECK_ACTIONS | (1u << unsigned(Action::Repair)),
      &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy,
      [] { return !Config::get().sleephq_client_id.isEmpty() &&
                  !Config::get().sleephq_client_secret.isEmpty(); },
-     &sleephq_status.state, &sleephq_status.check, &sleephq_status_mux, set_sleephq_state, check_sleephq,
+     {sleephq_status, sleephq_status_mux}, set_sleephq_state, check_sleephq,
      [](const Request &request) {
          return run_logged(request, run_sleephq, get_sleephq_status, false);
-     }},
+     },
+     {false, sleephq_retry_delay, nullptr, &sleephq_hooks}, refresh_backlog},
 };
-static_assert(sizeof(engines) / sizeof(engines[0]) == size_t(Engine::Count),
-              "Every export engine needs an adapter");
-
-static bool take_sleephq_retry(Request &request) {
-    if (!sleephq_retry.pending ||
-        static_cast<int32_t>(millis() - sleephq_retry.due_ms) < 0 ||
-        !Config::get().sleephq_enabled || !AirSenseState::device_standby() ||
-        WiFi.status() != WL_CONNECTED || !SdStorage::mounted() ||
-        !SdStorage::local_access_allowed() || busy()) return false;
-    if (sleephq_retry.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
-        set_sleephq_retry(SleepHqRetry::HeapCheckMs);
-        return false;
-    }
-
-    request = {};
-    request.kind = RequestKind::Retry;
-    request.engine = Engine::SleepHq;
-    request.action = sleephq_retry.action;
-    copy_text(request.entry.therapy_day, sizeof(request.entry.therapy_day), sleephq_retry.therapy_day);
-    copy_text(request.from_day, sizeof(request.from_day), sleephq_retry.from_day);
-    copy_text(request.to_day, sizeof(request.to_day), sleephq_retry.to_day);
-    request.config_revision = sleephq_retry.config_revision;
-    request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-    request.queued_ms = millis();
-    set_sleephq_state(State::Pending);
+static_assert([] {
+    for (size_t i = 0; i < size_t(Engine::Count); ++i)
+        if (size_t(engines[i].id) != i) return false;
     return true;
+}(), "Register each export destination once in Engine order");
+
+// SMB and SleepHQ count in the same catalog pass. A destination with
+// a different source can supply its own inventory without a new worker.
+static bool refresh_inventories() {
+    for (const auto &engine : engines) {
+        const bool shared = std::any_of(std::begin(engines), &engine,
+            [&](const auto &prior) { return prior.inventory == engine.inventory; });
+        if (!shared && !engine.inventory()) return false;
+    }
+    return true;
+}
+
+static void refresh_retries() {
+    for (const auto &engine : engines) {
+        const auto *retry = engine.schedule.retry;
+        if (!retry) continue;
+        const auto revision = Config::revision(engine.section);
+        const auto &job = retry->job;
+        auto &progress = export_progress[size_t(engine.id)];
+        if (job.config_revision != revision) {
+            progress.active = false;
+            const bool failed = job.pending || job.blocked;
+            retry->reset(revision);
+            if (failed && __atomic_load_n(&engine.published.state, __ATOMIC_ACQUIRE) == State::Error)
+                engine.set_state(State::Idle, nullptr);
+        }
+        if (!progress.active || !job.pending) continue;
+        const bool backoff = int32_t(job.due_ms - millis()) > 0;
+        const char *wait = export_conditions().wait(nullptr, backoff);
+        note_export_progress(progress, progress.phase, wait ? wait : "queued", wait != nullptr);
+    }
+}
+
+static bool take_retry(Request &request, uint32_t &wait_ms) {
+    for (const auto &engine : engines) {
+        if (!engine.schedule.retry_pending()) continue;
+        const auto &retry = *engine.schedule.retry;
+        const auto &job = retry.job;
+        const auto remaining = int32_t(job.due_ms - millis());
+        if (remaining > 0) {
+            wait_ms = std::min(wait_ms, uint32_t(remaining));
+            continue;
+        }
+        if (!(Config::get().*engine.enabled) || !export_conditions().can_sync() || busy()) continue;
+        if (job.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
+            retry.postpone(ExportRetry::HeapCheckMs);
+            wait_ms = std::min(wait_ms, ExportRetry::HeapCheckMs);
+            continue;
+        }
+        request = {};
+        request.kind = RequestKind::Retry;
+        request.engine = engine.id;
+        request.action = job.action;
+        copy_text(request.entry.therapy_day, sizeof(request.entry.therapy_day), job.therapy_day);
+        copy_text(request.from_day, sizeof(request.from_day), job.from_day);
+        copy_text(request.to_day, sizeof(request.to_day), job.to_day);
+        request.config_revision = job.config_revision;
+        request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
+        request.queued_ms = millis();
+        engine.set_state(State::Pending, nullptr);
+        return true;
+    }
+    return false;
 }
 
 // Run one cleanup turn. Continue immediately only while work can advance.
@@ -2499,32 +2456,26 @@ static bool retire_legacy_receipts() {
 
 static void schedule_startup() {
     const auto &cfg = Config::get();
-    const uint32_t deadline = millis() + 120000;
+    const auto now = millis();
     for (const auto &engine : engines) {
+        TaskCoordination::watch(engine.section);
         engine.set_state(cfg.*engine.enabled ? State::Idle : State::Disabled, nullptr);
-        if (!(cfg.*engine.enabled && cfg.*engine.automatic && engine.configured())) continue;
-        auto &work = backfill[size_t(engine.id)];
+        if (!(engine.automatic_enabled() && engine.configured())) continue;
+        auto &work = coordinator.backfill[size_t(engine.id)];
         work.check_on_start = work.pending = true;
         work.revision = Config::revision(engine.section);
-        startup_until = deadline ? deadline : 1;
+        coordinator.start(now);
     }
 }
 
-static bool network_ready() {
-    return AirSenseState::device_standby() && WiFi.status() == WL_CONNECTED;
-}
-
 static bool foreground_busy() {
-    if (TaskCoordination::network.updating() || LiveStream::is_active()) return true;
-    // A stalled startup job may still have a consumer. Fresh requests
-    // restart the quiet interval even after the startup deadline.
-    return (!startup_until || int32_t(startup_until - millis()) > 0) &&
-        EdfReport::activity().foreground_pending;
+    return coordinator.foreground_busy(EdfReport::activity(), LiveStream::is_active(),
+                                       TaskCoordination::network.updating(), millis());
 }
 
 static bool take_startup_check(Request &request, uint32_t &wait_ms) {
     for (const auto &engine : engines) {
-        auto &work = backfill[size_t(engine.id)];
+        auto &work = coordinator.backfill[size_t(engine.id)];
         if (!work.check_on_start) continue;
         if (work.revision != Config::revision(engine.section)) {
             work = {};
@@ -2532,8 +2483,7 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms) {
         }
         if (work.blocked || !work.due(millis(), wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-        if (!network_ready() || !SdStorage::local_access_allowed() || !SdStorage::mounted() ||
-            busy() || foreground_busy()) return false;
+        if (!export_conditions().can_sync() || busy() || foreground_busy()) return false;
         if (__atomic_exchange_n(&check_pending, true, __ATOMIC_ACQ_REL)) return false;
         if (generation_aborted(generation)) {
             __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
@@ -2552,54 +2502,37 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms) {
     return false;
 }
 
-// A report can publish Ready between GC turns. Wait for the owner's actual
-// activity, but never extend the startup budget on an unrelated wake.
 static bool defer_startup_inventory(uint32_t &wait_ms) {
-    if (!startup_until) return false;
-    const auto remaining = int32_t(startup_until - millis());
-    const auto reports = EdfReport::activity();
-    if (remaining <= 0) {
-        if (!reports.foreground_pending) startup_until = 0;
-        return false;
-    }
-    if (!reports.background && !reports.foreground_pending &&
-        (EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed())) return false;
+    if (!coordinator.startup_until) return false;
+    const bool ready = EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed();
+    if (!coordinator.defer_inventory(EdfReport::activity(), ready, millis(), wait_ms)) return false;
     storage.end(); // Withdraw any outstanding request for an SD turn.
-    backfill_idle = false;
-    wait_ms = std::min(wait_ms, uint32_t(remaining));
     return true;
 }
 
 static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
-    static uint32_t idle_since = 0;
-    if (!backfill[0].pending && !backfill[1].pending) return false;
-    if (!network_ready() || !SdStorage::local_access_allowed() || !SdStorage::mounted() ||
-        SdStorage::waiting_for_readers() || busy() || foreground_busy()) {
-        backfill_idle = false;
-        return false;
-    }
+    if (!coordinator.has_backfill()) return false;
+    const auto conditions = export_conditions();
+    const auto reports = EdfReport::activity();
     const uint32_t now = millis();
-    if (!backfill_idle || EdfReport::activity().recent_request) idle_since = now;
-    backfill_idle = true;
-    const uint32_t quiet = now - idle_since;
-    if (quiet < 3000) {
-        wait_ms = std::min(wait_ms, 3000 - quiet);
-        return false;
-    }
+    const bool eligible = conditions.can_sync() && !conditions.readers && !busy() &&
+        !coordinator.foreground_busy(reports, LiveStream::is_active(), TaskCoordination::network.updating(), now);
+    if (!coordinator.quiet(eligible, reports.recent_request, now, wait_ms)) return false;
     for (const auto &engine : engines) {
-        auto &work = backfill[size_t(engine.id)];
+        auto &work = coordinator.backfill[size_t(engine.id)];
         if (!work.pending || work.check_on_start) continue;
-        if (!(Config::get().*engine.enabled && Config::get().*engine.automatic)) continue;
+        if (!engine.automatic_enabled()) continue;
         const uint32_t revision = Config::revision(engine.section);
         if (work.revision != revision) {
             work = {};
             work.pending = true;
             work.revision = revision;
         }
-        if (work.blocked || (engine.id == Engine::SleepHq &&
-            (sleephq_retry.pending || sleephq_retry.blocked))) continue;
+        if (!work.allows(engine.schedule, RequestKind::IdleBackfill, revision)) continue;
         if (!work.due(now, wait_ms)) continue;
-        Backlog counts = engine.id == Engine::Smb ? status.backlog : sleephq_status.backlog;
+        portENTER_CRITICAL(engine.published.mux);
+        Backlog counts = engine.published.backlog;
+        portEXIT_CRITICAL(engine.published.mux);
         validate_backlog(counts, engine.section);
         if (!counts.known || counts.error[0]) {
             // An unavailable catalog or a pending SD turn will wake us.
@@ -2622,14 +2555,14 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
         request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         request.config_revision = revision;
         request.queued_ms = now;
-        backfill_idle = false;
+        coordinator.idle = false;
         return true;
     }
     return false;
 }
 
 static bool claim_transfer() {
-    return TaskCoordination::network.try_export(network_ready());
+    return TaskCoordination::network.try_export(export_conditions().network_ready());
 }
 
 static uint32_t backlog_wait(uint32_t wait_ms) {
@@ -2639,50 +2572,34 @@ static uint32_t backlog_wait(uint32_t wait_ms) {
     return std::min<uint64_t>(wait_ms, uint64_t(ox_deadline - now) * 1000);
 }
 
+// One priority order for all destinations. Every wait returns here before
+// another turn of cleanup. A freshly queued command wins over inventory.
+static bool next_request(Request &request) {
+    refresh_retries();
+    uint32_t wait_ms = UINT32_MAX;
+    const uint32_t checked = millis();
+    if (xQueueReceive(request_queue, &request, 0) == pdTRUE ||
+        take_startup_check(request, wait_ms) || take_retry(request, wait_ms)) return true;
+
+    const bool deferred = defer_startup_inventory(wait_ms);
+    const bool can_retire = !deferred && refresh_inventories();
+    if (uxQueueMessagesWaiting(request_queue)) return false;
+    if (!deferred && (take_oximetry_request(request) || take_idle_backfill(request, wait_ms))) return true;
+    if (can_retire && retire_legacy_receipts()) return false;
+    if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
+    wait_for_work(deferred ? wait_ms : backlog_wait(wait_ms));
+    return false;
+}
+
 static void export_task(void *) {
     TaskCoordination::notify_worker.store([] { xTaskNotifyGive(export_task_handle); });
     storage.set_admission_notify([](void *) { TaskCoordination::changed(); });
 
     while (true) {
-        const uint32_t shq_revision = Config::revision(Config::Section::SleepHq);
-        if (sleephq_retry.config_revision != shq_revision) {
-            export_progress[size_t(Engine::SleepHq)].active = false;
-            const bool failed = sleephq_retry.pending || sleephq_retry.blocked;
-            reset_sleephq_retry(shq_revision);
-            if (failed && __atomic_load_n(&sleephq_status.state, __ATOMIC_ACQUIRE) == State::Error)
-                set_sleephq_state(State::Idle);
-        }
-        auto &retry_progress = export_progress[size_t(Engine::SleepHq)];
-        if (retry_progress.active && sleephq_retry.pending) {
-            const bool backoff = static_cast<int32_t>(millis() - sleephq_retry.due_ms) < 0;
-            const bool standby = AirSenseState::device_standby();
-            const bool local = SdStorage::local_access_allowed();
-            const bool network = WiFi.status() == WL_CONNECTED;
-            const bool readers = SdStorage::waiting_for_readers();
-            note_export_progress(retry_progress, retry_progress.phase,
-                !standby ? "standby" : !local ? "usb" : !network ? "network" :
-                backoff ? "retry_backoff" : readers ? "sd_reader_wait" : "queued",
-                !standby || !local || !network || backoff || readers);
-        }
         Request request;
-        uint32_t wait_ms = UINT32_MAX;
-        const uint32_t checked = millis();
-        if (xQueueReceive(request_queue, &request, 0) != pdTRUE &&
-            !take_startup_check(request, wait_ms) && !take_sleephq_retry(request)) {
-            const bool deferred = defer_startup_inventory(wait_ms);
-            const bool can_retire = !deferred && refresh_backlog();
-            if (uxQueueMessagesWaiting(request_queue)) continue;
-            if (deferred || (!take_oximetry_request(request) && !take_idle_backfill(request, wait_ms))) {
-                if (can_retire && retire_legacy_receipts()) continue;
-                if (sleephq_retry.pending && int32_t(sleephq_retry.due_ms - checked) > 0)
-                    wait_ms = std::min(wait_ms, sleephq_retry.due_ms - checked);
-                if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
-                wait_for_work(deferred ? wait_ms : backlog_wait(wait_ms));
-                continue;
-            }
-        }
+        if (!next_request(request)) continue;
         storage.end(); // Withdraw any pending maintenance ticket before network/report waits.
-        backfill_idle = false;
+        coordinator.idle = false;
         if (request.generation !=
             __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
             continue;
@@ -2703,7 +2620,7 @@ static void export_task(void *) {
         };
         if (request.kind != RequestKind::IdleBackfill && offline()) {
             do {
-                refresh_backlog();
+                refresh_inventories();
                 // Counting can itself wait for SD and consume the network hint.
                 if (offline()) wait_for_work(backlog_wait(UINT32_MAX));
             } while (offline());
@@ -2714,7 +2631,7 @@ static void export_task(void *) {
             continue;
         }
 
-        if (request.kind == RequestKind::PostTherapy && request.engine == Engine::Count) {
+        if (request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0]) {
             uint32_t preparation = 0;
             const uint32_t started = millis();
             while (!request_aborted(request) && uint32_t(millis() - started) < 60000 &&
@@ -2737,15 +2654,13 @@ static void export_task(void *) {
             auto &progress = begin_export_progress(selected);
             progress.queued = false;
             while (!request_aborted(selected)) {
-                const bool ready = network_ready();
-                const bool local = SdStorage::local_access_allowed();
-                const bool readers = SdStorage::waiting_for_readers();
-                check_waiting_exports();
-                note_export_progress(progress, "admission",
-                    !AirSenseState::device_standby() ? "standby" : !local ? "usb" :
-                    !ready ? "network" : readers ? "sd_reader_wait" : "storage_busy", !ready || !local || readers);
+                const auto conditions = export_conditions();
+                const bool ready = conditions.network_ready();
+                check_waiting_exports(conditions);
+                const char *wait = conditions.wait();
+                note_export_progress(progress, "admission", wait ? wait : "storage_busy", wait != nullptr);
                 if (selected.kind == RequestKind::IdleBackfill &&
-                    (!ready || !local || readers || !SdStorage::mounted() ||
+                    (!conditions.can_sync() || conditions.readers ||
                      uxQueueMessagesWaiting(request_queue) || foreground_busy())) break;
                 if (!ready) storage.end();
                 if (!ready || !storage.begin()) {
@@ -2758,8 +2673,7 @@ static void export_task(void *) {
                     if (!idle) {
                         do {
                             wait_for_work();
-                        } while (!request_aborted(selected) && network_ready() &&
-                                 SdStorage::local_access_allowed() && SdStorage::mounted() &&
+                        } while (!request_aborted(selected) && export_conditions().can_sync() &&
                                  TaskCoordination::network.updating());
                     }
                     TaskCoordination::network.end_export();
@@ -2774,7 +2688,7 @@ static void export_task(void *) {
                 if (!yielded) break;
             }
             storage.end();
-            if (request_aborted(selected) && !sleephq_retry.pending) progress.active = false;
+            if (request_aborted(selected) && !engine.schedule.retry_pending()) progress.active = false;
         }
         settle_request(request);
     }
@@ -2824,11 +2738,11 @@ void therapy_started() {
     request_backlog_refresh();
     const bool checking = __atomic_exchange_n(&check_pending, false, __ATOMIC_ACQ_REL);
     for (const auto &engine : engines) {
-        portENTER_CRITICAL(engine.mux);
-        const CheckStatus check = *engine.check;
-        if (*engine.state == State::Pending || *engine.state == State::Working)
-            *engine.state = State::Idle;
-        portEXIT_CRITICAL(engine.mux);
+        portENTER_CRITICAL(engine.published.mux);
+        const CheckStatus check = engine.published.check;
+        if (engine.published.state == State::Pending || engine.published.state == State::Working)
+            engine.published.state = State::Idle;
+        portEXIT_CRITICAL(engine.published.mux);
         if (checking && (check.state == CheckState::Pending || check.state == CheckState::Working))
             set_check(engine.id, generation, CheckState::Failed, check.config_revision, "preempted");
     }
@@ -2839,11 +2753,21 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
     if (!request_queue || AirSenseState::rop() == 1) return false;
     Request request = {};
     request.kind = RequestKind::PostTherapy;
-    // A standalone STR update has roots for SMB but no SleepHQ session day.
-    request.engine = entry.file_prefix[0] ? Engine::Count : Engine::Smb;
-    if (request.engine == Engine::Smb) {
-        if (!Config::get().smb_enabled || !Config::get().smb_auto_after_therapy) return true;
-        request.config_revision = Config::revision(Config::Section::Smb);
+    request.engine = Engine::Count;
+    if (!entry.file_prefix[0]) {
+        // Keep the configuration revision for a single root destination.
+        bool found = false;
+        for (const auto &engine : engines) {
+            if (!engine.accepts_post(entry)) continue;
+            if (found) {
+                request.engine = Engine::Count;
+                break;
+            }
+            found = true;
+            request.engine = engine.id;
+            request.config_revision = Config::revision(engine.section);
+        }
+        if (!found) return true;
     }
     request.action = Action::Sync;
     request.entry = entry;
@@ -2853,10 +2777,10 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
     if (xQueueSend(request_queue, &request, 0) != pdTRUE) return false;
     for (const auto &engine : engines) {
         if (request.engine != Engine::Count && request.engine != engine.id) continue;
-        if (!(Config::get().*engine.enabled && Config::get().*engine.automatic)) continue;
-        portENTER_CRITICAL(engine.mux);
-        if (*engine.state != State::Error) *engine.state = State::Pending;
-        portEXIT_CRITICAL(engine.mux);
+        if (!engine.accepts_post(entry)) continue;
+        portENTER_CRITICAL(engine.published.mux);
+        if (engine.published.state != State::Error) engine.published.state = State::Pending;
+        portEXIT_CRITICAL(engine.published.mux);
     }
     publish_change();
     TaskCoordination::changed();
@@ -2937,18 +2861,20 @@ uint32_t revision() {
 }
 
 PublicationStamp publication_stamp() {
-    return {revision(), Config::revision(Config::Section::Smb),
-        Config::revision(Config::Section::SleepHq), EdfCatalog::revision(), SdStorage::files_revision(SdStorage::FileScope::Export),
-        WiFiSetup::revision(), Arbiter::get_state(), AirSenseState::rop(),
-        SdStorage::mounted(), SdStorage::local_access_allowed(),
+    PublicationStamp stamp{revision(), EdfCatalog::revision(),
+        SdStorage::files_revision(SdStorage::FileScope::Export), WiFiSetup::revision(),
+        {}, Arbiter::get_state(), AirSenseState::rop(), SdStorage::mounted(), SdStorage::local_access_allowed(),
         __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE),
         __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)};
+    for (const auto &engine : engines)
+        stamp.config[size_t(engine.id)] = Config::revision(engine.section);
+    return stamp;
 }
 
 bool busy() {
     if (__atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) return true;
     for (const auto &engine : engines) {
-        const State state = __atomic_load_n(engine.state, __ATOMIC_ACQUIRE);
+        const State state = __atomic_load_n(&engine.published.state, __ATOMIC_ACQUIRE);
         if (state == State::Pending || state == State::Working) return true;
     }
     return false;
@@ -2988,11 +2914,7 @@ const char *action_blocked(Engine id, Action action) {
     if (!engine->supports(action)) return "unsupported_action";
     const auto &cfg = Config::get();
     if (action != Action::Check && !(cfg.*engine->enabled)) return "disabled";
-    if (!SdStorage::local_access_allowed()) return "usb_storage_active";
-    if (!SdStorage::mounted()) return "sd_unavailable";
-    if (!engine->configured()) return "not_configured";
-    if (!AirSenseState::device_standby()) return "not_idle";
-    if (WiFi.status() != WL_CONNECTED) return "offline";
+    if (auto reason = export_conditions().blocked(engine->configured())) return reason;
     if (!request_queue) return "unavailable";
     if (busy()) return "busy";
     return nullptr;
@@ -3044,12 +2966,10 @@ void get_sleephq_status(SleepHqStatus &out) {
 #endif
 
 const char *ExportSync::engine_name(Engine engine) {
-    switch (engine) {
-        case Engine::Smb: return "SMB";
-        case Engine::SleepHq: return "SLEEPHQ";
-        case Engine::Count: break;
-    }
-    return "UNKNOWN";
+    static constexpr const char *names[] = {"SMB", "SLEEPHQ"};
+    static_assert(sizeof(names) / sizeof(*names) == unsigned(Engine::Count),
+                  "Every destination needs a CLI name and HTTP route");
+    return engine < Engine::Count ? names[unsigned(engine)] : "UNKNOWN";
 }
 
 bool ExportSync::parse_engine(const char *name, Engine &engine) {

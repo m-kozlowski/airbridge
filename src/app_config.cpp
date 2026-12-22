@@ -22,6 +22,7 @@ static Preferences prefs;
 static AirBridgeConfig cfg;
 static uint32_t config_revision = 0;
 static uint32_t section_revisions[static_cast<size_t>(Config::Section::Vpn) + 1] = {};
+static_assert(sizeof(section_revisions) / sizeof(*section_revisions) <= 32, "Config wake mask is too small");
 static bool onboarding_done = false;
 static bool onboarding_stored = false;
 
@@ -622,7 +623,7 @@ bool Config::set_value(const char *key, const char *value) {
             }
             if (changed) {
                 __atomic_add_fetch(&section_revisions[static_cast<size_t>(entry.section)], 1, __ATOMIC_RELEASE);
-                if (entry.section == Section::Smb || entry.section == Section::SleepHq) TaskCoordination::changed();
+                TaskCoordination::settings_changed(entry.section);
             }
             return true;
         }

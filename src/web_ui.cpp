@@ -1655,7 +1655,7 @@ static void publishExports() {
 }
 #endif
 
-static void handleExportRequest(AsyncWebServerRequest *request, bool smb) {
+static void handleExportRequest(AsyncWebServerRequest *request, ExportSync::Engine engine) {
     if (!checkAuth(request)) return;
     const String action = request->hasParam("action") ? request->getParam("action")->value() : "sync";
     if (action != "sync" && action != "check") {
@@ -1663,8 +1663,7 @@ static void handleExportRequest(AsyncWebServerRequest *request, bool smb) {
         return;
     }
     const char *error = nullptr;
-    const bool queued = ExportSync::request_manual(
-        smb ? ExportSync::Engine::Smb : ExportSync::Engine::SleepHq,
+    const bool queued = ExportSync::request_manual(engine,
         action == "check" ? ExportSync::Action::Check : ExportSync::Action::Sync,
         nullptr, nullptr, &error);
     if (queued) {
@@ -3172,8 +3171,12 @@ void WebUI::init(uint16_t port) {
     http->on("/api/config", HTTP_GET, handleGetConfig);
     http->on("/api/config", HTTP_POST, handlePostConfig, NULL, handleJsonBody);
     http->on("/api/export", HTTP_GET, handleExportStatus);
-    http->on("/api/export/smb", HTTP_POST, [](AsyncWebServerRequest *r) { handleExportRequest(r, true); });
-    http->on("/api/export/sleephq", HTTP_POST, [](AsyncWebServerRequest *r) { handleExportRequest(r, false); });
+    for (unsigned i = 0; i < unsigned(ExportSync::Engine::Count); ++i) {
+        const auto engine = static_cast<ExportSync::Engine>(i);
+        String route = String("/api/export/") + ExportSync::engine_name(engine);
+        route.toLowerCase();
+        http->on(route.c_str(), HTTP_POST, [engine](AsyncWebServerRequest *r) { handleExportRequest(r, engine); });
+    }
 #if AB_STORAGE_HAS_SDCARD
     http->on("/api/storage/usb", HTTP_POST, handleStorageUsb);
     http->on("/api/sessions", HTTP_GET, handleStorageSessions);

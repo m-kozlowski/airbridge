@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <stdint.h>
 
 #include "edf_catalog.h"
@@ -109,13 +110,14 @@ struct SleepHqStatus {
 };
 
 struct PublicationStamp {
-    uint32_t exports, smb_config, shq_config, catalog, files, network;
+    uint32_t exports, catalog, files, network;
+    std::array<uint32_t, unsigned(Engine::Count)> config;
     int system, rop;
     bool mounted, local, backlog_pending, check_pending;
 
     bool operator==(const PublicationStamp &other) const {
-        return exports == other.exports && smb_config == other.smb_config &&
-            shq_config == other.shq_config && catalog == other.catalog && files == other.files &&
+        return exports == other.exports && config == other.config &&
+            catalog == other.catalog && files == other.files &&
             network == other.network && system == other.system && rop == other.rop &&
             mounted == other.mounted && local == other.local &&
             backlog_pending == other.backlog_pending &&

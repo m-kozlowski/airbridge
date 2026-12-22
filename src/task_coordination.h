@@ -13,6 +13,20 @@ inline void changed() {
     if (auto notify = notify_worker.load()) notify();
 }
 
+// The worker registers the sections it consumes before accepting work.
+// Configuration never needs to know which sections belong to exporters.
+inline std::atomic<uint32_t> watched_sections{0};
+
+template<class Section>
+void watch(Section section) {
+    watched_sections.fetch_or(uint32_t(1) << unsigned(section));
+}
+
+template<class Section>
+void settings_changed(Section section) {
+    if (watched_sections.load() & (uint32_t(1) << unsigned(section))) changed();
+}
+
 // A request in the export queue holds nothing. Only runnable work can
 // interrupt an automatic check. A manual check can get ahead of runnable
 // work, but neither side can enter a transfer held by the other.
@@ -60,6 +74,32 @@ private:
 };
 
 inline Network network;
+
+// Capture once per decision. Never keep a snapshot across a wait, an SD
+// grant or a network reservation.
+struct ExportConditions {
+    bool standby, local, online, readers, mounted;
+
+    bool network_ready() const { return standby && online; }
+    bool can_sync() const { return network_ready() && local && mounted; }
+
+    const char *blocked(bool configured) const {
+        if (!local) return "usb_storage_active";
+        if (!mounted) return "sd_unavailable";
+        if (!configured) return "not_configured";
+        if (!standby) return "not_idle";
+        return online ? nullptr : "offline";
+    }
+
+    const char *wait(const char *operation = nullptr, bool backoff = false) const {
+        if (!standby) return "standby";
+        if (!local) return "usb";
+        if (operation) return operation;
+        if (!online) return "network";
+        if (backoff) return "retry_backoff";
+        return readers ? "sd_reader_wait" : nullptr;
+    }
+};
 
 struct ReportActivity {
     bool recent_request = false;
