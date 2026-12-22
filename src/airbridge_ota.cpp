@@ -53,6 +53,7 @@ enum Operation : uint8_t {
     OP_MANUAL,
     OP_RESMED,
 };
+enum class UpdateTarget { Bridge, ResmedStaging, ResmedFlash };
 
 struct RuntimeStatus {
     bool initialized = false;
@@ -654,54 +655,38 @@ bool start_worker(TaskFunction_t function, const char *name, void *argument = nu
     return result == pdPASS;
 }
 
-bool background_work_idle() {
-    return SdStorage::local_access_allowed() && !OxiArbiter::is_feeding() && !TaskCoordination::network.transferring();
+const char *update_blocked_locked(UpdateTarget target = UpdateTarget::Bridge, bool from_upload = false) {
+    const bool flash = target == UpdateTarget::ResmedFlash;
+    const TaskCoordination::UpdateConditions inputs{
+        runtime.initialized && (!flash || mutex),
+        runtime.operation != (from_upload ? OP_MANUAL : OP_NONE) || runtime.reboot_pending,
+        SdStorage::local_access_allowed(),
+        flash ? AirSenseState::system_idle() : AirSenseState::esp_update_allowed(),
+        ResmedOta::is_active(), OxiArbiter::is_feeding(), TaskCoordination::network.transferring(),
+        target != UpdateTarget::Bridge && ExportSync::busy()
+    };
+    return inputs.blocked();
 }
 
-const char *manual_start_blocked() {
-    if (!runtime.initialized) return "ota_unavailable";
-    if (runtime.operation != OP_NONE || runtime.reboot_pending) return "ota_busy";
-    if (!SdStorage::local_access_allowed()) return "usb_storage_active";
-    if (!AirSenseState::esp_update_allowed()) return "device_not_idle";
-    if (ResmedOta::is_active()) return "resmed_ota_active";
-    if (!background_work_idle()) return "background_work_active";
-    return nullptr;
-}
-
-const char *start_blocked() {
-    const char *blocked = manual_start_blocked();
+const char *start_blocked(const char *blocked = update_blocked_locked()) {
     if (blocked) return blocked;
     return WiFi.status() == WL_CONNECTED ? nullptr : "network_unavailable";
 }
 
-struct BlockedInputs {
-    uint32_t network;
-    bool initialized, ota_busy, esp_update_allowed, resmed_active, background_idle, storage_local;
-
-    bool operator==(const BlockedInputs &other) const {
-        return network == other.network && initialized == other.initialized &&
-            ota_busy == other.ota_busy && esp_update_allowed == other.esp_update_allowed &&
-            resmed_active == other.resmed_active && background_idle == other.background_idle &&
-            storage_local == other.storage_local;
-    }
-};
-
-// Called under the OTA mutex. Admission requests still use start_blocked directly.
+// Cache only the network query. Status and launch evaluate the same policy
+// even when a new dependency changes without a Wi-Fi transition.
 const char *cached_start_blocked() {
-    static BlockedInputs previous = {};
+    static uint32_t previous_network = 0;
     static bool observed = false;
-    const BlockedInputs inputs = {WiFiSetup::revision(), runtime.initialized,
-        runtime.operation != OP_NONE || runtime.reboot_pending,
-        AirSenseState::esp_update_allowed(), ResmedOta::is_active(), background_work_idle(),
-        SdStorage::local_access_allowed()};
-    if (!observed || !(inputs == previous)) {
-        const char *previous_upload_blocked = last_upload_blocked;
-        last_upload_blocked = manual_start_blocked();
-        const char *blocked = start_blocked();
-        if (blocked != last_blocked || last_upload_blocked != previous_upload_blocked)
+    const auto network = WiFiSetup::revision();
+    const auto *upload = update_blocked_locked();
+    if (!observed || network != previous_network || upload != last_upload_blocked) {
+        const auto *blocked = start_blocked(upload);
+        if (blocked != last_blocked || upload != last_upload_blocked)
             status_revision.fetch_add(1);
+        last_upload_blocked = upload;
         last_blocked = blocked;
-        previous = inputs;
+        previous_network = network;
         observed = true;
     }
     return last_blocked;
@@ -1036,8 +1021,8 @@ bool claim_prepared_upload(uint32_t &lease, const char **error, uint32_t expecte
 bool begin_manual_upload(const char **error, bool resmed_staging) {
     if (error) *error = "ota_unavailable";
     if (!lock()) return false;
-    const char *blocked = manual_start_blocked();
-    if (!blocked && (resmed_staging ? ExportSync::busy() : !TaskCoordination::network.try_update(true)))
+    const char *blocked = update_blocked_locked(resmed_staging ? UpdateTarget::ResmedStaging : UpdateTarget::Bridge);
+    if (!blocked && !resmed_staging && !TaskCoordination::network.try_update(true))
         blocked = "background_work_active";
     const bool allowed = !blocked;
     if (allowed) {
@@ -1115,14 +1100,7 @@ const OtaImage::Status &image_status() { return image_writer.status(); }
 
 const char *resmed_flash_blocked(bool from_manual_upload) {
     if (!lock(pdMS_TO_TICKS(20))) return "ota_busy";
-    const char *blocked = nullptr;
-    if (!mutex || !runtime.initialized) blocked = "ota_unavailable";
-    else if (runtime.operation != (from_manual_upload ? OP_MANUAL : OP_NONE) ||
-             runtime.reboot_pending) blocked = "ota_busy";
-    else if (!SdStorage::local_access_allowed()) blocked = "usb_storage_active";
-    else if (!AirSenseState::system_idle()) blocked = "device_not_idle";
-    else if (ResmedOta::is_active()) blocked = "resmed_ota_active";
-    else if (!background_work_idle() || ExportSync::busy()) blocked = "background_work_active";
+    const auto *blocked = update_blocked_locked(UpdateTarget::ResmedFlash, from_manual_upload);
     unlock();
     return blocked;
 }

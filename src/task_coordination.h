@@ -65,7 +65,7 @@ public:
     void reboot_pending() { state.fetch_or(Update); }
 
     void end_update() {
-        if (state.fetch_and(~Update) & Update) changed();
+        if (updating() && (state.fetch_and(~Update) & Update)) changed();
     }
 
 private:
@@ -98,6 +98,20 @@ struct ExportConditions {
         if (!online) return "network";
         if (backoff) return "retry_backoff";
         return readers ? "sd_reader_wait" : nullptr;
+    }
+};
+
+struct UpdateConditions {
+    bool initialized, occupied, local, device_allowed, resmed_active;
+    bool feeding, transferring, waiting_for_exports;
+
+    const char *blocked() const {
+        if (!initialized) return "ota_unavailable";
+        if (occupied) return "ota_busy";
+        if (!local) return "usb_storage_active";
+        if (!device_allowed) return "device_not_idle";
+        if (resmed_active) return "resmed_ota_active";
+        return feeding || transferring || waiting_for_exports ? "background_work_active" : nullptr;
     }
 };
 
