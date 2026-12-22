@@ -40,14 +40,16 @@ struct RunContext {
     bool storage_yielded;
     ExportProgress *progress;
     uint64_t progress_step;
-    const TransferProgress *transfer_progress;
+    TransferProgress *transfer_progress;
     const Request *request;
     bool off_card;
+    bool awaiting_sd = false, reply_ready = false;
     uint32_t mount, released_at;
     uint64_t epoch, network_us;
     bool trace_sd;
     SdStorage::Session::YieldReason yield_reason;
     const char *sd_phase, *yield_phase;
+    LocalBudget budget{};
 };
 
 enum class RunResult : uint8_t { Finished, Next, Yielded };

@@ -10,7 +10,10 @@ enum class VisitResult { Confirmed, Rejected, Deferred, Error };
 
 // Resume at the unacknowledged recording. Never retain the open catalog,
 // SD lease or receipt batch across a status wait.
+struct CatalogWork;
 struct Cursor {
+    struct Free { void operator()(CatalogWork *) const; };
+    std::unique_ptr<CatalogWork, Free> local;
     OxiDayRegistry::V6::RecordingRow before{};
     OxiExport::Progress::Checkpoint checkpoint{};
     unsigned overlap = 0;
@@ -31,5 +34,6 @@ using CheckUpload = std::function<bool(const char *name, const Journal &, bool &
 bool sync(const SdStorage::Session &sd, const std::string &account, std::string_view preference,
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
           const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin = false,
-          uint32_t download_policy = 0, const CheckUpload &check_upload = {}, Cursor *resume = nullptr);
+          uint32_t download_policy = 0, const CheckUpload &check_upload = {}, Cursor *resume = nullptr,
+          ExportSync::LocalBudget *budget = nullptr);
 }

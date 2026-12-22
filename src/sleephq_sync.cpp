@@ -1,5 +1,4 @@
 #include "sleephq_sync.h"
-#include "sleephq_oximetry_journal.h"
 #include "sd_storage.h"
 #include <FS.h>
 
@@ -118,7 +117,9 @@ struct FileReader {
         if (!reader || !out) return false;
         auto &progress = reader->progress;
         auto *run = progress.transfer;
+        if (!progress.budget.take()) return true;
         if (run && !run->storage_access(true, reader->detail)) {
+            if (progress.waiting_sd) return true;
             run->storage_access(false);
             return false;
         }
@@ -167,8 +168,9 @@ static bool network_request(Progress &progress, BackgroundOperationControl &oper
     const bool handoff = run && !previous && stop == BackgroundOperationStop::None;
     const bool released = !handoff || run->storage_access(false);
     const bool ok = released && request();
-    const bool resumed = released && (!handoff || run->storage_access(true));
     progress.network_request = previous;
+    const bool needs_card = handoff && !progress.waiting_sd;
+    const bool resumed = released && (!needs_card || run->storage_access(true) || progress.waiting_sd);
     if (run && run->take_client_step()) {
         if (uncertain) *uncertain = false;
         if (resumed) return progress.again();
@@ -691,6 +693,7 @@ static bool hash_file(SdStorage::Session &storage, const char *day, DayFile &fil
     uint64_t remaining = file.size - cursor.offset;
     progress.checkpoint_units = cursor.offset;
     while (remaining) {
+        if (saved && !progress.budget.take()) return progress.again();
         if (!operation_allows(operation, error, error_size)) return false;
         const size_t n = remaining < SdStorage::READ_CHUNK_BYTES ? remaining : SdStorage::READ_CHUNK_BYTES;
         if (reader.read(buffer.get(), n) != n) {
@@ -862,6 +865,24 @@ static const char *log_rejection(const SleepHqImportInfo &info) {
     return reason;
 }
 
+// A delayed SD grant can separate the GET from its journal update.
+// Consume the parsed status only for the import which requested it.
+static bool read_import(SleepHqClient &client, uint32_t id, SleepHqImportInfo &info,
+                        BackgroundOperationControl &operation, Progress &progress) {
+    auto &reply = progress.pending_status;
+    if (reply.id != id) {
+        reply = {};
+        if (!network_request(progress, operation, [&] { return client.get_import(id, reply, &operation); })) {
+            reply = {};
+            return false;
+        }
+        if (progress.waiting_sd && reply.id == id) return progress.again();
+    }
+    info = reply;
+    reply = {};
+    return true;
+}
+
 static bool wait_import(SleepHqClient &client, uint32_t id,
                          BackgroundOperationControl &operation, SleepHqImportInfo &info,
                          const char *previous, Progress &progress, ProgressCallback callback,
@@ -874,7 +895,7 @@ static bool wait_import(SleepHqClient &client, uint32_t id,
         if (!deadline) deadline = 1;
     }
     if (!operation_allows(operation, error, error_size)) return false;
-    if (!network_request(progress, operation, [&] { return client.get_import(id, info, &operation); })) {
+    if (!read_import(client, id, info, operation, progress)) {
         if (first && progress.next_step) deadline = 0;
         set_error(error, error_size, client.last_error());
         return false;
@@ -957,10 +978,12 @@ struct Run::DayWork {
     SleepHqUploadResult ack{};
     uint32_t ack_page = 0;
     bool hash_rejected = false;
-    bool finished = false;
+    bool finished = false, matched = false, destination_pending = false;
 
     void advance(Phase next) {
         phase = next;
+        confirm_index = 0;
+        matched = false;
         ack_page = 0;
         hash_rejected = false;
         wait_deadline = 0;
@@ -971,6 +994,7 @@ struct Run::DayWork {
     // the complete response, so a failed page can be retried under a new lease.
     bool match_files(SleepHqClient &client, uint32_t team, BackgroundOperationControl &operation,
                      Progress &progress) {
+        if (matched) return true;
         const bool date_search = phase == Phase::Probe;
         char path[20];
         snprintf(path, sizeof(path), "DATALOG/%s/", day);
@@ -1020,7 +1044,8 @@ struct Run::DayWork {
         }
         progress.checkpoint_units = (uint64_t(remote_page++) << 32) | UINT32_MAX;
         operation.note_progress(millis());
-        return !more || progress.again();
+        matched = !more;
+        return (matched && !progress.waiting_sd) || progress.again();
     }
 
     bool refresh(SdStorage::Session &storage, const char *selected, bool reuse, bool continuing,
@@ -1064,7 +1089,7 @@ struct Run::DayWork {
         legacy = {};
         info = {};
         resuming_target = false;
-        file_index = confirm_index = 0;
+        file_index = 0;
         upload_unknown = process_unknown = false;
         finished = false;
         return true;
@@ -1097,6 +1122,37 @@ bool Run::storage_access(bool acquire, bool detail) {
 
 bool Run::visited(uint32_t ordinal) const {
     return day_ && day_->days.visited(ordinal);
+}
+
+// Commit a newly created destination before reselecting a source or
+// parking for another command. The worker checked the card and mount.
+bool Run::resume_reply(SdStorage::Session &storage, Progress &progress, char *error, size_t error_size) {
+    if (progress.waiting_sd) {
+        progress.waiting_sd = false;
+        checkpointed_ = true;
+    }
+    if (!ox_check_.journal.empty()) {
+        auto &ox = ox_check_;
+        if (!ox.destination.save(storage, ox.journal.c_str(), ox.replacing ? "" : nullptr)) {
+            set_error(error, error_size, "oximetry_journal_write");
+            return false;
+        }
+        ox.journal.clear();
+        ox.id = ox.destination.id;
+        ox.phase = OximetryWork::Phase::Upload;
+    }
+    if (day_ && day_->destination_pending) {
+        auto &work = *day_;
+        StatePaths paths, base;
+        if (!build_state_paths(config_, base) || !day_paths(base, work.day, paths) ||
+            !save_day(storage, paths, work.day, work.state, work.changed_submission ? "" : nullptr)) {
+            set_error(error, error_size, "inflight_write");
+            return false;
+        }
+        work.destination_pending = false;
+        work.advance(DayWork::Phase::WaitTarget);
+    }
+    return true;
 }
 
 bool Run::pause_for_yield(const SdStorage::Session &storage) {
@@ -1168,6 +1224,7 @@ bool Run::oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &pr
         return progress.again();
     }
     if (reservation_id_ != previous.id) {
+        reservation_ready_ = false;
         reservation_id_ = previous.id;
         reservation_page_ = 1;
     }
@@ -1175,7 +1232,13 @@ bool Run::oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &pr
     OximetryName upload_name;
     SleepHqUploadRequest file{previous.id, oximetry_name(name, previous, upload_name),
                                "./", nullptr, previous.bytes};
-    return import_has_file(client_, file, found, reservation_page_, operation, progress, error, error_size);
+    if (!reservation_ready_ &&
+        !import_has_file(client_, file, reservation_found_, reservation_page_, operation, progress, error, error_size))
+        return false;
+    reservation_ready_ = progress.waiting_sd;
+    if (reservation_ready_) return progress.again();
+    found = reservation_found_;
+    return true;
 }
 
 bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint16_t ring_number, int64_t csv_local_start, uint64_t size,
@@ -1192,6 +1255,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     memcpy(progress.current_day, name - 9, 8);
     progress.current_day[8] = 0;
     copy_cstr(progress.file, sizeof(progress.file), path);
+    progress.budget = {};
     progress.phase = "oximetry";
     progress.import_id = 0;
     progress.import_status[0] = 0;
@@ -1233,14 +1297,11 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     if (!resume) {
         const bool created = request([&] { return client_.create_import(team_id_, info, &operation, true); });
         if (!created && !(refresh_pending_ && info.id && storage.valid())) return false;
-        const bool replacing_rejection = previous.rejected;
-        previous = {size, modified, prefix, team_id_, info.id, ring_number, 0, csv_local_start};
-        if (!previous.save(storage, journal, replacing_rejection ? "" : nullptr)) {
-            set_error(error, error_size, "oximetry_journal_write"); return false;
-        }
-        if (!created) return false;
-        work.id = previous.id;
-        work.phase = Phase::Upload;
+        work.replacing = previous.rejected;
+        work.destination = {size, modified, prefix, team_id_, info.id, ring_number, 0, csv_local_start};
+        work.journal = journal;
+        if (progress.waiting_sd) return progress.again();
+        if (!resume_reply(storage, progress, error, error_size) || !created) return false;
         return progress.again();
     }
     if (!work.id) {
@@ -1269,7 +1330,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         reader.size = size;
         copy_cstr(reader.path, sizeof(reader.path), path);
         SleepHqUploadRequest upload{previous.id, name, "./", nullptr, size, FileReader::read,
-                                    FileReader::reset, &reader, &operation};
+                                    FileReader::reset, &reader, &operation, &reader.offset};
         if (!send_file(client_, upload, work.ack, work.page, operation, progress, error, error_size)) return false;
         operation.note_progress(millis());
         ++progress.files_uploaded;
@@ -1278,7 +1339,11 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         return progress.again();
     }
     if (work.phase == Phase::Status || work.phase == Phase::Recheck) {
-        if (!request([&] { return client_.get_import(previous.id, info, &operation); })) return false;
+        if (!read_import(client_, previous.id, info, operation, progress)) {
+            set_error(error, error_size, client_.last_error());
+            return false;
+        }
+        operation.note_progress(millis());
         const bool found = work.found;
         if (found && work.phase == Phase::Status && status_needs_process(info.status)) {
             work.phase = Phase::Recheck;
@@ -1329,6 +1394,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                   BackgroundOperationControl &operation,
                   Progress &progress, ProgressCallback callback, void *context,
                   char *error, size_t error_size, BacklogChanges *changes) {
+    progress.budget = {};
     const bool continuing = progress.next_step || checkpointed_;
     progress.next_step = false;
     progress.poll_delay_ms = 0;
@@ -1449,9 +1515,11 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         bool confirmed = !repair && !work.migrating && loaded == JournalLoad::Valid &&
             state.phase == 0 && state.team_id;
-        for (uint32_t i = 0; confirmed && i < snapshot.count; ++i)
+        for (auto &i = work.confirm_index; confirmed && i < snapshot.count; ++i) {
+            if (!progress.budget.take()) return progress.again();
             confirmed = marker_valid(storage, legacy_paths, snapshot.entries[i], true,
                                      nullptr, nullptr, receipts_);
+        }
         if (confirmed) { work.finished = true; return true; }
         work.uploaded_before = progress.files_uploaded;
         work.present_before = progress.files_skipped;
@@ -1526,9 +1594,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             state.phase = 1;
         }
         if (state.import_id) {
-            if (!network_request(progress, operation, [&] {
-                    return client_.get_import(state.import_id, info, &operation);
-                })) {
+            if (!read_import(client_, state.import_id, info, operation, progress)) {
                 if (!missing_import(client_)) {
                     set_error(error, error_size, client_.last_error());
                     return false;
@@ -1592,7 +1658,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             }
         }
         // A processed detail file cannot confirm a later revision of STR.
-        for (uint32_t i = 0; complete && i < snapshot.count; ++i) {
+        for (auto &i = work.confirm_index; complete && i < snapshot.count; ++i) {
+            if (!progress.budget.take()) return progress.again();
             bool changed = false, failed = false;
             marker_valid(storage, legacy_paths, snapshot.entries[i], false, &changed, &failed, receipts_);
             if (failed) {
@@ -1637,13 +1704,9 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         publish(progress, callback, context);
         // Persist the destination before adding any files. A lost ACK is recovered
         // from its remote inventory, rather than from an optimistic local bit mask.
-        if (!save_day(storage, paths, day, state, work.changed_submission ? "" : nullptr)) {
-            set_error(error, error_size, "inflight_write");
-            return false;
-        }
-
-        if (refresh_pending_) return false;
-        work.advance(Phase::WaitTarget);
+        work.destination_pending = true;
+        if (progress.waiting_sd) return progress.again();
+        if (!resume_reply(storage, progress, error, error_size) || refresh_pending_) return false;
         return progress.again();
     }
     if (work.phase == Phase::WaitTarget) {
@@ -1681,6 +1744,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     }
     if (work.phase == Phase::Files) {
         for (size_t &i = work.file_index; i < snapshot.files.count; ++i) {
+            if (!progress.budget.take()) return progress.again();
             auto &f = snapshot.files.items[i];
             if (!operation_allows(operation, error, error_size)) return false;
             const bool counted = f.counted;
@@ -1727,6 +1791,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 upload.read = FileReader::read;
                 upload.reset = FileReader::reset;
                 upload.ctx = &reader;
+                upload.offset = &reader.offset;
                 progress.phase = "upload";
                 if (!send_file(client_, upload, result, work.ack_page, operation, progress, error, error_size,
                                &work.upload_unknown, nullptr, f.remote_match == FileMatch::Exact)) return false;
@@ -1764,7 +1829,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     }
     if (work.phase == Phase::Generation) {
         // Capture the server's generation, not the ESP wall clock.
-        if (!network_request(progress, operation, [&] { return client_.get_import(state.import_id, info, &operation); })) {
+        if (!read_import(client_, state.import_id, info, operation, progress)) {
             set_error(error, error_size, client_.last_error());
             return false;
         }
@@ -1778,7 +1843,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         return progress.again();
     }
     if (work.phase == Phase::RecoverProcess) {
-        if (!network_request(progress, operation, [&] { return client_.get_import(state.import_id, info, &operation); })) {
+        if (!read_import(client_, state.import_id, info, operation, progress)) {
             set_error(error, error_size, client_.last_error());
             return false;
         }
@@ -1813,6 +1878,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     }
     if (!verify_source(source, operation, error, error_size)) return false;
     for (uint32_t &i = work.confirm_index; i < snapshot.count; ++i) {
+        if (!progress.budget.take()) return progress.again();
         checkpoint(progress, WorkStage::Confirm, "confirm", i + 1);
         if (!verify_source(source, operation, error, error_size)) return false;
         if (!write_marker(storage, legacy_paths, snapshot.entries[i], !state.import_id)) {

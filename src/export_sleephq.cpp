@@ -169,9 +169,15 @@ static bool selected_oximetry(const std::string &account, const char *preference
     bool ready;
     const auto policy = OxiBle::recordings_revision();
     const auto ok = SleepHqOximetry::sync(storage, account, preference, from, to, count_only, visit,
-        [&] { return OxiBle::recordings_revision() != policy ||
-                     (run_aborted(&run) && (run.request || !resume_export_storage(nullptr, run))); },
-        OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy, check_upload, cursor);
+        [&] {
+            if (OxiBle::recordings_revision() != policy) return true;
+            if (!run_aborted(&run)) return false;
+            if (!run.storage_yielded || !storage.valid()) return true;
+            // Keep the overlap decisions for the rest of this archive.
+            run.budget.left = 0;
+            return false;
+        },
+        OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy, check_upload, cursor, &run.budget);
     if (!ready && error) copy_text(error, error_size, "catalog_not_ready");
     if (ok && count_only) ox_deadline = deadline;
     return ok;
@@ -195,7 +201,7 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
     const auto ok = selected_oximetry(ox_account(Engine::SleepHq, SleepHqSync::account_hash(config)),
         config.oximetry_source, request.from_day, request.to_day, config.prefer_bin, false, [&](const OxiExport::File &f) {
             begin_walk();
-            if (progress.issued) {
+            if (progress.issued || run.storage_yielded) {
                 progress.next_step = true;
                 return VisitResult::Deferred;
             }
@@ -215,9 +221,10 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
             error[0] = 0;
             return VisitResult::Rejected;
         }, run, error, error_size, [&](const char *name, const auto &prior, bool &found) {
-            if (progress.issued) return progress.again();
+            if (progress.issued || run.storage_yielded) return progress.again();
             return sync.oximetry_uploaded(name, prior, found, run.operation, progress, error, error_size);
         }, &cursor);
+    if (run.budget.more) return progress.again();
     if (ok) begin_walk();
     if ((progress.poll_delay_ms || progress.next_step) && !cursor.archive) {
         progress.next_step = false;
@@ -301,6 +308,10 @@ struct SleepHqTransfer final : TransferSteps {
         error[0] = 0;
         progress.poll_delay_ms = 0;
         progress.issued = false;
+        if (progress.waiting_sd) {
+            if (!sync.resume_reply(storage, progress, error, sizeof(error))) return Step::Failed;
+            return Step::Next;
+        }
         // Hold the date across yields. A resumed upload must not pass
         // through visited() or the receipt check a second time.
         if (phase == Phase::Catalog && !remaining) phase = Phase::Oximetry;
@@ -538,38 +549,55 @@ Receipt SleepHqInventory::inspect(const EdfCatalog::Entry &entry) {
 
 // Catalog ordinals can move when a session is retired. Group by the same
 // therapy date as sync_day, even if sessions are not adjacent in the catalog.
-bool SleepHqInventory::count_root_dates(uint32_t generation, uint32_t &count, Backlog &shq) {
-    if (count < 2) return true;
-    auto *dates = static_cast<uint32_t *>(aircannect::Memory::alloc_large(
-        count * sizeof(uint32_t), count <= 128));
+bool SleepHqInventory::count_root_dates(LocalBudget &budget) {
+    if (uploads < 2) return true;
     if (!dates) {
-        copy_text(shq.error, sizeof(shq.error), "backlog_alloc");
+        dates.reset(static_cast<uint32_t *>(aircannect::Memory::alloc_large(
+            uploads * sizeof(uint32_t), uploads <= 128)));
+        if (!dates) {
+            fail("backlog_alloc");
+            return false;
+        }
+    }
+    EdfCatalog::Status catalog;
+    EdfCatalog::get_status(catalog);
+    auto *first = dates.get();
+    const auto end = std::min(catalog.entries, date_index + budget.left);
+    if (date_index < end && !EdfCatalog::visit_loaded(total.catalog_generation, [&](uint32_t i, const EdfCatalog::Entry &entry) {
+            const auto receipt = at(i);
+            if (receipt != Receipt::Recording && receipt != Receipt::Roots) return true;
+            if (collected == uploads) return false;
+            first[collected++] = strtoul(entry.therapy_day, nullptr, 10);
+            std::push_heap(first, first + collected);
+            return true;
+        }, date_index, end)) {
+        fail("catalog_read");
         return false;
     }
-    auto *next = dates;
-    const auto *end = dates + count;
-    const bool ok = EdfCatalog::visit_loaded(generation, [this, &next, end](uint32_t i, const EdfCatalog::Entry &entry) {
-        const auto receipt = at(i);
-        if (receipt != Receipt::Recording && receipt != Receipt::Roots) return true;
-        if (next == end) return false;
-        *next++ = strtoul(entry.therapy_day, nullptr, 10);
-        return true;
-    }) && next == end;
-    if (ok) {
-        std::sort(dates, next);
-        count = std::unique(dates, next) - dates;
-    } else {
-        copy_text(shq.error, sizeof(shq.error), "catalog_read");
+    budget.left -= end - date_index;
+    date_index = end;
+    if (end < catalog.entries) {
+        budget.more = true;
+        return false;
     }
-    aircannect::Memory::free(dates);
-    return ok;
+    if (!distinct && collected != uploads) {
+        fail("catalog_read");
+        return false;
+    }
+    // Drain in date order without a full-history sort on the last turn.
+    while (collected) {
+        if (!budget.take()) return false;
+        std::pop_heap(first, first + collected);
+        --collected;
+        if (collected + 1 == uploads || first[collected] != first[collected + 1]) ++distinct;
+    }
+    uploads = distinct;
+    dates.reset();
+    return true;
 }
 
 void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
-    if (!count_root_dates(total.catalog_generation, uploads, total)) {
-        total.known = false;
-        return;
-    }
+    if (!cursor.local && !count_root_dates(run.budget)) return;
     if (uploads && identification_crc < 0) {
         SdStorage::Reader root;
         identification_crc = root.open(storage, "/Identification.crc");
@@ -578,15 +606,17 @@ void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
             return;
         }
     }
-    total.files += uploads * (2 + identification_crc);
     run.sd_phase = "sleephq_oximetry";
     auto pending = [&](const OxiExport::File &) {
         ++oximetry_files;
         return SleepHqOximetry::VisitResult::Confirmed;
     };
     if (!selected_oximetry(ox_account(Engine::SleepHq, account), config.oximetry_source, "", "",
-                            config.prefer_bin, true, pending, run)) fail("oximetry_inventory");
-    total.files += oximetry_files;
+                            config.prefer_bin, true, pending, run, nullptr, 0, {}, &cursor)) {
+        if (!run.budget.more) fail("oximetry_inventory");
+        return;
+    }
+    total.files += uploads * (2 + identification_crc) + oximetry_files;
 }
 
 }  // namespace ExportSync::Worker

@@ -41,6 +41,7 @@ namespace Worker {
 
 // Upload callers stay on the stack during TLS certificate verification.
 constexpr uint16_t EXPORT_TASK_STACK = 12 * 1024;
+static_assert(sizeof(InventoryWalk) <= 3008, "Recheck the suspended inventory memory budget");
 
 static QueueHandle_t request_queue = nullptr;
 static TaskHandle_t export_task_handle = nullptr;
@@ -314,31 +315,33 @@ bool resume_export_storage(const Request *request, RunContext &run) {
                generation_aborted(run.generation) || Config::revision(run.section) != run.config_revision ||
                !AirSenseState::device_standby();
     };
-    if (!run.off_card) {
-        if (!run.storage_yielded || cancelled()) return false;
+    if (!run.off_card && !run.awaiting_sd) {
+        if (!run.storage_yielded || cancelled() || !storage.valid()) return false;
         run.mount = SdStorage::mount_revision();
         run.epoch = SdStorage::card_epoch();
-        if (!storage.valid()) return false;
         storage.end();
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync paused for storage\n", request ? engine_name(request->engine) : "backlog");
     }
-    // Finish an outstanding reply (including its journal) on the same
-    // medium. Between SMB chunks only wait for a short SD handoff while
-    // this transfer is still eligible and no command needs the worker.
-    while (!cancelled() && AirSenseState::device_standby() &&
-           run.mount == SdStorage::mount_revision() && run.epoch == SdStorage::card_epoch()) {
-        if (request && !run.off_card && (uxQueueMessagesWaiting(request_queue) ||
-            !coordinator.can_start(request->priority, scheduling_conditions(), millis()))) break;
+    run.awaiting_sd = false;
+    const auto current = [&] {
+        return !cancelled() && AirSenseState::device_standby() &&
+               run.mount == SdStorage::mount_revision() && run.epoch == SdStorage::card_epoch();
+    };
+    if (current() && (run.off_card || !request || (!uxQueueMessagesWaiting(request_queue) &&
+        coordinator.can_start(request->priority, scheduling_conditions(), millis())))) {
         check_export_progress(run);
-        if (storage.begin()) break;
-        wait_for_work();
+        if (!storage.begin()) {
+            run.awaiting_sd = true;
+            return false;
+        }
+        if (current()) {
+            run.storage_yielded = false;
+            run.off_card = false;
+        }
     }
-    if (!storage.valid() || cancelled() || run.mount != SdStorage::mount_revision() ||
-        run.epoch != SdStorage::card_epoch()) {
+    if (run.off_card || run.storage_yielded || !storage.valid()) {
         storage.end();
         return false;
     }
-    if (!run.off_card) run.storage_yielded = false;
     run.operation.note_progress(millis());
     check_export_progress(run);
     return true;
@@ -360,10 +363,10 @@ bool export_storage_access(void *context, bool acquire) {
     }
     if (!run.off_card) return false;
     if (run.trace_sd) run.network_us += uint32_t(micros() - run.released_at);
-    const bool ready = resume_export_storage(run.request, run);
-    run.off_card = false;
-    if (!ready) storage.end();
-    return ready;
+    if (resume_export_storage(run.request, run)) return true;
+    if (!run.awaiting_sd) run.off_card = false;
+    else if (run.transfer_progress) run.transfer_progress->waiting_sd = true;
+    return false;
 }
 
 static bool run_check(TransferSlot &slot) {
@@ -468,8 +471,11 @@ static bool occupied(const EngineAdapter &engine) {
 static Step advance_transfer(TransferSlot &slot) {
     auto &run = slot.context;
     if (request_aborted(slot.request) || (!run.off_card && !storage.valid())) return Step::Failed;
-    if (run_aborted(&run)) return run.storage_yielded ? Step::Paused : Step::Failed;
+    if (!run.reply_ready && run_aborted(&run)) return run.storage_yielded ? Step::Paused : Step::Failed;
+    run.budget = {};
     const auto result = slot.cursor->step();
+    if (result == Step::Next && run.storage_yielded && !run.off_card &&
+        !resume_export_storage(run.request, run) && !run.awaiting_sd) return Step::Paused;
     return result == Step::Failed && run.storage_yielded ? Step::Paused : result;
 }
 
@@ -632,7 +638,7 @@ void MonthlyTarget::seal(uint32_t index, bool interrupted) {
         })) proof.save(storage, engine.id, account);
 }
 
-static bool prepare_backlog(CatalogTargets targets, const EdfCatalog::Changes &changes,
+static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const EdfCatalog::Changes &changes,
                             bool incremental, bool files_changed, uint32_t sources,
                             uint32_t session_files, uint32_t files_revision) {
     const auto &catalog = changes.catalog;
@@ -644,7 +650,8 @@ static bool prepare_backlog(CatalogTargets targets, const EdfCatalog::Changes &c
             catalog.entries * sizeof(BacklogEntry), catalog.entries <= 128);
         if (!grown) {
             for (auto *target : targets) target->fail("backlog_alloc");
-            return true;
+            pass.invalidate_row = catalog.entries;
+            return;
         }
         backlog_entries = static_cast<BacklogEntry *>(grown);
         memset(backlog_entries + backlog_entry_count, 0,
@@ -667,16 +674,8 @@ static bool prepare_backlog(CatalogTargets targets, const EdfCatalog::Changes &c
         if (changes.indexes[i] < backlog_entry_count)
             backlog_entries[changes.indexes[i]] = {};
     }
-    // One pass over loaded catalog rows regardless of destination count.
-    if (months_changed && !EdfCatalog::visit_loaded(catalog.generation,
-            [&](uint32_t i, const EdfCatalog::Entry &entry) {
-                for (auto *target : targets)
-                    if (!target->invalidate && target->changed(entry)) target->at(i) = Receipt::Unknown;
-                return true;
-            })) return false;
-
+    if (!months_changed) pass.invalidate_row = catalog.entries;
     for (auto *target : targets) {
-        if (target->changes) target->changes->months.reset();
         backlog_revisions[size_t(target->engine.id)] = target->total.config_revision;
     }
     backlog_receipt_writes = ExportRecords::writes;
@@ -684,7 +683,6 @@ static bool prepare_backlog(CatalogTargets targets, const EdfCatalog::Changes &c
     backlog_files_revision = files_revision;
     backlog_source_revision = sources;
     backlog_session_files_revision = session_files;
-    return true;
 }
 
 static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Reader &observations) {
@@ -733,20 +731,23 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
     }
 }
 
-// A pending turn keeps the worker's SD ticket for the count, ahead of
-// receipt cleanup. An interrupted count requests another turn explicitly.
-static bool refresh_catalog(CatalogTargets targets) {
+// A count owns no open file across turns. Only its inputs, partial
+// totals and validated month rows survive a voluntary SD handoff.
+static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
     static WorkProgress progress;
     bool enabled = false, settings_changed = false;
     for (auto *target : targets) {
         const auto &engine = target->engine;
         const auto settings = engine.settings();
         enabled |= settings.enabled;
-        target->total.config_revision = settings.revision;
-        target->total.known = settings.enabled;
-        settings_changed |= target->total.config_revision != backlog_revisions[size_t(engine.id)];
+        if (!pass.active) {
+            target->total.config_revision = settings.revision;
+            target->total.known = settings.enabled;
+        }
+        settings_changed |= settings.revision != backlog_revisions[size_t(engine.id)];
     }
     if (!enabled) {
+        pass.active = false;
         progress = {};
         ox_deadline = 0;
         __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
@@ -760,68 +761,115 @@ static bool refresh_catalog(CatalogTargets targets) {
     EdfCatalog::Changes changes;
     const bool incremental = EdfCatalog::changes_since(backlog_catalog_generation, changes);
     const auto &catalog = changes.catalog;
-    if (!__atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) && !settings_changed &&
-        sources == backlog_source_revision && session_files == backlog_session_files_revision &&
-        catalog.generation == backlog_catalog_generation &&
-        files_revision == backlog_files_revision && backlog_receipt_writes == ExportRecords::writes) return true;
-    if (uxQueueMessagesWaiting(request_queue) || !catalog.ready ||
-        !AirSenseState::device_standby()) return true;
-    if (!storage.begin()) return false;
-    const auto interrupted = [] {
+    const auto interrupted = [&] {
         storage.end();
+        pass.active = false;
         request_backlog_refresh();
         return false;
     };
+    const bool changed = __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) || settings_changed ||
+        sources != backlog_source_revision || session_files != backlog_session_files_revision ||
+        catalog.generation != backlog_catalog_generation ||
+        files_revision != backlog_files_revision || backlog_receipt_writes != ExportRecords::writes;
+    if (pass.active) {
+        if (changed || !catalog.ready || pass.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
+            return interrupted();
+    } else if (!changed) return true;
+    if (uxQueueMessagesWaiting(request_queue) || !catalog.ready ||
+        !AirSenseState::device_standby()) return pass.active ? interrupted() : true;
+    if (!storage.begin()) return false;
     if (TaskCoordination::runtime.activity().background_paused()) return interrupted();
     RunContext run{};
     run.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
     run.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
     run.sd_phase = "sessions";
-    __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
-    const bool files_changed = __atomic_exchange_n(&backlog_files_changed, false, __ATOMIC_ACQ_REL) ||
-        files_revision != backlog_files_revision;
-    if (files_changed) {
-        for (auto *target : targets) target->invalidate_files();
-    }
-
-    for (auto *target : targets) {
-        auto &total = target->total;
-        total.catalog_generation = catalog.generation;
-        total.files_revision = files_revision;
-        total.known = total.known && target->configure();
-        if (total.known) {
-            run.section = target->engine.section;
-            run.config_revision = total.config_revision;
+    if (!pass.active) {
+        pass.generation = run.generation;
+        __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
+        const bool files_changed = __atomic_exchange_n(&backlog_files_changed, false, __ATOMIC_ACQ_REL) ||
+            files_revision != backlog_files_revision;
+        if (files_changed) {
+            for (auto *target : targets) target->invalidate_files();
         }
+
+        for (auto *target : targets) {
+            auto &total = target->total;
+            total.catalog_generation = catalog.generation;
+            total.files_revision = files_revision;
+            total.known = total.known && target->configure();
+        }
+        prepare_backlog(targets, pass, changes, incremental, files_changed, sources, session_files, files_revision);
     }
-    if (!prepare_backlog(targets, changes, incremental, files_changed, sources, session_files, files_revision))
-        return interrupted();
+    const auto more = [&] {
+        storage.end();
+        pass.active = true;
+        TaskCoordination::changed();
+        return false;
+    };
+
+    // Keep the dirty months until every affected ordinal has been
+    // invalidated. An interrupted pass must not lose the suffix.
+    if (pass.invalidate_row < catalog.entries) {
+        const auto end = std::min(catalog.entries, pass.invalidate_row + run.budget.left);
+        if (!EdfCatalog::visit_loaded(catalog.generation, [&](uint32_t i, const EdfCatalog::Entry &entry) {
+                for (auto *target : targets)
+                    if (!target->invalidate && target->changed(entry)) target->at(i) = Receipt::Unknown;
+                return true;
+            }, pass.invalidate_row, end)) return interrupted();
+        run.budget.left -= end - pass.invalidate_row;
+        pass.invalidate_row = end;
+        if (end < catalog.entries) return more();
+    }
+    if (!pass.row) {
+        for (auto *target : targets)
+            if (target->changes) target->changes->months.reset();
+    }
 
     SdStorage::Reader observations;
     const auto counting = [&] {
         return std::any_of(targets.begin(), targets.end(), [](auto *t) { return t->total.known; });
     };
-    for (uint32_t i = 0; i < catalog.entries && counting(); ++i) {
+    for (auto *target : targets) {
+        if (target->total.known) {
+            run.section = target->engine.section;
+            run.config_revision = target->total.config_revision;
+        }
+    }
+    for (auto &i = pass.row; i < catalog.entries && counting(); ++i) {
+        if (!run.budget.take()) {
+            observations.close();
+            return more();
+        }
         uint32_t rate;
         if (progress.sample(millis(), i, rate))
             Log::logf(CAT_EXPORT, LOG_INFO, "backlog sessions=%u/%u rate=%u sessions/h\n",
                       progress.frontier, catalog.entries, rate);
-        if (uxQueueMessagesWaiting(request_queue) || TaskCoordination::runtime.activity().background_paused() ||
-            run_aborted(&run)) return interrupted();
+        if (uxQueueMessagesWaiting(request_queue) || TaskCoordination::runtime.activity().background_paused())
+            return interrupted();
+        if (run_aborted(&run)) {
+            observations.close();
+            return run.storage_yielded && storage.valid() ? more() : interrupted();
+        }
         count_session(targets, i, observations);
         const bool aborted = run_aborted(&run);
         if (aborted && !storage.valid()) backlog_entries[i].destinations = {};
         for (auto *target : targets) target->seal(i, aborted);
-        if (aborted) return interrupted();
+        if (aborted) {
+            observations.close();
+            if (!run.storage_yielded || !storage.valid()) return interrupted();
+            ++i;
+            return more();
+        }
     }
     observations.close();
     for (auto *target : targets) target->release();
-    int identification_crc = -1;
-    for (auto *target : targets) {
+    for (; pass.target < targets.size(); ++pass.target) {
+        auto *target = targets.begin()[pass.target];
         if (!target->total.known) continue;
         run.section = target->engine.section;
         run.config_revision = target->total.config_revision;
-        target->finish(run, identification_crc);
+        target->finish(run, pass.identification_crc);
+        if (run.budget.more && storage.valid()) return more();
         if (run.storage_yielded || !storage.valid()) break;
     }
     EdfCatalog::Status current;
@@ -841,6 +889,7 @@ static bool refresh_catalog(CatalogTargets targets) {
     }
     if (run.storage_yielded) return interrupted();
     storage.end();
+    pass.active = false;
     for (auto *target : targets) target->publish();
     if (run.trace_sd) Log::logf(CAT_EXPORT, LOG_DEBUG, "Backlog finished sessions=%u/%u\n", catalog.entries, catalog.entries);
     progress = {};
@@ -1351,6 +1400,7 @@ struct Dispatcher {
             return true;
         }
         auto &run = slot.context;
+        discard_inventory();
         if (slot.cursor) check_export_progress(run);
         else note_export_progress(begin_export_progress(request), "admission", "storage_busy");
         if (!storage.begin()) return false;
@@ -1385,8 +1435,23 @@ struct Dispatcher {
             } else if (slot.context.off_card) wait_for_work(10);
             return;
         }
-        if (!current(slot) || (!slot.context.off_card && !storage.valid())) return discard(slot);
-        if (slot.cursor) {
+        auto &run = slot.context;
+        if (!current(slot) || (!run.awaiting_sd && !run.off_card && !storage.valid())) return discard(slot);
+        if (run.awaiting_sd) {
+            const bool reply = run.off_card;
+            // Complete the reply on its original medium before switching
+            // destinations. The session keeps its place in the SD FIFO.
+            if (!resume_export_storage(&slot.request, run)) {
+                if (!run.awaiting_sd) {
+                    if (!reply && current(slot)) return park(slot, "storage_busy");
+                    return discard(slot);
+                }
+                wait_for_work();
+                return;
+            }
+            if (!reply) return;
+            run.reply_ready = true;
+        } else if (slot.cursor) {
             if (accept_command()) return park(slot, "export_queue");
             const auto state = scheduling_conditions();
             if (!coordinator.can_start(slot.request.priority, state, millis())) {
@@ -1394,9 +1459,11 @@ struct Dispatcher {
                 return park(slot, reason ? reason : "queued");
             }
         }
-        switch (adapter.run(slot)) {
+        const auto result = adapter.run(slot);
+        run.reply_ready = false;
+        switch (result) {
             case RunResult::Next:
-                if (slot.context.off_card) wait_for_work(10);
+                if (run.off_card && !run.awaiting_sd) wait_for_work(10);
                 break;
             case RunResult::Yielded: park(slot); break;
             case RunResult::Finished: discard(slot); break;
@@ -1483,7 +1550,10 @@ struct Dispatcher {
         const bool deferred = awaiting_grant || state.tasks.background_paused() ||
             defer_startup_inventory(state.tasks, wait_ms, catalog_deferred) ||
             coordinator.foreground_busy(state.tasks, checked);
-        if (!awaiting_grant && (deferred || catalog_deferred)) storage.end();
+        if (!awaiting_grant && (deferred || catalog_deferred)) {
+            storage.end();
+            if (state.tasks.background_paused()) discard_inventory();
+        }
         if (!deferred) {
             const bool counted = refresh_inventories(catalog_deferred);
             if (uxQueueMessagesWaiting(request_queue) && accept_command()) return;

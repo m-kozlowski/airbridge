@@ -4,7 +4,6 @@
 #include <algorithm>
 #include <ctype.h>
 #include <errno.h>
-#include <esp_rom_md5.h>
 #include <esp_transport.h>
 #include <limits.h>
 #include <stdio.h>
@@ -107,6 +106,7 @@ bool SleepHqClient::has_transport() const {
 }
 
 void SleepHqClient::disconnect() {
+    upload_.id = 0;
     operation_ = nullptr;
     if (client_) {
         esp_http_client_cleanup(client_);
@@ -180,6 +180,7 @@ bool SleepHqClient::open_request(
     bool authorize,
     uint64_t content_length,
     const BackgroundOperationControl *operation) {
+    if (upload_.id) disconnect();
     snprintf(last_request_, sizeof(last_request_), "%s %s",
              method ? method : "GET", path ? path : "/");
     last_http_status_ = 0;
@@ -803,29 +804,11 @@ bool SleepHqClient::attach_file(const SleepHqAttachRequest &attach,
     return true;
 }
 
-bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
-                                     SleepHqUploadResult &out,
-                                     SleepHqHttpResponse &response) {
-    out = SleepHqUploadResult{};
-    response.status = 0;
-    response.unauthorized = false;
-    response.body.clear();
-    set_error("");
-
-    if (!request.import_id || !request.name || !request.name[0] ||
-        !request.path || !request.path[0] || !request.read) {
-        set_error("bad_upload_request");
-        return false;
-    }
-    if (request.size > INT_MAX) {
-        set_error("request_too_large");
-        return false;
-    }
-
+bool SleepHqClient::open_upload(const SleepHqUploadRequest &request) {
     char api_path[64];
     snprintf(api_path, sizeof(api_path), "/api/v1/imports/%lu/files",
              static_cast<unsigned long>(request.import_id));
-    char boundary[40];
+    auto &boundary = upload_.boundary;
     snprintf(boundary, sizeof(boundary), "----AirBridge%08lx",
              static_cast<unsigned long>(millis()));
 
@@ -909,6 +892,42 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
         return false;
     }
 
+    upload_.started = millis();
+    upload_.next_log = upload_.started + SLEEPHQ_UPLOAD_PROGRESS_INTERVAL_MS;
+    upload_.sent = 0;
+    upload_.size = request.size;
+    upload_.id = request.import_id;
+    copy_cstr(upload_.name, sizeof(upload_.name), request.name);
+    copy_cstr(upload_.path, sizeof(upload_.path), request.path);
+    copy_cstr(upload_.hash, sizeof(upload_.hash), request.content_hash ? request.content_hash : "");
+    esp_rom_md5_init(&upload_.md5);
+    return true;
+}
+
+bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
+                                     SleepHqUploadResult &out,
+                                     SleepHqHttpResponse &response) {
+    out = SleepHqUploadResult{};
+    response.status = 0;
+    response.unauthorized = false;
+    response.body.clear();
+    set_error("");
+
+    if (!request.import_id || !request.name || !request.name[0] ||
+        !request.path || !request.path[0] || !request.read) {
+        set_error("bad_upload_request");
+        return false;
+    }
+    if (request.size > INT_MAX) {
+        set_error("request_too_large");
+        return false;
+    }
+
+    if (upload_.id && (upload_.id != request.import_id || upload_.size != request.size ||
+        strcmp(upload_.name, request.name) || strcmp(upload_.path, request.path) ||
+        strcmp(upload_.hash, request.content_hash ? request.content_hash : ""))) disconnect();
+    if (!upload_.id && !open_upload(request)) return false;
+    if (request.offset) *request.offset = upload_.sent;
     const bool hash_precomputed =
         request.content_hash && strlen(request.content_hash) == 32;
     // Keep the smaller oximetry working set while its catalog is open.
@@ -924,12 +943,10 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
         disconnect();
         return false;
     }
-    md5_context_t md5;
-    if (!hash_precomputed) esp_rom_md5_init(&md5);
-    uint64_t sent = 0;
-    const uint32_t upload_started_ms = millis();
-    uint32_t next_progress_ms =
-        upload_started_ms + SLEEPHQ_UPLOAD_PROGRESS_INTERVAL_MS;
+    auto &md5 = upload_.md5;
+    auto &sent = upload_.sent;
+    const auto upload_started_ms = upload_.started;
+    auto &next_progress_ms = upload_.next_log;
     bool ok = true;
     while (sent < request.size) {
         if (!operation_allows(request.operation, "upload_read")) {
@@ -940,8 +957,12 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
         const uint64_t remaining = request.size - sent;
         const size_t wanted = std::min<uint64_t>(remaining, block);
         size_t read = 0;
-        if (!request.read(request.ctx, buffer, wanted, read) ||
-            read != wanted) {
+        const bool available = request.read(request.ctx, buffer, wanted, read);
+        if (request.offset && available && !read) {
+            Memory::free(buffer);
+            return defer();
+        }
+        if (!available || read != wanted) {
             set_error("local_read_short");
             ok = false;
             break;
@@ -987,7 +1008,10 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
                          sizeof(out.content_hash), HexCase::Lower);
     }
 
-    len = snprintf(part, sizeof(part),
+    char part[384];
+    const auto *boundary = upload_.boundary;
+    upload_.id = 0;
+    const int len = snprintf(part, sizeof(part),
                    "\r\n--%s\r\n"
                    "Content-Disposition: form-data; name=\"content_hash\"\r\n"
                    "\r\n%s\r\n--%s--\r\n",

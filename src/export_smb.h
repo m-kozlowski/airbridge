@@ -1,6 +1,7 @@
 #pragma once
 
 #include "export_inventory.h"
+#include "oxi_export.h"
 #include "storage_smb_client.h"
 
 namespace ExportSync::Worker {
@@ -11,8 +12,23 @@ struct SmbConfig {
     char password[aircannect::AC_STORAGE_SMB_PASSWORD_MAX];
 };
 
+struct RootFileState {
+    bool exists = false;
+    bool confirmed = false, reading = false;
+    char directory[48];
+    char path[80];
+    uint8_t marker[20] = {'A', 'B', 'S', 'R', 1};
+    uint32_t files_revision = 0, catalog_revision = 0;
+    SdStorage::Session source;
+    uint64_t size = 0, offset = 0;
+    uint32_t crc = 0;
+};
+
 struct SmbInventory final : MonthlyTarget {
     SmbConfig config{};
+    OxiExport::SmbCursor cursor;
+    RootFileState root;
+    unsigned root_index = 0, pending = 0;
     SmbInventory() : MonthlyTarget(Engine::Smb) {}
 
     bool configure() override;

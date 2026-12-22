@@ -65,6 +65,13 @@ struct MonthlyTarget : CatalogTarget {
     void release() override { receipts.clear(); }
 };
 
+struct CatalogPass {
+    uint32_t row = 0, target = 0, generation = 0;
+    uint32_t invalidate_row = 0;
+    int identification_crc = -1;
+    bool active = false;
+};
+
 using CatalogTargets = std::initializer_list<CatalogTarget *>;
 
 void invalidate_backlog_entry(uint32_t index, Engine id);

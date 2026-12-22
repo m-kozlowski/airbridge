@@ -6,6 +6,7 @@
 #include "crc.h"
 #include "oxi_export_changes.h"
 #include "export_records.h"
+#include "export_progress.h"
 
 #include <optional>
 
@@ -228,11 +229,11 @@ struct Progress {
 class SmbMonthReceipts {
     struct Entry {
         char name[41];
-        File::Stamp stamp;
         uint16_t size;
+        File::Stamp stamp;
     };
-    // 128 entries fit the 117964-byte export overlap budget. The next
-    // doubling would add 10 KiB with only 2709 bytes of measured headroom.
+    // A suspended count also retains its catalog cursor.
+    static_assert(sizeof(Entry) <= 72);
     static constexpr size_t MaxEntries = 128;
     OxiArchive::Items<Entry> entries;
     std::optional<ExportRecords::Batch> daily;
@@ -299,10 +300,15 @@ public:
 // A deferred visitor leaves its day uncommitted. Resume with fresh
 // file stamps and receipts on that day, without retaining an SD reader.
 struct SmbCursor {
-    struct Free {
-        void operator()(Progress *p) const { p->~Progress(); aircannect::Memory::free(p); }
+    struct Work : Progress {
+        SmbMonthReceipts month;
+        size_t file = 0;
+        bool complete = true, unsent = false;
     };
-    std::unique_ptr<Progress,Free> progress;
+    struct Free {
+        void operator()(Work *p) const { p->~Work(); aircannect::Memory::free(p); }
+    };
+    std::unique_ptr<Work,Free> progress;
     uint32_t pending_from = 0, date = 0;
     unsigned index = 0;
     size_t source = 0;
@@ -310,21 +316,22 @@ struct SmbCursor {
 
 template<class Visit, class Stop>
 bool walk_smb(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop,
-              SmbCursor *resume = nullptr) {
+              SmbCursor *resume = nullptr, ExportSync::LocalBudget *budget = nullptr) {
     using namespace OxiArchive;
     SmbCursor local;
     auto &cursor = resume ? *resume : local;
     auto &progress = cursor.progress;
     auto &pending_from = cursor.pending_from;
     if (!progress) {
-        auto *mem=aircannect::Memory::alloc_large(sizeof(Progress),sizeof(Progress)<=4096);
+        using Work = SmbCursor::Work;
+        auto *mem=aircannect::Memory::alloc_large(sizeof(Work),sizeof(Work)<=4096);
         if (!mem) return false;
-        progress.reset(new(mem) Progress{});
+        progress.reset(new(mem) Work{});
         progress->begin(sd,account,Progress::SmbPolicy,&pending_from);
         progress->release_changes();
     }
     ExportRecords::Batch receipts(sd);
-    SmbMonthReceipts month;
+    auto &month = progress->month;
     auto walk_day=[&](const Day &day) {
         const std::string source=day.source;
         char number[9]; snprintf(number,sizeof(number),"%08u",unsigned(day.date));
@@ -334,8 +341,11 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
         struct Filename { char text[41]; };
         Items<Filename> files;
         if (!names(sd,dir,files,false,[&](auto n) { return recording(source,date,n)!=Kind::Other; })) return false;
-        bool complete=true, unsent=false;
-        for (size_t i=0; i<files.count; ++i) {
+        auto &complete = progress->complete;
+        auto &unsent = progress->unsent;
+        if (budget && !files.count && !budget->take()) return false;
+        for (auto &i=progress->file; i<files.count; ++i) {
+            if (budget && !budget->take()) return false;
             if (stop()) return false;
             const std::string name=files.p[i].text;
             const auto kind=recording(source,date,name);
@@ -359,6 +369,9 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             if (!check_only && (!save(sd,path,f.stamp,&receipts) || !receipts.finish())) return false;
         }
         if (!complete || unsent) progress->pending_smb(day);
+        progress->file = 0;
+        complete = true;
+        unsent = false;
         return true;
     };
     if (!progress->full) {

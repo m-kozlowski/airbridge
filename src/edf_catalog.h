@@ -126,7 +126,8 @@ bool commit(const Entry &entry);
 bool retire_absent(uint32_t ordinal, uint32_t generation);
 // Enumerate a single already-loaded generation. The callback only copies RAM.
 using EntryVisitor = std::function<bool(uint32_t, const Entry &)>;
-bool visit_loaded(uint32_t generation, EntryVisitor visit);
+bool visit_loaded(uint32_t generation, EntryVisitor visit,
+                  uint32_t first = 0, uint32_t end = UINT32_MAX);
 bool read(uint32_t index, Entry &entry);
 struct MonthSpan {
     char date[7]{};

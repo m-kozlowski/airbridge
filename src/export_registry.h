@@ -7,16 +7,49 @@
 // worker contract in export_backend.h, never on this list or each other.
 namespace ExportSync::Worker {
 
-static bool refresh_catalog(CatalogTargets targets);
+static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass);
 template <typename T>
 static RunResult run_logged(TransferSlot &, bool (*)(TransferSlot &),
                             void (*)(T &), bool generic_error = true);
 
-// The shared catalog runs once even if multiple destinations request it.
-static bool refresh_backlog() {
+// Keep only a suspended pass. Normal status wakes and short counts
+// need no allocation, and starting a transfer releases the month rows.
+struct InventoryWalk {
+    CatalogPass pass;
     SmbInventory smb;
     SleepHqInventory shq;
-    return refresh_catalog({&smb, &shq});
+    struct Free {
+        void operator()(InventoryWalk *walk) const {
+            walk->~InventoryWalk();
+            aircannect::Memory::free(walk);
+        }
+    };
+};
+static std::unique_ptr<InventoryWalk, InventoryWalk::Free> inventory;
+
+static void discard_inventory() {
+    if (!inventory) return;
+    inventory.reset();
+    request_backlog_refresh();
+}
+
+static bool refresh_backlog() {
+    InventoryWalk local{};
+    auto &walk = inventory ? *inventory : local;
+    const bool done = refresh_catalog({&walk.smb, &walk.shq}, walk.pass);
+    if (!walk.pass.active) inventory.reset();
+    else if (!inventory) {
+        auto *memory = aircannect::Memory::alloc_large(sizeof(InventoryWalk), sizeof(InventoryWalk) <= 4096);
+        if (memory) inventory.reset(new (memory) InventoryWalk(std::move(local)));
+        else {
+            for (auto *target : CatalogTargets{&walk.smb, &walk.shq}) {
+                if (target->total.known) target->fail("backlog_alloc");
+                target->publish();
+            }
+            return true;
+        }
+    }
+    return done;
 }
 
 constexpr RetryHooks sleephq_hooks{sleephq_retry, reset_sleephq_retry, set_sleephq_retry};

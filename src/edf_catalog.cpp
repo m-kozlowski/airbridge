@@ -586,13 +586,13 @@ bool retire_absent(uint32_t ordinal, uint32_t generation) {
     return ok;
 }
 
-bool visit_loaded(uint32_t generation, EntryVisitor visit) {
+bool visit_loaded(uint32_t generation, EntryVisitor visit, uint32_t first, uint32_t end) {
     if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
     Status loaded;
     get_status(loaded);
     bool ok = loaded.ready && loaded.generation == generation;
     Entry entry;
-    for (uint32_t i = 0; ok && i < loaded.entries; ++i)
+    for (uint32_t i = first; ok && i < loaded.entries && i < end; ++i)
         ok = metadata_entry(i, entry) && visit(i, entry);
     xSemaphoreGive(mutex);
     return ok;
@@ -818,7 +818,7 @@ uint32_t revision() { return 0; }
 bool commit(const Entry &) { return false; }
 bool retire_absent(uint32_t, uint32_t) { return false; }
 bool changes_since(uint32_t, Changes &out) { out = {}; return false; }
-bool visit_loaded(uint32_t, EntryVisitor) { return false; }
+bool visit_loaded(uint32_t, EntryVisitor, uint32_t, uint32_t) { return false; }
 bool read(uint32_t, Entry &) { return false; }
 bool find(const char *, Entry &) { return false; }
 Lookup lookup(const char *, Entry *, uint32_t *) { return Lookup::Unavailable; }

@@ -7,10 +7,10 @@
 #include "edf_catalog.h"
 #include "export_progress.h"
 #include "sleephq_client.h"
+#include "sleephq_oximetry_journal.h"
 #include "sd_storage.h"
 
 namespace ExportRecords { class SessionReceipts; }
-namespace SleepHqOximetry { struct Journal; }
 
 namespace SleepHqSync {
 
@@ -33,6 +33,8 @@ struct Progress : ExportSync::TransferProgress {
     // issue at most one network request across all its callbacks per turn.
     uint32_t poll_delay_ms = 0;
     bool issued = false, next_step = false;
+    aircannect::SleepHqImportInfo pending_status{};
+    ExportSync::LocalBudget budget{};
 
     bool again() {
         next_step = true;
@@ -77,6 +79,7 @@ public:
     Run &operator=(const Run &) = delete;
     // Only the export worker calls this, including multipart source reads.
     bool storage_access(bool acquire, bool detail = false);
+    bool resume_reply(SdStorage::Session &storage, Progress &progress, char *error, size_t error_size);
     bool take_client_step() { return client_.take_next_step(); }
     // Call only after I/O unwinds, before ending a still-valid yielded lease.
     bool pause_for_yield(const SdStorage::Session &storage);
@@ -115,6 +118,7 @@ private:
     SdStorage::Session *day_storage_ = nullptr;
     uint32_t oximetry_revision_ = 0;
     uint32_t reservation_id_ = 0, reservation_page_ = 1;
+    bool reservation_ready_ = false, reservation_found_ = false;
     struct OximetryWork {
         enum class Phase { Select, Destination, Inventory, Upload, Status, Recheck, Process, Wait };
         Phase phase = Phase::Select;
@@ -123,6 +127,9 @@ private:
         bool failed = false, found = false;
         aircannect::SleepHqUploadResult ack{};
         uint32_t page = 0;
+        SleepHqOximetry::Journal destination{};
+        std::string journal;
+        bool replacing = false;
     } ox_check_;
     ExportRecords::SessionReceipts *receipts_;
     bool refresh_pending_ = false;

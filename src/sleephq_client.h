@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <esp_http_client.h>
+#include <esp_rom_md5.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -37,6 +38,9 @@ struct SleepHqUploadRequest {
     SleepHqUploadResetCallback reset = nullptr;
     void *ctx = nullptr;
     const BackgroundOperationControl *operation = nullptr;
+    // A resumable source may return success with zero bytes to yield.
+    // Rebind its local reader to the bytes already sent on this POST.
+    uint64_t *offset = nullptr;
 };
 
 struct SleepHqAttachRequest {
@@ -189,6 +193,7 @@ private:
                             void *ctx,
                             size_t &count,
                             bool &has_more);
+    bool open_upload(const SleepHqUploadRequest &request);
     bool upload_file_once(const SleepHqUploadRequest &request,
                           SleepHqUploadResult &out,
                           SleepHqHttpResponse &response);
@@ -198,6 +203,12 @@ private:
 
     void set_error(const char *error);
 
+    struct Multipart {
+        uint32_t id = 0, started = 0, next_log = 0;
+        uint64_t sent = 0, size = 0;
+        char boundary[40]{}, name[80]{}, path[40]{}, hash[AC_SLEEPHQ_CONTENT_HASH_MAX]{};
+        md5_context_t md5;
+    } upload_;
     SleepHqConfig config_;
     esp_http_client_handle_t client_ = nullptr;
 #if AB_TLS_PROFILE_ENABLED
