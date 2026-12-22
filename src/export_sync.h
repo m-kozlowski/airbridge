@@ -4,11 +4,11 @@
 #include <stdint.h>
 
 #include "edf_catalog.h"
+#include "export_destination.h"
 #include "task_coordination.h"
 
 namespace ExportSync {
 
-enum class Engine : uint8_t { Smb, SleepHq, Count };
 enum class Action : uint8_t { Sync, Check, Repair };
 
 enum class State : uint8_t {

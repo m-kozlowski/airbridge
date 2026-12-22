@@ -18,6 +18,8 @@ inline SdStorage::CleanupResult retire(const SdStorage::Session &session, const 
     auto &batch = cursor.batch;
     auto &directory = cursor.directory;
     if (!*directory) {
+        const auto *key = ExportSync::account_key(legacy + strlen("/airbridge/"));
+        if (!key || key->legacy == ExportSync::LegacyReceipts::None) return SdStorage::CleanupResult::Done;
         const char *slash = strchr(legacy + strlen("/airbridge/"), '/');
         if (!slash || size_t(slash - legacy) >= sizeof(directory)) return SdStorage::CleanupResult::Failed;
         memcpy(directory, legacy, slash - legacy); directory[slash - legacy] = 0;
@@ -84,7 +86,7 @@ inline SdStorage::CleanupResult retire(const SdStorage::Session &session, const 
                     // A completed import makes the bank authoritative. Repair
                     // retirement after an older importer skipped a valid main
                     // record, without overwriting a newer acknowledgement.
-                    if (level || !legacy_name(entry.name, !strncmp(directory + strlen("/airbridge/"), "smb_", 4)) ||
+                    if (level || !legacy_name(entry.name, where.destination->legacy) ||
                         !extension || (!strcmp(extension, ".part") || !strcmp(extension, ".bak")) ||
                         entry.size > sizeof(proof.data)) continue;
                     const auto current = raw_read(session, where, where.key, *owned.value, proof);

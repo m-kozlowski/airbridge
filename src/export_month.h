@@ -11,7 +11,7 @@ struct MonthProof {
     uint8_t expected[32]{};
     bool candidate = false;
 
-    bool inspect(const SdStorage::Session &sd, bool smb, uint32_t account,
+    bool inspect(const SdStorage::Session &sd, ExportSync::Engine id, uint32_t account,
                  uint32_t ordinal, uint32_t catalog_generation,
                  SessionReceipts *receipts = nullptr) {
         candidate = false;
@@ -19,12 +19,12 @@ struct MonthProof {
         span.end = ordinal + 1;
         uint8_t cid[16];
         if (!sd.run([&](fs::FS &) {
-                return EdfCatalog::month_span(ordinal, catalog_generation, !smb, span) &&
+                return EdfCatalog::month_span(ordinal, catalog_generation, ExportSync::destination_keys[unsigned(id)].therapy_dates, span) &&
                     SdStorage::card_identity(cid);
             })) return false;
 
         char legacy[64], month[160], path[192];
-        if (!paths(smb, account, legacy, month, path)) return false;
+        if (!paths(id, account, legacy, month, path)) return false;
         StorageMonths::Owned<Table> work;
         {
             if (!work.value || !prepare(sd, legacy, *work.value) ||
@@ -55,17 +55,17 @@ struct MonthProof {
         return complete && sd.valid();
     }
 
-    void save(const SdStorage::Session &sd, bool smb, uint32_t account) const {
+    void save(const SdStorage::Session &sd, ExportSync::Engine id, uint32_t account) const {
         char legacy[64], month[160], path[192];
-        if (!paths(smb, account, legacy, month, path)) return;
+        if (!paths(id, account, legacy, month, path)) return;
         SdStorage::Writer writer;
         if (writer.open(sd, path) && writer.write(expected, sizeof(expected))) writer.finish(sizeof(expected));
     }
 
 private:
-    bool paths(bool smb, uint32_t account, char (&legacy)[64], char (&month)[160], char (&path)[192]) const {
-        snprintf(legacy, sizeof(legacy), "/airbridge/%s_%08lx/%s", smb ? "smb" : "shq",
-                 (unsigned long)account, smb ? "STR.edf.done" : "inflight.bin");
+    bool paths(ExportSync::Engine id, uint32_t account, char (&legacy)[64], char (&month)[160], char (&path)[192]) const {
+        snprintf(legacy, sizeof(legacy), "/airbridge/%s_%08lx/__import",
+                 ExportSync::destination_keys[unsigned(id)].prefix, (unsigned long)account);
         Address where;
         if (!address(legacy, where) || !Table::path(where.account, span.date, month)) return false;
         snprintf(path, sizeof(path), "%s/ready.chk", month);

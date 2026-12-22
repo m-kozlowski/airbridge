@@ -1082,16 +1082,16 @@ static Backlog completed_backlog(Engine id, const RunContext &run, const EdfCata
     return completed;
 }
 
-static std::string ox_account(bool smb, uint32_t hash) {
+static std::string ox_account(Engine id, uint32_t hash) {
     char dir[32];
-    snprintf(dir, sizeof(dir), "/airbridge/%s_%08lx", smb ? "smb" : "shq", (unsigned long)hash);
+    snprintf(dir, sizeof(dir), "/airbridge/%s_%08lx", destination_keys[unsigned(id)].prefix, (unsigned long)hash);
     return dir;
 }
 
 template<class Visit>
 static bool walk_smb_recordings(uint32_t endpoint, bool count_only, Visit visit, RunContext &run,
                                 char *error, size_t error_size, uint32_t &pending) {
-    const auto account = ox_account(true, endpoint);
+    const auto account = ox_account(Engine::Smb, endpoint);
     for (;;) {
         const auto scope = SdStorage::FileScope::OximetryExport;
         const uint32_t files = SdStorage::files_revision(scope);
@@ -1129,12 +1129,12 @@ static bool smb_oximetry(const SmbConfig &config, StorageSmbClient &client, uint
 
 // A hit advances over a contiguous catalog span. Late imports can make a
 // month noncontiguous; the same proof covers every span of that month.
-static bool skip_complete_month(uint32_t &remaining, uint32_t &first, bool smb,
+static bool skip_complete_month(uint32_t &remaining, uint32_t &first, Engine id,
                                 uint32_t account, uint32_t generation,
                                 ExportRecords::SessionReceipts &receipts) {
     if (remaining > first) return false;
     ExportRecords::MonthProof proof;
-    const bool complete = proof.inspect(storage, smb, account, remaining - 1, generation, &receipts);
+    const bool complete = proof.inspect(storage, id, account, remaining - 1, generation, &receipts);
     first = proof.span.first;
     if (complete) remaining = first + 1;
     return complete;
@@ -1209,7 +1209,7 @@ static bool run_smb(const Request &request, RunContext &run) {
                 success = false;
                 break;
             }
-            if (!single && skip_complete_month(i, first, true, endpoint_hash(config),
+            if (!single && skip_complete_month(i, first, request.engine, endpoint_hash(config),
                                                catalog.generation, receipts)) continue;
             uint32_t ordinal = i - 1;
             EdfCatalog::Entry entry = {};
@@ -1428,7 +1428,7 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
     // A resumed SD lease walks the pending files again.
     progress.failed_oximetry_files = 0;
     progress.first_failed_oximetry_day[0] = 0;
-    return selected_oximetry(ox_account(false, SleepHqSync::account_hash(config)),
+    return selected_oximetry(ox_account(Engine::SleepHq, SleepHqSync::account_hash(config)),
         config.oximetry_source, request.from_day, request.to_day, config.prefer_bin, false, [&](const OxiExport::File &f) {
             const auto journal = f.receipt + ".import";
             if (!storage.ensure_parent(journal.c_str(), false)) return VisitResult::Error;
@@ -1583,7 +1583,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
             success = false;
             break;
         }
-        if (request.action != Action::Repair && skip_complete_month(i, first, false,
+        if (request.action != Action::Repair && skip_complete_month(i, first, request.engine,
                 account, catalog.generation, receipts)) continue;
         EdfCatalog::Entry entry;
         if (!storage.run([&](fs::FS &) { return EdfCatalog::read(i - 1, entry); })) {
@@ -1900,17 +1900,16 @@ struct CatalogTarget {
 // The two existing bank layouts use different catalog keys. The journal
 // date can precede the file month for recordings started before noon.
 struct MonthlyTarget : CatalogTarget {
-    const bool smb;
     uint32_t account = 0;
     ExportRecords::MonthProof proof;
     ExportRecords::SessionReceipts receipts;
 
-    MonthlyTarget(Engine id, ExportRecords::ChangedMonths &months, bool journal)
-        : CatalogTarget(id, &months, journal), smb(!journal) {}
+    explicit MonthlyTarget(Engine id)
+        : CatalogTarget(id, &ExportRecords::changes_for(id), destination_keys[unsigned(id)].therapy_dates) {}
 
     void restore(uint32_t index) override {
         if (index < proof.span.end ||
-            !proof.inspect(storage, smb, account, index, total.catalog_generation, &receipts) ||
+            !proof.inspect(storage, engine.id, account, index, total.catalog_generation, &receipts) ||
             proof.span.end > backlog_entry_count) return;
         for (auto i = index; i < proof.span.end; ++i) at(i) = Receipt::Complete;
     }
@@ -1927,8 +1926,8 @@ struct MonthlyTarget : CatalogTarget {
             return static_cast<MonthlyTarget *>(owner)->at(i) == Receipt::Complete;
         };
         if (storage.run([&](fs::FS &) {
-                return EdfCatalog::month_matches(proof.span, total.catalog_generation, !smb, verified, this);
-            })) proof.save(storage, smb, account);
+                return EdfCatalog::month_matches(proof.span, total.catalog_generation, journal_dates, verified, this);
+            })) proof.save(storage, engine.id, account);
     }
 
     void release() override { receipts.clear(); }
@@ -1936,7 +1935,7 @@ struct MonthlyTarget : CatalogTarget {
 
 struct SmbInventory final : MonthlyTarget {
     SmbConfig config{};
-    SmbInventory() : MonthlyTarget(Engine::Smb, ExportRecords::smb_changes, false) {}
+    SmbInventory() : MonthlyTarget(Engine::Smb) {}
 
     bool configure() override {
         if (!snapshot_smb_config(config, total.config_revision, total.error, sizeof(total.error), false)) return false;
@@ -1989,7 +1988,7 @@ struct SmbInventory final : MonthlyTarget {
 
 struct SleepHqInventory final : MonthlyTarget {
     SleepHqSync::Config config{};
-    SleepHqInventory() : MonthlyTarget(Engine::SleepHq, ExportRecords::shq_changes, true) {}
+    SleepHqInventory() : MonthlyTarget(Engine::SleepHq) {}
 
     bool configure() override {
         if (!snapshot_sleephq_config(config, total.config_revision, total.error, sizeof(total.error), false)) return false;
@@ -2059,7 +2058,7 @@ void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
         ++oximetry_files;
         return SleepHqOximetry::VisitResult::Confirmed;
     };
-    if (!selected_oximetry(ox_account(false, account), config.oximetry_source, "", "",
+    if (!selected_oximetry(ox_account(Engine::SleepHq, account), config.oximetry_source, "", "",
                             config.prefer_bin, true, pending, run)) fail("oximetry_inventory");
     total.files += oximetry_files;
 }
@@ -2507,8 +2506,9 @@ static bool retire_legacy_receipts() {
                 SdStorage::Reader::Entry entry; bool end;
                 if (!root.next(entry, end)) break;
                 if (end) { complete = true; break; }
-                if (!entry.directory || strlen(entry.name) != 12 ||
-                    (strncmp(entry.name, "smb_", 4) && strncmp(entry.name, "shq_", 4)) ||
+                if (!entry.directory || strlen(entry.name) != 12) continue;
+                const auto *key = ExportSync::account_key(entry.name);
+                if (!key || key->legacy == ExportSync::LegacyReceipts::None ||
                     strspn(entry.name + 4, "0123456789abcdefABCDEF") != 8) continue;
                 char candidate[sizeof(account)];
                 snprintf(candidate, sizeof(candidate), "/airbridge/%.12s/__import", entry.name);
@@ -3177,10 +3177,7 @@ void get_sleephq_status(SleepHqStatus &out) {
 #endif
 
 const char *ExportSync::engine_name(Engine engine) {
-    static constexpr const char *names[] = {"SMB", "SLEEPHQ"};
-    static_assert(sizeof(names) / sizeof(*names) == unsigned(Engine::Count),
-                  "Every destination needs a CLI name and HTTP route");
-    return engine < Engine::Count ? names[unsigned(engine)] : "UNKNOWN";
+    return engine < Engine::Count ? destination_keys[unsigned(engine)].name : "UNKNOWN";
 }
 
 bool ExportSync::parse_engine(const char *name, Engine &engine) {

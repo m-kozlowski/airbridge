@@ -1,6 +1,7 @@
 #pragma once
 
 #include "storage_month.h"
+#include "export_destination.h"
 #include "debug_log.h"
 #include <algorithm>
 #include <bitset>
@@ -35,10 +36,12 @@ struct ChangedMonths {
         return month == Count ? months.all() : months[month];
     }
 };
-inline ChangedMonths smb_changes, shq_changes;
+inline ChangedMonths changed_months[unsigned(ExportSync::Engine::Count)];
+inline ChangedMonths &changes_for(ExportSync::Engine id) { return changed_months[unsigned(id)]; }
 
 struct Address {
     char account[80]{}, month[160]{}, key[64]{};
+    const ExportSync::DestinationKey *destination = nullptr;
     ChangedMonths *changes = nullptr;
     unsigned index = 0;
 };
@@ -47,7 +50,8 @@ inline bool address(const char *legacy, Address &out) {
     if (strncmp(legacy, root, strlen(root))) return false;
     out.changes = nullptr;
     const char *name = legacy + strlen(root);
-    if (strncmp(name, "smb_", 4) && strncmp(name, "shq_", 4)) return false;
+    out.destination = ExportSync::account_key(name);
+    if (!out.destination) return false;
     if (strspn(name + 4, "0123456789abcdefABCDEF") != 8 || name[12] != '/') return false;
     const char *key = name + 13;
     if (!*key) return false;
@@ -73,7 +77,7 @@ inline bool address(const char *legacy, Address &out) {
     strcpy(out.key, key);
     const char *date = !strncmp(key, "day_", 4) ? key + 4 : key;
     if (strspn(date, "0123456789") >= 8) {
-        out.changes = !strncmp(name, "smb_", 4) ? &smb_changes : &shq_changes;
+        out.changes = &changes_for(out.destination->id);
         out.index = ChangedMonths::index(date);
         return Table::path(out.account, date, out.month);
     }
@@ -82,15 +86,17 @@ inline bool address(const char *legacy, Address &out) {
 // Public producers: ExportSync's session/root markers and SleepHqSync's
 // session markers, inflight journal and per-day journal. Keep retirement and
 // import on the same grammar; arbitrary .done names are not owner records.
-inline bool legacy_name(const char *name, bool smb) {
+inline bool legacy_name(const char *name, ExportSync::LegacyReceipts format) {
+    using ExportSync::LegacyReceipts;
+    if (format == LegacyReceipts::None) return false;
     const size_t length = strlen(name);
     const bool partial = length > 5 && !strcmp(name + length - 5, ".part");
     const bool backup = length > 4 && !strcmp(name + length - 4, ".bak");
-    if (smb && backup) return false;
+    if (format == LegacyReceipts::FileMarkers && backup) return false;
     const size_t base = length - (partial ? 5 : backup ? 4 : 0);
     if (base == 20 && strspn(name, "0123456789") == 8 && name[8] == '_' &&
         strspn(name + 9, "0123456789") == 6 && !strncmp(name + 15, ".done", 5)) return true;
-    if (smb) {
+    if (format == LegacyReceipts::FileMarkers) {
         for (const char *root : {"Identification.tgt.done", "Identification.crc.done", "STR.edf.done"})
             if (base == strlen(root) && !strncmp(name, root, base)) return true;
         return false;
@@ -164,6 +170,8 @@ inline State raw_read(const SdStorage::Session &session, const Address &where,
 inline bool prepare(const SdStorage::Session &session, const char *legacy, Table::Work &work) {
     Address where;
     if (!address(legacy, where)) return false;
+    const auto legacy_format = where.destination->legacy;
+    if (legacy_format == ExportSync::LegacyReceipts::None) return true;
     char manifest[160]; snprintf(manifest, sizeof(manifest), "%s/import", where.account);
     const auto mount=SdStorage::mount_revision();
     const auto revision=SdStorage::files_revision(SdStorage::FileScope::Export);
@@ -214,7 +222,7 @@ inline bool prepare(const SdStorage::Session &session, const char *legacy, Table
             const size_t length = strlen(entry.name);
             const bool partial = length > 5 && !strcmp(entry.name + length - 5, ".part");
             const bool backup = length > 4 && !strcmp(entry.name + length - 4, ".bak");
-            if (!legacy_name(entry.name, !strncmp(directory + strlen("/airbridge/"), "smb_", 4))) {
+            if (!legacy_name(entry.name, legacy_format)) {
                 retained = true; continue;
             }
             char source[128];

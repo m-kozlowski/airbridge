@@ -1,0 +1,47 @@
+#pragma once
+
+#include <stdint.h>
+#include <string.h>
+
+namespace ExportSync {
+
+enum class Engine : uint8_t { Smb, SleepHq, Count };
+enum class LegacyReceipts : uint8_t { None, FileMarkers, ImportJournals };
+
+// The three-character prefixes are persistent. Changing registration order
+// must never redirect an existing receipt to a different account.
+struct DestinationKey {
+    Engine id;
+    const char *name;
+    char prefix[4];
+    bool therapy_dates;
+    LegacyReceipts legacy = LegacyReceipts::None;
+};
+
+inline constexpr DestinationKey destination_keys[] = {
+    {Engine::Smb, "SMB", "smb", false, LegacyReceipts::FileMarkers},
+    {Engine::SleepHq, "SLEEPHQ", "shq", true, LegacyReceipts::ImportJournals},
+};
+
+static_assert([] {
+    if (sizeof(destination_keys) / sizeof(*destination_keys) != unsigned(Engine::Count)) return false;
+    for (const auto &key : destination_keys) {
+        if (&destination_keys[unsigned(key.id)] != &key) return false;
+        for (unsigned i = 0; i < 3; ++i)
+            if (key.prefix[i] < 'a' || key.prefix[i] > 'z') return false;
+        for (const auto &prior : destination_keys) {
+            if (prior.id == key.id) break;
+            if (prior.prefix[0] == key.prefix[0] && prior.prefix[1] == key.prefix[1] &&
+                prior.prefix[2] == key.prefix[2]) return false;
+        }
+    }
+    return true;
+}(), "Register a unique receipt prefix for every destination in Engine order");
+
+inline const DestinationKey *account_key(const char *name) {
+    for (const auto &key : destination_keys)
+        if (!strncmp(name, key.prefix, 3) && name[3] == '_') return &key;
+    return nullptr;
+}
+
+}  // namespace ExportSync

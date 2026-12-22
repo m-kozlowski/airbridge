@@ -1345,7 +1345,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         if (loaded == JournalLoad::MalformedDay) {
             // Even REPAIR cannot safely replace a possibly unprocessed import.
-            ExportRecords::shq_changes.mark(ExportRecords::ChangedMonths::index(day));
+            ExportRecords::changes_for(ExportSync::Engine::SleepHq).mark(ExportRecords::ChangedMonths::index(day));
             set_error(error, error_size, "day_journal_invalid");
             return false;
         }
