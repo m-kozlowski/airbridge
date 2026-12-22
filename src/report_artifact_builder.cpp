@@ -973,7 +973,8 @@ struct Producer::Work {
     struct {
         uint64_t setup = 0, stream = 0, verify = 0, publish = 0;
         uint32_t pauses = 0;
-        bool enabled = Log::get_cat_level(CAT_REPORT) >= LOG_DEBUG, reported = false;
+        bool enabled = AB_EDF_PROFILE_ENABLED && Log::get_cat_level(CAT_REPORT) >= LOG_DEBUG;
+        bool reported = false;
     } timing;
     enum class Phase : uint8_t {
         Records, Seal, PublishContent, VerifyExisting,
@@ -1140,6 +1141,7 @@ struct Producer::Work {
         published = true; phase = Phase::Done; return true;
     }
     void log_timing() {
+#if AB_EDF_PROFILE_ENABLED
         if (!timing.enabled || timing.reported) return;
         timing.reported = true;
         const char *name = strrchr(prefix, '/');
@@ -1150,6 +1152,7 @@ struct Producer::Work {
             static_cast<unsigned long long>(timing.verify / 1000),
             static_cast<unsigned long long>(timing.publish / 1000),
             static_cast<unsigned long>(timing.pauses));
+#endif
     }
 };
 

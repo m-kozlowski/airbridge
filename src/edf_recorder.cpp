@@ -60,6 +60,8 @@ constexpr uint8_t PBT_SAMPLE_COUNT = 4;
 constexpr uint8_t BRH_SAMPLE_COUNT = 4;
 constexpr uint16_t PBT_SAMPLE_WINDOW_MS = 200;
 constexpr uint16_t PLD_SAMPLE_WINDOW_MS = 500;
+constexpr uint32_t SESSION_WARN_MS = 5000;
+constexpr uint32_t STR_REFRESH_WARN_MS = 15000;
 constexpr uint16_t MKP_WINDOW_MS = 10000;
 // Ten seconds at 25 Hz, plus one PLD collection window and boundary samples.
 constexpr uint16_t MKP_HISTORY_COUNT = (MKP_WINDOW_MS + 2 * PLD_SAMPLE_WINDOW_MS) / 40 + 2;
@@ -2424,14 +2426,15 @@ static void reconcile_in_standby() {
     end_audit_read(audit.retry_at != 0);
     if (!segment_state.audit) {
         const auto &s = audit.summary;
+        const uint32_t wait_ms = s.admission_ms + s.retry_gap_ms;
         Log::logf(CAT_EDF, LOG_INFO,
                   "recorder card scan complete days=%u sessions=%u turns=%u elapsed_ms=%u wait_ms=%u\n",
-                  s.days, s.sessions, s.turns, uint32_t(millis() - s.started_ms),
-                  s.admission_ms + s.retry_gap_ms);
-        Log::logf(CAT_EDF, LOG_INFO,
-                  "card scan admission denied_begin=%u idle=%u calls_ms=%u retry_gap_ms=%u stack_free=%u\n",
-                  s.denied_begin, s.denied_idle, s.admission_ms, s.retry_gap_ms,
-                  unsigned(uxTaskGetStackHighWaterMark(nullptr)));
+                  s.days, s.sessions, s.turns, uint32_t(millis() - s.started_ms), wait_ms);
+        if (AB_EDF_PROFILE_ENABLED || s.denied_begin || s.denied_idle || wait_ms >= 100)
+            Log::logf(CAT_EDF, LOG_DEBUG,
+                      "card scan admission denied_begin=%u idle=%u calls_ms=%u retry_gap_ms=%u stack_free=%u\n",
+                      s.denied_begin, s.denied_idle, s.admission_ms, s.retry_gap_ms,
+                      unsigned(uxTaskGetStackHighWaterMark(nullptr)));
     }
 }
 
@@ -2638,12 +2641,21 @@ static bool open_output(OutputFile &output, const Air10Edf::Schema &schema) {
     return true;
 }
 
-static void trace_recorder_step(uint32_t &started, const char *operation, bool include_standby = false) {
+static void trace_recorder_step(uint32_t &started, const char *operation, bool include_standby = false,
+                                uint32_t warn_ms = PLD_SAMPLE_WINDOW_MS) {
     const uint32_t now = millis();
-    if (now - started >= PLD_SAMPLE_WINDOW_MS &&
-        (include_standby || __atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)))
-        Log::logf(CAT_EDF, LOG_WARN, "EDF recorder slow op=%s from=%lu elapsed=%lums\n",
-                  operation, (unsigned long)started, (unsigned long)(now - started));
+    const uint32_t elapsed = now - started;
+    if (elapsed >= PLD_SAMPLE_WINDOW_MS &&
+        (include_standby || __atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE))) {
+        if (elapsed >= warn_ms)
+            Log::logf(CAT_EDF, LOG_WARN, "EDF recorder slow op=%s from=%lu elapsed=%lums\n",
+                      operation, (unsigned long)started, (unsigned long)elapsed);
+#if AB_EDF_PROFILE_ENABLED
+        else
+            Log::logf(CAT_EDF, LOG_DEBUG, "EDF recorder op=%s from=%lu elapsed=%lums\n",
+                      operation, (unsigned long)started, (unsigned long)elapsed);
+#endif
+    }
     started = now;
 }
 
@@ -2934,9 +2946,11 @@ static bool brh_inspiration(uint32_t target_ms, int16_t &value) {
         return false;
     // BRH is event-driven: a longer next breath does not invalidate the last INT.
     value = inspiration;
+#if AB_EDF_PROFILE_ENABLED
     Log::logf(CAT_EDF, LOG_DEBUG, "PLD #INT target=%lu raw=%d brh_rx=%lu age=%lu\n",
               (unsigned long)target_ms, int(value), (unsigned long)latest->received_ms,
               (unsigned long)(target_ms - latest->received_ms));
+#endif
     return true;
 }
 
@@ -3056,7 +3070,8 @@ static void sample_pld() {
     auto &values = row.values;
     uint32_t deferred = 0, polled = 0;
     uint8_t poll_count = 0;
-    uint8_t queries = 0, streamed = 0;
+    uint8_t queries = 0;
+    [[maybe_unused]] uint8_t streamed = 0;
     if (!collect_frames()) return;
     for (size_t i = 0; i < count; i++) {
         values[i] = EDF_MISSING;
@@ -3119,12 +3134,14 @@ static void sample_pld() {
         }
     }
     const uint32_t finished_ms = millis();
+#if AB_EDF_PROFILE_ENABLED
     Log::logf(CAT_EDF, LOG_DEBUG,
               "PLD series slot=%lu target=%lu start=%lu end=%lu queries=%u pbt=%u pbt_rx=%lu\n",
               (unsigned long)absolute_slot, (unsigned long)target_ms,
               (unsigned long)started_ms, (unsigned long)finished_ms,
               unsigned(queries), unsigned(streamed),
               (unsigned long)(streamed ? pbt->received_ms : 0));
+#endif
     // Do not publish an obsolete burst into a previous slot after a long stall.
     if (int32_t(finished_ms - target_ms) >= 2000) {
         Log::logf(CAT_EDF, LOG_WARN, "PLD missed slot=%lu before queue\n", (unsigned long)absolute_slot);
@@ -3671,7 +3688,7 @@ static void start_session(const ControlEvent &event) {
     portEXIT_CRITICAL(&status_mux);
     uint32_t started = millis();
     if (!make_paths_and_metadata(event, mid, vid)) return;
-    trace_recorder_step(started, "session_clock");
+    trace_recorder_step(started, "session_clock", false, SESSION_WARN_MS);
     const StreamSchema *tce_schema = find_schema("TCE");
     const bool tcv = tce_schema && schema_has_field(*tce_schema, "TCV");
     const Air10Edf::Schema &brp_layout = Air10Edf::brp_schema(tcv);
@@ -3702,7 +3719,7 @@ static void start_session(const ControlEvent &event) {
         SdStorage::release();
         return;
     }
-    trace_recorder_step(started, "card_and_streams");
+    trace_recorder_step(started, "card_and_streams", false, SESSION_WARN_MS);
     if (!begin_segment_files(brp_layout, pld_layout)) {
         status_error("session buffer or file initialization failed");
         release_streams();
@@ -3711,7 +3728,7 @@ static void start_session(const ControlEvent &event) {
         return;
     }
 
-    trace_recorder_step(started, "segment_files");
+    trace_recorder_step(started, "segment_files", false, SESSION_WARN_MS);
     portENTER_CRITICAL(&status_mux);
     const bool same_therapy = mask_on_ms == therapy_on_capture_ms;
     portEXIT_CRITICAL(&status_mux);
@@ -3856,7 +3873,7 @@ static void stop_session(const ControlEvent &event) {
             (void)advance_segment(event.captured_ms - 1);
         if (status.active) close_segment(event.captured_ms);
     }
-    trace_recorder_step(started, "close_segment", true);
+    trace_recorder_step(started, "close_segment", true, SESSION_WARN_MS);
 
     portENTER_CRITICAL(&status_mux);
     status.active = false;
@@ -4036,10 +4053,9 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         }
     }
     if (!str_collected.ready && !str_collected.metadata_pending) {
-        uint32_t started = millis();
         str_collected.ready = collect_str_summary(record, generation, trace,
             str_collected.cursor, compare_saved && !required && !str_collected.force_full_read);
-        if (required) {
+        if (required && (AB_EDF_PROFILE_ENABLED || !str_collected.ready)) {
             const bool observed = trace.generation_read && (str_collected.ready ||
                 !strcmp(trace.result, "ZEN_changed") || !strcmp(trace.result, "interrupted"));
             Log::logf(CAT_EDF, LOG_DEBUG,
@@ -4048,7 +4064,6 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
                 observed ? static_cast<long long>(trace.generation) : -1LL, unsigned(post_processing_yielded),
                 (unsigned long)(millis() - trace.started_ms), unsigned(trace.probes));
         }
-        trace_recorder_step(started, "str_read", true);
         if (!str_collected.ready && !post_processing_yielded) str_results.clear();
     }
     if (!str_collected.ready) {
@@ -4111,9 +4126,11 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
             }
             if (summary_ready && !unchanged) {
                 str_results.forget(day);
-                uint32_t started = millis();
+                const uint32_t started = AB_EDF_PROFILE_ENABLED ? millis() : 0;
                 summary_ready = update_str_file(record, latest, identity, &file_changed);
-                trace_recorder_step(started, "str_timeline", true);
+                if (AB_EDF_PROFILE_ENABLED)
+                    Log::logf(CAT_EDF, LOG_DEBUG, "STR timeline day=%s elapsed_ms=%lu\n",
+                              day_text, (unsigned long)(millis() - started));
                 if (summary_ready) str_results.remember(day, record,
                     Air10Edf::record_size(Air10Edf::str_schema()));
             }
@@ -4241,14 +4258,11 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         sd_ms += millis() - cleanup_started;
     }
     Log::logf(CAT_EDF, LOG_DEBUG,
-        "STR refresh day=%.4s-%.2s-%.2s source=%s result=%s read=%lums sd=%lums\n",
-        day_text, day_text + 4, day_text + 6, reason, success ? trace.result : "journal_failed",
-        (unsigned long)read_ms, (unsigned long)sd_ms);
-    Log::logf(CAT_EDF, LOG_DEBUG,
-        "STR changes day=%.4s-%.2s-%.2s ZEN=%lu->%lu identification=%u ready=%u revision=%u file=%u\n",
-        day_text, day_text + 4, day_text + 6, (unsigned long)generation,
-        (unsigned long)trace.generation, unsigned(identification_changed),
-        unsigned(ready_changed), unsigned(content_changed), unsigned(file_changed));
+        "STR refresh %s %s %s ZEN=%lu->%lu read=%lums sd=%lums%s%s%s%s\n",
+        day_text, reason, success ? trace.result : "journal_failed",
+        (unsigned long)generation, (unsigned long)trace.generation,
+        (unsigned long)read_ms, (unsigned long)sd_ms, identification_changed ? " id+" : "",
+        ready_changed ? " ready+" : "", content_changed ? " rev+" : "", file_changed ? " file" : "");
     if (success && summary_ready && str_results.current(identity.generation, generation))
         str_results.remember(day, record, Air10Edf::record_size(Air10Edf::str_schema()));
     if (success && post_error_active) {
@@ -4744,7 +4758,7 @@ static void recorder_task(void *) {
         if (!SdStorage::local_access_allowed()) continue;
         if (have_storage) retry_recording();
 
-        trace_recorder_step(step_started, "session_control");
+        trace_recorder_step(step_started, "session_control", false, SESSION_WARN_MS);
         drain_raw_frames(pdMS_TO_TICKS(20));
         trace_recorder_step(step_started, "process_frames");
         if (uxQueueMessagesWaiting(raw_queue) == 0) {
@@ -4765,7 +4779,7 @@ static void recorder_task(void *) {
                     SdStorage::cancel_acquire();
                 else process_pending();
             }
-            trace_recorder_step(step_started, "str_refresh", true);
+            trace_recorder_step(step_started, "str_refresh", true, STR_REFRESH_WARN_MS);
             cleanup_pending_import();
             trace_recorder_step(step_started, "pending_cleanup", true);
         }

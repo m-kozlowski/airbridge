@@ -4,6 +4,10 @@
 
 #define LOG_MAX_OUTPUTS 4
 
+#ifndef AB_EDF_PROFILE_ENABLED
+#define AB_EDF_PROFILE_ENABLED 0
+#endif
+
 typedef enum {
     LOG_ERROR = 0,
     LOG_WARN  = 1,

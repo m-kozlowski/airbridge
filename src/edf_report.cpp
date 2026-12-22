@@ -439,7 +439,7 @@ struct Job {
     // Histogram and resumed source work are subsets of their phases. Resume
     // includes useful build_session work, not just reopening a paused input.
     uint64_t prepare_numeric_us = 0, prepare_events_us = 0, prepare_histograms_us = 0;
-    uint64_t prepare_history_us = 0, prepare_summary_us = 0, prepare_publish_us = 0, prepare_resume_us = 0;
+    uint64_t prepare_summary_us = 0, prepare_publish_us = 0, prepare_resume_us = 0;
     bool diagnostics = false;
     mutable aircannect::JobProgressWatch progress;
     const char *wait_reason = "queued";
@@ -501,18 +501,6 @@ const char *action_name(Action action) {
         action == Action::History ? "history" : action == Action::Prepare ? "prepare" : "reindex";
 }
 
-void log_result(const Job &job) {
-    const bool expected = job.code == 409 || job.code == 410;
-    const char *reason = expected ? job.error : job.issue ? job.issue : job.error;
-    Log::logf(CAT_REPORT, expected ? LOG_DEBUG : job.code >= 500 ? LOG_ERROR :
-        job.issue ? LOG_WARN : LOG_DEBUG,
-        "EDF job=%lu %s day=%u period=%u code=%d %s path=%s\n",
-        (unsigned long)job.id, action_name(job.request.action), unsigned(job.request.day),
-        unsigned(job.request.view == View::Period ? job.request.period : 0),
-        job.code, reason ? reason : "complete",
-        expected || !job.issue_path[0] ? "-" : job.issue_path);
-}
-
 struct JobTiming {
     bool enabled;
     uint32_t id, started_us;
@@ -521,12 +509,12 @@ struct JobTiming {
     Job *job;
 
     explicit JobTiming(Job *job)
-        : enabled(job && Log::get_cat_level(CAT_REPORT) >= LOG_DEBUG),
+        : enabled(AB_EDF_PROFILE_ENABLED && job && Log::get_cat_level(CAT_REPORT) >= LOG_DEBUG),
           id(job ? job->id : 0), started_us(micros()),
           action(job ? job->request.action : Action::Days), job(job) {
         if (job) {
             job->diagnostics = enabled;
-            ++job->attempts;
+            if (enabled) ++job->attempts;
         }
     }
 
@@ -536,12 +524,13 @@ struct JobTiming {
         if (!job) return;
         if (enabled || action == Action::Prepare) job->active_us += uint32_t(stamp() - started_us);
         if (enabled) job->index_us += index_us;
-        if (yielded) ++job->yields;
+        if (enabled && yielded) ++job->yields;
         started_us = stamp();
         index_us = 0;
     }
 
     void log() {
+#if AB_EDF_PROFILE_ENABLED
         if (!enabled) return;
         finish();
         Log::logf(CAT_REPORT, LOG_DEBUG,
@@ -567,12 +556,13 @@ struct JobTiming {
                 static_cast<unsigned long long>(job->prepare_events_us / 1000),
                 static_cast<unsigned long long>(job->cleanup_us / 1000),
                 static_cast<unsigned long long>(job->observe_us / 1000));
-            Log::logf(CAT_REPORT, LOG_DEBUG, "report job=%lu ms history=%llu summary=%llu pub=%llu sleep=%llu\n",
-                static_cast<unsigned long>(id), static_cast<unsigned long long>(job->prepare_history_us / 1000),
+            Log::logf(CAT_REPORT, LOG_DEBUG, "report job=%lu ms summary=%llu pub=%llu sleep=%llu\n",
+                static_cast<unsigned long>(id),
                 static_cast<unsigned long long>(job->prepare_summary_us / 1000),
                 static_cast<unsigned long long>(job->prepare_publish_us / 1000),
                 static_cast<unsigned long long>(job->sleep_us / 1000));
         }
+#endif
     }
 };
 
@@ -2479,6 +2469,30 @@ void format_day(uint16_t day, char (&directory)[9]) {
     strftime(directory, sizeof(directory), "%Y%m%d", &date);
 }
 
+void log_result(const Job &job, uint16_t before = 0) {
+    const bool expected = job.code == 409 || job.code == 410;
+    const char *reason = expected ? job.error : job.issue ? job.issue : job.error;
+    const auto &request = job.request;
+    const unsigned period = request.view == View::Period ? request.period : 0;
+    if (!reason && job.code == 200) {
+        if (Log::get_cat_level(CAT_REPORT) < LOG_DEBUG) return;
+        char date[9] = "-";
+        const auto day = request.action == Action::Days || request.action == Action::Reindex
+            ? request.day : last_day(request, before);
+        if (day) format_day(day, date);
+        Log::logf(CAT_REPORT, LOG_DEBUG, "EDF job=%lu %s day=%s period=%u code=200 complete elapsed_ms=%lu\n",
+            (unsigned long)job.id, action_name(request.action), date, period,
+            (unsigned long)(job.completed_ms - job.admitted_ms));
+        return;
+    }
+    Log::logf(CAT_REPORT, expected ? LOG_DEBUG : job.code >= 500 ? LOG_ERROR :
+        job.issue ? LOG_WARN : LOG_DEBUG,
+        "EDF job=%lu %s day=%u period=%u code=%d %s path=%s\n",
+        (unsigned long)job.id, action_name(request.action), unsigned(request.day),
+        period, job.code, reason ? reason : "complete",
+        expected || !job.issue_path[0] ? "-" : job.issue_path);
+}
+
 constexpr size_t HISTORY_DAYS = 14;
 static_assert(HISTORY_DAYS <= EdfCatalog::Sources::MAX_FOCUS_DAYS);
 uint16_t history_first(uint16_t last) {
@@ -3479,10 +3493,12 @@ struct CleanupTrace {
     ~CleanupTrace() {
         if (current != this) return;
         current = nullptr;
-        artifact_cleanup.active_ms += millis() - start;
+        const uint32_t elapsed = millis() - start;
+        artifact_cleanup.active_ms += elapsed;
+        if (!AB_EDF_PROFILE_ENABLED && succeeded && !stop && elapsed < 1000) return;
         Log::logf(CAT_REPORT, LOG_DEBUG,
             "Report artifact_gc turn=%lums result=%s client=%s op=%s\n",
-            (unsigned long)(millis() - start), stop ? stop : !succeeded ? "failed" : completed ? "done" : "progress",
+            (unsigned long)elapsed, stop ? stop : !succeeded ? "failed" : completed ? "done" : "progress",
             yield.client[0] ? yield.client : "-", operation);
         if (!succeeded || stop) {
             for (size_t pos = 0; pos < strlen(path); pos += 96)
@@ -5452,8 +5468,9 @@ bool collect_artifacts(const SdStorage::Session &session, CleanupTrace &trace) {
             else --work.discovery_depth;
         }
         artifact_cleanup.discovered = true;
-        if (CleanupTrace::current) Log::logf(CAT_REPORT, LOG_DEBUG, "Report artifact_gc discovery=%lums\n",
-            (unsigned long)(millis() - trace.start));
+        if (AB_EDF_PROFILE_ENABLED && CleanupTrace::current)
+            Log::logf(CAT_REPORT, LOG_DEBUG, "Report artifact_gc discovery=%lums\n",
+                      (unsigned long)(millis() - trace.start));
     }
     if (artifact_cleanup.next < artifact_cleanup.days.length()) {
         uint16_t day; memcpy(&day, artifact_cleanup.days.c_str() + artifact_cleanup.next, sizeof(day));
@@ -5496,8 +5513,9 @@ bool collect_artifacts(const SdStorage::Session &session, CleanupTrace &trace) {
         cleanup.removed = 0;
         cleanup.removed_bytes = 0;
         const uint32_t started = millis();
-        if (!checked) Log::logf(CAT_REPORT, LOG_DEBUG, "Report cleanup scanning day=%.8s\n",
-            Paths::day_from_path(cleanup.directory));
+        if (AB_EDF_PROFILE_ENABLED && !checked)
+            Log::logf(CAT_REPORT, LOG_DEBUG, "Report cleanup scanning day=%.8s\n",
+                      Paths::day_from_path(cleanup.directory));
         const auto position = [&] { return std::make_tuple(cleanup.phase, cleanup.cursor,
             cleanup.entry_offset, cleanup.source_kind, cleanup.partial_document.length()); };
         const auto before = position();
@@ -6351,7 +6369,7 @@ bool work_turn() {
     job->cache_generation = __atomic_load_n(job->request.action == Action::Prepare ? &eviction_generation : &cache_generation, __ATOMIC_ACQUIRE);
     job->artifact_revision = status.artifact_revision;
     complete_job(*job, result_generation);
-    log_result(*job);
+    log_result(*job, before);
     timing.log();
     unlock_jobs();
     publish(State::Ready);
