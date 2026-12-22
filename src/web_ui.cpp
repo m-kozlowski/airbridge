@@ -2378,6 +2378,7 @@ static String buildOtaStatus(const OtaManager::Status &status, bool full) {
     jsonAddBool(json, "release_installable", status.release_installable);
     jsonAddBool(json, "upload_preparing", status.upload_preparing);
     jsonAddBool(json, "upload_prepared", status.upload_prepared);
+    jsonAddString(json, "check_blocked", status.check_blocked ? status.check_blocked : "");
     jsonAddString(json, "upload_blocked", status.upload_blocked ? status.upload_blocked : "");
     if (status.state == OtaManager::State::Installing ||
         status.state == OtaManager::State::Rebooting) {

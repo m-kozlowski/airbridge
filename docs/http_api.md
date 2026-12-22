@@ -412,7 +412,10 @@ when some writes may already have succeeded.
 | `POST /api/ota/install` | Install the checked release, or pass a direct image URL as `url`. Returns `202` with update status. |
 | `POST /api/reboot` | Returns `{"ok":true}` and restarts AirBridge. |
 
-Follow `ota` events for progress and errors. `release_installable` means
+Follow `ota` events for progress and errors. `check_blocked` gives the
+reason a check cannot be requested, or an empty string. A check can
+return `202` and wait for an export or report while installation remains
+blocked. `release_installable` means
 an image is available for `release_target`, including an older or equal version.
 When `version_comparable` is true, compare `update_version` with
 `version` to decide whether to offer an update. A blocked request returns

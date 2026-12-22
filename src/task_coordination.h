@@ -217,13 +217,14 @@ struct UpdateConditions {
     bool initialized, occupied, device_allowed, resmed_active;
     bool feeding, waiting_for_exports;
 
-    const char *blocked(const Conditions &state) const {
+    const char *blocked(const Conditions &state, bool queue_behind_export = false) const {
         if (!initialized) return "ota_unavailable";
         if (occupied) return "ota_busy";
         if (!state.local) return "usb_storage_active";
         if (!device_allowed) return "device_not_idle";
         if (resmed_active) return "resmed_ota_active";
-        return feeding || state.tasks.exporting || waiting_for_exports || state.tasks.recording
+        return feeding || waiting_for_exports || state.tasks.recording ||
+            (!queue_behind_export && state.tasks.exporting)
             ? "background_work_active" : nullptr;
     }
 };

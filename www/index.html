@@ -7438,7 +7438,7 @@ function renderOtaStatus(d, keepMessage = false) {
   install.style.display = installable ? '' : 'none';
   uiText(install, d.update_version ? uiMessage('ota.installVersion', {version:d.update_version}) : uiMessage('ota.install'));
   const blocked = d.blocked ? uiMessage('ota.blockedReason', {reason:uiError(d.blocked)}) : '';
-  uiText(check, blocked, 'title');
+  uiText(check, d.check_blocked ? uiMessage('ota.blockedReason', {reason:uiError(d.check_blocked)}) : '', 'title');
   uiText(install, blocked, 'title');
 
   var progress = document.getElementById('otaReleaseProgress');
@@ -7568,7 +7568,7 @@ function renderEspInstall(d = otaStatus) {
   const url = efu.value.trim(), file = efi.files[0];
   const blocked = url ? d?.blocked : d?.upload_blocked;
   document.getElementById('btnOtaCheck').disabled = !d || active ||
-    d.state === 'disabled' || !!d.blocked;
+    d.state === 'disabled' || !!d.check_blocked;
   document.getElementById('btnOtaInstall').disabled = !d || active ||
     !d.release_installable || !!d.blocked;
   efi.disabled = efu.disabled = !d || active;

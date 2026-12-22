@@ -64,6 +64,7 @@ struct RuntimeStatus {
     uint32_t last_check_ms = 0;
     uint32_t next_check_ms = 0;
     uint32_t report_wait_since_ms = 0;
+    uint32_t manual_since_ms = 0;
     bool therapy_active = false;
     uint32_t resume_checks_ms = 0;
     uint32_t reboot_at_ms = 0;
@@ -84,6 +85,7 @@ static RuntimeStatus runtime;
 static std::atomic<uint32_t> status_revision{0};
 static const char *last_blocked = nullptr;
 static const char *last_upload_blocked = nullptr;
+static const char *last_check_blocked = nullptr;
 static SemaphoreHandle_t mutex = nullptr;
 static char work_url[OtaRelease::URL_MAX] = {};
 static OtaRelease::Artifact available_artifact;
@@ -206,7 +208,7 @@ bool automatic_check_due_locked(const char *blocked = nullptr) {
     const uint32_t now = millis();
     if (runtime.resume_checks_ms && deadline_due(now, runtime.resume_checks_ms))
         runtime.resume_checks_ms = 0;
-    if (!runtime.enabled || runtime.operation != OP_NONE || runtime.reboot_pending ||
+    if (!runtime.enabled || runtime.manual_since_ms || runtime.operation != OP_NONE || runtime.reboot_pending ||
         !deadline_due(now, runtime.next_check_ms)) return false;
     if (!runtime.report_wait_since_ms) runtime.report_wait_since_ms = runtime.next_check_ms;
     if (runtime.therapy_active) blocked = "waiting_therapy";
@@ -651,7 +653,8 @@ bool start_worker(TaskFunction_t function, const char *name, void *argument = nu
 }
 
 const char *update_blocked_locked(UpdateTarget target = UpdateTarget::Bridge, bool from_upload = false,
-                                  const TaskCoordination::Conditions &state = TaskCoordination::conditions()) {
+                                  const TaskCoordination::Conditions &state = TaskCoordination::conditions(),
+                                  const char **check_reason = nullptr) {
     const bool flash = target == UpdateTarget::ResmedFlash;
     const TaskCoordination::UpdateConditions inputs{
         runtime.initialized && (!flash || mutex),
@@ -659,21 +662,27 @@ const char *update_blocked_locked(UpdateTarget target = UpdateTarget::Bridge, bo
         flash ? AirSenseState::system_idle() : AirSenseState::esp_update_allowed(),
         ResmedOta::is_active(), OxiArbiter::is_feeding(), target != UpdateTarget::Bridge && ExportSync::busy()
     };
+    if (check_reason) {
+        *check_reason = inputs.blocked(state, true);
+        if (!*check_reason && !state.online) *check_reason = "network_unavailable";
+    }
     return inputs.blocked(state);
 }
 
-const char *start_blocked(const char **upload_reason = nullptr) {
+const char *start_blocked(const char **upload_reason = nullptr, const char **check_reason = nullptr) {
     const auto state = TaskCoordination::conditions();
-    const auto *upload = update_blocked_locked(UpdateTarget::Bridge, false, state);
+    const auto *upload = update_blocked_locked(UpdateTarget::Bridge, false, state, check_reason);
     if (upload_reason) *upload_reason = upload;
     if (upload) return upload;
     return state.online ? nullptr : "network_unavailable";
 }
 
 const char *cached_start_blocked() {
-    const char *upload;
-    const auto *blocked = start_blocked(&upload);
-    if (blocked != last_blocked || upload != last_upload_blocked) {
+    const char *upload, *manual;
+    const auto *blocked = start_blocked(&upload, &manual);
+    if (runtime.manual_since_ms) manual = "ota_busy";
+    if (blocked != last_blocked || upload != last_upload_blocked || manual != last_check_blocked) {
+        last_check_blocked = manual;
         status_revision.fetch_add(1);
         last_upload_blocked = upload;
         last_blocked = blocked;
@@ -758,7 +767,12 @@ void expire_upload_locked() {
     }
 }
 
-static bool start_check(bool manual, const char **error) {
+static bool manual_report_wait(uint32_t since) {
+    const auto reports = TaskCoordination::scheduling().tasks.reports;
+    return reports.delay(!since || uint32_t(millis() - since) < TaskCoordination::ReportWaitMs, false);
+}
+
+static bool start_check(bool manual, const char **error, bool resume = false) {
     Config::Guard guard;
     auto &cfg = Config::get();
     if (error) *error = nullptr;
@@ -766,23 +780,39 @@ static bool start_check(bool manual, const char **error) {
         if (error) *error = "ota_unavailable";
         return false;
     }
-    const char *rejected = start_blocked();
+    const char *manual_blocked;
+    const char *blocked = start_blocked(nullptr, &manual_blocked);
+    const char *rejected = manual ? manual_blocked : blocked;
+    if (resume != bool(runtime.manual_since_ms)) rejected = "ota_busy";
     if (!runtime.enabled) rejected = "update_check_disabled";
     else if (cfg.update_url.length() >= sizeof(work_url) ||
              !OtaUrl::supported(cfg.update_url.c_str()))
         rejected = "update_url_invalid";
     if (!rejected) {
-        runtime.operation = OP_CHECK;
-        snprintf(work_url, sizeof(work_url), "%s", cfg.update_url.c_str());
-        rejected = launch_check(manual);
-        if (!rejected) {
-            unlock(true);
+        const bool wait = manual && (blocked || manual_report_wait(runtime.manual_since_ms));
+        if (!wait) {
+            runtime.operation = OP_CHECK;
+            snprintf(work_url, sizeof(work_url), "%s", cfg.update_url.c_str());
+            rejected = launch_check(manual);
+            if (!rejected) {
+                runtime.manual_since_ms = 0;
+                unlock(true);
+                return true;
+            }
+            runtime.operation = OP_NONE;
+        }
+
+        // A transfer can win the network between the check and the claim.
+        if (wait || (manual && !strcmp(rejected, "background_work_active"))) {
+            if (!resume) runtime.manual_since_ms = std::max<uint32_t>(1, millis());
+            unlock(!resume);
             return true;
         }
-        runtime.operation = OP_NONE;
-        if (!strcmp(rejected, "tls_heap_guard") || !strcmp(rejected, "background_work_active")) {
-            if (!manual) runtime.next_check_ms = millis() + HEAP_RETRY_MS;
-        } else {
+        runtime.manual_since_ms = 0;
+        const bool temporary = !strcmp(rejected, "tls_heap_guard") ||
+            !strcmp(rejected, "background_work_active");
+        if (!manual && temporary) runtime.next_check_ms = millis() + HEAP_RETRY_MS;
+        else if (!temporary || resume) {
             set_error_locked(rejected);
             status_revision.fetch_add(1);
         }
@@ -797,14 +827,16 @@ void handle() {
     bool initialized = false;
     bool reboot = false;
     bool (*prepare)() = nullptr;
-    bool auto_check = false;
+    bool auto_check = false, manual_check = false;
     if (lock(pdMS_TO_TICKS(10))) {
         expire_upload_locked();
         initialized = runtime.initialized;
         reboot = runtime.operation == OP_NONE && runtime.reboot_pending &&
                  deadline_due(millis(), runtime.reboot_at_ms);
         if (reboot) prepare = runtime.reboot_prepare;
-        auto_check = automatic_check_due_locked(cached_start_blocked());
+        const auto *blocked = cached_start_blocked();
+        auto_check = automatic_check_due_locked(blocked);
+        manual_check = runtime.manual_since_ms && !blocked && !manual_report_wait(runtime.manual_since_ms);
         unlock();
     }
     if (reboot) {
@@ -827,7 +859,8 @@ void handle() {
         return;
     }
     if (!initialized) return;
-    if (auto_check) {
+    if (manual_check) start_check(true, nullptr, true);
+    else if (auto_check) {
         if (!start_check(false, nullptr) && lock(pdMS_TO_TICKS(10))) {
             if (automatic_check_due_locked(start_blocked()))
                 runtime.next_check_ms = millis() + RETRY_INTERVAL_MS;
@@ -884,6 +917,7 @@ void config_changed() {
     if (!lock()) return;
     // Keep the worker's lease until it exits; invalidation cancels its fetch.
     ++check_generation;
+    runtime.manual_since_ms = 0;
     runtime.enabled = runtime.initialized && cfg.update_url.length() > 0;
     runtime.result = State::Idle;
     runtime.update_version[0] = '\0';
@@ -919,6 +953,7 @@ bool get_status(Status &status) {
     if (!lock(pdMS_TO_TICKS(50))) return false;
     status.blocked = cached_start_blocked();
     status.upload_blocked = last_upload_blocked;
+    status.check_blocked = last_check_blocked;
     status.revision = status_revision.load();
     status.boot_id = runtime.boot_id;
     status.running_partition = runtime.running_partition;
@@ -929,6 +964,7 @@ bool get_status(Status &status) {
         runtime.operation == OP_CHECK ? State::Checking :
         runtime.operation == OP_INSTALL ? State::Installing :
         runtime.operation != OP_NONE ? State::Busy :
+        runtime.manual_since_ms ? State::Checking :
         runtime.result == State::Error ? State::Error :
         !runtime.enabled ? State::Disabled : runtime.result;
     status.bytes = runtime.bytes;
