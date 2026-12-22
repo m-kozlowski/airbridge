@@ -436,6 +436,13 @@ static bool run_check(TransferSlot &slot) {
     return true;
 }
 
+static Backlog published_backlog(const EngineAdapter &engine) {
+    portENTER_CRITICAL(engine.published.mux);
+    const auto counts = engine.published.value.backlog;
+    portEXIT_CRITICAL(engine.published.mux);
+    return counts;
+}
+
 // Owned by the export task. A recording publication does not invalidate
 // cached EDF receipts or wake an endpoint configured for manual sync.
 struct OximetryQueue {
@@ -448,13 +455,7 @@ struct OximetryQueue {
         if (selection[size_t(engine.id)] != Config::selection_revision(engine.section)) return true;
         const auto due = deadline[size_t(engine.id)];
         if (due && time(nullptr) >= due) return true;
-        if (engine.inventory_current) {
-            const auto &published = engine.published;
-            portENTER_CRITICAL(published.mux);
-            const auto total = published.value.backlog;
-            portEXIT_CRITICAL(published.mux);
-            return !engine.inventory_current(total);
-        }
+        if (engine.inventory_current) return !engine.inventory_current(published_backlog(engine));
         if (SdStorage::files_revision(SdStorage::FileScope::OximetryExport) != observed) return true;
         return engine.schedule.oximetry == OximetryScope::Selected &&
             (report != ReportOximetry::export_identity().version || devices != OxiBle::recordings_revision());
@@ -1354,9 +1355,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
         const uint32_t revision = settings.revision;
         if (!work.ready(revision) || !work.allows(engine.schedule, RequestKind::IdleBackfill, revision)) continue;
         if (!work.transfer.due(now, wait_ms)) continue;
-        portENTER_CRITICAL(engine.published.mux);
-        Backlog counts = engine.published.value.backlog;
-        portEXIT_CRITICAL(engine.published.mux);
+        auto counts = published_backlog(engine);
         validate_backlog(counts, engine.section, engine.inventory_current);
         if (!counts.known || counts.error[0]) {
             // An unavailable catalog or a pending SD turn will wake us.
@@ -1711,6 +1710,24 @@ struct Dispatcher {
         return false;
     }
 
+    // At a safe boundary compare revisions only. The inventory runs
+    // after giving up the verification's network and SD grants.
+    bool new_batch(const Selection &choice, uint32_t &wait_ms) const {
+        for (const auto &engine : engines) {
+            const auto i = size_t(engine.id);
+            if (!engine.inventory_current || transfers[i].pending) continue;
+            const auto *rule = engine.operations.find(Action::Sync, RequestKind::IdleBackfill);
+            if (!choice.accepts(rule) || engine.inventory_current(published_backlog(engine))) continue;
+            const auto settings = engine.settings();
+            const auto &work = coordinator.backfill[i];
+            if (settings.scheduled() && work.ready(settings.revision) &&
+                work.allows(engine.schedule, rule->reason, settings.revision) &&
+                work.transfer.due(millis(), wait_ms) &&
+                coordinator.can_start(*rule, choice.state, millis(), &wait_ms)) return true;
+        }
+        return false;
+    }
+
     void turn() {
         if (TaskCoordination::media_release.load()) release_media();
         const Operation *active = nullptr;
@@ -1783,6 +1800,12 @@ struct Dispatcher {
         const bool automatic = take_retry(request, wait_ms, choice) || take_startup_check(request, wait_ms, choice) ||
             (!startup && !recount && (active || chosen) &&
              take_oximetry_request(request, wait_ms, catalog_deferred, choice, &changed));
+        if (!automatic && !startup && !recount && (active || chosen)) {
+            auto &slot = active ? transfers[size_t(running)] : *chosen;
+            if (slot.request.kind == RequestKind::Maintenance && (!slot.cursor || checkpoint(slot)) &&
+                new_batch(choice, wait_ms))
+                return discard(slot);
+        }
         if (active) {
             if (!chosen && !automatic && !changed) return advance();
             park(transfers[size_t(running)], "export_queue");
