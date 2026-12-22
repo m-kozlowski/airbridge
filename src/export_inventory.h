@@ -21,7 +21,7 @@ struct CatalogTarget {
     uint32_t oximetry_files = 0, uploads = 0;
     ExportRecords::ChangedMonths *const changes;
     const bool journal_dates;
-    bool invalidate = false;
+    bool invalidate = false, requested = false;
 
     explicit CatalogTarget(Engine id, ExportRecords::ChangedMonths *months = nullptr, bool journal = false)
         : engine(*engine_adapter(id)), changes(months), journal_dates(journal) {}
@@ -33,6 +33,11 @@ struct CatalogTarget {
     virtual void invalidate_files() {}
     virtual void release() {}
     virtual uint32_t next_oximetry() const { return 0; }
+
+    bool current() const {
+        return total.config_revision == Config::revision(engine.section) &&
+            total.selection_revision == Config::selection_revision(engine.section);
+    }
 
     bool changed(const EdfCatalog::Entry &entry) const {
         return changes && (changes->contains(entry.file_prefix) ||

@@ -251,7 +251,7 @@ static void settle_request(const Request &request) {
 
 bool run_interrupted(const RunContext &run) {
     if (run.storage_yielded || run.selection_changed() || generation_aborted(run.generation) ||
-        Config::revision(run.section) != run.config_revision) return true;
+        (!run.shared_catalog && Config::revision(run.section) != run.config_revision)) return true;
     if (run.network_only) return !AirSenseState::device_standby();
     if (!run.off_card) return !storage.valid();
     return !AirSenseState::device_standby() || !SdStorage::local_access_allowed() ||
@@ -456,12 +456,15 @@ struct OximetryQueue {
         for (const auto &engine : engines) {
             const auto i = size_t(engine.id);
             const auto revision = Config::selection_revision(engine.section);
-            if (selection[i] != revision || (deadline[i] && time(nullptr) >= deadline[i]) ||
-                (selected && engine.schedule.oximetry == OximetryScope::Selected)) {
+            const bool refresh = (deadline[i] && time(nullptr) >= deadline[i]) ||
+                (selected && engine.schedule.oximetry == OximetryScope::Selected);
+            if (selection[i] != revision || refresh) {
+                // A preference change already dirties just this destination.
+                if (selection[i] != revision) pending[i] = 0;
                 selection[i] = revision;
                 deadline[i] = 0;
                 sent[i] = false;
-                sources = true;
+                sources |= refresh;
             }
         }
         const auto now = SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
@@ -548,6 +551,7 @@ static uint32_t backlog_entry_count = 0;
 static uint32_t backlog_source_revision = UINT32_MAX;
 static uint32_t backlog_session_files_revision = UINT32_MAX;
 static uint32_t backlog_revisions[size_t(Engine::Count)]{};
+static uint32_t backlog_selections[size_t(Engine::Count)]{};
 
 static uint32_t backlog_receipt_writes = 0;
 
@@ -703,7 +707,9 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
     }
     if (!months_changed) pass.invalidate_row = catalog.entries;
     for (auto *target : targets) {
-        backlog_revisions[size_t(target->engine.id)] = target->total.config_revision;
+        const auto i = size_t(target->engine.id);
+        backlog_revisions[i] = target->total.config_revision;
+        backlog_selections[i] = target->total.selection_revision;
     }
     backlog_receipt_writes = ExportRecords::writes;
     backlog_catalog_generation = catalog.generation;
@@ -771,8 +777,13 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
             target->total.config_revision = settings.revision;
             target->total.selection_revision = Config::selection_revision(engine.section);
             target->total.known = settings.enabled;
+            const auto i = size_t(engine.id);
+            target->requested = settings.revision != backlog_revisions[i] ||
+                target->total.selection_revision != backlog_selections[i];
+            settings_changed |= target->requested;
+        } else if (!target->current()) {
+            target->total.known = false;
         }
-        settings_changed |= settings.revision != backlog_revisions[size_t(engine.id)];
     }
     if (!enabled) {
         pass.active = false;
@@ -795,14 +806,14 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
         request_backlog_refresh();
         return false;
     };
-    const bool changed = __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) || settings_changed ||
+    const bool changed = __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) ||
         sources != backlog_source_revision || session_files != backlog_session_files_revision ||
         catalog.generation != backlog_catalog_generation ||
         files_revision != backlog_files_revision || backlog_receipt_writes != ExportRecords::writes;
     if (pass.active) {
         if (changed || !catalog.ready || pass.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
             return interrupted();
-    } else if (!changed) return true;
+    } else if (!changed && !settings_changed) return true;
     if (commands_waiting() || !catalog.ready ||
         !AirSenseState::device_standby()) return pass.active ? interrupted() : true;
     if (!storage.begin()) return false;
@@ -824,7 +835,8 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
             auto &total = target->total;
             total.catalog_generation = catalog.generation;
             total.files_revision = files_revision;
-            total.known = total.known && target->configure();
+            target->requested |= changed;
+            total.known = total.known && target->requested && target->configure();
         }
         prepare_backlog(targets, pass, changes, incremental, files_changed, sources, session_files, files_revision);
     }
@@ -857,12 +869,9 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
     const auto counting = [&] {
         return std::any_of(targets.begin(), targets.end(), [](auto *t) { return t->total.known; });
     };
-    for (auto *target : targets) {
-        if (target->total.known) {
-            run.section = target->engine.section;
-            run.config_revision = target->total.config_revision;
-        }
-    }
+    // No single profile owns the shared rows. Each target validates its
+    // own credentials before finishing and again before publication.
+    run.shared_catalog = true;
     for (auto &i = pass.row; i < catalog.entries && counting(); ++i) {
         if (!run.budget.take()) {
             observations.close();
@@ -890,10 +899,11 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
         }
     }
     observations.close();
+    run.shared_catalog = false;
     for (auto *target : targets) target->release();
     for (; pass.target < targets.size(); ++pass.target) {
         auto *target = targets.begin()[pass.target];
-        if (!target->total.known) continue;
+        if (!target->total.known || !target->current()) continue;
         run.section = target->engine.section;
         run.config_revision = target->total.config_revision;
         target->finish(run, pass.identification_crc);
@@ -902,14 +912,10 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
     }
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
-    const bool stale = std::any_of(targets.begin(), targets.end(), [](const auto *target) {
-        return Config::revision(target->engine.section) != target->total.config_revision ||
-            Config::selection_revision(target->engine.section) != target->total.selection_revision;
-    });
     if (!storage.valid() || !current.ready || current.generation != catalog.generation ||
         EdfCatalog::Sources::revision() != sources ||
         SdStorage::files_revision(SdStorage::FileScope::SessionFiles) != session_files ||
-        SdStorage::files_revision(SdStorage::FileScope::Export) != files_revision || stale) {
+        SdStorage::files_revision(SdStorage::FileScope::Export) != files_revision) {
         // An interrupted marker read is not evidence that the marker is absent.
         for (uint32_t i = 0; i < backlog_entry_count; ++i)
             backlog_entries[i].destinations = {};
@@ -919,11 +925,16 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
     if (run.storage_yielded) return interrupted();
     storage.end();
     pass.active = false;
-    for (auto *target : targets) target->publish();
+    bool retry = false;
+    for (auto *target : targets) {
+        if (!target->current()) retry = true;
+        else if (target->requested) target->publish();
+    }
+    if (retry) TaskCoordination::changed();
     if (run.trace_sd) Log::logf(CAT_EXPORT, LOG_DEBUG, "Backlog finished sessions=%u/%u\n", catalog.entries, catalog.entries);
     progress = {};
     publish_change();
-    return true;
+    return !retry;
 }
 
 template <typename T>

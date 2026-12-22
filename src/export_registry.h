@@ -128,6 +128,7 @@ static bool refresh_backlog() {
         else {
             walk.with_targets([](CatalogTargets targets) {
                 for (auto *target : targets) {
+                    if (!target->requested || !target->current()) continue;
                     if (target->total.known) target->fail("backlog_alloc");
                     target->publish();
                 }

@@ -53,7 +53,7 @@ struct RunContext {
     const char *sd_phase, *yield_phase;
     LocalBudget budget{};
     uint32_t selection_revision = 0;
-    bool selecting = false;
+    bool selecting = false, shared_catalog = false;
 
     bool selection_changed() const {
         return selecting && selection_revision != Config::selection_revision(section);
