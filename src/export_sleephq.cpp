@@ -550,20 +550,28 @@ ConnectionCheck *check_sleephq(RunContext &run) {
 }
 
 bool SleepHqInventory::configure() {
+    auto &config = std::get<Cpap>(work).config;
     if (!snapshot_sleephq_config(config, total.config_revision, total.error, sizeof(total.error), false)) return false;
     account = SleepHqSync::account_hash(config);
+    memcpy(source, config.oximetry_source, sizeof(source));
+    prefer_bin = config.prefer_bin;
     return true;
 }
 
 Receipt SleepHqInventory::inspect(const EdfCatalog::Entry &entry) {
+    auto &cpap = std::get<Cpap>(work);
     bool incomplete = false;
     SleepHqSync::PendingFiles files{};
-    total.known = SleepHqSync::pending_files(storage, config, entry, files, incomplete,
-                                            total.error, sizeof(total.error), &receipts);
+    total.known = SleepHqSync::pending_files(storage, cpap.config, entry, files, incomplete,
+                                            total.error, sizeof(total.error), &cpap.receipts);
     if (!total.known) return Receipt::Unknown;
     if (!incomplete) return Receipt::Complete;
     if (files == SleepHqSync::PendingFiles::Recording) return Receipt::Recording;
     return files == SleepHqSync::PendingFiles::Roots ? Receipt::Roots : Receipt::Confirming;
+}
+
+void SleepHqInventory::release() {
+    if (std::holds_alternative<Cpap>(work)) work.emplace<SleepHqOximetry::Cursor>();
 }
 
 // Catalog ordinals can move when a session is retired. Group by the same
@@ -616,6 +624,7 @@ bool SleepHqInventory::count_root_dates(LocalBudget &budget) {
 }
 
 void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
+    auto &cursor = std::get<SleepHqOximetry::Cursor>(work);
     if (!cursor.local && !count_root_dates(run.budget)) return;
     if (uploads && identification_crc < 0) {
         SdStorage::Reader root;
@@ -630,8 +639,8 @@ void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
         ++oximetry_files;
         return SleepHqOximetry::VisitResult::Confirmed;
     };
-    if (!selected_oximetry(ox_account(Engine::SleepHq, account), config.oximetry_source, "", "",
-                            config.prefer_bin, true, pending, run, nullptr, 0, {}, &cursor, &deadline_epoch)) {
+    if (!selected_oximetry(ox_account(Engine::SleepHq, account), source, "", "",
+                            prefer_bin, true, pending, run, nullptr, 0, {}, &cursor, &deadline_epoch)) {
         if (!run.budget.more) fail("oximetry_inventory");
         return;
     }

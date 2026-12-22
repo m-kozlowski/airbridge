@@ -635,7 +635,7 @@ void CatalogTarget::publish() {
 
 void MonthlyTarget::restore(uint32_t index) {
     if (index < proof.span.end ||
-        !proof.inspect(storage, engine.id, account, index, total.catalog_generation, &receipts) ||
+        !proof.inspect(storage, engine.id, account, index, total.catalog_generation, &monthly_rows()) ||
         proof.span.end > backlog_entry_count) return;
     for (auto i = index; i < proof.span.end; ++i) at(i) = Receipt::Complete;
 }

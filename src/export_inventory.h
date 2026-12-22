@@ -54,7 +54,7 @@ struct CatalogTarget {
 struct MonthlyTarget : CatalogTarget {
     uint32_t account = 0;
     ExportRecords::MonthProof proof;
-    ExportRecords::SessionReceipts receipts;
+    virtual ExportRecords::SessionReceipts &monthly_rows() = 0;
 
     explicit MonthlyTarget(Engine id)
         : CatalogTarget(id, &ExportRecords::changes_for(id), destination_keys[unsigned(id)].therapy_dates) {}
@@ -63,7 +63,7 @@ struct MonthlyTarget : CatalogTarget {
 
     void seal(uint32_t index, bool interrupted) override;
 
-    void release() override { receipts.clear(); }
+    void release() override { monthly_rows().clear(); }
 };
 
 struct CatalogPass {

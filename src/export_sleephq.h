@@ -4,11 +4,20 @@
 #include "sleephq_sync.h"
 #include "sleephq_oximetry.h"
 
+#include <variant>
+
 namespace ExportSync::Worker {
 
 struct SleepHqInventory final : MonthlyTarget {
-    SleepHqSync::Config config{};
-    SleepHqOximetry::Cursor cursor;
+    // After the catalog pass only the source preference and account hash
+    // survive. The archive cursor reuses the space for credentials and rows.
+    struct Cpap {
+        SleepHqSync::Config config;
+        ExportRecords::SessionReceipts receipts;
+    };
+    std::variant<Cpap, SleepHqOximetry::Cursor> work;
+    char source[sizeof(SleepHqSync::Config::oximetry_source)]{};
+    bool prefer_bin = false;
     std::unique_ptr<uint32_t, decltype(&aircannect::Memory::free)> dates{nullptr, aircannect::Memory::free};
     uint32_t date_index = 0, collected = 0, distinct = 0;
     uint32_t deadline_epoch = 0;
@@ -16,6 +25,8 @@ struct SleepHqInventory final : MonthlyTarget {
 
     SleepHqInventory() : MonthlyTarget(Engine::SleepHq) {}
 
+    ExportRecords::SessionReceipts &monthly_rows() override { return std::get<Cpap>(work).receipts; }
+    void release() override;
     bool configure() override;
 
     Receipt inspect(const EdfCatalog::Entry &entry) override;

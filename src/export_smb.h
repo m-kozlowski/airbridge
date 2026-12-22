@@ -25,6 +25,9 @@ struct RootFileState {
 };
 
 struct SmbInventory final : MonthlyTarget {
+    ExportRecords::SessionReceipts receipts;
+    ExportRecords::SessionReceipts &monthly_rows() override { return receipts; }
+
     // Oximetry starts after the last CPAP receipt and root check. Only
     // the account hash is needed from then on, including after a yield.
     struct Cpap {
