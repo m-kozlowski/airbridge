@@ -125,11 +125,12 @@ struct EngineAdapter {
     bool AirBridgeConfig::*automatic;
     bool (*configured)();
     EndpointStatus published;
-    void (*set_state)(State, const char *);
     bool (*check_connection)(RunContext &, char *, size_t);
     RunResult (*run)(const Request &);
     Schedule schedule;
     bool (*inventory)();
+
+    void set_state(State state, const char *error = nullptr) const;
 
     bool automatic_enabled() const {
         const auto &cfg = Config::get();
@@ -374,27 +375,14 @@ static void publish_activity(Engine engine, const char *phase, const char *wait,
     publish_change();
 }
 
-static void set_state(State state, const char *error = nullptr) {
-    portENTER_CRITICAL(&status_mux);
-    __atomic_store_n(&status.state, state, __ATOMIC_RELEASE);
-    if (state == State::Pending) status.activity = {};
-    if (error) copy_text(status.last_error, sizeof(status.last_error), error);
-    else if (state != State::Error) status.last_error[0] = 0;
-    portEXIT_CRITICAL(&status_mux);
-    publish_change();
-}
-
-static void set_sleephq_state(State state, const char *error = nullptr) {
-    portENTER_CRITICAL(&sleephq_status_mux);
-    __atomic_store_n(&sleephq_status.state, state, __ATOMIC_RELEASE);
-    if (state == State::Pending) sleephq_status.activity = {};
-    if (error) {
-        copy_text(sleephq_status.last_error,
-                  sizeof(sleephq_status.last_error), error);
-    } else if (state != State::Error) {
-        sleephq_status.last_error[0] = 0;
-    }
-    portEXIT_CRITICAL(&sleephq_status_mux);
+void EngineAdapter::set_state(State state, const char *error) const {
+    auto &out = published.value;
+    portENTER_CRITICAL(published.mux);
+    __atomic_store_n(&out.state, state, __ATOMIC_RELEASE);
+    if (state == State::Pending) out.activity = {};
+    if (error) copy_text(out.last_error, sizeof(out.last_error), error);
+    else if (state != State::Error) out.last_error[0] = 0;
+    portEXIT_CRITICAL(published.mux);
     publish_change();
 }
 
@@ -1137,6 +1125,7 @@ static bool skip_complete_month(uint32_t &remaining, uint32_t &first, bool smb,
 }
 
 static bool run_smb(const Request &request, RunContext &run) {
+    const auto &engine = *engine_adapter(request.engine);
     portENTER_CRITICAL(&status_mux);
     status.files_seen = 0;
     status.files_uploaded = 0;
@@ -1151,18 +1140,17 @@ static bool run_smb(const Request &request, RunContext &run) {
     char error[64] = {};
     SmbConfig config = {};
     if (!snapshot_smb_config(config, error, sizeof(error))) {
-        set_state(error[0] ? State::Error : State::Disabled,
-                  error[0] ? error : nullptr);
+        engine.set_state(error[0] ? State::Error : State::Disabled, error[0] ? error : nullptr);
         return !error[0];
     }
-    set_state(State::Working);
+    engine.set_state(State::Working);
     advance_export(run, 0, "catalog");
 
     const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
     EdfCatalog::Status catalog;
     EdfCatalog::get_status(catalog);
     if (!catalog.ready) {
-        set_state(State::Error, "catalog_not_ready");
+        engine.set_state(State::Error, "catalog_not_ready");
         return false;
     }
 
@@ -1173,7 +1161,7 @@ static bool run_smb(const Request &request, RunContext &run) {
         buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(buffer_size));
     }
     if (!buffer) {
-        set_state(State::Error, "upload_buffer_alloc");
+        engine.set_state(State::Error, "upload_buffer_alloc");
         return false;
     }
 
@@ -1258,9 +1246,8 @@ static bool run_smb(const Request &request, RunContext &run) {
     else client.abort_connection();
     heap_caps_free(buffer);
     if (!success || run_interrupted(run)) {
-        if (run_interrupted(run)) set_state(State::Idle);
-        else set_state(State::Error,
-                       error[0] ? error : "smb_sync_failed");
+        if (run_interrupted(run)) engine.set_state(State::Idle);
+        else engine.set_state(State::Error, error[0] ? error : "smb_sync_failed");
         return false;
     }
 
@@ -1380,7 +1367,7 @@ static void sleephq_failed(const char *error, const SleepHqSync::Progress &progr
     if (diagnostics.active)
         note_export_progress(diagnostics, progress.phase ? progress.phase : "admission",
                              delay_ms ? "retry_backoff" : "failed", delay_ms != 0);
-    set_sleephq_state(State::Error, error);
+    engine_adapter(Engine::SleepHq)->set_state(State::Error, error);
     set_sleephq_retry(delay_ms);
     Log::logf(CAT_EXPORT, delay_ms ? LOG_WARN : LOG_ERROR,
               "[SLEEPHQ] Sync %s: %s phase=%s import=%lu retry=%lus request=%s file=%s\n",
@@ -1442,6 +1429,7 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
 }
 
 static bool run_sleephq(const Request &request, RunContext &run) {
+    const auto &engine = *engine_adapter(request.engine);
     portENTER_CRITICAL(&sleephq_status_mux);
     sleephq_status.files_seen = 0;
     sleephq_status.files_uploaded = 0;
@@ -1476,7 +1464,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     SleepHqSync::Config config = {};
     if (!snapshot_sleephq_config(config, error, sizeof(error))) {
         if (error[0]) sleephq_failed(error);
-        else set_sleephq_state(State::Disabled);
+        else engine.set_state(State::Disabled);
         return !error[0];
     }
     if (!aircannect::TlsMemory::status().installed) {
@@ -1484,7 +1472,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         return false;
     }
 
-    set_sleephq_state(State::Working);
+    engine.set_state(State::Working);
     advance_export(run, 0, "catalog");
 
     const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
@@ -1625,7 +1613,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     }
 
     if (!success || run_interrupted(run)) {
-        if (run_interrupted(run)) set_sleephq_state(State::Idle);
+        if (run_interrupted(run)) engine.set_state(State::Idle);
         else sleephq_failed(error[0] ? error : "sleephq_sync_failed",
                             progress, sync.last_request());
         run.sleephq_progress = nullptr;
@@ -2376,7 +2364,7 @@ constexpr EngineAdapter engines[] = {
     {Engine::Smb, Config::Section::Smb, SYNC_CHECK_ACTIONS,
      &AirBridgeConfig::smb_enabled, &AirBridgeConfig::smb_auto_after_therapy,
      [] { return !Config::get().smb_endpoint.isEmpty(); },
-     {status, status_mux}, set_state, check_smb,
+     {status, status_mux}, check_smb,
      [](const Request &request) { return run_logged(request, run_smb, get_status); },
      {true, smb_retry_delay, "smb_access_denied"}, refresh_backlog},
     {Engine::SleepHq, Config::Section::SleepHq,
@@ -2384,7 +2372,7 @@ constexpr EngineAdapter engines[] = {
      &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy,
      [] { return !Config::get().sleephq_client_id.isEmpty() &&
                  !Config::get().sleephq_client_secret.isEmpty(); },
-     {sleephq_status, sleephq_status_mux}, set_sleephq_state, check_sleephq,
+     {sleephq_status, sleephq_status_mux}, check_sleephq,
      [](const Request &request) {
          return run_logged(request, run_sleephq, get_sleephq_status, false);
      },
@@ -2831,37 +2819,52 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
     Request request = {};
     request.kind = RequestKind::PostTherapy;
     request.engine = Engine::Count;
-    if (!entry.file_prefix[0]) {
-        // Keep the configuration revision for a single root destination.
-        bool found = false;
-        for (const auto &engine : engines) {
-            if (!engine.accepts_post(entry)) continue;
-            if (found) {
-                request.engine = Engine::Count;
-                break;
-            }
-            found = true;
-            request.engine = engine.id;
-            request.config_revision = Config::revision(engine.section);
-        }
-        if (!found) return true;
-    }
     request.action = Action::Sync;
     request.entry = entry;
     request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-    if (request_aborted(request)) return false;
     request.queued_ms = millis();
-    if (xQueueSend(request_queue, &request, 0) != pdTRUE) return false;
+
+    // A worker on the other core can finish before xQueueSend returns.
+    // Stage Pending first, leaving live transfers and errors untouched.
+    std::array<State, size_t(Engine::Count)> previous;
+    previous.fill(State::Unsupported);
+    size_t targets = 0;
     for (const auto &engine : engines) {
-        if (request.engine != Engine::Count && request.engine != engine.id) continue;
         if (!engine.accepts_post(entry)) continue;
+        ++targets;
+        if (!entry.file_prefix[0] && targets == 1) {
+            request.engine = engine.id;
+            request.config_revision = Config::revision(engine.section);
+        }
+        auto &state = engine.published.value.state;
         portENTER_CRITICAL(engine.published.mux);
-        if (engine.published.value.state != State::Error) engine.published.value.state = State::Pending;
+        if ((state == State::Idle || state == State::Disabled) &&
+            request.generation == __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
+            previous[size_t(engine.id)] = state;
+            __atomic_store_n(&state, State::Pending, __ATOMIC_RELEASE);
+        }
+        portEXIT_CRITICAL(engine.published.mux);
+    }
+    if (!targets) return true;
+    if (targets > 1) request.engine = Engine::Count;
+    if (!request_aborted(request) && xQueueSend(request_queue, &request, 0) == pdTRUE) {
+        publish_change();
+        TaskCoordination::changed();
+        return true;
+    }
+
+    for (const auto &engine : engines) {
+        const auto prior = previous[size_t(engine.id)];
+        if (prior == State::Unsupported) continue;
+        auto &state = engine.published.value.state;
+        portENTER_CRITICAL(engine.published.mux);
+        if (state == State::Pending &&
+            request.generation == __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
+            __atomic_store_n(&state, prior, __ATOMIC_RELEASE);
         portEXIT_CRITICAL(engine.published.mux);
     }
     publish_change();
-    TaskCoordination::changed();
-    return true;
+    return false;
 }
 
 static const char *enqueue_request(Engine id, Action action,
@@ -2949,6 +2952,7 @@ PublicationStamp publication_stamp() {
 }
 
 bool busy() {
+    if (request_queue && uxQueueMessagesWaiting(request_queue)) return true;
     if (__atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) return true;
     for (const auto &engine : engines) {
         const State state = __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE);
