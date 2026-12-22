@@ -337,6 +337,14 @@ struct SleepHqTransfer final : TransferSteps {
             const bool ox = phase == Phase::Oximetry;
             bool ok;
             if (ox) {
+                if (!run.selecting) {
+                    const auto revision = Config::selection_revision(run.section);
+                    if (!snapshot_sleephq_config(config, run.config_revision, error, sizeof(error)))
+                        return Step::Failed;
+                    run.selecting = sleephq_retry.selecting = true;
+                    run.selection_revision = sleephq_retry.selection_revision = revision;
+                    if (run.selection_changed()) return Step::Failed;
+                }
                 receipts.clear();
                 ok = shq_oximetry(config, sync, request, run, progress, error, sizeof(error), ox_cursor);
             } else if (phase == Phase::Resume) {
@@ -480,6 +488,7 @@ bool start_sleephq(TransferSlot &slot) {
         sleephq_retry.config_revision != config_revision)
         reset_sleephq_retry(config_revision);
     sleephq_retry.deferred = false;
+    sleephq_retry.selecting = false;
     sleephq_retry.action = request.action;
     sleephq_retry.supplement = request.kind == RequestKind::Oximetry ||
         (request.kind == RequestKind::Retry && sleephq_retry.supplement);

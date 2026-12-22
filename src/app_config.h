@@ -79,7 +79,7 @@ struct AirBridgeConfig {
 
 namespace Config {
     enum class Section : uint8_t {
-        All, Network, Access, Time, Oximetry, Uart, Smb, SleepHq, Updates, Logging, Vpn
+        All, Network, Access, Time, Oximetry, Uart, Smb, SleepHq, Updates, Logging, SleepHqOximetry, Vpn
     };
 
     void init();
@@ -87,6 +87,9 @@ namespace Config {
     bool save(const char **error = nullptr);
     bool migrate_update_url(const char *from, const char *to);
     uint32_t revision(Section section = Section::All);
+    inline uint32_t selection_revision(Section section) {
+        return section == Section::SleepHq ? revision(Section::SleepHqOximetry) : 0;
+    }
     void reset_defaults();
 
     bool onboarding_complete();

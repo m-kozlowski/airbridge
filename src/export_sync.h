@@ -37,6 +37,7 @@ struct Backlog {
     uint32_t catalog_generation;
     uint32_t files_revision;
     char error[48];
+    uint32_t selection_revision;
 };
 
 struct Activity {
@@ -73,6 +74,21 @@ struct Status {
     RunOutcome last_run;
     CheckStatus check;
     Backlog backlog;
+    uint32_t result_revision;
+
+    bool bind_results(uint32_t revision) {
+        if (result_revision == revision) return false;
+        const bool changed = result_revision != 0;
+        result_revision = revision;
+        if (!changed) return false;
+        last_run = {};
+        last_sync_epoch = files_seen = files_skipped = files_uploaded = 0;
+        bytes_uploaded = 0;
+        last_error[0] = current_day[0] = 0;
+        activity = {};
+        state = State::Idle;
+        return true;
+    }
 };
 
 struct ImportStatus {

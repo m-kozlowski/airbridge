@@ -622,7 +622,11 @@ bool Config::set_value(const char *key, const char *value) {
 #endif
             }
             if (changed) {
-                __atomic_add_fetch(&section_revisions[static_cast<size_t>(entry.section)], 1, __ATOMIC_RELEASE);
+                // Keep both fields in the public SleepHQ section. Only
+                // the supplemental file selection depends on them.
+                const Section scope = entry.ptr == &cfg.sleephq_prefer_bin ||
+                    entry.ptr == &cfg.sleephq_oximetry_source ? Section::SleepHqOximetry : entry.section;
+                __atomic_add_fetch(&section_revisions[static_cast<size_t>(scope)], 1, __ATOMIC_RELEASE);
                 TaskCoordination::settings_changed(entry.section);
             }
             return true;

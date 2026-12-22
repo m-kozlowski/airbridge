@@ -51,6 +51,12 @@ struct RunContext {
     SdStorage::Session::YieldReason yield_reason;
     const char *sd_phase, *yield_phase;
     LocalBudget budget{};
+    uint32_t selection_revision = 0;
+    bool selecting = false;
+
+    bool selection_changed() const {
+        return selecting && selection_revision != Config::selection_revision(section);
+    }
 };
 
 enum class RunResult : uint8_t { Finished, Next, Yielded };

@@ -248,7 +248,7 @@ static void settle_request(const Request &request) {
 }
 
 bool run_interrupted(const RunContext &run) {
-    if (run.storage_yielded || generation_aborted(run.generation) ||
+    if (run.storage_yielded || run.selection_changed() || generation_aborted(run.generation) ||
         Config::revision(run.section) != run.config_revision) return true;
     if (run.network_only) return !AirSenseState::device_standby();
     if (!run.off_card) return !storage.valid();
@@ -424,10 +424,11 @@ static bool run_check(TransferSlot &slot) {
 struct OximetryQueue {
     static constexpr auto Count = size_t(Engine::Count);
     uint32_t observed = 0, pending[Count]{}, requested[Count]{}, config[Count]{}, generation[Count]{};
-    uint32_t report = 0, devices = 0;
+    uint32_t report = 0, devices = 0, selection[Count]{};
     bool sent[Count]{};
     uint32_t deadline[Count]{};
     bool unseen(const EngineAdapter &engine) const {
+        if (selection[size_t(engine.id)] != Config::selection_revision(engine.section)) return true;
         const auto due = deadline[size_t(engine.id)];
         if (due && time(nullptr) >= due) return true;
         if (SdStorage::files_revision(SdStorage::FileScope::OximetryExport) != observed) return true;
@@ -444,8 +445,10 @@ struct OximetryQueue {
         bool sources = false;
         for (const auto &engine : engines) {
             const auto i = size_t(engine.id);
-            if ((deadline[i] && time(nullptr) >= deadline[i]) ||
+            const auto revision = Config::selection_revision(engine.section);
+            if (selection[i] != revision || (deadline[i] && time(nullptr) >= deadline[i]) ||
                 (selected && engine.schedule.oximetry == OximetryScope::Selected)) {
+                selection[i] = revision;
                 deadline[i] = 0;
                 sent[i] = false;
                 sources = true;
@@ -552,6 +555,7 @@ Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::St
     completed.known = true;
     completed.waiting_sessions = waiting_sessions;
     completed.config_revision = run.config_revision;
+    completed.selection_revision = run.selection_revision;
     completed.catalog_generation = catalog.generation;
     completed.files_revision = files_revision;
 
@@ -599,7 +603,8 @@ static void retain_backlog_counts(Backlog &current, const Backlog &previous) {
     if (current.known || !previous.known ||
         current.files_revision != previous.files_revision ||
         current.catalog_generation != previous.catalog_generation ||
-        current.config_revision != previous.config_revision) return;
+        current.config_revision != previous.config_revision ||
+        current.selection_revision != previous.selection_revision) return;
 
     // A failed redundant scan does not refute the owner's same-source proof.
     // Keep the scan error independent of the still-known queue counts.
@@ -752,6 +757,7 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
         enabled |= settings.enabled;
         if (!pass.active) {
             target->total.config_revision = settings.revision;
+            target->total.selection_revision = Config::selection_revision(engine.section);
             target->total.known = settings.enabled;
         }
         settings_changed |= settings.revision != backlog_revisions[size_t(engine.id)];
@@ -885,7 +891,8 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
     const bool stale = std::any_of(targets.begin(), targets.end(), [](const auto *target) {
-        return Config::revision(target->engine.section) != target->total.config_revision;
+        return Config::revision(target->engine.section) != target->total.config_revision ||
+            Config::selection_revision(target->engine.section) != target->total.selection_revision;
     });
     if (!storage.valid() || !current.ready || current.generation != catalog.generation ||
         EdfCatalog::Sources::revision() != sources ||
@@ -1037,7 +1044,8 @@ static void refresh_retries() {
         const auto revision = Config::revision(engine.section);
         const auto &job = retry->job;
         auto &progress = export_progress[size_t(engine.id)];
-        if (job.config_revision != revision || job.mount != coordinator.mount) {
+        if (job.config_revision != revision || job.mount != coordinator.mount ||
+            (job.selecting && job.selection_revision != Config::selection_revision(engine.section))) {
             progress.active = false;
             const bool failed = job.pending || job.blocked;
             retry->reset(revision);
@@ -1368,6 +1376,11 @@ struct Dispatcher {
         slot.request = selected;
         slot.pending = true;
         if (selected.action != Action::Check) {
+            auto &published = engine.published;
+            portENTER_CRITICAL(published.mux);
+            if (published.value.bind_results(selected.config_revision) && published.imports)
+                *published.imports = {};
+            portEXIT_CRITICAL(published.mux);
             begin_export_progress(selected).queued = true;
             engine.set_state(State::Pending);
         }
@@ -1405,7 +1418,7 @@ struct Dispatcher {
     }
 
     bool current(const TransferSlot &slot) const {
-        return !request_aborted(slot.request) && (!slot.cursor ||
+        return !request_aborted(slot.request) && !slot.context.selection_changed() && (!slot.cursor ||
             (slot.epoch == SdStorage::card_epoch() && SdStorage::local_access_allowed() && SdStorage::mounted()));
     }
 
@@ -1884,7 +1897,8 @@ void request_backlog_refresh(bool files_changed) {
 
 static void validate_backlog(Backlog &out, Config::Section section,
                              bool (*current)(const Backlog &) = nullptr) {
-    if (!SdStorage::mounted() || out.config_revision != Config::revision(section)) {
+    if (!SdStorage::mounted() || out.config_revision != Config::revision(section) ||
+        out.selection_revision != Config::selection_revision(section)) {
         out = {};
     } else if (current) {
         if (!current(out)) out = {};
@@ -1907,7 +1921,7 @@ PublicationStamp publication_stamp() {
         __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE),
         TaskCoordination::runtime.activity().foreground(false)};
     for (const auto &engine : engines)
-        stamp.config[size_t(engine.id)] = Config::revision(engine.section);
+        stamp.config[size_t(engine.id)] = Config::revision(engine.section) + Config::selection_revision(engine.section);
     return stamp;
 }
 
@@ -1930,6 +1944,7 @@ static void read_status(const EngineAdapter &engine, Status &out, ImportStatus *
     if (imports && published.imports) *imports = *published.imports;
     portEXIT_CRITICAL(published.mux);
     const auto settings = engine.settings();
+    if (out.bind_results(settings.revision) && imports) *imports = {};
     out.state = configured_state(out.state, settings.enabled);
     out.has_files = out.state == State::Working || out.last_sync_epoch ||
         out.files_seen || out.files_uploaded || out.files_skipped;

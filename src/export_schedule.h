@@ -95,6 +95,8 @@ struct ExportRetry {
     bool pending;
     bool blocked;
     bool deferred;
+    bool selecting;
+    uint32_t selection_revision;
 };
 
 // A backend can retain a failed operation (including a repair range).
