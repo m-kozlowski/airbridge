@@ -8,6 +8,7 @@ namespace TaskCoordination {
 // One worker schedules all destinations. Owners publish changes after updating
 // their own state. The notification carries no pointers, I/O or work queue.
 inline std::atomic<void (*)()> notify_worker{nullptr};
+inline std::atomic<void (*)()> resume_reports{nullptr};
 
 inline void changed() {
     if (auto notify = notify_worker.load()) notify();
@@ -32,9 +33,15 @@ void settings_changed(Section section) {
 // work, but neither side can enter a transfer held by the other.
 class Network {
 public:
+    enum class Operation { ScheduledCheck, ManualCheck, Firmware };
+
     bool export_ready() const { return state.load() & (Demand | Transfer); }
     bool transferring() const { return state.load() & Transfer; }
     bool updating() const { return state.load() & Update; }
+
+    // A check only parks cooperative maintenance. Closed-night requests
+    // and recording do not need a network claim.
+    bool checking() const { return state.load() & Check; }
 
     // Only the export worker calls these. Publish demand even when the
     // update wins the race so that the next HTTPS checkpoint sees it.
@@ -42,21 +49,22 @@ public:
         uint32_t current = state.load();
         do {
             if (current & Transfer) return false;
-            uint32_t next = current & Update;
+            uint32_t next = current & (Update | Check);
             if (ready) next |= Demand;
             if (!(current & Update)) next |= Transfer;
             if (state.compare_exchange_weak(current, next)) return next & Transfer;
         } while (true);
     }
 
-    void end_export() { state.fetch_and(Update); }
+    void end_export() { state.fetch_and(~(Transfer | Demand)); }
 
     // Update starts and releases are serialized by the OTA owner.
-    bool try_update(bool manual) {
-        const uint32_t blocked = Update | Transfer | (manual ? 0u : Demand);
+    bool try_update(Operation operation) {
+        const uint32_t blocked = Update | Transfer | (operation == Operation::ScheduledCheck ? Demand : 0u);
+        const uint32_t claim = operation == Operation::Firmware ? Update : Update | Check;
         uint32_t current = state.load();
         while (!(current & blocked)) {
-            if (state.compare_exchange_weak(current, current | Update)) return true;
+            if (state.compare_exchange_weak(current, current | claim)) return true;
         }
         return false;
     }
@@ -65,11 +73,16 @@ public:
     void reboot_pending() { state.fetch_or(Update); }
 
     void end_update() {
-        if (updating() && (state.fetch_and(~Update) & Update)) changed();
+        if (!updating()) return;
+        const auto held = state.fetch_and(~(Update | Check));
+        if (held & Check) {
+            if (auto notify = resume_reports.load()) notify();
+        }
+        if (held & Update) changed();
     }
 
 private:
-    static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4;
+    static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8;
     std::atomic<uint32_t> state{0};
 };
 

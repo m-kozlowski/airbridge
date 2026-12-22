@@ -604,7 +604,6 @@ struct MaintenanceProgress {
 } maintenance_progress[size_t(MaintenancePhase::Count)];
 MaintenanceProgress *maintenance_io = nullptr;
 uint32_t artifact_reads = 0;
-std::atomic<bool> manual_update_check{false};
 std::atomic<bool> background_turn{false};
 uint32_t foreground_at = 0;
 bool foreground_seen = false;
@@ -1014,7 +1013,7 @@ bool aborted(const Job *job, const SdStorage::Session &session, bool cooperative
     // why its nested read stopped. Resume the same record on the next grant.
     if (cooperative && job && job->storage_yielded) return true;
     if (cooperative && (session.yield_requested(yield) ||
-        (manual_update_check && (!job || job->background)))) {
+        (TaskCoordination::network.checking() && (!job || job->background)))) {
         if (job) job->storage_yielded = true;
         return true;
     }
@@ -3229,7 +3228,7 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
     bool checked_long_listing = false;
     const auto checkpoint_preempted = [&]() {
         const uint32_t epoch = __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE);
-        if (durable) return manual_update_check || session.yield_requested() || job.foreground_epoch != epoch;
+        if (durable) return TaskCoordination::network.checking() || session.yield_requested() || job.foreground_epoch != epoch;
         if (job.request.publications || job.selected_before_listing) return false;
         if (job.foreground_epoch == epoch) {
             if (checked_long_listing || uint32_t(millis() - job.turn_started_ms) < DAYS_PROTECTED_TURN_MS)
@@ -3446,7 +3445,7 @@ CleanupTrace *CleanupTrace::current = nullptr;
 
 bool cleanup_cancelled(void *context) {
     const auto &session = *static_cast<const SdStorage::Session *>(context);
-    if (manual_update_check) return CleanupTrace::stopped("manual_update_check");
+    if (TaskCoordination::network.checking()) return CleanupTrace::stopped("update_check");
     if (__atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE)) return CleanupTrace::stopped("artifact_reader");
     if (foreground_wait()) return CleanupTrace::stopped("foreground");
     auto *trace = CleanupTrace::current;
@@ -4265,7 +4264,7 @@ void observe_maintenance_progress(MaintenanceProgress &work, bool retained = fal
     if (!work.active) return;
     const bool readers = io_event ? *io_event == SdStorage::IoEvent::WaitingForReader :
         SdStorage::waiting_for_readers() || maintenance_suspended(work.phase);
-    const bool paused = manual_update_check || !AirSenseState::local_background_allowed() ||
+    const bool paused = TaskCoordination::network.checking() || !AirSenseState::local_background_allowed() ||
         !SdStorage::local_access_allowed() || readers ||
         (work.phase == MaintenancePhase::ArtifactGc && !strcmp(work.wait_reason, "catalog_not_ready"));
     const uint64_t cursor = maintenance_cursor(work.phase);
@@ -4319,7 +4318,7 @@ void observe_report_jobs(bool force, bool retained, const Job *io_job, const SdS
         if (job.cancelled || (job.state != JobState::Queued && job.state != JobState::Running)) continue;
         const bool reader_wait = io_event && &job == io_job ? *io_event == SdStorage::IoEvent::WaitingForReader : readers;
         report_progress(job, !retained && job.state == JobState::Running ? report_progress_point(job) :
-            aircannect::JobProgressPoint{}, paused || reader_wait || (job.background && manual_update_check));
+            aircannect::JobProgressPoint{}, paused || reader_wait || (job.background && TaskCoordination::network.checking()));
     }
     unlock_jobs();
 }
@@ -6058,7 +6057,7 @@ bool work_turn() {
     // Serve foreground promptly, but reserve a useful bounded backfill turn
     // after a burst. SD ownership and peer turns remain SdStorage's decision.
     const bool downloading = StorageBrowser::downloading();
-    const bool pause = manual_update_check.load();
+    const bool pause = TaskCoordination::network.checking();
     if (downloading || pause) backfill = nullptr;
     const bool backfill_pending = !before && scanned && !downloading && !pause && backfill_enabled &&
         (!background_retry || int32_t(millis() - background_retry) >= 0) &&
@@ -6604,10 +6603,6 @@ Activity activity() {
     return result;
 }
 
-void set_manual_update_check(bool active) {
-    if (manual_update_check.exchange(active) && !active && wake) xSemaphoreGive(wake);
-}
-
 void init() {
     if (mutex) return;
     do { next_id = esp_random(); } while (!next_id);
@@ -6622,7 +6617,9 @@ void init() {
     }
     mutex = xSemaphoreCreateMutex();
     wake = xSemaphoreCreateBinary();
-    StorageBrowser::downloading([]() { if (wake) xSemaphoreGive(wake); });
+    const auto resume = []() { if (wake) xSemaphoreGive(wake); };
+    TaskCoordination::resume_reports.store(resume);
+    StorageBrowser::downloading(resume);
     portENTER_CRITICAL(&status_mux);
     status.supported = true;
     status.data_revision = data_revision;
@@ -7034,7 +7031,6 @@ void Result::reset() {
 #else
 namespace EdfReport {
 Activity activity() { return {}; }
-void set_manual_update_check(bool) {}
 void init() {}
 void tick() {}
 void get_status(Status &out) {

@@ -63,7 +63,6 @@ struct Status {
 using Activity = TaskCoordination::ReportActivity;
 
 Activity activity();
-void set_manual_update_check(bool active);
 void init();
 void tick();  // Nonblocking maintenance/wakeup; no filesystem or EDF parsing.
 void get_status(Status &out);

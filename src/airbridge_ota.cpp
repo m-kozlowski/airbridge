@@ -360,7 +360,9 @@ void check_task(void *argument) {
 
 // Called with the OTA mutex held and OP_CHECK reserved.
 const char *launch_check(bool manual) {
-    if ((!manual && automatic_delay_locked(true)) || !TaskCoordination::network.try_update(manual))
+    using Op = TaskCoordination::Network::Operation;
+    if ((!manual && automatic_delay_locked(true)) ||
+        !TaskCoordination::network.try_update(manual ? Op::ManualCheck : Op::ScheduledCheck))
         return "background_work_active";
     check_timing.enter(manual ? "manual" : "scheduled");
     const auto tls = aircannect::TlsMemory::status();
@@ -381,10 +383,8 @@ const char *launch_check(bool manual) {
     check->external_stack = external;
     const auto caps = external ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
     check_timing.enter("task_dispatch");
-    if (manual) EdfReport::set_manual_update_check(true);
     if (xTaskCreatePinnedToCoreWithCaps(check_task, "ota_check", TASK_STACK_BYTES,
             check.get(), tskIDLE_PRIORITY, &check->task, 0, caps | MALLOC_CAP_8BIT) != pdPASS) {
-        if (manual) EdfReport::set_manual_update_check(false);
         check.reset();
         check_timing.enter("task_failed", true);
         return "update_task_alloc_failed";
@@ -424,7 +424,6 @@ void finish_check() {
 
     if (!lock()) return;
     runtime.operation = OP_NONE;
-    if (result->manual) EdfReport::set_manual_update_check(false);
     if (result->generation != check_generation || result->deferred ||
         (result->interrupted && strcmp(result->error, "ble_restore_failed"))) {
         if (result->generation == check_generation) {
@@ -863,7 +862,8 @@ bool request_install(const char **error, const char *url) {
     if (!rejected && !url && ((runtime.result != State::Available && runtime.result != State::Current) ||
                      !available_artifact.size))
         rejected = "update_not_available";
-    if (!rejected && !TaskCoordination::network.try_update(true)) rejected = "background_work_active";
+    if (!rejected && !TaskCoordination::network.try_update(TaskCoordination::Network::Operation::Firmware))
+        rejected = "background_work_active";
     if (!rejected) {
         snprintf(work_url, sizeof(work_url), "%s", url ? url : "");
         runtime.operation = OP_INSTALL;
@@ -1022,7 +1022,8 @@ bool begin_manual_upload(const char **error, bool resmed_staging) {
     if (error) *error = "ota_unavailable";
     if (!lock()) return false;
     const char *blocked = update_blocked_locked(resmed_staging ? UpdateTarget::ResmedStaging : UpdateTarget::Bridge);
-    if (!blocked && !resmed_staging && !TaskCoordination::network.try_update(true))
+    if (!blocked && !resmed_staging &&
+        !TaskCoordination::network.try_update(TaskCoordination::Network::Operation::Firmware))
         blocked = "background_work_active";
     const bool allowed = !blocked;
     if (allowed) {

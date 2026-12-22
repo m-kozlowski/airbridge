@@ -2217,7 +2217,8 @@ static bool refresh_catalog(CatalogTargets targets) {
         if (progress.sample(millis(), i, rate))
             Log::logf(CAT_EXPORT, LOG_INFO, "backlog sessions=%u/%u rate=%u sessions/h\n",
                       progress.frontier, catalog.entries, rate);
-        if (uxQueueMessagesWaiting(request_queue) || run_aborted(&run)) return interrupted();
+        if (uxQueueMessagesWaiting(request_queue) || TaskCoordination::network.checking() ||
+            run_aborted(&run)) return interrupted();
         count_session(targets, i, observations);
         const bool aborted = run_aborted(&run);
         if (aborted && !storage.valid()) backlog_entries[i].destinations = {};
@@ -2651,6 +2652,13 @@ static bool next_request(Request &request) {
     if (xQueueReceive(request_queue, &request, 0) == pdTRUE ||
         take_startup_check(request, wait_ms) || take_retry(request, wait_ms)) return true;
 
+    // A network check wakes us on release. Queued requests and a due retry
+    // above still preempt a scheduled check at its next HTTPS checkpoint.
+    if (TaskCoordination::network.checking()) {
+        storage.end();
+        wait_for_work(wait_ms);
+        return false;
+    }
     const bool deferred = defer_startup_inventory(wait_ms);
     const bool can_retire = !deferred && refresh_inventories();
     if (uxQueueMessagesWaiting(request_queue)) return false;
@@ -2690,9 +2698,9 @@ static void export_task(void *) {
         };
         if (request.kind != RequestKind::IdleBackfill && offline()) {
             do {
-                refresh_inventories();
+                if (!TaskCoordination::network.checking()) refresh_inventories();
                 // Counting can itself wait for SD and consume the network hint.
-                if (offline()) wait_for_work(backlog_wait(UINT32_MAX));
+                if (offline()) wait_for_work(TaskCoordination::network.checking() ? UINT32_MAX : backlog_wait(UINT32_MAX));
             } while (offline());
             storage.end();
         }
