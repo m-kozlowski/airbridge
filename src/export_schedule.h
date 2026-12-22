@@ -66,6 +66,18 @@ struct Request {
     char to_day[9];
 };
 
+// Compare both admitted and newly due operations before consuming any
+// request. A resumed transfer wins ties with new automatic work.
+struct Selection {
+    const Operation *active = nullptr;
+    const Request *ready = nullptr;
+
+    bool accepts(const Operation *incoming) const {
+        return incoming && (!active || active->yields_to(*incoming)) &&
+               (!ready || incoming->priority < ready->priority);
+    }
+};
+
 inline uint32_t export_retry_delay(uint8_t attempt) {
     constexpr uint32_t delays[] = {15 * 60 * 1000UL, 60 * 60 * 1000UL, 6 * 60 * 60 * 1000UL};
     return delays[attempt < 3 ? attempt : 2];
