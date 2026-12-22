@@ -766,7 +766,7 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
 
 // A count owns no open file across turns. Only its inputs, partial
 // totals and validated month rows survive a voluntary SD handoff.
-static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
+static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContext &run) {
     static WorkProgress progress;
     bool enabled = false, settings_changed = false;
     for (auto *target : targets) {
@@ -791,7 +791,7 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
         ox_queue = {};
         __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
         storage.end();
-        return true;
+        return Step::Done;
     }
     if (ox_queue.changed()) request_backlog_refresh();
     const auto files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
@@ -804,7 +804,7 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
         storage.end();
         pass.active = false;
         request_backlog_refresh();
-        return false;
+        return Step::Paused;
     };
     const bool changed = __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) ||
         sources != backlog_source_revision || session_files != backlog_session_files_revision ||
@@ -813,12 +813,11 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
     if (pass.active) {
         if (changed || !catalog.ready || pass.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
             return interrupted();
-    } else if (!changed && !settings_changed) return true;
+    } else if (!changed && !settings_changed) return Step::Done;
     if (commands_waiting() || !catalog.ready ||
-        !AirSenseState::device_standby()) return pass.active ? interrupted() : true;
-    if (!storage.begin()) return false;
+        !AirSenseState::device_standby()) return pass.active ? interrupted() : Step::Paused;
+    if (!storage.begin()) return Step::Paused;
     if (TaskCoordination::runtime.activity().background_paused()) return interrupted();
-    RunContext run{};
     run.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
     run.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
     run.sd_phase = "sessions";
@@ -843,8 +842,7 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
     const auto more = [&] {
         storage.end();
         pass.active = true;
-        TaskCoordination::changed();
-        return false;
+        return Step::Next;
     };
 
     // Keep the dirty months until every affected ordinal has been
@@ -930,11 +928,10 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
         if (!target->current()) retry = true;
         else if (target->requested) target->publish();
     }
-    if (retry) TaskCoordination::changed();
     if (run.trace_sd) Log::logf(CAT_EXPORT, LOG_DEBUG, "Backlog finished sessions=%u/%u\n", catalog.entries, catalog.entries);
     progress = {};
     publish_change();
-    return !retry;
+    return retry ? Step::Next : Step::Done;
 }
 
 template <typename T>
@@ -1049,12 +1046,27 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     return RunResult::Finished;
 }
 
-static bool refresh_inventories(bool catalog_deferred = false) {
+static bool refresh_inventories(size_t &next, uint32_t &wait_ms, bool catalog_deferred, bool &recount) {
+    LocalBudget budget;
     bool complete = !catalog_deferred;
-    for (const auto &engine : engines) {
+    if (catalog_deferred) recount = false;
+    for (size_t i = 0; i < engines.size(); ++i) {
+        const size_t index = (next + i) % engines.size();
+        const auto &engine = engines[index];
         const bool shared = std::any_of(std::begin(engines), &engine,
             [&](const auto &prior) { return prior.inventory == engine.inventory; });
-        if (!shared && (!catalog_deferred || engine.inventory_current) && !engine.inventory()) complete = false;
+        if (shared || (catalog_deferred && !engine.inventory_current)) continue;
+        if (!budget.left) {
+            // Give the first skipped source the full allowance next turn.
+            next = index;
+            wait_ms = 0;
+            return false;
+        }
+        budget.more = false;
+        const auto step = engine.inventory(budget);
+        if (step == Step::Next) wait_ms = 0;
+        if (step == Step::Next || step == Step::Paused) complete = false;
+        else if (!engine.inventory_current) recount = false;
     }
     return complete;
 }
@@ -1380,7 +1392,7 @@ static uint32_t backlog_wait(uint32_t wait_ms) {
 struct Dispatcher {
     Engine running = Engine::Count;
     bool awaiting_grant = false;  // A transfer can lose priority while waiting for SD or OTA.
-    size_t next = 0;
+    size_t next = 0, next_inventory = 0;
     bool recount = false;  // Finish counting new recordings before resuming idle work.
 
     void publish_post(const TaskCoordination::Conditions &state) const {
@@ -1673,11 +1685,10 @@ struct Dispatcher {
                     continue;
                 }
             }
-            auto &candidate = request.network_only ? network : chosen;
-            if (!candidate || request.priority < candidate->request.priority) candidate = &slot;
+            if (!chosen || request.priority < chosen->request.priority) chosen = &slot;
+            if (request.network_only && (!network || request.priority < network->request.priority)) network = &slot;
         }
         check_waiting_exports(state);
-        if (network && (!chosen || network->request.priority <= chosen->request.priority)) chosen = network;
         choice.ready = chosen ? &chosen->request : nullptr;
         Request request;
         bool catalog_deferred = false;
@@ -1696,11 +1707,16 @@ struct Dispatcher {
         if (chosen && (!recount || chosen->request.priority < Priority::Idle || startup ||
                        commands_waiting())) {
             recount = false;
-            next = (size_t(chosen->request.engine) + 1) % size_t(Engine::Count);
             awaiting_grant = false;
-            if (start(*chosen, wait_ms)) return;
+            const auto try_start = [&](TransferSlot &slot) {
+                const auto id = slot.request.engine;
+                if (!start(slot, wait_ms)) return false;
+                next = (size_t(id) + 1) % engines.size();
+                return true;
+            };
+            if (try_start(*chosen)) return;
             // A refused SD grant need not stall an independent transfer.
-            if (network && network != chosen && start(*network, wait_ms)) return;
+            if (network && network != chosen && try_start(*network)) return;
             awaiting_grant = true;
         } else if (awaiting_grant) {
             release();
@@ -1714,12 +1730,10 @@ struct Dispatcher {
             if (state.tasks.background_paused()) discard_inventory();
         }
         if (!deferred) {
-            const bool counted = refresh_inventories(catalog_deferred);
+            const bool counting = recount;
+            const bool counted = refresh_inventories(next_inventory, wait_ms, catalog_deferred, recount);
             if (commands_waiting() && accept_command(nullptr)) return;
-            if (recount && (counted || catalog_deferred)) {
-                recount = false;
-                return;
-            }
+            if (counting && !recount) return;
             // A cooperative SD wait may have consumed the reconnect signal.
             const Selection idle;
             if (pending && (!state.online || !state.standby) && idle.state.network_ready()) return;

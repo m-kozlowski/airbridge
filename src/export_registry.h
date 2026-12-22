@@ -10,12 +10,12 @@
 // worker contract in export_backend.h, never on this list or each other.
 namespace ExportSync::Worker {
 
-static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass);
+static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContext &run);
 template <typename T>
 static RunResult run_logged(TransferSlot &, bool (*)(TransferSlot &),
                             void (*)(T &), bool generic_error = true);
 
-static bool refresh_backlog();
+static Step refresh_backlog(LocalBudget &budget);
 
 constexpr RetryHooks sleephq_hooks{sleephq_retry, reset_sleephq_retry,
                                     prepare_sleephq_retry, sleephq_resource_wait};
@@ -115,12 +115,15 @@ static void discard_inventory() {
     request_backlog_refresh();
 }
 
-static bool refresh_backlog() {
+static Step refresh_backlog(LocalBudget &budget) {
     InventoryWalk local{};
     auto &walk = inventory ? *inventory : local;
-    const bool done = walk.with_targets([&](CatalogTargets targets) {
-        return refresh_catalog(targets, walk.pass);
+    RunContext run{};
+    run.budget = budget;
+    const auto result = walk.with_targets([&](CatalogTargets targets) {
+        return refresh_catalog(targets, walk.pass, run);
     });
+    budget = run.budget;
     if (!walk.pass.active) inventory.reset();
     else if (!inventory) {
         auto *memory = aircannect::Memory::alloc_large(sizeof(InventoryWalk), sizeof(InventoryWalk) <= 4096);
@@ -133,10 +136,10 @@ static bool refresh_backlog() {
                     target->publish();
                 }
             });
-            return true;
+            return Step::Failed;
         }
     }
-    return done;
+    return result;
 }
 
 }  // namespace ExportSync::Worker

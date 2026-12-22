@@ -129,7 +129,9 @@ struct EngineAdapter {
     ConnectionCheck *(*check_connection)(RunContext &);
     RunResult (*run)(TransferSlot &);
     Schedule schedule;
-    bool (*inventory)() = nullptr;
+    // Use the remaining allowance. Next needs another turn immediately,
+    // Paused waits for an owner wake. Keep the cursor until completion.
+    Step (*inventory)(LocalBudget &) = nullptr;
     // Independent inventories supply their own freshness test.
     bool (*inventory_current)(const Backlog &) = nullptr;
 
