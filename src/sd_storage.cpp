@@ -1545,6 +1545,7 @@ void mount_card(bool known_usb_return) {
 void publish_mode(Mode mode) {
     __atomic_store_n(&status.mode, mode, __ATOMIC_RELEASE);
     TaskCoordination::runtime.local_access(mode == Mode::Local);
+    if (mode == Mode::ToUsb) TaskCoordination::request_media_release(wake_worker);
 }
 #endif
 
@@ -1554,7 +1555,7 @@ void advance_usb() {
     const Mode mode = __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE);
     if (mode == Mode::ToUsb) {
         revoke_sessions();
-        if (direct_owner || recording_owner) return;
+        if (direct_owner || recording_owner || TaskCoordination::media_release.load()) return;
         // Covers an update/reboot admitted just before the handoff request.
         if (OtaManager::busy()) {
             mount_error("update or reboot active");
@@ -1719,7 +1720,10 @@ bool request_usb(bool enabled, const char **error) {
                    (!enabled && status.mode != Mode::Local)) rejected = "USB handoff in progress";
     }
     portEXIT_CRITICAL(&status_mux);
-    if (!rejected) wake_worker();
+    if (!rejected) {
+        if (enabled) TaskCoordination::changed(TaskCoordination::Change::Card);
+        wake_worker();
+    }
 #else
     (void)enabled;
     rejected = "USB storage unsupported";

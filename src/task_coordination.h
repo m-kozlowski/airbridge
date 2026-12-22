@@ -34,6 +34,19 @@ inline void changed(Change reason = Change::Export) {
     }
 }
 
+// Only one USB handoff can be pending. SD closes local admission before
+// asking the export worker to drop its cursors. Neither worker waits
+// on the other's stack, and a build without an export task has no hold.
+inline std::atomic<Wake> media_release{nullptr};
+
+inline void request_media_release(Wake notify) {
+    if (subscribers[unsigned(Worker::Exports)].load()) media_release.store(notify);
+}
+
+inline void confirm_media_release() {
+    if (auto notify = media_release.exchange(nullptr)) notify();
+}
+
 // The worker registers the sections it consumes before accepting work.
 // Configuration never needs to know which sections belong to exporters.
 inline std::atomic<uint32_t> watched_sections{0};
@@ -104,7 +117,7 @@ struct Conditions {
 
     bool network_ready() const { return standby && online && !tasks.foreground(false); }
     bool can_sync(bool network_only = false) const {
-        return network_ready() && local && (network_only || mounted);
+        return network_ready() && (network_only || (local && mounted));
     }
 
     const char *blocked(bool configured, bool network_only = false) const {

@@ -1220,6 +1220,7 @@ static void schedule_destinations(bool startup = false) {
         if (startup) TaskCoordination::watch(engine.section);
         auto &work = coordinator.backfill[size_t(engine.id)];
         if (!startup && !remounted && work.revision == Config::revision(engine.section)) continue;
+        if (!startup && engine.release_inventory) engine.release_inventory();
         const auto settings = engine.settings();
         const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
         const bool same_profile = !startup && work.revision == settings.revision;
@@ -1460,8 +1461,19 @@ struct Dispatcher {
             if (!adapter.schedule.retry_pending()) export_progress[size_t(request.engine)].active = false;
             settle_request(request);
         }
+        const bool active = running == request.engine || running == Engine::Count;
         slot = {};
-        release();
+        if (active) release();
+    }
+
+    void release_media() {
+        for (auto &slot : transfers)
+            if (slot.pending && !slot.request.network_only) discard(slot);
+        storage.end();
+        discard_inventory();
+        for (const auto &engine : engines)
+            if (engine.release_inventory) engine.release_inventory();
+        TaskCoordination::confirm_media_release();
     }
 
     bool current(const TransferSlot &slot) const {
@@ -1633,6 +1645,7 @@ struct Dispatcher {
     }
 
     void turn() {
+        if (TaskCoordination::media_release.load()) release_media();
         const Operation *active = nullptr;
         if (running != Engine::Count) {
             active = checkpoint();
@@ -1736,7 +1749,7 @@ struct Dispatcher {
             storage.end();
             if (state.tasks.background_paused()) discard_inventory();
         }
-        if (!deferred) {
+        if (!deferred && state.local && state.mounted) {
             const bool counting = recount;
             const bool counted = refresh_inventories(next_inventory, wait_ms, catalog_deferred, recount);
             if (commands_waiting() && accept_command(nullptr)) return;

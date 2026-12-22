@@ -134,6 +134,9 @@ struct EngineAdapter {
     Step (*inventory)(LocalBudget &) = nullptr;
     // Independent inventories supply their own freshness test.
     bool (*inventory_current)(const Backlog &) = nullptr;
+    // Independent owners drop any suspended media state synchronously.
+    // Called on the worker with no SD grant. Must be idempotent.
+    void (*release_inventory)() = nullptr;
 
     void set_state(State state, const char *error = nullptr) const;
 

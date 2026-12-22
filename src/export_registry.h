@@ -45,8 +45,9 @@ struct Destination {
     EngineAdapter adapter;
 
     constexpr bool valid() const {
-        if constexpr (sizeof...(Target)) return !adapter.inventory && !adapter.inventory_current;
-        return adapter.inventory && adapter.inventory_current;
+        if constexpr (sizeof...(Target))
+            return !adapter.inventory && !adapter.inventory_current && !adapter.release_inventory;
+        return adapter.inventory && adapter.inventory_current && adapter.release_inventory;
     }
 
     constexpr EngineAdapter bind() const {
