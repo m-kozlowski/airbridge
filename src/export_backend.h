@@ -137,6 +137,9 @@ struct EngineAdapter {
     // Independent owners drop any suspended media state synchronously.
     // Called on the worker with no SD grant. Must be idempotent.
     void (*release_inventory)() = nullptr;
+    // Independent memory sources keep their cursor and revision across
+    // card handoffs. They cannot register operations that access SD.
+    bool card_inventory = true;
 
     void set_state(State state, const char *error = nullptr, bool maintenance = false) const;
 
@@ -170,12 +173,14 @@ struct EngineAdapter {
 
     constexpr bool valid() const {
         const auto check = supports(Action::Check) || supports(Action::Check, RequestKind::Startup);
+        if (!card_inventory && (!inventory_current || schedule.verification)) return false;
         if (check != bool(check_connection) ||
             supports(Action::Sync, RequestKind::PostTherapy) != (schedule.post != PostScope::None) ||
             supports(Action::Sync, RequestKind::Oximetry) != (schedule.oximetry != OximetryScope::None))
             return false;
         for (size_t i = 0; i < operations.count; ++i) {
             const auto &rule = operations.rules[i];
+            if (!card_inventory && !rule.network_only) return false;
             if (operations.find(rule.action, rule.reason) != &rule) return false;
             if (rule.reason == RequestKind::Retry && !schedule.retry) return false;
             const bool maintenance = rule.reason == RequestKind::Maintenance;
@@ -213,10 +218,10 @@ void check_export_progress(RunContext &run, const char *wait_reason = nullptr,
 void advance_export(RunContext &run, uint64_t units, const char *phase,
                      const char *file = nullptr);
 void publish_change();
-// Called by the worker when a count finishes. Independent sources use
-// files_revision to distinguish successive batches of recordings.
+// Wake the worker with TaskCoordination::changed() on source changes.
+// Advance files_revision for each new batch, even at unchanged counts.
 void publish_inventory(const EngineAdapter &engine, Backlog &total,
-                       uint32_t oximetry_files, uint32_t deadline);
+                       uint32_t oximetry_files = 0, uint32_t deadline = 0);
 void copy_text(char *dst, size_t capacity, const char *src);
 bool request_aborted(const Request &request);
 bool run_aborted(void *context);

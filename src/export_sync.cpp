@@ -652,11 +652,20 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
     published.value.backlog = total;
     portEXIT_CRITICAL(published.mux);
     const auto i = size_t(engine.id);
-    if (engine.inventory_current && (previous.files_revision != total.files_revision || !ox_queue.pending[i]))
-        ox_queue.sent[i] = false;
     const bool ready = total.known && !total.error[0];
-    ox_queue.pending[i] = ready ? oximetry_files : 0;
-    ox_queue.deadline[i] = ready ? deadline : 0;
+    const bool changed = previous.files_revision != total.files_revision;
+    if (engine.schedule.oximetry != OximetryScope::None) {
+        if (engine.inventory_current && (changed || !ox_queue.pending[i])) ox_queue.sent[i] = false;
+        ox_queue.pending[i] = ready ? oximetry_files : 0;
+        ox_queue.deadline[i] = ready ? deadline : 0;
+    }
+    if (engine.inventory_current && ready && total.files > oximetry_files &&
+        (changed || !previous.known || !previous.files || previous.error[0]) &&
+        engine.supports(Action::Sync, RequestKind::IdleBackfill)) {
+        const auto settings = engine.settings();
+        if (settings.scheduled() && settings.revision == total.config_revision)
+            coordinator.backfill[i].pending = true;
+    }
     log_backlog_result(engine_name(engine.id), previous, total);
     if (engine.inventory_current) publish_change();
 }
@@ -1065,14 +1074,19 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     return RunResult::Finished;
 }
 
-static bool refresh_inventories(size_t &next, uint32_t &wait_ms, bool catalog_deferred, bool &recount) {
+static bool refresh_inventories(size_t &next, uint32_t &wait_ms, bool catalog_deferred,
+                                bool &recount, bool card) {
     LocalBudget budget;
-    if (ox_queue.changed()) request_backlog_refresh();
+    if (card && ox_queue.changed()) request_backlog_refresh();
     bool settled = true;
-    if (catalog_deferred) recount = false;
+    if (catalog_deferred || !card) recount = false;
     for (size_t i = 0; i < engines.size(); ++i) {
         const size_t index = (next + i) % engines.size();
         const auto &engine = engines[index];
+        if (!card && engine.card_inventory) continue;
+        // A parked transfer owns the last published revision until it
+        // finishes. Count later arrivals against that revision afterwards.
+        if (engine.inventory_current && transfers[index].pending) continue;
         const bool shared = std::any_of(std::begin(engines), &engine,
             [&](const auto &prior) { return prior.inventory == engine.inventory; });
         if (shared) continue;
@@ -1245,7 +1259,8 @@ static void schedule_destinations(bool startup = false) {
     for (const auto &engine : engines) {
         if (startup) TaskCoordination::watch(engine.section);
         auto &work = coordinator.backfill[size_t(engine.id)];
-        if (!startup && !remounted && work.revision == Config::revision(engine.section)) continue;
+        if (!startup && (!remounted || !engine.card_inventory) &&
+            work.revision == Config::revision(engine.section)) continue;
         if (!startup && engine.release_inventory) engine.release_inventory();
         const auto settings = engine.settings();
         const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
@@ -1507,7 +1522,7 @@ struct Dispatcher {
         storage.end();
         discard_inventory();
         for (const auto &engine : engines)
-            if (engine.release_inventory) engine.release_inventory();
+            if (engine.card_inventory && engine.release_inventory) engine.release_inventory();
         TaskCoordination::confirm_media_release();
     }
 
@@ -1796,10 +1811,10 @@ struct Dispatcher {
             storage.end();
             if (state.tasks.background_paused()) discard_inventory();
         }
-        const bool can_count = !deferred && state.local && state.mounted;
-        if (can_count) {
+        const bool card = state.local && state.mounted;
+        if (!deferred) {
             const bool counting = recount;
-            const bool settled = refresh_inventories(next_inventory, wait_ms, catalog_deferred, recount);
+            const bool settled = refresh_inventories(next_inventory, wait_ms, catalog_deferred, recount, card);
             if (commands_waiting() && accept_command(nullptr)) return;
             if (counting && !recount) return;
             // A cooperative SD wait may have consumed the reconnect signal.
@@ -1808,7 +1823,7 @@ struct Dispatcher {
             if (pending && (!state.online || !state.standby) && idle.state.network_ready()) return;
             if ((!recount && take_oximetry_request(request, wait_ms, catalog_deferred, idle)) ||
                 take_idle_backfill(request, wait_ms, catalog_deferred || recount, idle.state, &settling)) return submit(request);
-            if (!pending && settled && retire_legacy_receipts()) {
+            if (card && !pending && settled && retire_legacy_receipts()) {
                 coordinator.interrupt_maintenance();
                 return;
             }
@@ -1817,7 +1832,7 @@ struct Dispatcher {
             else if (!pending && take_maintenance(request, wait_ms)) return submit(request);
         }
         if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
-        wait_for_work(can_count ? backlog_wait(wait_ms) : wait_ms);
+        wait_for_work(!deferred && card ? backlog_wait(wait_ms) : wait_ms);
     }
 };
 
