@@ -4681,7 +4681,6 @@ static bool prepare_storage() {
         }
     }
     SdStorage::release();
-    if (storage_ready) ExportSync::init();
     return storage_ready;
 }
 

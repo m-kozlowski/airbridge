@@ -1824,7 +1824,7 @@ const char *state_name(State value) {
 }
 
 void init() {
-    if (queues_ready || !SdStorage::mounted()) return;
+    if (queues_ready) return;
     for (auto &queue : request_queues) {
         queue = xQueueCreate(4, sizeof(Request));
         if (!queue) break;
