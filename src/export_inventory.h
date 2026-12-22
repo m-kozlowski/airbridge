@@ -32,6 +32,7 @@ struct CatalogTarget {
     virtual void seal(uint32_t, bool) {}
     virtual void invalidate_files() {}
     virtual void release() {}
+    virtual uint32_t next_oximetry() const { return 0; }
 
     bool changed(const EdfCatalog::Entry &entry) const {
         return changes && (changes->contains(entry.file_prefix) ||

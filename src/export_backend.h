@@ -169,7 +169,6 @@ inline const EngineAdapter *engine_adapter(Engine id) {
 // the storage session past its turn.
 extern SdStorage::Session storage;
 extern ExportProgress export_progress[size_t(Engine::Count)];
-extern time_t ox_deadline;
 
 void note_export_progress(ExportProgress &progress, const char *phase,
                           const char *reason, bool paused = false,

@@ -21,7 +21,7 @@ constexpr uint32_t SLEEPHQ_IDLE_TIMEOUT_MS = 5 * 60 * 1000UL;
 SleepHqStatus sleephq_status = {{true, State::Disabled}, {}};
 portMUX_TYPE sleephq_status_mux = portMUX_INITIALIZER_UNLOCKED;
 
-ExportRetry sleephq_retry = {};
+SleepHqRetry sleephq_retry = {};
 
 static void publish_sleephq_progress(
     void *context, const SleepHqSync::Progress &progress) {
@@ -134,12 +134,28 @@ void reset_sleephq_retry(uint32_t revision) {
     set_sleephq_retry();
 }
 
+uint32_t sleephq_resource_wait(const char *error) {
+    return !strcmp(error, "tls_heap_guard") ? SleepHqRetry::HeapCheckMs : 0;
+}
+
+uint32_t prepare_sleephq_retry(Request &request) {
+    const auto &job = sleephq_retry;
+    if (job.deferred && !aircannect::TlsMemory::admission().available) {
+        set_sleephq_retry(SleepHqRetry::HeapCheckMs);
+        return SleepHqRetry::HeapCheckMs;
+    }
+    copy_text(request.entry.therapy_day, sizeof(request.entry.therapy_day), job.therapy_day);
+    copy_text(request.from_day, sizeof(request.from_day), job.from_day);
+    copy_text(request.to_day, sizeof(request.to_day), job.to_day);
+    return 0;
+}
+
 static void sleephq_failed(const char *error, const SleepHqSync::Progress &progress = {},
                            const char *request = "") {
-    sleephq_retry.waiting_for_heap = !strcmp(error, "tls_heap_guard");
-    const uint32_t delay_ms = sleephq_retry.waiting_for_heap
-        ? ExportRetry::HeapCheckMs : sleephq_retry_delay(error, sleephq_retry.attempt);
-    if (delay_ms && !sleephq_retry.waiting_for_heap && sleephq_retry.attempt < UINT8_MAX)
+    const auto wait = sleephq_resource_wait(error);
+    sleephq_retry.deferred = wait != 0;
+    const uint32_t delay_ms = wait ? wait : sleephq_retry_delay(error, sleephq_retry.attempt);
+    if (delay_ms && !sleephq_retry.deferred && sleephq_retry.attempt < UINT8_MAX)
         ++sleephq_retry.attempt;
     sleephq_retry.blocked = !delay_ms;
     auto &diagnostics = export_progress[size_t(Engine::SleepHq)];
@@ -150,7 +166,7 @@ static void sleephq_failed(const char *error, const SleepHqSync::Progress &progr
     set_sleephq_retry(delay_ms);
     Log::logf(CAT_EXPORT, delay_ms ? LOG_WARN : LOG_ERROR,
               "[SLEEPHQ] Sync %s: %s phase=%s import=%lu retry=%lus request=%s file=%s\n",
-              sleephq_retry.waiting_for_heap ? "deferred" : "failed", error,
+              sleephq_retry.deferred ? "deferred" : "failed", error,
               progress.phase ? progress.phase : "admission",
               (unsigned long)progress.import_id, (unsigned long)(delay_ms / 1000),
               request[0] ? request : "-", progress.file[0] ? progress.file : "-");
@@ -160,12 +176,10 @@ template<class Visit>
 static bool selected_oximetry(const std::string &account, const char *preference, const char *from,
                          const char *to, bool prefer_bin, bool count_only, Visit visit, RunContext &run,
                          char *error = nullptr, size_t error_size = 0,
-                         const SleepHqOximetry::CheckUpload &check_upload = {}, SleepHqOximetry::Cursor *cursor = nullptr) {
-    if (!*preference) {
-        if (count_only) ox_deadline = 0;
-        return true;
-    }
-    time_t deadline;
+                         const SleepHqOximetry::CheckUpload &check_upload = {}, SleepHqOximetry::Cursor *cursor = nullptr,
+                         uint32_t *next_check = nullptr) {
+    if (!*preference) return true;
+    time_t deadline = 0;
     bool ready;
     const auto policy = OxiBle::recordings_revision();
     const auto ok = SleepHqOximetry::sync(storage, account, preference, from, to, count_only, visit,
@@ -179,7 +193,7 @@ static bool selected_oximetry(const std::string &account, const char *preference
         },
         OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy, check_upload, cursor, &run.budget);
     if (!ready && error) copy_text(error, error_size, "catalog_not_ready");
-    if (ok && count_only) ox_deadline = deadline;
+    if (ok && next_check) *next_check = static_cast<uint32_t>(deadline);
     return ok;
 }
 
@@ -465,10 +479,11 @@ bool start_sleephq(TransferSlot &slot) {
         (request.kind == RequestKind::PostTherapy && sleephq_retry.pending) ||
         sleephq_retry.config_revision != config_revision)
         reset_sleephq_retry(config_revision);
-    sleephq_retry.waiting_for_heap = false;
+    sleephq_retry.deferred = false;
     sleephq_retry.action = request.action;
     sleephq_retry.supplement = request.kind == RequestKind::Oximetry ||
         (request.kind == RequestKind::Retry && sleephq_retry.supplement);
+    slot.supplement = sleephq_retry.supplement;
     copy_text(sleephq_retry.from_day, sizeof(sleephq_retry.from_day), request.from_day);
     copy_text(sleephq_retry.to_day, sizeof(sleephq_retry.to_day), request.to_day);
     const bool single_day = request.kind == RequestKind::PostTherapy ||
@@ -616,7 +631,7 @@ void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
         return SleepHqOximetry::VisitResult::Confirmed;
     };
     if (!selected_oximetry(ox_account(Engine::SleepHq, account), config.oximetry_source, "", "",
-                            config.prefer_bin, true, pending, run, nullptr, 0, {}, &cursor)) {
+                            config.prefer_bin, true, pending, run, nullptr, 0, {}, &cursor, &deadline_epoch)) {
         if (!run.budget.more) fail("oximetry_inventory");
         return;
     }

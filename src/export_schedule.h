@@ -85,20 +85,13 @@ inline uint32_t export_retry_delay(uint8_t attempt) {
 
 // Only export_task mutates retry policy; published timing lives in its status.
 struct ExportRetry {
-    static constexpr uint32_t HeapCheckMs = 10000;
-
     uint32_t config_revision;
     uint32_t mount;
     uint32_t due_ms;
-    uint8_t attempt;
-    bool waiting_for_heap;
+    Action action;
     bool pending;
     bool blocked;
-    bool supplement;
-    char therapy_day[9];
-    Action action;
-    char from_day[9];
-    char to_day[9];
+    bool deferred;
 };
 
 // A backend can retain a failed operation (including a repair range).
@@ -106,7 +99,10 @@ struct ExportRetry {
 struct RetryHooks {
     ExportRetry &job;
     void (*reset)(uint32_t revision);
-    void (*postpone)(uint32_t delay_ms);
+    // Build the retained operation, or publish a later due time and
+    // return the remaining delay when a local resource is unavailable.
+    uint32_t (*prepare)(Request &request) = nullptr;
+    uint32_t (*resource_wait)(const char *error) = nullptr;
 };
 
 enum class PostScope : uint8_t { None, Session, SessionAndStr };
@@ -118,6 +114,7 @@ struct Schedule {
     const char *access_denied = nullptr;
     const RetryHooks *retry = nullptr;
     OximetryScope oximetry = OximetryScope::None;
+    bool sync_confirms_readiness = false;
 
     bool retry_pending() const { return retry && retry->job.pending; }
 };
@@ -132,6 +129,10 @@ struct IdleBackfill {
     uint32_t revision = 0;
     uint32_t delay_ms = 0;
     uint32_t since_ms = 0;
+
+    bool ready(uint32_t config) const {
+        return revision == config && !check_on_start && !blocked;
+    }
 
     bool due(uint32_t now, uint32_t &wait_ms) const {
         const uint32_t elapsed = now - since_ms;
@@ -159,11 +160,12 @@ struct IdleBackfill {
             return;
         }
         if (request.kind != RequestKind::Startup || !online) return;
-        const bool heap = !strcmp(error, "tls_heap_guard");
+        const auto *retry = policy.retry;
+        const auto wait = retry && retry->resource_wait ? retry->resource_wait(error) : 0;
         since_ms = now;
-        delay_ms = heap ? ExportRetry::HeapCheckMs : policy.retry_delay(error, attempts);
+        delay_ms = wait ? wait : policy.retry_delay(error, attempts);
         blocked = !delay_ms;
-        if (!heap && !blocked && attempts < 2) ++attempts;
+        if (!wait && !blocked && attempts < 2) ++attempts;
     }
 
     void completed(const Schedule &policy, const Request &request, bool success,
@@ -184,7 +186,8 @@ struct IdleBackfill {
             return;
         }
         if (!full && !post && !ox) return;
-        check_on_start = blocked = false;
+        if (success && full && policy.sync_confirms_readiness) check_on_start = false;
+        blocked = false;
         if (!ox) pending = !full || !success;
         if (full || ox) retry_oximetry = false;
         since_ms = now;

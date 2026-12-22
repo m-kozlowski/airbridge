@@ -30,7 +30,6 @@
 #include "memory_manager.h"
 #include "oxi_ble.h"
 #include "report_oximetry.h"
-#include "tls_memory.h"
 #include "uart_arbiter.h"
 #include "wifi_setup.h"
 
@@ -52,7 +51,6 @@ static bool backlog_refresh = true;
 static bool backlog_files_changed = false;
 
 static Coordinator coordinator;
-time_t ox_deadline = 0;
 
 // Worker-owned diagnostics survive cooperative retries without retaining I/O.
 ExportProgress export_progress[size_t(Engine::Count)];
@@ -436,26 +434,30 @@ struct OximetryQueue {
     uint32_t observed = 0, pending[Count]{}, requested[Count]{}, config[Count]{}, generation[Count]{};
     uint32_t report = 0, devices = 0;
     bool sent[Count]{};
-    bool unseen(OximetryScope scope) const {
+    uint32_t deadline[Count]{};
+    bool unseen(const EngineAdapter &engine) const {
+        const auto due = deadline[size_t(engine.id)];
+        if (due && time(nullptr) >= due) return true;
         if (SdStorage::files_revision(SdStorage::FileScope::OximetryExport) != observed) return true;
-        return scope == OximetryScope::Selected &&
-            (report != ReportOximetry::export_identity().version || devices != OxiBle::recordings_revision() ||
-             (ox_deadline && time(nullptr) >= ox_deadline));
+        return engine.schedule.oximetry == OximetryScope::Selected &&
+            (report != ReportOximetry::export_identity().version || devices != OxiBle::recordings_revision());
     }
 
     bool changed() {
         const auto archive = ReportOximetry::export_identity().version;
         const auto policies = OxiBle::recordings_revision();
-        bool sources = archive != report || devices != policies;
+        const bool selected = archive != report || devices != policies;
         report = archive;
         devices = policies;
-        if (ox_deadline && time(nullptr) >= ox_deadline) {
-            ox_deadline = 0;
-            sources = true;
-        }
-        if (sources) {
-            for (const auto &engine : engines)
-                if (engine.schedule.oximetry == OximetryScope::Selected) sent[size_t(engine.id)] = false;
+        bool sources = false;
+        for (const auto &engine : engines) {
+            const auto i = size_t(engine.id);
+            if ((deadline[i] && time(nullptr) >= deadline[i]) ||
+                (selected && engine.schedule.oximetry == OximetryScope::Selected)) {
+                deadline[i] = 0;
+                sent[i] = false;
+                sources = true;
+            }
         }
         const auto now = SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
         if (now == observed) return sources;
@@ -494,15 +496,15 @@ static bool take_oximetry_request(Request &request, uint32_t &wait_ms, bool cata
     for (const auto &engine : engines) {
         const auto i = size_t(engine.id);
         auto &work = coordinator.backfill[i];
-        if (work.check_on_start || (catalog_deferred && !engine.inventory_current)) continue;
+        if (catalog_deferred && !engine.inventory_current) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::Oximetry);
         if (!choice.accepts(rule) || !coordinator.can_start(rule->priority, scheduling_conditions(), millis(), &wait_ms)) continue;
         if ((!recount && !ox_queue.pending[i]) || occupied(engine)) continue;
         const auto settings = engine.settings();
         const auto config = settings.revision;
         if (!settings.scheduled() || !work.allows(engine.schedule, RequestKind::Oximetry, config)) continue;
-        if (work.revision == config && !work.due(millis(), wait_ms)) continue;
-        if (recount && ox_queue.unseen(engine.schedule.oximetry)) {
+        if (!work.ready(config) || !work.due(millis(), wait_ms)) continue;
+        if (recount && ox_queue.unseen(engine)) {
             *recount = true;
             continue;
         }
@@ -628,7 +630,9 @@ void CatalogTarget::publish() {
     retain_backlog_counts(total, previous);
     published.value.backlog = total;
     portEXIT_CRITICAL(published.mux);
-    ox_queue.pending[size_t(engine.id)] = total.known ? oximetry_files : 0;
+    const auto i = size_t(engine.id);
+    ox_queue.pending[i] = total.known ? oximetry_files : 0;
+    ox_queue.deadline[i] = total.known && !total.error[0] ? next_oximetry() : 0;
     log_backlog_result(engine_name(engine.id), previous, total);
 }
 
@@ -766,7 +770,7 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
     if (!enabled) {
         pass.active = false;
         progress = {};
-        ox_deadline = 0;
+        ox_queue = {};
         __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
         storage.end();
         return true;
@@ -949,7 +953,6 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     const auto *retry = engine.schedule.retry;
     if (request_aborted(request)) return RunResult::Finished;
     if (!slot.cursor) {
-        slot.supplement = request.kind == RequestKind::Retry && retry && retry->job.supplement;
         slot.started = millis();
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync started reason=%s wait=%lums\n", name,
                   request.action == Action::Repair ? "repair" : request.kind == RequestKind::Retry ? "retry" :
@@ -989,7 +992,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     record_backfill_outcome(request, success, run_interrupted(context), slot.supplement, result.last_error);
     const bool retry_pending = retry && retry->job.pending;
     if (!success && !run_interrupted(context) && result.state == State::Error &&
-        !(retry_pending && retry->job.waiting_for_heap))
+        !(retry_pending && retry->job.deferred))
         publish_run_outcome(engine, result, false);
     if (success && result.state != State::Disabled) {
         context.progress_step = UINT64_MAX;
@@ -1038,6 +1041,7 @@ static bool refresh_inventories(bool catalog_deferred = false) {
 
 static void refresh_retries() {
     for (const auto &engine : engines) {
+        if (transfers[size_t(engine.id)].pending) continue;
         const auto *retry = engine.schedule.retry;
         if (!retry) continue;
         const auto revision = Config::revision(engine.section);
@@ -1074,19 +1078,18 @@ static bool take_retry(Request &request, uint32_t &wait_ms,
         if (!choice.accepts(rule) || job.mount != SdStorage::mount_revision() || !settings.enabled ||
             settings.revision != job.config_revision || occupied(engine) ||
             !coordinator.can_start(rule->priority, scheduling_conditions(), millis(), &wait_ms)) continue;
-        if (job.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
-            retry.postpone(ExportRetry::HeapCheckMs);
-            wait_ms = std::min(wait_ms, ExportRetry::HeapCheckMs);
-            continue;
-        }
         request = {};
+        if (retry.prepare) {
+            const uint32_t delay = retry.prepare(request);
+            if (delay) {
+                wait_ms = std::min(wait_ms, delay);
+                continue;
+            }
+        }
         request.mount = job.mount;
         request.kind = RequestKind::Retry;
         request.engine = engine.id;
         request.action = job.action;
-        copy_text(request.entry.therapy_day, sizeof(request.entry.therapy_day), job.therapy_day);
-        copy_text(request.from_day, sizeof(request.from_day), job.from_day);
-        copy_text(request.to_day, sizeof(request.to_day), job.to_day);
         request.config_revision = job.config_revision;
         request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         request.queued_ms = millis();
@@ -1174,7 +1177,6 @@ static void schedule_destinations(bool startup = false) {
         coordinator.mount = mount;
         coordinator.idle = false;
         ox_queue = {};
-        ox_deadline = 0;
         request_backlog_refresh(true);
     }
     for (const auto &engine : engines) {
@@ -1183,6 +1185,9 @@ static void schedule_destinations(bool startup = false) {
         if (!startup && !remounted && work.revision == Config::revision(engine.section)) continue;
         const auto settings = engine.settings();
         work = {};
+        const auto i = size_t(engine.id);
+        ox_queue.pending[i] = ox_queue.deadline[i] = 0;
+        ox_queue.sent[i] = false;
         work.revision = settings.revision;
         if (startup || __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE) == State::Error)
             engine.set_state(settings.enabled ? State::Idle : State::Disabled);
@@ -1199,7 +1204,8 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms,
         auto &work = coordinator.backfill[size_t(engine.id)];
         if (!work.check_on_start) continue;
         if (work.revision != Config::revision(engine.section)) continue;
-        if (work.blocked || !work.due(millis(), wait_ms)) continue;
+        if (!work.allows(engine.schedule, RequestKind::Startup, work.revision) ||
+            !work.due(millis(), wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
         if (!choice.accepts(rule) || !coordinator.can_start(rule->priority, scheduling_conditions(), millis(), &wait_ms)) continue;
@@ -1251,12 +1257,10 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
         if (!rule || occupied(engine) || !coordinator.can_start(rule->priority, state, now, &wait_ms)) continue;
         if (!eligible && !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) return false;
         eligible = true;
-        if (work.check_on_start) continue;
         const auto settings = engine.settings();
         if (!settings.scheduled()) continue;
         const uint32_t revision = settings.revision;
-        if (work.revision != revision) continue;
-        if (!work.allows(engine.schedule, RequestKind::IdleBackfill, revision)) continue;
+        if (!work.ready(revision) || !work.allows(engine.schedule, RequestKind::IdleBackfill, revision)) continue;
         if (!work.due(now, wait_ms)) continue;
         portENTER_CRITICAL(engine.published.mux);
         Backlog counts = engine.published.value.backlog;
@@ -1292,10 +1296,13 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
 }
 
 static uint32_t backlog_wait(uint32_t wait_ms) {
-    if (!ox_deadline) return wait_ms;
-    const auto now = time(nullptr);
-    if (ox_deadline <= now) return 0;
-    return std::min<uint64_t>(wait_ms, uint64_t(ox_deadline - now) * 1000);
+    for (const auto deadline : ox_queue.deadline) {
+        if (!deadline) continue;
+        const auto now = time(nullptr);
+        if (deadline <= now) return 0;
+        wait_ms = std::min<uint64_t>(wait_ms, uint64_t(deadline - now) * 1000);
+    }
+    return wait_ms;
 }
 
 // A command can fan out, but completing one destination never consumes
@@ -1519,9 +1526,10 @@ struct Dispatcher {
             active = checkpoint();
             if (!active || (!active->preemptible && active->exclusive) ||
                 !current(transfers[size_t(running)])) return advance();
-        } else {
-            schedule_destinations();
-            refresh_retries();
+        }
+        schedule_destinations();
+        refresh_retries();
+        if (!active) {
             for (auto &slot : transfers) {
                 if (slot.pending && !current(slot)) discard(slot);
             }

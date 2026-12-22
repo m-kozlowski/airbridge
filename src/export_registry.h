@@ -52,7 +52,8 @@ static bool refresh_backlog() {
     return done;
 }
 
-constexpr RetryHooks sleephq_hooks{sleephq_retry, reset_sleephq_retry, set_sleephq_retry};
+constexpr RetryHooks sleephq_hooks{sleephq_retry, reset_sleephq_retry,
+                                    prepare_sleephq_retry, sleephq_resource_wait};
 constexpr Operation manual_sync{Action::Sync, RequestKind::Manual, Priority::Interactive};
 constexpr Operation manual_check{Action::Check, RequestKind::Manual, Priority::Interactive};
 constexpr Operation startup_check{Action::Check, RequestKind::Startup, Priority::Normal};
@@ -76,7 +77,7 @@ constexpr EngineAdapter engines[] = {
      [](const auto &cfg) { return !cfg.smb_endpoint.isEmpty(); },
      {smb_status, smb_status_mux}, check_smb,
      [](TransferSlot &slot) { return run_logged(slot, start_smb, get_status); },
-     {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All}, refresh_backlog},
+     {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All, true}, refresh_backlog},
     {Engine::SleepHq, Config::Section::SleepHq, sleephq_operations,
      &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy,
      [](const auto &cfg) { return !cfg.sleephq_client_id.isEmpty() && !cfg.sleephq_client_secret.isEmpty(); },
