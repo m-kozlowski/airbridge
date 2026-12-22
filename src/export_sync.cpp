@@ -114,9 +114,11 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
     return coordinator.backfill[size_t(engine.id)].allows(engine.schedule, selected.kind, selected.config_revision);
 }
 
-static TaskCoordination::ExportConditions export_conditions() {
+static TaskCoordination::ExportConditions export_conditions(
+        TaskCoordination::ReportActivity reports = TaskCoordination::ReportActivity()) {
     return {AirSenseState::device_standby(), SdStorage::local_access_allowed(),
-            WiFi.status() == WL_CONNECTED, SdStorage::waiting_for_readers(), SdStorage::mounted()};
+            WiFi.status() == WL_CONNECTED, SdStorage::waiting_for_readers(), SdStorage::mounted(),
+            TaskCoordination::runtime.activity(reports)};
 }
 
 static void check_waiting_exports(const TaskCoordination::ExportConditions &conditions) {
@@ -428,12 +430,12 @@ struct OximetryQueue {
 };
 static OximetryQueue ox_queue;
 
-static bool foreground_busy() {
-    return coordinator.foreground_busy(TaskCoordination::runtime.activity(EdfReport::activity()), millis());
+static TaskCoordination::ExportConditions scheduling_conditions() {
+    return export_conditions(EdfReport::activity());
 }
 
 static bool take_oximetry_request(Request &request, uint32_t &wait_ms) {
-    if (!export_conditions().can_sync() || foreground_busy()) return false;
+    if (!coordinator.can_start(RequestKind::Oximetry, scheduling_conditions(), millis())) return false;
     for (const auto &engine : engines) {
         const auto i = size_t(engine.id);
         auto &work = coordinator.backfill[i];
@@ -953,7 +955,7 @@ static bool take_retry(Request &request, uint32_t &wait_ms) {
         }
         const auto settings = engine.settings();
         if (!engine.supports(job.action) || !settings.enabled || settings.revision != job.config_revision ||
-            !export_conditions().can_sync() || busy() || foreground_busy()) continue;
+            busy() || !coordinator.can_start(RequestKind::Retry, scheduling_conditions(), millis())) continue;
         if (job.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
             retry.postpone(ExportRetry::HeapCheckMs);
             wait_ms = std::min(wait_ms, ExportRetry::HeapCheckMs);
@@ -1064,7 +1066,7 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms) {
         if (work.revision != Config::revision(engine.section)) continue;
         if (work.blocked || !work.due(millis(), wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-        if (!export_conditions().can_sync() || busy() || foreground_busy() || TaskCoordination::runtime.updating()) return false;
+        if (busy() || !coordinator.can_start(RequestKind::Startup, scheduling_conditions(), millis())) return false;
         if (__atomic_exchange_n(&check_pending, true, __ATOMIC_ACQ_REL)) return false;
         if (generation_aborted(generation)) {
             __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
@@ -1083,20 +1085,18 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms) {
     return false;
 }
 
-static bool defer_startup_inventory(uint32_t &wait_ms) {
+static bool defer_startup_inventory(const TaskCoordination::Activity &tasks, uint32_t &wait_ms) {
     if (!coordinator.startup_until) return false;
     const bool ready = EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed();
-    return coordinator.defer_inventory(EdfReport::activity(), ready, millis(), wait_ms);
+    return coordinator.defer_inventory(tasks.reports, ready, millis(), wait_ms);
 }
 
 static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
     if (!coordinator.has_backfill()) return false;
-    const auto conditions = export_conditions();
-    const auto reports = EdfReport::activity();
+    const auto state = scheduling_conditions();
     const uint32_t now = millis();
-    const bool eligible = conditions.can_sync() && !conditions.readers && !busy() &&
-        !conditions.tasks.updating && !coordinator.foreground_busy(TaskCoordination::runtime.activity(reports), now);
-    if (!coordinator.quiet(eligible, reports.recent_request, now, wait_ms)) return false;
+    const bool eligible = !busy() && coordinator.can_start(RequestKind::IdleBackfill, state, now);
+    if (!coordinator.quiet(eligible, state.tasks.reports.recent_request, now, wait_ms)) return false;
     for (const auto &engine : engines) {
         auto &work = coordinator.backfill[size_t(engine.id)];
         if (!work.pending || work.check_on_start) continue;
@@ -1137,10 +1137,6 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
     return false;
 }
 
-static bool claim_transfer() {
-    return TaskCoordination::runtime.try_export(export_conditions().network_ready());
-}
-
 static uint32_t backlog_wait(uint32_t wait_ms) {
     if (!ox_deadline) return wait_ms;
     const auto now = time(nullptr);
@@ -1160,12 +1156,13 @@ static bool next_request(Request &request) {
 
     // A network check wakes us on release. Queued requests and a due retry
     // above still preempt a scheduled check at its next HTTPS checkpoint.
-    if (TaskCoordination::runtime.activity().background_paused()) {
+    const auto tasks = scheduling_conditions().tasks;
+    if (tasks.background_paused()) {
         storage.end();
         wait_for_work(wait_ms);
         return false;
     }
-    const bool deferred = defer_startup_inventory(wait_ms) || foreground_busy();
+    const bool deferred = defer_startup_inventory(tasks, wait_ms) || coordinator.foreground_busy(tasks, checked);
     if (deferred) storage.end();
     const bool can_retire = !deferred && refresh_inventories();
     if (uxQueueMessagesWaiting(request_queue)) return false;
@@ -1191,12 +1188,13 @@ static void export_task(void *) {
         }
         if (request.action == Action::Check) {
             while (!generation_aborted(request.generation)) {
-                if (request.kind == RequestKind::Startup && (foreground_busy() || !export_conditions().can_sync())) {
+                const auto state = scheduling_conditions();
+                if (request.kind == RequestKind::Startup && !coordinator.can_start(request.kind, state, millis())) {
                     set_check(request.engine, request.generation, CheckState::NotRun, request.config_revision);
                     __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
                     break;
                 }
-                if (claim_transfer()) {
+                if (TaskCoordination::runtime.try_export(state.network_ready())) {
                     run_check(request);
                     break;
                 }
@@ -1210,7 +1208,8 @@ static void export_task(void *) {
         };
         if (request.kind != RequestKind::IdleBackfill && offline()) {
             do {
-                const bool blocked = TaskCoordination::runtime.activity().background_paused() || foreground_busy();
+                const auto tasks = scheduling_conditions().tasks;
+                const bool blocked = tasks.background_paused() || coordinator.foreground_busy(tasks, millis());
                 if (blocked) storage.end();
                 else refresh_inventories();
                 // Counting can itself wait for SD and consume the network hint.
@@ -1246,32 +1245,31 @@ static void export_task(void *) {
             auto &progress = begin_export_progress(selected);
             progress.queued = false;
             while (!request_aborted(selected)) {
-                const auto conditions = export_conditions();
-                const bool ready = conditions.network_ready() &&
-                    (selected.kind == RequestKind::Manual || !foreground_busy());
+                const auto conditions = scheduling_conditions();
+                const bool ready = coordinator.can_start(selected.kind, conditions, millis());
                 check_waiting_exports(conditions);
                 const char *wait = conditions.wait();
                 note_export_progress(progress, "admission", wait ? wait : "storage_busy", wait != nullptr);
                 if (selected.kind == RequestKind::IdleBackfill &&
-                    (!conditions.can_sync() || conditions.readers ||
-                     uxQueueMessagesWaiting(request_queue) || !ready)) break;
+                    (!ready || uxQueueMessagesWaiting(request_queue))) break;
                 if (!ready) storage.end();
                 if (!ready || !storage.begin()) {
                     wait_for_work();
                     continue;
                 }
-                if (selected.kind != RequestKind::Manual && foreground_busy()) {
+                if (!coordinator.can_start(selected.kind, scheduling_conditions(), millis()) ||
+                    request_aborted(selected)) {
                     storage.end();
                     continue;
                 }
-                if (!claim_transfer()) {
+                if (!TaskCoordination::runtime.try_export(true)) {
                     storage.end();
                     const bool idle = selected.kind == RequestKind::IdleBackfill;
                     if (!idle) {
                         do {
                             wait_for_work();
-                        } while (!request_aborted(selected) && export_conditions().can_sync() &&
-                                 TaskCoordination::runtime.updating());
+                        } while (!request_aborted(selected) && TaskCoordination::runtime.updating() &&
+                                 coordinator.can_start(selected.kind, scheduling_conditions(), millis()));
                     }
                     TaskCoordination::runtime.end_export();
                     if (idle) break;

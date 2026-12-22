@@ -165,6 +165,19 @@ struct Coordinator {
         return activity.foreground(!startup_until || int32_t(startup_until - now) > 0);
     }
 
+    // Check at selection and again when the SD owner answers. An explicit
+    // request can share the card with report readers. Passive work gives
+    // way to OTA, whereas a ready command or retry can interrupt a check.
+    bool can_start(RequestKind kind, const TaskCoordination::ExportConditions &state,
+                   uint32_t now) const {
+        if (!state.can_sync()) return false;
+        if (kind == RequestKind::Manual) return true;
+        if (foreground_busy(state.tasks, now)) return false;
+        if (kind == RequestKind::Retry || kind == RequestKind::PostTherapy) return true;
+        if (state.tasks.updating) return false;
+        return kind != RequestKind::IdleBackfill || !state.readers;
+    }
+
     // A report can publish Ready between GC turns. Wait for actual work
     // up to the original deadline, even when a foreground job stalls.
     bool defer_inventory(const TaskCoordination::ReportActivity &reports, bool catalog_ready,
