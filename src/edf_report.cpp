@@ -4173,6 +4173,7 @@ uint64_t maintenance_cursor(MaintenancePhase phase) {
 
 bool maintenance_suspended(MaintenancePhase phase) {
     if (phase != MaintenancePhase::IndexGc && phase != MaintenancePhase::ArtifactGc) return false;
+    if (phase == MaintenancePhase::ArtifactGc && !space_cleanup.pending && closed_session_pending()) return true;
     if (__atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) || foreground_wait()) return true;
     // GC is idle work: queued/running reports intentionally own this worker.
     // Artifact GC also preserves retained result pins until their release.
@@ -6193,7 +6194,10 @@ bool work_turn() {
         const bool more = enqueue_backfill(session);
         const bool cleaning = !more && index_cleanup_pending() &&
             maintenance_work(session, MaintenancePhase::IndexGc, cleanup_indexes);
-        const bool collecting = !more && !index_cleanup_pending() && artifact_cleanup_pending() &&
+        // Backfill also stops while the recorder checks STR. Keep the date
+        // queued for GC until its replacement report can be verified.
+        const bool collecting = !more && !index_cleanup_pending() &&
+            artifact_cleanup_pending() && !closed_session_pending() &&
             maintenance_work(session, MaintenancePhase::ArtifactGc, cleanup_artifacts);
         // Rejoin FIFO immediately after a cooperative handoff. A refused begin
         // sleeps on the existing admission hint; no demand exists after end().
