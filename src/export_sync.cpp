@@ -556,12 +556,41 @@ static uint32_t backlog_catalog_generation = UINT32_MAX;
 static uint32_t backlog_files_revision = UINT32_MAX;
 
 struct BacklogEntry {
-    uint8_t recording_files;
-    std::array<Receipt, receipt_columns.count> destinations;
+    // Four 3-bit receipts fit beside a 4-bit file count. Further groups
+    // use the same shifts, so no receipt straddles two words.
+    static constexpr unsigned PerWord = 4;
+    static constexpr unsigned Words = receipt_columns.count ? (receipt_columns.count + PerWord - 1) / PerWord : 1;
+    static constexpr unsigned FileMask = 15, ReceiptMask = 7;
+    static_assert(EdfCatalog::SESSION_FILE_COUNT * 2 <= FileMask);
+    static_assert(unsigned(Receipt::Unknown) == 0 && unsigned(Receipt::Recording) <= ReceiptMask);
 
-    Receipt &at(Engine id) { return destinations[receipt_columns[id]]; }
+    uint16_t words[Words];
+
+    static unsigned shift(unsigned column) { return 4 + 3 * (column % PerWord); }
+
+    uint8_t files() const { return words[0] & FileMask; }
+    void set_files(unsigned count) {
+        assert(count <= FileMask);
+        words[0] = (words[0] & ~FileMask) | count;
+    }
+
+    Receipt at(Engine id) const {
+        const auto column = receipt_columns[id];
+        return Receipt((words[column / PerWord] >> shift(column)) & ReceiptMask);
+    }
+    void set(Engine id, Receipt receipt) {
+        const auto column = receipt_columns[id];
+        auto &word = words[column / PerWord];
+        const unsigned offset = shift(column);
+        word = (word & ~(ReceiptMask << offset)) | (unsigned(receipt) << offset);
+    }
+    void clear_receipts() {
+        const auto count = files();
+        *this = {};
+        set_files(count);
+    }
 };
-static_assert(sizeof(BacklogEntry) == 1 + receipt_columns.count);
+static_assert(sizeof(BacklogEntry) == sizeof(uint16_t) * BacklogEntry::Words);
 static BacklogEntry *backlog_entries = nullptr;
 static uint32_t backlog_entry_count = 0;
 static uint32_t backlog_source_revision = UINT32_MAX;
@@ -572,7 +601,7 @@ static uint32_t backlog_selections[size_t(Engine::Count)]{};
 static uint32_t backlog_receipt_writes = 0;
 
 void invalidate_backlog_entry(uint32_t index, Engine id) {
-    if (index < backlog_entry_count) backlog_entries[index].at(id) = Receipt::Unknown;
+    if (index < backlog_entry_count) backlog_entries[index].set(id, Receipt::Unknown);
     request_backlog_refresh();
 }
 
@@ -594,8 +623,8 @@ Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::St
     // A full sync may verify an earlier failed marker read without rewriting it.
     // Keep invalid rows invalid until the next count checks their sources.
     for (uint32_t i = 0; i < backlog_entry_count; ++i) {
-        auto &receipt = backlog_entries[i].at(id);
-        if (receipt != Receipt::Unknown && receipt != Receipt::Waiting) receipt = Receipt::Complete;
+        const auto receipt = backlog_entries[i].at(id);
+        if (receipt != Receipt::Unknown && receipt != Receipt::Waiting) backlog_entries[i].set(id, Receipt::Complete);
     }
     return completed;
 }
@@ -645,7 +674,8 @@ static void retain_backlog_counts(Backlog &current, const Backlog &previous) {
     current.waiting_sessions = previous.waiting_sessions;
 }
 
-Receipt &CatalogTarget::at(uint32_t i) const { return backlog_entries[i].at(engine.id); }
+Receipt CatalogTarget::at(uint32_t i) const { return backlog_entries[i].at(engine.id); }
+void CatalogTarget::set(uint32_t i, Receipt value) { backlog_entries[i].set(engine.id, value); }
 
 void publish_inventory(const EngineAdapter &engine, Backlog &total,
                        uint32_t oximetry_files, uint32_t deadline) {
@@ -682,13 +712,13 @@ void MonthlyTarget::restore(uint32_t index) {
     if (index < proof.span.end ||
         !proof.inspect(storage, engine.id, account, index, total.catalog_generation, &monthly_rows()) ||
         proof.span.end > backlog_entry_count) return;
-    for (auto i = index; i < proof.span.end; ++i) at(i) = Receipt::Complete;
+    for (auto i = index; i < proof.span.end; ++i) set(i, Receipt::Complete);
 }
 
 void MonthlyTarget::seal(uint32_t index, bool interrupted) {
     if (index + 1 != proof.span.end || !proof.candidate) return;
     if (interrupted) {
-        at(index) = Receipt::Unknown;
+        set(index, Receipt::Unknown);
         return;
     }
     if (!total.known || ExportRecords::writes != backlog_receipt_writes ||
@@ -727,13 +757,13 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
         target->invalidate = !incremental || files_changed ||
             target->total.config_revision != backlog_revisions[size_t(target->engine.id)];
         if (target->invalidate) {
-            for (uint32_t i = 0; i < backlog_entry_count; ++i) target->at(i) = Receipt::Unknown;
+            for (uint32_t i = 0; i < backlog_entry_count; ++i) target->set(i, Receipt::Unknown);
         } else if (target->changes) {
             months_changed |= target->changes->months.any();
         }
     }
     for (uint32_t i = keep_counts; i < backlog_entry_count; ++i)
-        backlog_entries[i].recording_files = 0;
+        backlog_entries[i].set_files(0);
     for (uint32_t i = 0; i < changes.count; ++i) {
         if (changes.indexes[i] < backlog_entry_count)
             backlog_entries[changes.indexes[i]] = {};
@@ -752,13 +782,13 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
 }
 
 static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Reader &observations) {
-    auto &files = backlog_entries[index].recording_files;
+    auto &row = backlog_entries[index];
     bool read = false;
     for (auto *target : targets) {
         if (!target->total.known) continue;
-        auto &receipt = target->at(index);
-        if (receipt == Receipt::Unknown) target->restore(index);
-        read |= receipt == Receipt::Unknown || (receipt == Receipt::Recording && !files);
+        if (target->at(index) == Receipt::Unknown) target->restore(index);
+        const auto receipt = target->at(index);
+        read |= receipt == Receipt::Unknown || (receipt == Receipt::Recording && !row.files());
     }
     EdfCatalog::Entry entry{};
     if (read && !storage.run([&](fs::FS &) { return EdfCatalog::read(index, entry); })) {
@@ -770,9 +800,11 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
     for (auto *target : targets) {
         auto &total = target->total;
         if (!total.known) continue;
-        auto &receipt = target->at(index);
-        if (receipt == Receipt::Unknown)
+        auto receipt = target->at(index);
+        if (receipt == Receipt::Unknown) {
             receipt = entry.recording_ready() ? target->inspect(entry) : Receipt::Waiting;
+            target->set(index, receipt);
+        }
         switch (receipt) {
             case Receipt::Unknown:
             case Receipt::Complete: continue;
@@ -785,15 +817,15 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
                 break;
         }
         if (receipt == Receipt::Roots) continue;
-        if (!files && !observed) {
+        if (!row.files() && !observed) {
             observed = true;
             uint8_t sidecars = 0;
             if (EdfCatalog::Sources::sidecar_count(storage, index, entry, observations, sidecars))
-                files = EdfCatalog::SESSION_FILE_COUNT + sidecars;
+                row.set_files(EdfCatalog::SESSION_FILE_COUNT + sidecars);
         }
         // Keep confirmed receipts while the recorder finishes its audit.
-        if (!files) target->fail(EdfCatalog::Sources::ready() ? "source_inventory_read" : nullptr);
-        total.files += files;
+        if (!row.files()) target->fail(EdfCatalog::Sources::ready() ? "source_inventory_read" : nullptr);
+        total.files += row.files();
     }
 }
 
@@ -882,7 +914,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
         const auto end = std::min(catalog.entries, pass.invalidate_row + run.budget.left);
         if (!EdfCatalog::visit_loaded(catalog.generation, [&](uint32_t i, const EdfCatalog::Entry &entry) {
                 for (auto *target : targets)
-                    if (!target->invalidate && target->changed(entry)) target->at(i) = Receipt::Unknown;
+                    if (!target->invalidate && target->changed(entry)) target->set(i, Receipt::Unknown);
                 return true;
             }, pass.invalidate_row, end)) return interrupted();
         run.budget.left -= end - pass.invalidate_row;
@@ -926,7 +958,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
         }
         count_session(targets, i, observations);
         const bool aborted = run_aborted(&run);
-        if (aborted && !storage.valid()) backlog_entries[i].destinations = {};
+        if (aborted && !storage.valid()) backlog_entries[i].clear_receipts();
         for (auto *target : targets) target->seal(i, aborted);
         if (aborted) {
             observations.close();
@@ -955,7 +987,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
         SdStorage::files_revision(SdStorage::FileScope::Export) != files_revision) {
         // An interrupted marker read is not evidence that the marker is absent.
         for (uint32_t i = 0; i < backlog_entry_count; ++i)
-            backlog_entries[i].destinations = {};
+            backlog_entries[i].clear_receipts();
         for (auto *target : targets) target->invalidate_files();
         return interrupted();
     }

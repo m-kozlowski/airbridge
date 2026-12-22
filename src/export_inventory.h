@@ -45,7 +45,8 @@ struct CatalogTarget {
                            (journal_dates && changes->contains(entry.therapy_day)));
     }
 
-    Receipt &at(uint32_t i) const;
+    Receipt at(uint32_t i) const;
+    void set(uint32_t i, Receipt value);
 
     void fail(const char *error) {
         total.known = false;
