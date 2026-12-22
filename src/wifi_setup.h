@@ -26,8 +26,11 @@ namespace WiFiSetup {
     uint32_t revision();
     // Published IPv4 addresses in network byte order; zero means unavailable.
     void addresses(uint32_t &sta, uint32_t &ap);
-    // False while STA has no address. A DHCP renewal alone keeps the age.
-    bool station_ipv4_age(uint32_t &age_ms);
+    struct Station {
+        uint32_t address, since_ms, generation;
+    };
+    // A DHCP renewal of the same address keeps the original timestamp.
+    Station station();
     int8_t current_rssi();
     const char *connected_ssid();
     // Main-loop snapshot of the running AP; empty while it is unavailable.

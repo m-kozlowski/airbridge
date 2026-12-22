@@ -5,13 +5,28 @@
 
 namespace TaskCoordination {
 
-// One worker schedules all destinations. Owners publish changes after updating
-// their own state. The notification carries no pointers, I/O or work queue.
-inline std::atomic<void (*)()> notify_worker{nullptr};
-inline std::atomic<void (*)()> resume_reports{nullptr};
+// The callbacks only wake permanent tasks. Publish state before signalling.
+// Queue space, tickets and destination-specific changes concern exports alone.
+enum class Change : uint8_t { Export, Network, Device, Card, Reports, Released, ExportEnded };
+enum class Worker : uint8_t { Exports, Reports, LiveCsv, Count };
 
-inline void changed() {
-    if (auto notify = notify_worker.load()) notify();
+using Wake = void (*)();
+inline std::atomic<Wake> subscribers[unsigned(Worker::Count)]{};
+
+inline void subscribe(Worker worker, Wake notify) {
+    subscribers[unsigned(worker)].store(notify);
+}
+
+inline void changed(Change reason = Change::Export) {
+    const auto wake = [](Worker worker) {
+        if (auto notify = subscribers[unsigned(worker)].load()) notify();
+    };
+    if (reason != Change::ExportEnded) wake(Worker::Exports);
+    if (reason == Change::Released || reason == Change::ExportEnded ||
+        reason == Change::Device || reason == Change::Card) {
+        wake(Worker::Reports);
+        wake(Worker::LiveCsv);
+    }
 }
 
 // The worker registers the sections it consumes before accepting work.
@@ -112,7 +127,7 @@ public:
     }
 
     void end_export() {
-        if (state.fetch_and(~(Transfer | Demand)) & Transfer) released();
+        if (state.fetch_and(~(Transfer | Demand)) & Transfer) changed(Change::ExportEnded);
     }
 
     // Update starts and releases are serialized by the OTA owner.
@@ -133,10 +148,7 @@ public:
     void end_update() {
         if (!updating()) return;
         const auto held = state.fetch_and(~(Update | Check));
-        if (held & Update) {
-            released();
-            changed();
-        }
+        if (held & Update) changed(Change::Released);
     }
 
 private:
@@ -147,15 +159,10 @@ private:
     static constexpr uint32_t PostSlots = 64, QueuedPost = 128;
     static constexpr uint32_t PostTherapy = PostSlots | ~(QueuedPost - 1);
 
-    static void released() {
-        if (auto notify = resume_reports.load()) notify();
-    }
-
     void publish(uint32_t flag, bool active) {
         const auto before = active ? state.fetch_or(flag) : state.fetch_and(~flag);
         if (bool(before & flag) == active) return;
-        if (!active) released();
-        changed();
+        changed(active ? Change::Export : Change::Released);
     }
 
     std::atomic<uint32_t> state{0};
@@ -165,7 +172,7 @@ inline Runtime runtime;
 
 // Capture once per decision. Never keep a snapshot across a wait, an SD
 // grant or a network reservation.
-struct ExportConditions {
+struct Conditions {
     bool standby, local, online, readers, mounted;
     Activity tasks = runtime.activity();
     uint32_t online_ms = UINT32_MAX;
@@ -193,17 +200,23 @@ struct ExportConditions {
     }
 };
 
-struct UpdateConditions {
-    bool initialized, occupied, local, device_allowed, resmed_active;
-    bool feeding, transferring, waiting_for_exports;
+// Progress callbacks need only published scalars. At a scheduling boundary
+// also include the current report demand and its remaining quiet interval.
+Conditions conditions(ReportActivity reports = {});
+Conditions scheduling();
 
-    const char *blocked() const {
+struct UpdateConditions {
+    bool initialized, occupied, device_allowed, resmed_active;
+    bool feeding, waiting_for_exports;
+
+    const char *blocked(const Conditions &state) const {
         if (!initialized) return "ota_unavailable";
         if (occupied) return "ota_busy";
-        if (!local) return "usb_storage_active";
+        if (!state.local) return "usb_storage_active";
         if (!device_allowed) return "device_not_idle";
         if (resmed_active) return "resmed_ota_active";
-        return feeding || transferring || waiting_for_exports || runtime.activity().recording ? "background_work_active" : nullptr;
+        return feeding || state.tasks.exporting || waiting_for_exports || state.tasks.recording
+            ? "background_work_active" : nullptr;
     }
 };
 

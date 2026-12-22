@@ -1602,7 +1602,7 @@ system_state_t Arbiter::get_state()         { return sys_state; }
 void Arbiter::set_state(system_state_t s) {
     if (sys_state == s) return;
     sys_state = s;
-    TaskCoordination::changed();
+    TaskCoordination::changed(TaskCoordination::Change::Device);
 }
 
 bool Arbiter::wait_idle(uint16_t timeout_ms) {

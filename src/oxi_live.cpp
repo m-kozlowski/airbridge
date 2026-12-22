@@ -323,8 +323,10 @@ void init() {
     if (input[0] && input[1] &&
         (xTaskCreatePinnedToCoreWithCaps(task, "oxi_csv", 6144, nullptr, 1, &worker, tskNO_AFFINITY,
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS ||
-         xTaskCreate(task, "oxi_csv", 6144, nullptr, 1, &worker) == pdPASS))
+         xTaskCreate(task, "oxi_csv", 6144, nullptr, 1, &worker) == pdPASS)) {
+        TaskCoordination::subscribe(TaskCoordination::Worker::LiveCsv, [] { xTaskNotifyGive(worker); });
         return;
+    }
     for (auto &q : input) {
         if (q) vQueueDeleteWithCaps(q);
         q = nullptr;

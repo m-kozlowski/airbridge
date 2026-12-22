@@ -864,11 +864,14 @@ void io_task(void *) {
         }
         const bool available = local_access_allowed() && mounted() && !recording_owner;
         const bool blocked = waiting_for_readers();
-        if (available != local || blocked != readers || mount != mount_revision()) {
+        const auto revision = mount_revision();
+        const bool changed = available != local || mount != revision;
+        if (changed || blocked != readers) {
             local = available;
             readers = blocked;
-            mount = mount_revision();
-            TaskCoordination::changed();
+            mount = revision;
+            using TaskCoordination::Change;
+            TaskCoordination::changed(changed ? Change::Card : Change::Export);
         }
         if (!request) {
             if (Log::get_cat_level(CAT_STORAGE) >= LOG_DEBUG) {

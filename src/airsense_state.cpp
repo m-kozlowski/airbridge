@@ -97,7 +97,7 @@ static void accept_rop(const char *text, Arbiter::VarResult result,
             mhr_requested = true;
         }
         if (new_rop != prev_rop) {
-            TaskCoordination::changed();
+            TaskCoordination::changed(TaskCoordination::Change::Device);
             WebUI::push_status_event();
         }
         health_requested |= new_rop != prev_rop;

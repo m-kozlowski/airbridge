@@ -5,7 +5,6 @@
 #include "app_config.h"
 #include "build_info.h"
 #include "debug_log.h"
-#include "edf_report.h"
 #include "export_sync.h"
 #include "ota_release_manifest.h"
 #include "ota_url_client.h"
@@ -15,13 +14,11 @@
 #include "oxi_ble.h"
 #include "uart_arbiter.h"
 #include "airsense_state.h"
-#include "wifi_setup.h"
 #include "live_stream.h"
 
 #include <algorithm>
 #include <atomic>
 #include <string_view>
-#include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <esp_freertos_hooks.h>
 #include <esp_ota_ops.h>
@@ -187,7 +184,7 @@ const char *reboot_image_blocked() {
 const char *automatic_delay_locked(bool starting) {
     const bool within_budget = !runtime.report_wait_since_ms ||
         uint32_t(millis() - runtime.report_wait_since_ms) < REPORT_WAIT_MS;
-    return TaskCoordination::runtime.activity(EdfReport::activity()).check_delay(
+    return TaskCoordination::scheduling().tasks.check_delay(
         within_budget, starting && !runtime.last_check_ms);
 }
 
@@ -654,41 +651,35 @@ bool start_worker(TaskFunction_t function, const char *name, void *argument = nu
     return result == pdPASS;
 }
 
-const char *update_blocked_locked(UpdateTarget target = UpdateTarget::Bridge, bool from_upload = false) {
+const char *update_blocked_locked(UpdateTarget target = UpdateTarget::Bridge, bool from_upload = false,
+                                  const TaskCoordination::Conditions &state = TaskCoordination::conditions()) {
     const bool flash = target == UpdateTarget::ResmedFlash;
     const TaskCoordination::UpdateConditions inputs{
         runtime.initialized && (!flash || mutex),
         runtime.operation != (from_upload ? OP_MANUAL : OP_NONE) || runtime.reboot_pending,
-        SdStorage::local_access_allowed(),
         flash ? AirSenseState::system_idle() : AirSenseState::esp_update_allowed(),
-        ResmedOta::is_active(), OxiArbiter::is_feeding(), TaskCoordination::runtime.transferring(),
-        target != UpdateTarget::Bridge && ExportSync::busy()
+        ResmedOta::is_active(), OxiArbiter::is_feeding(), target != UpdateTarget::Bridge && ExportSync::busy()
     };
-    return inputs.blocked();
+    return inputs.blocked(state);
 }
 
-const char *start_blocked(const char *blocked = update_blocked_locked()) {
-    if (blocked) return blocked;
-    return WiFi.status() == WL_CONNECTED ? nullptr : "network_unavailable";
+const char *start_blocked(const char **upload_reason = nullptr) {
+    const auto state = TaskCoordination::conditions();
+    const auto *upload = update_blocked_locked(UpdateTarget::Bridge, false, state);
+    if (upload_reason) *upload_reason = upload;
+    if (upload) return upload;
+    return state.online ? nullptr : "network_unavailable";
 }
 
-// Cache only the network query. Status and launch evaluate the same policy
-// even when a new dependency changes without a Wi-Fi transition.
 const char *cached_start_blocked() {
-    static uint32_t previous_network = 0;
-    static bool observed = false;
-    const auto network = WiFiSetup::revision();
-    const auto *upload = update_blocked_locked();
-    if (!observed || network != previous_network || upload != last_upload_blocked) {
-        const auto *blocked = start_blocked(upload);
-        if (blocked != last_blocked || upload != last_upload_blocked)
-            status_revision.fetch_add(1);
+    const char *upload;
+    const auto *blocked = start_blocked(&upload);
+    if (blocked != last_blocked || upload != last_upload_blocked) {
+        status_revision.fetch_add(1);
         last_upload_blocked = upload;
         last_blocked = blocked;
-        previous_network = network;
-        observed = true;
     }
-    return last_blocked;
+    return blocked;
 }
 
 }  // namespace

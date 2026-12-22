@@ -73,6 +73,7 @@ struct Request {
 struct Selection {
     const Operation *active = nullptr;
     const Request *ready = nullptr;
+    TaskCoordination::Conditions state = TaskCoordination::scheduling();
 
     bool accepts(const Operation *incoming) const {
         return incoming && (!active || active->yields_to(*incoming)) &&
@@ -235,13 +236,13 @@ struct Coordinator {
 
     // A queued report with no reader must not extend the recording's
     // deadline. Keep real readers, live traffic and recording ahead of it.
-    bool can_start(const Request &request, TaskCoordination::ExportConditions state,
+    bool can_start(const Request &request, TaskCoordination::Conditions state,
                    uint32_t now, uint32_t *wait_ms = nullptr) const {
         auto &reports = state.tasks.reports;
-        if (request.kind == RequestKind::PostTherapy && reports.foreground_pending) {
+        if (request.kind == RequestKind::PostTherapy) {
             const uint32_t elapsed = now - request.queued_ms;
             if (reports.reading) return false;
-            if (elapsed < TaskCoordination::ReportSettleMs) {
+            if (reports.foreground_pending && elapsed < TaskCoordination::ReportSettleMs) {
                 if (wait_ms) *wait_ms = std::min(*wait_ms, TaskCoordination::ReportSettleMs - elapsed);
                 return false;
             }
@@ -257,7 +258,7 @@ struct Coordinator {
     // Check at selection and again when the SD owner answers. An explicit
     // request can share the card with report readers. Passive work gives
     // way to OTA, whereas a ready command or retry can interrupt a check.
-    bool can_start(Priority priority, const TaskCoordination::ExportConditions &state,
+    bool can_start(Priority priority, const TaskCoordination::Conditions &state,
                    uint32_t now, uint32_t *wait_ms = nullptr) const {
         if (!state.can_sync()) return false;
         if (priority == Priority::Interactive) return true;
