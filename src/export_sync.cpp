@@ -1219,42 +1219,11 @@ static uint32_t backlog_wait(uint32_t wait_ms) {
     return std::min<uint64_t>(wait_ms, uint64_t(ox_deadline - now) * 1000);
 }
 
-// One priority order for all destinations. Every wait returns here before
-// another turn of cleanup. A freshly queued command wins over inventory.
-static bool next_request(Request &request) {
-    schedule_destinations();
-    refresh_retries();
-    uint32_t wait_ms = UINT32_MAX;
-    const uint32_t checked = millis();
-    if (xQueueReceive(request_queue, &request, 0) == pdTRUE ||
-        take_startup_check(request, wait_ms) || take_retry(request, wait_ms)) return true;
-
-    // A network check wakes us on release. Queued requests and a due retry
-    // above still preempt a scheduled check at its next HTTPS checkpoint.
-    const auto tasks = scheduling_conditions().tasks;
-    if (tasks.background_paused()) {
-        storage.end();
-        wait_for_work(wait_ms);
-        return false;
-    }
-    bool catalog_deferred = false;
-    const bool deferred = defer_startup_inventory(tasks, wait_ms, catalog_deferred) ||
-                          coordinator.foreground_busy(tasks, checked);
-    if (deferred || catalog_deferred) storage.end();
-    const bool can_retire = !deferred && refresh_inventories(catalog_deferred);
-    if (uxQueueMessagesWaiting(request_queue)) return false;
-    if (!deferred && (take_oximetry_request(request, wait_ms, catalog_deferred) ||
-                      take_idle_backfill(request, wait_ms, catalog_deferred))) return true;
-    if (can_retire && retire_legacy_receipts()) return false;
-    if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
-    wait_for_work(deferred ? wait_ms : backlog_wait(wait_ms));
-    return false;
-}
-
 // A command can fan out, but completing one destination never consumes
 // another destination's request or resets its retry policy.
 struct Dispatcher {
     Engine running = Engine::Count;
+    bool awaiting_grant = false;  // A transfer can lose priority while waiting for SD or OTA.
     size_t next = 0;
 
     void submit(const Request &request) {
@@ -1289,6 +1258,7 @@ struct Dispatcher {
     void release() {
         storage.end();
         TaskCoordination::runtime.end_export();
+        awaiting_grant = false;
         running = Engine::Count;
     }
 
@@ -1308,6 +1278,7 @@ struct Dispatcher {
             settle_request(request);
         }
         slot = {};
+        release();
     }
 
     bool current(const TransferSlot &slot) const {
@@ -1321,11 +1292,8 @@ struct Dispatcher {
         slot.paused_at = millis();
         run.storage_yielded = !deferred;
         const bool saved = current(slot) && slot.cursor->pause();
+        if (!saved) return discard(slot);
         release();
-        if (!saved) {
-            discard(slot);
-            return;
-        }
         if (!deferred) slot.cursor->release_transport();
         if (deferred || wait) {
             note_export_progress(*run.progress, run.progress->phase, deferred ? "import_status" : wait, true);
@@ -1397,39 +1365,26 @@ struct Dispatcher {
         return true;
     }
 
-    bool advance() {
+    void advance() {
         auto &slot = transfers[size_t(running)];
         const auto &adapter = *engine_adapter(running);
-        if (!current(slot) || !storage.valid()) {
-            discard(slot);
-            release();
-            return true;
-        }
+        if (!current(slot) || !storage.valid()) return discard(slot);
         if (slot.cursor) {
-            if (accept_command()) {
-                park(slot, "export_queue");
-                return true;
-            }
+            if (accept_command()) return park(slot, "export_queue");
             const auto state = scheduling_conditions();
             if (!coordinator.can_start(slot.request.priority, state, millis())) {
                 const auto *reason = state.wait(state.tasks.reports.foreground_pending ? "foreground" : nullptr);
-                park(slot, reason ? reason : "queued");
-                return true;
+                return park(slot, reason ? reason : "queued");
             }
         }
         switch (adapter.run(slot)) {
             case RunResult::Next: break;
             case RunResult::Yielded: park(slot); break;
-            case RunResult::Finished:
-                discard(slot);
-                release();
-                break;
+            case RunResult::Finished: discard(slot); break;
         }
-        return true;
     }
 
     bool accept_command() {
-        if (!uxQueueMessagesWaiting(request_queue)) return false;
         Request command;
         if (!xQueuePeek(request_queue, &command, 0)) return false;
         for (const auto &slot : transfers) {
@@ -1441,12 +1396,17 @@ struct Dispatcher {
         return true;
     }
 
-    bool turn() {
+    void turn() {
         if (running != Engine::Count) return advance();
+
+        schedule_destinations();
+        refresh_retries();
         for (auto &slot : transfers) {
             if (slot.pending && !current(slot)) discard(slot);
         }
-        if (accept_command()) return true;
+        if (accept_command()) return;
+
+        const auto checked = millis();
         uint32_t wait_ms = UINT32_MAX;
         const auto state = scheduling_conditions();
         TransferSlot *chosen = nullptr, *check = nullptr;
@@ -1460,8 +1420,7 @@ struct Dispatcher {
                 ready = !state.tasks.foreground(false);
             if (!ready && !slot.cursor && (request.kind == RequestKind::IdleBackfill ||
                                           request.kind == RequestKind::Startup)) {
-                discard(slot);
-                continue;
+                return discard(slot);
             }
             pending = true;
             if (slot.cursor && slot.cursor->wait_ms) {
@@ -1482,37 +1441,41 @@ struct Dispatcher {
             auto &candidate = request.action == Action::Check ? check : chosen;
             if (!candidate || request.priority < candidate->request.priority) candidate = &slot;
         }
-        if (!pending) {
-            release();
-            return false;
-        }
         check_waiting_exports(state);
         if (check && (!chosen || check->request.priority <= chosen->request.priority)) chosen = check;
         if (chosen) {
             next = (size_t(chosen->request.engine) + 1) % size_t(Engine::Count);
-            if (start(*chosen, wait_ms)) return true;
-            // A refused SD ticket cannot hold up a network-only check.
-            if (check && check != chosen && start(*check, wait_ms)) return true;
-        } else {
+            awaiting_grant = false;
+            if (start(*chosen, wait_ms)) return;
+            // Keep the SD ticket, but let a network-only check pass.
+            if (check && check != chosen && start(*check, wait_ms)) return;
+            awaiting_grant = true;
+        } else if (awaiting_grant) {
             release();
-            if ((!state.online || AirSenseState::rop() < 0) && !state.tasks.background_paused() &&
-                !coordinator.foreground_busy(state.tasks, millis())) {
-                refresh_inventories();
-                if (export_conditions().online && AirSenseState::rop() >= 0) return true;
-                wait_ms = backlog_wait(wait_ms);
-            }
         }
-        Request peer;
+
+        // Every wake uses the same schedule, including a wait for an
+        // import. An SD ticket for a ready transfer outranks inventory.
+        Request request;
+        if (take_startup_check(request, wait_ms) || take_retry(request, wait_ms))
+            return submit(request);
+
         bool catalog_deferred = false;
-        if (take_startup_check(peer, wait_ms) || take_retry(peer, wait_ms) ||
-            (!defer_startup_inventory(state.tasks, wait_ms, catalog_deferred) &&
-             (take_oximetry_request(peer, wait_ms, catalog_deferred) ||
-              take_idle_backfill(peer, wait_ms, catalog_deferred)))) {
-            submit(peer);
-            return true;
+        const bool deferred = awaiting_grant || state.tasks.background_paused() ||
+            defer_startup_inventory(state.tasks, wait_ms, catalog_deferred) ||
+            coordinator.foreground_busy(state.tasks, checked);
+        if (!awaiting_grant && (deferred || catalog_deferred)) storage.end();
+        if (!deferred) {
+            const bool counted = refresh_inventories(catalog_deferred);
+            if (uxQueueMessagesWaiting(request_queue) && accept_command()) return;
+            // A cooperative SD wait may have consumed the reconnect signal.
+            if (pending && (!state.online || !state.standby) && export_conditions().network_ready()) return;
+            if (take_oximetry_request(request, wait_ms, catalog_deferred) ||
+                take_idle_backfill(request, wait_ms, catalog_deferred)) return submit(request);
+            if (!pending && counted && retire_legacy_receipts()) return;
         }
-        wait_for_work(wait_ms);
-        return true;
+        if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
+        wait_for_work(deferred ? wait_ms : backlog_wait(wait_ms));
     }
 };
 
@@ -1520,13 +1483,7 @@ static void export_task(void *) {
     TaskCoordination::notify_worker.store([] { xTaskNotifyGive(export_task_handle); });
     storage.set_admission_notify([](void *) { TaskCoordination::changed(); });
     Dispatcher dispatcher;
-    while (true) {
-        Request request;
-        if (!next_request(request)) continue;
-        storage.end();
-        dispatcher.submit(request);
-        while (dispatcher.turn()) {}
-    }
+    for (;;) dispatcher.turn();
 }
 
 }  // namespace Worker
