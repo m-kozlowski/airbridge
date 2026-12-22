@@ -5844,12 +5844,18 @@ bool enqueue_backfill(const SdStorage::Session &session) {
         }
         backfill_log = {};
     }
+    // Warm passes can run entirely from RAM. Use the same CPU yield and
+    // preemption checks as report builds even when no SD read blocks us.
+    const auto started = millis();
+    const auto pause = [&]() {
+        return aborted(nullptr, session) || uint32_t(millis() - started) >= BACKGROUND_TURN_MS;
+    };
+
     // First deliver one useful night. Then count unchanged and refused days
     // using the same acceptance check, in bounded background turns.
     if (build_inventory.cursor && (build_inventory.built || backfill_before != UINT16_MAX)) {
-        const auto started = millis();
         for (unsigned count = 0; count < 16 && build_inventory.cursor; ++count) {
-            if (session.yield_requested() || uint32_t(millis() - started) >= 100) break;
+            if (pause()) return true;
             auto &end = build_inventory.cursor;
             Request probe;
             probe.action = Action::Prepare;
@@ -5869,14 +5875,30 @@ bool enqueue_backfill(const SdStorage::Session &session) {
         }
         if (build_inventory.cursor) return true;
     }
+
+    // Skip verified dates on this grant. Only advance past a missing or
+    // unknown date once its lookup or build has actually completed.
     uint16_t day = 0;
-    if (ordered_sessions && backfill_before) {
-        const auto *end = std::lower_bound(day_order, day_order + ordered_sessions, backfill_before,
-            [](uint16_t ordinal, uint16_t limit) { return index[ordinal].day < limit; });
-        if (end != day_order) day = index[end[-1]].day;
+    bool needs_lookup = true;
+    const size_t remaining = backfill_before ? visible_sessions(backfill_before) : 0;
+    for (size_t end = remaining; end;) {
+        if (pause()) return true;
+        const auto candidate = index[day_order[--end]].day;
+        if (candidate == backfill_before) continue;
+        const auto *entry = publication_entry(candidate, 0, false);
+        const bool known = entry && entry->inventoried;
+        if (!known || entry->counted_missing) {
+            day = candidate;
+            needs_lookup = !known;
+            break;
+        }
+        backfill_before = candidate;
     }
     if (!day) {
         backfill_before = 0;
+        // A period can reuse a finished day slot. Start it on the next
+        // turn if this one just consumed the last batch of ready days.
+        if (remaining) return true;
         if (!last_day(Request{})) backfill_period = sizeof(PERIODS) / sizeof(PERIODS[0]);
     }
     if (!day && backfill_period >= sizeof(PERIODS) / sizeof(PERIODS[0])) return false;
@@ -5887,9 +5909,7 @@ bool enqueue_backfill(const SdStorage::Session &session) {
         request.period = PERIODS[backfill_period];
     }
     bool ready = false;
-    const auto *counted = day ? publication_entry(day, 0, false) : nullptr;
-    if (counted && counted->inventoried) ready = !counted->counted_missing;
-    else if (!check_backfill(session, request, ready)) return false;
+    if (needs_lookup && !check_backfill(session, request, ready)) return false;
     if (ready) {
         if (day) backfill_before = day; else ++backfill_period;
         return true;
