@@ -122,7 +122,7 @@ struct EngineAdapter {
     uint8_t actions;
     bool AirBridgeConfig::*enabled;
     bool AirBridgeConfig::*automatic;
-    bool (*configured)();
+    bool (*configured)(const AirBridgeConfig &);
     EndpointStatus published;
     bool (*check_connection)(RunContext &, char *, size_t);
     RunResult (*run)(const Request &);
@@ -131,16 +131,28 @@ struct EngineAdapter {
 
     void set_state(State state, const char *error = nullptr) const;
 
-    bool automatic_enabled() const {
+    struct Settings {
+        uint32_t revision;
+        bool enabled, automatic, configured;
+
+        bool scheduled() const { return enabled && automatic && configured; }
+    };
+
+    Settings settings() const {
+        Config::Guard guard;
         const auto &cfg = Config::get();
-        return cfg.*enabled && cfg.*automatic;
+        return {Config::revision(section), cfg.*enabled, cfg.*automatic, configured(cfg)};
     }
 
-    bool accepts_post(const EdfCatalog::Entry &entry) const {
-        return (entry.file_prefix[0] || schedule.standalone_str) && automatic_enabled();
+    bool accepts_post(const EdfCatalog::Entry &entry, uint32_t *revision = nullptr) const {
+        if (!supports(Action::Sync) || schedule.post == PostScope::None ||
+            (!entry.file_prefix[0] && schedule.post != PostScope::SessionAndStr)) return false;
+        const auto cfg = settings();
+        if (revision) *revision = cfg.revision;
+        return cfg.scheduled();
     }
 
-    bool supports(Action action) const {
+    constexpr bool supports(Action action) const {
         return action <= Action::Repair && (actions & (1u << unsigned(action)));
     }
 };
@@ -243,14 +255,13 @@ static ExportProgress &begin_export_progress(const Request &request) {
 
 static bool select_export_request(const Request &request, const EngineAdapter &engine,
                                    Request &selected) {
+    if (!engine.supports(request.action)) return false;
+    selected = request;
     if (request.kind == RequestKind::PostTherapy) {
         if (request.engine != Engine::Count && request.engine != engine.id) return false;
-        if (!engine.accepts_post(request.entry)) return false;
+        if (!engine.accepts_post(request.entry, &selected.config_revision)) return false;
     } else if (request.engine != engine.id) return false;
-    selected = request;
     selected.engine = engine.id;
-    if (request.kind == RequestKind::PostTherapy)
-        selected.config_revision = Config::revision(engine.section);
     return coordinator.backfill[size_t(engine.id)].allows(engine.schedule, selected.kind, selected.config_revision);
 }
 
@@ -1006,7 +1017,12 @@ static bool sync_root_files(StorageSmbClient &client, const SmbConfig &config,
 }
 
 static bool snapshot_smb_config(SmbConfig &out,
-                                char *error, size_t error_size, bool require_enabled = true) {
+                                uint32_t revision, char *error, size_t error_size, bool require_enabled = true) {
+    Config::Guard guard;
+    if (revision != Config::revision(Config::Section::Smb)) {
+        copy_text(error, error_size, "configuration_changed");
+        return false;
+    }
     const AirBridgeConfig &config = Config::get();
     if (require_enabled && !config.smb_enabled) return false;
     if (config.smb_endpoint.isEmpty()) {
@@ -1139,7 +1155,7 @@ static bool run_smb(const Request &request, RunContext &run) {
 
     char error[64] = {};
     SmbConfig config = {};
-    if (!snapshot_smb_config(config, error, sizeof(error))) {
+    if (!snapshot_smb_config(config, run.config_revision, error, sizeof(error))) {
         engine.set_state(error[0] ? State::Error : State::Disabled, error[0] ? error : nullptr);
         return !error[0];
     }
@@ -1273,7 +1289,12 @@ static bool run_smb(const Request &request, RunContext &run) {
 }
 
 static bool snapshot_sleephq_config(SleepHqSync::Config &out,
-                                    char *error, size_t error_size, bool require_enabled = true) {
+                                    uint32_t revision, char *error, size_t error_size, bool require_enabled = true) {
+    Config::Guard guard;
+    if (revision != Config::revision(Config::Section::SleepHq)) {
+        copy_text(error, error_size, "configuration_changed");
+        return false;
+    }
     const AirBridgeConfig &config = Config::get();
     if (require_enabled && !config.sleephq_enabled) return false;
     if (config.sleephq_client_id.isEmpty() ||
@@ -1462,7 +1483,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     set_sleephq_retry();
     char error[96] = {};
     SleepHqSync::Config config = {};
-    if (!snapshot_sleephq_config(config, error, sizeof(error))) {
+    if (!snapshot_sleephq_config(config, run.config_revision, error, sizeof(error))) {
         if (error[0]) sleephq_failed(error);
         else engine.set_state(State::Disabled);
         return !error[0];
@@ -1660,7 +1681,7 @@ static bool check_smb(RunContext &run, char *error, size_t error_size) {
     StorageSmbClient client;
     char remote[aircannect::AC_STORAGE_SMB_REMOTE_PATH_MAX];
     StorageSmbRemoteStat stat;
-    bool success = snapshot_smb_config(config, error, error_size, false) &&
+    bool success = snapshot_smb_config(config, run.config_revision, error, error_size, false) &&
         client.configure(config.endpoint, config.user, config.password, error, error_size) &&
         wait_resolve(client, run, error, error_size) &&
         wait_connect(client, run, error, error_size) &&
@@ -1681,7 +1702,7 @@ static bool check_sleephq(RunContext &run, char *error, size_t error_size) {
         copy_text(error, error_size, "tls_allocator_install");
         return false;
     }
-    return snapshot_sleephq_config(config, error, error_size, false) &&
+    return snapshot_sleephq_config(config, run.config_revision, error, error_size, false) &&
         SleepHqSync::check_account(config, run.operation, error, error_size);
 }
 
@@ -1770,7 +1791,7 @@ static void retain_backlog_counts(Backlog &current, const Backlog &previous) {
 // cached EDF receipts or wake an endpoint configured for manual sync.
 struct OximetryQueue {
     static constexpr auto Count = size_t(Engine::Count);
-    uint32_t observed = 0, pending[Count]{}, requested[Count]{}, config[Count]{};
+    uint32_t observed = 0, pending[Count]{}, requested[Count]{}, config[Count]{}, generation[Count]{};
     uint32_t report = 0, devices = 0;
     bool sent[Count]{};
     bool changed() {
@@ -1785,7 +1806,7 @@ struct OximetryQueue {
         }
         if (sources) {
             for (const auto &engine : engines)
-                if (engine.schedule.selected_oximetry) sent[size_t(engine.id)] = false;
+                if (engine.schedule.oximetry == OximetryScope::Selected) sent[size_t(engine.id)] = false;
         }
         const auto now = SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
         if (now == observed) return sources;
@@ -1799,15 +1820,22 @@ static bool foreground_busy() {
     return coordinator.foreground_busy(TaskCoordination::runtime.activity(EdfReport::activity()), millis());
 }
 
-static bool take_oximetry_request(Request &request) {
+static bool take_oximetry_request(Request &request, uint32_t &wait_ms) {
     if (!export_conditions().can_sync() || foreground_busy()) return false;
     for (const auto &engine : engines) {
         const auto i = size_t(engine.id);
-        const auto config = Config::revision(engine.section);
-        if (coordinator.backfill[i].check_on_start || !ox_queue.pending[i] ||
-            (ox_queue.sent[i] && ox_queue.requested[i] == ox_queue.observed && ox_queue.config[i] == config) ||
-            !engine.automatic_enabled()) continue;
-        if (!coordinator.backfill[i].allows(engine.schedule, RequestKind::Oximetry, config)) continue;
+        auto &work = coordinator.backfill[i];
+        if (!engine.supports(Action::Sync) || engine.schedule.oximetry == OximetryScope::None ||
+            work.check_on_start || !ox_queue.pending[i]) continue;
+        const auto settings = engine.settings();
+        const auto config = settings.revision;
+        if (!settings.scheduled() || !work.allows(engine.schedule, RequestKind::Oximetry, config)) continue;
+        const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
+        const bool same = ox_queue.sent[i] && ox_queue.requested[i] == ox_queue.observed &&
+            ox_queue.config[i] == config && ox_queue.generation[i] == generation;
+        if (same && !work.retry_oximetry) continue;
+        if (work.revision == config && !work.due(millis(), wait_ms)) continue;
+        ox_queue.generation[i] = generation;
         ox_queue.requested[i] = ox_queue.observed;
         ox_queue.config[i] = config;
         ox_queue.sent[i] = true;
@@ -1815,7 +1843,7 @@ static bool take_oximetry_request(Request &request) {
         request.kind = RequestKind::Oximetry;
         request.engine = engine.id;
         request.action = Action::Sync;
-        request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
+        request.generation = generation;
         request.config_revision = config;
         request.queued_ms = millis();
         return true;
@@ -1911,7 +1939,7 @@ struct SmbInventory final : MonthlyTarget {
     SmbInventory() : MonthlyTarget(Engine::Smb, ExportRecords::smb_changes, false) {}
 
     bool configure() override {
-        if (!snapshot_smb_config(config, total.error, sizeof(total.error), false)) return false;
+        if (!snapshot_smb_config(config, total.config_revision, total.error, sizeof(total.error), false)) return false;
         account = endpoint_hash(config);
         return true;
     }
@@ -1964,7 +1992,7 @@ struct SleepHqInventory final : MonthlyTarget {
     SleepHqInventory() : MonthlyTarget(Engine::SleepHq, ExportRecords::shq_changes, true) {}
 
     bool configure() override {
-        if (!snapshot_sleephq_config(config, total.error, sizeof(total.error), false)) return false;
+        if (!snapshot_sleephq_config(config, total.config_revision, total.error, sizeof(total.error), false)) return false;
         account = SleepHqSync::account_hash(config);
         return true;
     }
@@ -2143,12 +2171,13 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
 // receipt cleanup. An interrupted count requests another turn explicitly.
 static bool refresh_catalog(CatalogTargets targets) {
     static WorkProgress progress;
-    const auto &config = Config::get();
     bool enabled = false, settings_changed = false;
     for (auto *target : targets) {
         const auto &engine = target->engine;
-        enabled |= config.*engine.enabled;
-        target->total.config_revision = Config::revision(engine.section);
+        const auto settings = engine.settings();
+        enabled |= settings.enabled;
+        target->total.config_revision = settings.revision;
+        target->total.known = settings.enabled;
         settings_changed |= target->total.config_revision != backlog_revisions[size_t(engine.id)];
     }
     if (!enabled) {
@@ -2190,7 +2219,7 @@ static bool refresh_catalog(CatalogTargets targets) {
         auto &total = target->total;
         total.catalog_generation = catalog.generation;
         total.files_revision = files_revision;
-        total.known = (config.*target->engine.enabled) && target->configure();
+        total.known = total.known && target->configure();
         if (total.known) {
             run.section = target->engine.section;
             run.config_revision = total.config_revision;
@@ -2271,9 +2300,10 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
                                     bool supplement, const char *error) {
     auto &work = coordinator.backfill[size_t(request.engine)];
     const auto &engine = *engine_adapter(request.engine);
-    if (!engine.automatic_enabled()) return;
+    const auto settings = engine.settings();
+    if (!settings.automatic || !settings.enabled || settings.revision != request.config_revision) return;
     work.completed(engine.schedule, request, success, interrupted, supplement, error, millis());
-    if (!success && !interrupted && !work.blocked && work.pending && work.delay_ms)
+    if (!success && !interrupted && !work.blocked && (work.pending || work.retry_oximetry) && work.delay_ms)
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Backfill deferred %lus: %s\n",
                   engine_name(engine.id), (unsigned long)(work.delay_ms / 1000), error);
 }
@@ -2285,7 +2315,7 @@ static RunResult run_logged(const Request &request,
     const char *name = engine_name(request.engine);
     const auto &engine = *engine_adapter(request.engine);
     const auto section = engine.section;
-    const uint32_t config_revision = Config::revision(section);
+    const uint32_t config_revision = request.config_revision;
     if (request_aborted(request)) {
         return RunResult::Finished;
     }
@@ -2367,24 +2397,24 @@ constexpr uint8_t SYNC_CHECK_ACTIONS = (1u << unsigned(Action::Sync)) |
 constexpr EngineAdapter engines[] = {
     {Engine::Smb, Config::Section::Smb, SYNC_CHECK_ACTIONS,
      &AirBridgeConfig::smb_enabled, &AirBridgeConfig::smb_auto_after_therapy,
-     [] { return !Config::get().smb_endpoint.isEmpty(); },
+     [](const auto &cfg) { return !cfg.smb_endpoint.isEmpty(); },
      {status, status_mux}, check_smb,
      [](const Request &request) { return run_logged(request, run_smb, get_status); },
-     {true, smb_retry_delay, "smb_access_denied"}, refresh_backlog},
+     {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All}, refresh_backlog},
     {Engine::SleepHq, Config::Section::SleepHq,
      SYNC_CHECK_ACTIONS | (1u << unsigned(Action::Repair)),
      &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy,
-     [] { return !Config::get().sleephq_client_id.isEmpty() &&
-                 !Config::get().sleephq_client_secret.isEmpty(); },
+     [](const auto &cfg) { return !cfg.sleephq_client_id.isEmpty() && !cfg.sleephq_client_secret.isEmpty(); },
      {sleephq_status, sleephq_status_mux}, check_sleephq,
      [](const Request &request) {
          return run_logged(request, run_sleephq, get_sleephq_status, false);
      },
-     {false, sleephq_retry_delay, nullptr, &sleephq_hooks, true}, refresh_backlog},
+     {PostScope::Session, sleephq_retry_delay, nullptr, &sleephq_hooks, OximetryScope::Selected}, refresh_backlog},
 };
 static_assert([] {
     for (size_t i = 0; i < size_t(Engine::Count); ++i)
-        if (size_t(engines[i].id) != i) return false;
+        if (size_t(engines[i].id) != i ||
+            engines[i].supports(Action::Check) != bool(engines[i].check_connection)) return false;
     return true;
 }(), "Register each export destination once in Engine order");
 
@@ -2430,7 +2460,9 @@ static bool take_retry(Request &request, uint32_t &wait_ms) {
             wait_ms = std::min(wait_ms, uint32_t(remaining));
             continue;
         }
-        if (!(Config::get().*engine.enabled) || !export_conditions().can_sync() || busy() || foreground_busy()) continue;
+        const auto settings = engine.settings();
+        if (!engine.supports(job.action) || !settings.enabled || settings.revision != job.config_revision ||
+            !export_conditions().can_sync() || busy() || foreground_busy()) continue;
         if (job.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
             retry.postpone(ExportRetry::HeapCheckMs);
             wait_ms = std::min(wait_ms, ExportRetry::HeapCheckMs);
@@ -2516,17 +2548,20 @@ static bool retire_legacy_receipts() {
     return !done;
 }
 
-static void schedule_startup() {
-    const auto &cfg = Config::get();
-    const auto now = millis();
+static void schedule_destinations(bool startup = false) {
     for (const auto &engine : engines) {
-        TaskCoordination::watch(engine.section);
-        engine.set_state(cfg.*engine.enabled ? State::Idle : State::Disabled, nullptr);
-        if (!(engine.automatic_enabled() && engine.configured())) continue;
+        if (startup) TaskCoordination::watch(engine.section);
         auto &work = coordinator.backfill[size_t(engine.id)];
-        work.check_on_start = work.pending = true;
-        work.revision = Config::revision(engine.section);
-        coordinator.start(now);
+        if (!startup && work.revision == Config::revision(engine.section)) continue;
+        const auto settings = engine.settings();
+        work = {};
+        work.revision = settings.revision;
+        if (startup || __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE) == State::Error)
+            engine.set_state(settings.enabled ? State::Idle : State::Disabled);
+        if (!settings.scheduled() || !engine.supports(Action::Sync)) continue;
+        work.pending = true;
+        work.check_on_start = engine.supports(Action::Check);
+        if (startup && !coordinator.startup_until) coordinator.start(millis());
     }
 }
 
@@ -2534,10 +2569,7 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms) {
     for (const auto &engine : engines) {
         auto &work = coordinator.backfill[size_t(engine.id)];
         if (!work.check_on_start) continue;
-        if (work.revision != Config::revision(engine.section)) {
-            work = {};
-            continue;
-        }
+        if (work.revision != Config::revision(engine.section)) continue;
         if (work.blocked || !work.due(millis(), wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         if (!export_conditions().can_sync() || busy() || foreground_busy() || TaskCoordination::runtime.updating()) return false;
@@ -2576,13 +2608,10 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
     for (const auto &engine : engines) {
         auto &work = coordinator.backfill[size_t(engine.id)];
         if (!work.pending || work.check_on_start) continue;
-        if (!engine.automatic_enabled()) continue;
-        const uint32_t revision = Config::revision(engine.section);
-        if (work.revision != revision) {
-            work = {};
-            work.pending = true;
-            work.revision = revision;
-        }
+        const auto settings = engine.settings();
+        if (!settings.scheduled() || !engine.supports(Action::Sync)) continue;
+        const uint32_t revision = settings.revision;
+        if (work.revision != revision) continue;
         if (!work.allows(engine.schedule, RequestKind::IdleBackfill, revision)) continue;
         if (!work.due(now, wait_ms)) continue;
         portENTER_CRITICAL(engine.published.mux);
@@ -2600,7 +2629,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
             continue;
         }
         if (!counts.files) {
-            work = {};
+            work.pending = false;
             continue;
         }
         request = {};
@@ -2630,6 +2659,7 @@ static uint32_t backlog_wait(uint32_t wait_ms) {
 // One priority order for all destinations. Every wait returns here before
 // another turn of cleanup. A freshly queued command wins over inventory.
 static bool next_request(Request &request) {
+    schedule_destinations();
     refresh_retries();
     uint32_t wait_ms = UINT32_MAX;
     const uint32_t checked = millis();
@@ -2647,7 +2677,7 @@ static bool next_request(Request &request) {
     if (deferred) storage.end();
     const bool can_retire = !deferred && refresh_inventories();
     if (uxQueueMessagesWaiting(request_queue)) return false;
-    if (!deferred && (take_oximetry_request(request) || take_idle_backfill(request, wait_ms))) return true;
+    if (!deferred && (take_oximetry_request(request, wait_ms) || take_idle_backfill(request, wait_ms))) return true;
     if (can_retire && retire_legacy_receipts()) return false;
     if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
     wait_for_work(deferred ? wait_ms : backlog_wait(wait_ms));
@@ -2786,7 +2816,7 @@ const char *state_name(State value) {
 void init() {
     if (request_queue || !SdStorage::mounted()) return;
     request_queue = xQueueCreate(4, sizeof(Request));
-    schedule_startup();
+    schedule_destinations(true);
     BaseType_t created = pdFAIL;
     if (request_queue && aircannect::Memory::psram_available()) {
         created = xTaskCreatePinnedToCoreWithCaps(
@@ -2826,6 +2856,7 @@ void therapy_started() {
 
 bool request_post_therapy(const EdfCatalog::Entry &entry) {
     if (!request_queue || AirSenseState::rop() == 1) return false;
+    Config::Guard guard;
     Request request = {};
     request.kind = RequestKind::PostTherapy;
     request.engine = Engine::Count;
@@ -2923,6 +2954,7 @@ bool request_manual(Engine engine, Action action, const char *from, const char *
         Air10Clock::Calendar calendar;
         return Air10Clock::parse_calendar(dac, "000000", calendar);
     };
+    Config::Guard guard;
     const char *reason = !valid(from) || !valid(to) || (!from[0] && to[0]) ||
         strcmp(from, to) > 0 || (action != Action::Repair && (from[0] || to[0]))
         ? "invalid_day_range" : action_blocked(engine, action);
@@ -2983,10 +3015,11 @@ static void read_status(const EngineAdapter &engine, Status &out, ImportStatus *
     out = published.value;
     if (imports && published.imports) *imports = *published.imports;
     portEXIT_CRITICAL(published.mux);
-    out.state = configured_state(out.state, Config::get().*engine.enabled);
+    const auto settings = engine.settings();
+    out.state = configured_state(out.state, settings.enabled);
     out.has_files = out.state == State::Working || out.last_sync_epoch ||
         out.files_seen || out.files_uploaded || out.files_skipped;
-    if (out.check.config_revision != Config::revision(engine.section)) out.check = {};
+    if (out.check.config_revision != settings.revision) out.check = {};
     validate_backlog(out.backlog, engine.section);
 }
 
@@ -3011,8 +3044,8 @@ static const char *action_reason(const EngineAdapter &engine, Action action,
 const char *action_blocked(Engine id, Action action) {
     const auto *engine = engine_adapter(id);
     if (!engine) return "invalid_engine";
-    return action_reason(*engine, action, export_conditions(), Config::get().*engine->enabled,
-                         engine->configured(), busy());
+    const auto settings = engine->settings();
+    return action_reason(*engine, action, export_conditions(), settings.enabled, settings.configured, busy());
 }
 
 static const char *backlog_state(const Backlog &backlog, bool configured) {
@@ -3022,6 +3055,7 @@ static const char *backlog_state(const Backlog &backlog, bool configured) {
 }
 
 void Snapshot::capture() {
+    Config::Guard guard;
     const auto &cfg = Config::get();
     const auto conditions = export_conditions();
     const bool occupied = busy();
@@ -3037,7 +3071,7 @@ void Snapshot::capture() {
         read_status(engine, target.status, &imports);
         target.enabled = cfg.*engine.enabled;
         target.automatic = cfg.*engine.automatic;
-        target.configured = engine.configured();
+        target.configured = engine.configured(cfg);
         target.sync_blocked = action_reason(engine, Action::Sync, conditions, target.enabled, target.configured, occupied);
         target.check_blocked = action_reason(engine, Action::Check, conditions, target.enabled, target.configured, occupied);
         target.backlog_state = backlog_state(target.status.backlog, target.configured);

@@ -58,12 +58,15 @@ struct RetryHooks {
     void (*postpone)(uint32_t delay_ms);
 };
 
+enum class PostScope : uint8_t { None, Session, SessionAndStr };
+enum class OximetryScope : uint8_t { None, All, Selected };
+
 struct Schedule {
-    bool standalone_str;
+    PostScope post;
     uint32_t (*retry_delay)(const char *error, uint8_t attempt);
     const char *access_denied = nullptr;
     const RetryHooks *retry = nullptr;
-    bool selected_oximetry = false;
+    OximetryScope oximetry = OximetryScope::None;
 
     bool retry_pending() const { return retry && retry->job.pending; }
 };
@@ -73,6 +76,7 @@ struct IdleBackfill {
     bool check_on_start = false;
     bool pending = false;
     bool blocked = false;
+    bool retry_oximetry = false;
     uint8_t attempts = 0;
     uint32_t revision = 0;
     uint32_t delay_ms = 0;
@@ -118,22 +122,26 @@ struct IdleBackfill {
         const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
         if (revision != request.config_revision) *this = {};
         revision = request.config_revision;
+        const bool ox = request.kind == RequestKind::Oximetry;
         if (interrupted) {
             if (post) pending = true;
+            if (ox) retry_oximetry = true;
             return;
         }
         if (!success && policy.access_denied && !strcmp(error, policy.access_denied)) {
             pending = blocked = true;
             return;
         }
-        if (!full && !post) return;
+        if (!full && !post && !ox) return;
         check_on_start = blocked = false;
-        pending = !full || !success;
+        if (!ox) pending = !full || !success;
+        if (full || ox) retry_oximetry = false;
         since_ms = now;
         if (!success && !policy.retry) {
             delay_ms = policy.retry_delay(error, attempts);
-            pending = delay_ms != 0;
-            if (pending && attempts < 2) ++attempts;
+            if (ox) retry_oximetry = delay_ms != 0;
+            else pending = delay_ms != 0;
+            if (delay_ms && attempts < 2) ++attempts;
         } else {
             delay_ms = attempts = 0;
         }
