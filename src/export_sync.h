@@ -9,7 +9,7 @@
 
 namespace ExportSync {
 
-enum class Action : uint8_t { Sync, Check, Repair };
+enum class Action : uint8_t { Sync, Check, Repair, Reconcile };
 
 enum class State : uint8_t {
     Unsupported,

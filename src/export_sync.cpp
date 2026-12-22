@@ -976,6 +976,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
                   request.kind == RequestKind::PostTherapy ? "post_therapy" :
                   request.kind == RequestKind::Oximetry ? "oximetry" :
                   request.kind == RequestKind::Maintenance ? "maintenance" :
+                  request.action == Action::Reconcile ? "reconcile" :
                   request.kind == RequestKind::IdleBackfill ? "idle_backfill" : "manual",
                   (unsigned long)(slot.started - request.queued_ms));
         context.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
@@ -1354,7 +1355,7 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
     const auto state = TaskCoordination::conditions();
     bool due = false;
     for (const auto &engine : engines) {
-        const auto *rule = engine.operations.find(Action::Sync, RequestKind::Maintenance);
+        const auto *rule = engine.operations.maintenance();
         if (!rule || !coordinator.can_start(*rule, state, now, &wait_ms)) continue;
         const auto &work = coordinator.backfill[size_t(engine.id)];
         const auto cfg = engine.settings();

@@ -50,6 +50,13 @@ struct Operations {
             if (rules[i].action == action && rules[i].reason == reason) return rules + i;
         return nullptr;
     }
+
+    // One interval per destination. The backend chooses the operation.
+    constexpr const Operation *maintenance() const {
+        for (size_t i = 0; i < count; ++i)
+            if (rules[i].reason == RequestKind::Maintenance) return rules + i;
+        return nullptr;
+    }
 };
 
 // Next commits a cursor advance. Paused repeats only the unfinished step.
@@ -193,6 +200,7 @@ struct IdleBackfill {
             }
             return;
         }
+        if (request.action == Action::Reconcile) return;
         const bool full = request.action == Action::Sync && request.kind != RequestKind::PostTherapy &&
             request.kind != RequestKind::Oximetry && !request.entry.therapy_day[0] && !supplement;
         const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];

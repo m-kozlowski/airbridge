@@ -181,8 +181,11 @@ struct EngineAdapter {
             const bool maintenance = rule.reason == RequestKind::Maintenance;
             if (maintenance != (rule.interval_ms != 0) || maintenance != (rule.priority == Priority::Maintenance))
                 return false;
-            if (maintenance && (rule.action != Action::Sync || !rule.preemptible || rule.accepts_range))
+            if (maintenance && (operations.maintenance() != &rule || !rule.preemptible || rule.accepts_range ||
+                                rule.action == Action::Check || rule.action == Action::Repair))
                 return false;
+            if (rule.action == Action::Reconcile &&
+                (rule.accepts_range || (!maintenance && rule.reason != RequestKind::Manual))) return false;
             if (rule.action == Action::Check && (rule.accepts_range || !rule.network_only)) return false;
             if (rule.network_only && (rule.reason == RequestKind::PostTherapy ||
                                       rule.reason == RequestKind::Oximetry)) return false;
