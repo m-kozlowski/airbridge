@@ -63,6 +63,7 @@ struct Schedule {
     uint32_t (*retry_delay)(const char *error, uint8_t attempt);
     const char *access_denied = nullptr;
     const RetryHooks *retry = nullptr;
+    bool selected_oximetry = false;
 
     bool retry_pending() const { return retry && retry->job.pending; }
 };

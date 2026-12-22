@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <initializer_list>
 #include <Arduino.h>
 #include <FS.h>
 #include <WiFi.h>
@@ -168,25 +169,23 @@ static uint32_t status_revision = 0;
 static bool check_pending = false;
 static bool backlog_refresh = true;
 static bool backlog_files_changed = false;
-static uint32_t backlog_smb_revision = UINT32_MAX;
-static uint32_t backlog_shq_revision = UINT32_MAX;
 static uint32_t backlog_catalog_generation = UINT32_MAX;
 static uint32_t backlog_files_revision = UINT32_MAX;
-enum : uint8_t { SMB_VALID = 1, SHQ_VALID = 2, WAITING = 4, SHQ_PENDING = 8, SMB_PENDING = 16 };
+// A receipt is scoped to a destination. Only the observed file count is
+// shared. Unknown must remain zero for newly allocated and invalidated rows.
+enum class Receipt : uint8_t { Unknown, Waiting, Complete, Confirming, Roots, Recording };
 struct BacklogEntry {
     uint8_t recording_files;
-    SleepHqSync::PendingFiles shq;
-    uint8_t flags;
+    std::array<Receipt, size_t(Engine::Count)> destinations;
 
-    void clear_pending(bool smb) {
-        flags &= ~(smb ? SMB_PENDING : SHQ_PENDING);
-        if (!smb) shq = SleepHqSync::PendingFiles::None;
-    }
+    Receipt &at(Engine id) { return destinations[size_t(id)]; }
 };
+static_assert(sizeof(BacklogEntry) == 1 + size_t(Engine::Count));
 static BacklogEntry *backlog_entries = nullptr;
 static uint32_t backlog_entry_count = 0;
 static uint32_t backlog_source_revision = UINT32_MAX;
 static uint32_t backlog_session_files_revision = UINT32_MAX;
+static uint32_t backlog_revisions[size_t(Engine::Count)]{};
 static bool roots_cached = false;
 static uint32_t roots_pending = 0;
 static uint32_t roots_endpoint = 0;
@@ -347,8 +346,8 @@ static bool request_aborted(const Request &request) {
     return !engine || Config::revision(engine->section) != request.config_revision;
 }
 
-static void invalidate_backlog_entry(uint32_t index, uint8_t mask) {
-    if (index < backlog_entry_count) backlog_entries[index].flags &= ~mask;
+static void invalidate_backlog_entry(uint32_t index, Engine id) {
+    if (index < backlog_entry_count) backlog_entries[index].at(id) = Receipt::Unknown;
     request_backlog_refresh();
 }
 
@@ -1057,7 +1056,7 @@ static void capture_run_outcome(RunOutcome &finished, const T &result,
     }
 }
 
-static Backlog completed_backlog(const RunContext &run, const EdfCatalog::Status &catalog,
+static Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::Status &catalog,
                                  uint32_t files_revision, uint32_t waiting_sessions) {
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
@@ -1073,9 +1072,10 @@ static Backlog completed_backlog(const RunContext &run, const EdfCatalog::Status
 
     // A full sync may verify an earlier failed marker read without rewriting it.
     // Keep invalid rows invalid until the next count checks their sources.
-    const bool smb = run.section == Config::Section::Smb;
-    for (uint32_t i = 0; i < backlog_entry_count; ++i)
-        backlog_entries[i].clear_pending(smb);
+    for (uint32_t i = 0; i < backlog_entry_count; ++i) {
+        auto &receipt = backlog_entries[i].at(id);
+        if (receipt != Receipt::Unknown && receipt != Receipt::Waiting) receipt = Receipt::Complete;
+    }
     return completed;
 }
 
@@ -1226,7 +1226,7 @@ static bool run_smb(const Request &request, RunContext &run) {
                 continue;
             }
             if (state_marker_exists(config, entry, single ? nullptr : &receipts)) continue;
-            invalidate_backlog_entry(ordinal, SMB_VALID);
+            invalidate_backlog_entry(ordinal, request.engine);
             portENTER_CRITICAL(&status_mux);
             copy_text(status.current_day, sizeof(status.current_day), entry.therapy_day);
             portEXIT_CRITICAL(&status_mux);
@@ -1266,7 +1266,7 @@ static bool run_smb(const Request &request, RunContext &run) {
     }
 
     const Backlog completed = request.kind == RequestKind::Oximetry || request.kind == RequestKind::PostTherapy ? Backlog{} :
-        completed_backlog(run, catalog, files_revision, waiting_sessions);
+        completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(&status_mux);
     status.last_sync_epoch = epoch;
@@ -1635,7 +1635,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
 
     // A range repair proves only its selected days, never the global queue.
     const Backlog completed = pending_dates || !full_catalog ? Backlog{} :
-        completed_backlog(run, catalog, files_revision, waiting_sessions);
+        completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(&sleephq_status_mux);
     sleephq_status.last_sync_epoch = epoch;
@@ -1796,7 +1796,10 @@ struct OximetryQueue {
             ox_deadline = 0;
             sources = true;
         }
-        if (sources) sent[size_t(Engine::SleepHq)] = false;
+        if (sources) {
+            for (const auto &engine : engines)
+                if (engine.schedule.selected_oximetry) sent[size_t(engine.id)] = false;
+        }
         const auto now = SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
         if (now == observed) return sources;
         observed = now;
@@ -1804,19 +1807,6 @@ struct OximetryQueue {
     }
 };
 static OximetryQueue ox_queue;
-
-static void count_oximetry(Backlog &b, Engine engine, uint32_t account, const char *preference, bool prefer_bin,
-                           RunContext &run) {
-    const bool smb = engine == Engine::Smb;
-    uint32_t count = 0;
-    auto pending = [&](const OxiExport::File &) { ++count; return SleepHqOximetry::VisitResult::Confirmed; };
-    b.known = smb ? walk_smb_recordings(account, true, [](const OxiExport::File &) { return true; },
-                                        run, b.error, sizeof(b.error), count) :
-                    selected_oximetry(ox_account(false, account), preference, "", "", prefer_bin, true, pending, run);
-    ox_queue.pending[size_t(engine)] = b.known ? count : 0;
-    if (!b.known) copy_text(b.error, sizeof(b.error), "oximetry_inventory");
-    b.files += count;
-}
 
 static bool take_oximetry_request(Request &request) {
     if (!AirSenseState::device_standby()) return false;
@@ -1844,34 +1834,163 @@ static bool take_oximetry_request(Request &request) {
 
 static uint32_t backlog_receipt_writes = 0;
 
-static bool month_receipts_complete(uint32_t index, void *owner) {
-    const bool smb = *static_cast<const bool *>(owner);
-    const auto &entry = backlog_entries[index];
-    const uint8_t valid = smb ? SMB_VALID : SHQ_VALID;
-    return (entry.flags & (valid | WAITING)) == valid &&
-        !(entry.flags & (smb ? SMB_PENDING : SHQ_PENDING));
-}
+// These objects live for a single catalog walk. Each destination provides
+// its receipt lookup and counts files outside the session. A destination
+// without monthly banks can participate without fabricating a bank path.
+struct CatalogTarget {
+    const EngineAdapter &engine;
+    Backlog total{};
+    uint32_t oximetry_files = 0, uploads = 0;
+    ExportRecords::ChangedMonths *const changes;
+    const bool journal_dates;
+    bool invalidate = false;
 
-static void restore_month(ExportRecords::MonthProof &proof, ExportRecords::SessionReceipts &receipts,
-                          uint32_t ordinal, bool smb, uint32_t account, uint32_t generation) {
-    if (ordinal < proof.span.end || !proof.inspect(storage, smb, account, ordinal, generation, &receipts)) return;
-    if (proof.span.end > backlog_entry_count) return;
-    for (uint32_t i = ordinal; i < proof.span.end; ++i) {
-        auto &row = backlog_entries[i];
-        row.clear_pending(smb);
-        row.flags = (row.flags & ~WAITING) | (smb ? SMB_VALID : SHQ_VALID);
+    explicit CatalogTarget(Engine id, ExportRecords::ChangedMonths *months = nullptr, bool journal = false)
+        : engine(*engine_adapter(id)), changes(months), journal_dates(journal) {}
+    virtual bool configure() = 0;
+    virtual Receipt inspect(const EdfCatalog::Entry &) = 0;
+    virtual void finish(RunContext &, int &) {}
+    virtual void restore(uint32_t) {}
+    virtual void seal(uint32_t, bool) {}
+    virtual void release() {}
+
+    bool changed(const EdfCatalog::Entry &entry) const {
+        return changes && (changes->contains(entry.file_prefix) ||
+                           (journal_dates && changes->contains(entry.therapy_day)));
     }
-}
 
-static void finish_month(const ExportRecords::MonthProof &proof, uint32_t end, bool smb,
-                         uint32_t account, uint32_t generation) {
-    if (end != proof.span.end || !proof.candidate || ExportRecords::writes != backlog_receipt_writes ||
-        backlog_files_revision != SdStorage::files_revision(SdStorage::FileScope::Export))
-        return;
-    if (storage.run([&](fs::FS &) {
-            return EdfCatalog::month_matches(proof.span, generation, !smb, month_receipts_complete, &smb);
-        })) proof.save(storage, smb, account);
-}
+    Receipt &at(uint32_t i) const { return backlog_entries[i].at(engine.id); }
+
+    void fail(const char *error) {
+        total.known = false;
+        if (error) copy_text(total.error, sizeof(total.error), error);
+    }
+
+    void publish() {
+        const auto &published = engine.published;
+        portENTER_CRITICAL(published.mux);
+        const Backlog previous = published.backlog;
+        retain_backlog_counts(total, previous);
+        published.backlog = total;
+        portEXIT_CRITICAL(published.mux);
+        ox_queue.pending[size_t(engine.id)] = total.known ? oximetry_files : 0;
+        log_backlog_result(engine_name(engine.id), previous, total);
+    }
+};
+
+// The two existing bank layouts use different catalog keys. The journal
+// date can precede the file month for recordings started before noon.
+struct MonthlyTarget : CatalogTarget {
+    const bool smb;
+    uint32_t account = 0;
+    ExportRecords::MonthProof proof;
+    ExportRecords::SessionReceipts receipts;
+
+    MonthlyTarget(Engine id, ExportRecords::ChangedMonths &months, bool journal)
+        : CatalogTarget(id, &months, journal), smb(!journal) {}
+
+    void restore(uint32_t index) override {
+        if (index < proof.span.end ||
+            !proof.inspect(storage, smb, account, index, total.catalog_generation, &receipts) ||
+            proof.span.end > backlog_entry_count) return;
+        for (auto i = index; i < proof.span.end; ++i) at(i) = Receipt::Complete;
+    }
+
+    void seal(uint32_t index, bool interrupted) override {
+        if (index + 1 != proof.span.end || !proof.candidate) return;
+        if (interrupted) {
+            at(index) = Receipt::Unknown;
+            return;
+        }
+        if (!total.known || ExportRecords::writes != backlog_receipt_writes ||
+            backlog_files_revision != SdStorage::files_revision(SdStorage::FileScope::Export)) return;
+        const auto verified = [](uint32_t i, void *owner) {
+            return static_cast<MonthlyTarget *>(owner)->at(i) == Receipt::Complete;
+        };
+        if (storage.run([&](fs::FS &) {
+                return EdfCatalog::month_matches(proof.span, total.catalog_generation, !smb, verified, this);
+            })) proof.save(storage, smb, account);
+    }
+
+    void release() override { receipts.clear(); }
+};
+
+struct SmbInventory final : MonthlyTarget {
+    SmbConfig config{};
+    SmbInventory() : MonthlyTarget(Engine::Smb, ExportRecords::smb_changes, false) {}
+
+    bool configure() override {
+        if (!snapshot_smb_config(config, total.error, sizeof(total.error), false)) return false;
+        account = endpoint_hash(config);
+        return true;
+    }
+
+    Receipt inspect(const EdfCatalog::Entry &entry) override {
+        return state_marker_exists(config, entry, &receipts) ? Receipt::Complete : Receipt::Recording;
+    }
+
+    bool roots(RunContext &run, int &identification_crc) {
+        if (roots_cached && roots_endpoint == account && roots_catalog_generation == total.catalog_generation)
+            return true;
+        run.sd_phase = "smb_roots";
+        auto *buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
+        if (!buffer) {
+            fail("backlog_alloc");
+            return false;
+        }
+        uint32_t pending = 0;
+        for (const char *path : ROOT_FILES) {
+            RootFileState state{};
+            total.known = read_root_state(config, path, buffer, SdStorage::READ_CHUNK_BYTES,
+                                          state, total.error, sizeof(total.error), run);
+            if (!total.known) break;
+            if (!strcmp(path, "/Identification.crc")) identification_crc = state.exists;
+            if (state.exists && !state.confirmed) ++pending;
+        }
+        aircannect::Memory::free(buffer);
+        roots_cached = total.known && !run_interrupted(run);
+        if (roots_cached) {
+            roots_pending = pending;
+            roots_endpoint = account;
+            roots_catalog_generation = total.catalog_generation;
+        }
+        return roots_cached;
+    }
+
+    void finish(RunContext &run, int &identification_crc) override {
+        if (!roots(run, identification_crc)) return;
+        total.files += roots_pending;
+        run.sd_phase = "smb_oximetry";
+        if (!walk_smb_recordings(account, true, [](const OxiExport::File &) { return true; },
+                                 run, total.error, sizeof(total.error), oximetry_files))
+            fail("oximetry_inventory");
+        total.files += oximetry_files;
+    }
+};
+
+struct SleepHqInventory final : MonthlyTarget {
+    SleepHqSync::Config config{};
+    SleepHqInventory() : MonthlyTarget(Engine::SleepHq, ExportRecords::shq_changes, true) {}
+
+    bool configure() override {
+        if (!snapshot_sleephq_config(config, total.error, sizeof(total.error), false)) return false;
+        account = SleepHqSync::account_hash(config);
+        return true;
+    }
+
+    Receipt inspect(const EdfCatalog::Entry &entry) override {
+        bool incomplete = false;
+        SleepHqSync::PendingFiles files{};
+        total.known = SleepHqSync::pending_files(storage, config, entry, files, incomplete,
+                                                total.error, sizeof(total.error), &receipts);
+        if (!total.known) return Receipt::Unknown;
+        if (!incomplete) return Receipt::Complete;
+        if (files == SleepHqSync::PendingFiles::Recording) return Receipt::Recording;
+        return files == SleepHqSync::PendingFiles::Roots ? Receipt::Roots : Receipt::Confirming;
+    }
+
+    void finish(RunContext &run, int &identification_crc) override;
+};
 
 // Catalog ordinals can move when a session is retired. Group by the same
 // therapy date as sync_day, even if sessions are not adjacent in the catalog.
@@ -1886,8 +2005,8 @@ static bool count_root_dates(uint32_t generation, uint32_t &count, Backlog &shq)
     auto *next = dates;
     const auto *end = dates + count;
     const bool ok = EdfCatalog::visit_loaded(generation, [&next, end](uint32_t i, const EdfCatalog::Entry &entry) {
-        const auto &row = backlog_entries[i];
-        if ((row.flags & WAITING) || row.shq == SleepHqSync::PendingFiles::None) return true;
+        const auto receipt = backlog_entries[i].at(Engine::SleepHq);
+        if (receipt != Receipt::Recording && receipt != Receipt::Roots) return true;
         if (next == end) return false;
         *next++ = strtoul(entry.therapy_day, nullptr, 10);
         return true;
@@ -1902,39 +2021,173 @@ static bool count_root_dates(uint32_t generation, uint32_t &count, Backlog &shq)
     return ok;
 }
 
+void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
+    if (!count_root_dates(total.catalog_generation, uploads, total)) {
+        total.known = false;
+        return;
+    }
+    if (uploads && identification_crc < 0) {
+        SdStorage::Reader root;
+        identification_crc = root.open(storage, "/Identification.crc");
+        if (!identification_crc && !root.missing()) {
+            fail("local_open:/Identification.crc");
+            return;
+        }
+    }
+    total.files += uploads * (2 + identification_crc);
+    run.sd_phase = "sleephq_oximetry";
+    auto pending = [&](const OxiExport::File &) {
+        ++oximetry_files;
+        return SleepHqOximetry::VisitResult::Confirmed;
+    };
+    if (!selected_oximetry(ox_account(false, account), config.oximetry_source, "", "",
+                            config.prefer_bin, true, pending, run)) fail("oximetry_inventory");
+    total.files += oximetry_files;
+}
+
+using CatalogTargets = std::initializer_list<CatalogTarget *>;
+
+static bool prepare_backlog(CatalogTargets targets, const EdfCatalog::Changes &changes,
+                            bool incremental, bool files_changed, uint32_t sources,
+                            uint32_t session_files, uint32_t files_revision) {
+    const auto &catalog = changes.catalog;
+    uint32_t keep_counts = backlog_entry_count;
+    if (!incremental || session_files != backlog_session_files_revision) keep_counts = 0;
+    else if (sources != backlog_source_revision) keep_counts = EdfCatalog::Sources::retained_prefix(backlog_source_revision);
+    if (catalog.entries > backlog_entry_count) {
+        void *grown = aircannect::Memory::realloc_large(backlog_entries,
+            catalog.entries * sizeof(BacklogEntry), catalog.entries <= 128);
+        if (!grown) {
+            for (auto *target : targets) target->fail("backlog_alloc");
+            return true;
+        }
+        backlog_entries = static_cast<BacklogEntry *>(grown);
+        memset(backlog_entries + backlog_entry_count, 0,
+               (catalog.entries - backlog_entry_count) * sizeof(BacklogEntry));
+        backlog_entry_count = catalog.entries;
+    }
+    bool months_changed = false;
+    for (auto *target : targets) {
+        target->invalidate = !incremental || files_changed ||
+            target->total.config_revision != backlog_revisions[size_t(target->engine.id)];
+        if (target->invalidate) {
+            for (uint32_t i = 0; i < backlog_entry_count; ++i) target->at(i) = Receipt::Unknown;
+        } else if (target->changes) {
+            months_changed |= target->changes->months.any();
+        }
+    }
+    for (uint32_t i = keep_counts; i < backlog_entry_count; ++i)
+        backlog_entries[i].recording_files = 0;
+    for (uint32_t i = 0; i < changes.count; ++i) {
+        if (changes.indexes[i] < backlog_entry_count)
+            backlog_entries[changes.indexes[i]] = {};
+    }
+    // One pass over loaded catalog rows regardless of destination count.
+    if (months_changed && !EdfCatalog::visit_loaded(catalog.generation,
+            [&](uint32_t i, const EdfCatalog::Entry &entry) {
+                for (auto *target : targets)
+                    if (!target->invalidate && target->changed(entry)) target->at(i) = Receipt::Unknown;
+                return true;
+            })) return false;
+
+    for (auto *target : targets) {
+        if (target->changes) target->changes->months.reset();
+        backlog_revisions[size_t(target->engine.id)] = target->total.config_revision;
+    }
+    backlog_receipt_writes = ExportRecords::writes;
+    backlog_catalog_generation = catalog.generation;
+    backlog_files_revision = files_revision;
+    backlog_source_revision = sources;
+    backlog_session_files_revision = session_files;
+    return true;
+}
+
+static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Reader &observations) {
+    auto &files = backlog_entries[index].recording_files;
+    bool read = false;
+    for (auto *target : targets) {
+        if (!target->total.known) continue;
+        auto &receipt = target->at(index);
+        if (receipt == Receipt::Unknown) target->restore(index);
+        read |= receipt == Receipt::Unknown || (receipt == Receipt::Recording && !files);
+    }
+    EdfCatalog::Entry entry{};
+    if (read && !storage.run([&](fs::FS &) { return EdfCatalog::read(index, entry); })) {
+        for (auto *target : targets)
+            if (target->total.known) target->fail("catalog_read");
+        return;
+    }
+    bool observed = false;
+    for (auto *target : targets) {
+        auto &total = target->total;
+        if (!total.known) continue;
+        auto &receipt = target->at(index);
+        if (receipt == Receipt::Unknown)
+            receipt = entry.recording_ready() ? target->inspect(entry) : Receipt::Waiting;
+        switch (receipt) {
+            case Receipt::Unknown:
+            case Receipt::Complete: continue;
+            case Receipt::Waiting: ++total.waiting_sessions; continue;
+            case Receipt::Confirming: ++total.sessions; continue;
+            case Receipt::Roots:
+            case Receipt::Recording:
+                ++total.sessions;
+                ++target->uploads;
+                break;
+        }
+        if (receipt == Receipt::Roots) continue;
+        if (!files && !observed) {
+            observed = true;
+            uint8_t sidecars = 0;
+            if (EdfCatalog::Sources::sidecar_count(storage, index, entry, observations, sidecars))
+                files = EdfCatalog::SESSION_FILE_COUNT + sidecars;
+        }
+        // Keep confirmed receipts while the recorder finishes its audit.
+        if (!files) target->fail(EdfCatalog::Sources::ready() ? "source_inventory_read" : nullptr);
+        total.files += files;
+    }
+}
+
 // A pending turn keeps the worker's SD ticket for the count, ahead of
 // receipt cleanup. An interrupted count requests another turn explicitly.
-static bool refresh_backlog() {
+static bool refresh_catalog(CatalogTargets targets) {
     static WorkProgress progress;
     const auto &config = Config::get();
-    if (!config.smb_enabled && !config.sleephq_enabled) {
+    bool enabled = false, settings_changed = false;
+    for (auto *target : targets) {
+        const auto &engine = target->engine;
+        enabled |= config.*engine.enabled;
+        target->total.config_revision = Config::revision(engine.section);
+        settings_changed |= target->total.config_revision != backlog_revisions[size_t(engine.id)];
+    }
+    if (!enabled) {
         progress = {};
         ox_deadline = 0;
         __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
-        storage.end(); // Also withdraw a previous unsuccessful admission.
+        storage.end();
         return true;
     }
     if (ox_queue.changed()) request_backlog_refresh();
-    const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
+    const auto files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
     const auto sources = EdfCatalog::Sources::revision();
     const auto session_files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
     EdfCatalog::Changes changes;
     const bool incremental = EdfCatalog::changes_since(backlog_catalog_generation, changes);
     const auto &catalog = changes.catalog;
-    const uint32_t smb_revision = Config::revision(Config::Section::Smb);
-    const uint32_t shq_revision = Config::revision(Config::Section::SleepHq);
-    if (!__atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) &&
+    if (!__atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) && !settings_changed &&
         sources == backlog_source_revision && session_files == backlog_session_files_revision &&
         catalog.generation == backlog_catalog_generation &&
-        files_revision == backlog_files_revision && backlog_receipt_writes == ExportRecords::writes &&
-        smb_revision == backlog_smb_revision && shq_revision == backlog_shq_revision) return true;
+        files_revision == backlog_files_revision && backlog_receipt_writes == ExportRecords::writes) return true;
     if (uxQueueMessagesWaiting(request_queue) || !catalog.ready ||
         !AirSenseState::device_standby()) return true;
     if (!storage.begin()) return false;
-    RunContext run = {};
+    const auto interrupted = [] {
+        storage.end();
+        request_backlog_refresh();
+        return false;
+    };
+    RunContext run{};
     run.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-    run.section = Config::Section::Smb;
-    run.config_revision = smb_revision;
     run.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
     run.sd_phase = "sessions";
     __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
@@ -1942,256 +2195,73 @@ static bool refresh_backlog() {
         files_revision != backlog_files_revision;
     if (files_changed) roots_cached = false;
 
-    Backlog smb = {}, shq = {};
-    smb.config_revision = smb_revision;
-    shq.config_revision = shq_revision;
-    smb.catalog_generation = shq.catalog_generation = catalog.generation;
-    smb.files_revision = shq.files_revision = files_revision;
-    SmbConfig smb_config = {};
-    SleepHqSync::Config shq_config = {};
-    smb.known = config.smb_enabled && snapshot_smb_config(smb_config, smb.error, sizeof(smb.error), false);
-    shq.known = config.sleephq_enabled && snapshot_sleephq_config(shq_config, shq.error, sizeof(shq.error), false);
-
-    uint32_t keep_counts = backlog_entry_count;
-    if (!incremental || session_files != backlog_session_files_revision) keep_counts = 0;
-    else if (sources != backlog_source_revision) keep_counts = EdfCatalog::Sources::retained_prefix(backlog_source_revision);
-    bool cache_ready = true;
-    if (catalog.entries > backlog_entry_count) {
-        // Three bytes per session; large catalogs require PSRAM.
-        void *grown = aircannect::Memory::realloc_large(backlog_entries,
-            catalog.entries * sizeof(BacklogEntry), catalog.entries <= 128);
-        cache_ready = grown != nullptr;
-        if (cache_ready) {
-            backlog_entries = static_cast<BacklogEntry *>(grown);
-            memset(backlog_entries + backlog_entry_count, 0,
-                   (catalog.entries - backlog_entry_count) * sizeof(BacklogEntry));
-            backlog_entry_count = catalog.entries;
+    for (auto *target : targets) {
+        auto &total = target->total;
+        total.catalog_generation = catalog.generation;
+        total.files_revision = files_revision;
+        total.known = (config.*target->engine.enabled) && target->configure();
+        if (total.known) {
+            run.section = target->engine.section;
+            run.config_revision = total.config_revision;
         }
     }
-    uint8_t invalidate = 0;
-    if (!incremental || files_changed) invalidate = SMB_VALID | SHQ_VALID;
-    if (smb_revision != backlog_smb_revision) invalidate |= SMB_VALID;
-    if (shq_revision != backlog_shq_revision) invalidate |= SHQ_VALID;
-    for (uint32_t i = 0; i < backlog_entry_count; ++i) {
-        backlog_entries[i].flags &= ~invalidate;
-        if (i >= keep_counts) backlog_entries[i].recording_files = 0;
-    }
-    for (uint32_t i = 0; i < changes.count; ++i) {
-        if (changes.indexes[i] < backlog_entry_count)
-            backlog_entries[changes.indexes[i]] = {};
-    }
-    if (cache_ready) {
-        auto &smb_changes = ExportRecords::smb_changes;
-        auto &shq_changes = ExportRecords::shq_changes;
-        const bool check_smb = !(invalidate & SMB_VALID) && smb_changes.months.any();
-        const bool check_shq = !(invalidate & SHQ_VALID) && shq_changes.months.any();
-        // Catalog ordinals need not be adjacent. SleepHQ also needs the
-        // journal for the therapy date, which can precede the file month.
-        if ((check_smb || check_shq) && !EdfCatalog::visit_loaded(catalog.generation,
-                [&](uint32_t i, const EdfCatalog::Entry &entry) {
-                    auto &flags = backlog_entries[i].flags;
-                    if (check_smb && smb_changes.contains(entry.file_prefix)) flags &= ~SMB_VALID;
-                    if (check_shq && (shq_changes.contains(entry.file_prefix) ||
-                                      shq_changes.contains(entry.therapy_day))) flags &= ~SHQ_VALID;
-                    return true;
-                })) {
-            storage.end();
-            request_backlog_refresh();
-            return false;
-        }
-        smb_changes.months.reset();
-        shq_changes.months.reset();
-        backlog_receipt_writes = ExportRecords::writes;
-        backlog_catalog_generation = catalog.generation;
-        backlog_files_revision = files_revision;
-        backlog_source_revision = sources;
-        backlog_session_files_revision = session_files;
-        backlog_smb_revision = smb_revision;
-        backlog_shq_revision = shq_revision;
-    } else {
-        smb.known = shq.known = false;
-        copy_text(smb.error, sizeof(smb.error), "backlog_alloc");
-        copy_text(shq.error, sizeof(shq.error), "backlog_alloc");
-    }
+    if (!prepare_backlog(targets, changes, incremental, files_changed, sources, session_files, files_revision))
+        return interrupted();
 
     SdStorage::Reader observations;
-    uint32_t shq_root_sets = 0;
-    int identification_crc = -1;
-    ExportRecords::MonthProof smb_month, shq_month;
-    ExportRecords::SessionReceipts smb_receipts, shq_receipts;
-    const auto smb_account = endpoint_hash(smb_config);
-    const auto shq_account = SleepHqSync::account_hash(shq_config);
-    for (uint32_t i = 0; i < catalog.entries && (smb.known || shq.known); ++i) {
+    const auto counting = [&] {
+        return std::any_of(targets.begin(), targets.end(), [](auto *t) { return t->total.known; });
+    };
+    for (uint32_t i = 0; i < catalog.entries && counting(); ++i) {
         uint32_t rate;
         if (progress.sample(millis(), i, rate))
             Log::logf(CAT_EXPORT, LOG_INFO, "backlog sessions=%u/%u rate=%u sessions/h\n",
                       progress.frontier, catalog.entries, rate);
-        if (uxQueueMessagesWaiting(request_queue) || run_aborted(&run)) {
-            storage.end();
-            request_backlog_refresh();
-            return false;
-        }
-        auto &cached = backlog_entries[i];
-        if (smb.known && !(cached.flags & SMB_VALID))
-            restore_month(smb_month, smb_receipts, i, true, smb_account, catalog.generation);
-        if (shq.known && !(cached.flags & SHQ_VALID))
-            restore_month(shq_month, shq_receipts, i, false, shq_account, catalog.generation);
-        const bool read_smb = smb.known && !(cached.flags & SMB_VALID);
-        const bool read_shq = shq.known && !(cached.flags & SHQ_VALID);
-        EdfCatalog::Entry entry = {};
-        const bool need_recording = (smb.known && (cached.flags & SMB_PENDING)) ||
-            (shq.known && cached.shq == SleepHqSync::PendingFiles::Recording);
-        if ((read_smb || read_shq || (need_recording && !cached.recording_files)) &&
-            !storage.run([&](fs::FS &) { return EdfCatalog::read(i, entry); })) {
-            smb.known = shq.known = false;
-            copy_text(smb.error, sizeof(smb.error), "catalog_read");
-            copy_text(shq.error, sizeof(shq.error), "catalog_read");
-            break;
-        }
-        if (read_smb || read_shq) {
-            if (entry.recording_ready()) cached.flags &= ~WAITING;
-            else cached.flags |= WAITING;
-        }
-        if (cached.flags & WAITING) {
-            cached.flags |= SMB_VALID | SHQ_VALID;
-            ++smb.waiting_sessions;
-            ++shq.waiting_sessions;
-            continue;
-        }
-        if (read_smb) {
-            const bool pending = !state_marker_exists(smb_config, entry, &smb_receipts);
-            cached.flags = (cached.flags & ~SMB_PENDING) | SMB_VALID | (pending ? SMB_PENDING : 0);
-        }
-        if (read_shq) {
-            bool incomplete = false;
-            shq.known = SleepHqSync::pending_files(storage, shq_config, entry,
-                cached.shq, incomplete, shq.error, sizeof(shq.error), &shq_receipts);
-            if (shq.known)
-                cached.flags = (cached.flags & ~SHQ_PENDING) | SHQ_VALID | (incomplete ? SHQ_PENDING : 0);
-        }
-        const bool smb_details = smb.known && (cached.flags & SMB_PENDING);
-        const bool shq_details = shq.known && cached.shq == SleepHqSync::PendingFiles::Recording;
-        if ((smb_details || shq_details) && !cached.recording_files) {
-            uint8_t sidecars = 0;
-            if (EdfCatalog::Sources::sidecar_count(storage, i, entry, observations, sidecars)) {
-                cached.recording_files = EdfCatalog::SESSION_FILE_COUNT + sidecars;
-            } else {
-                // Receipt proofs stay cached while the recorder finishes its audit.
-                if (smb_details) smb.known = false;
-                if (shq_details) shq.known = false;
-                if (EdfCatalog::Sources::ready()) {
-                    if (smb_details) copy_text(smb.error, sizeof(smb.error), "source_inventory_read");
-                    if (shq_details) copy_text(shq.error, sizeof(shq.error), "source_inventory_read");
-                }
-            }
-        }
-        if (smb_details) {
-            smb.files += cached.recording_files;
-            ++smb.sessions;
-        }
-        if (shq_details) shq.files += cached.recording_files;
-        if (shq.known && cached.shq != SleepHqSync::PendingFiles::None) ++shq_root_sets;
-        if (cached.flags & SHQ_PENDING) ++shq.sessions;
-        if (run_aborted(&run)) {
-            if (!storage.valid()) cached.flags = 0;
-            // Keep the last lookup pending when handoff precedes sealing.
-            if (smb_month.candidate && i + 1 == smb_month.span.end) cached.flags &= ~SMB_VALID;
-            if (shq_month.candidate && i + 1 == shq_month.span.end) cached.flags &= ~SHQ_VALID;
-            storage.end();
-            request_backlog_refresh();
-            return false;
-        }
-        if (smb.known) finish_month(smb_month, i + 1, true, smb_account, catalog.generation);
-        if (shq.known) finish_month(shq_month, i + 1, false, shq_account, catalog.generation);
+        if (uxQueueMessagesWaiting(request_queue) || run_aborted(&run)) return interrupted();
+        count_session(targets, i, observations);
+        const bool aborted = run_aborted(&run);
+        if (aborted && !storage.valid()) backlog_entries[i].destinations = {};
+        for (auto *target : targets) target->seal(i, aborted);
+        if (aborted) return interrupted();
     }
     observations.close();
-    smb_receipts.clear();
-    shq_receipts.clear();
-    if (smb.known && (!roots_cached || roots_endpoint != endpoint_hash(smb_config) ||
-                      roots_catalog_generation != catalog.generation)) {
-        run.sd_phase = "smb_roots";
-        uint8_t *buffer = static_cast<uint8_t *>(
-            aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
-        uint32_t pending = 0;
-        smb.known = buffer != nullptr;
-        if (!buffer) copy_text(smb.error, sizeof(smb.error), "backlog_alloc");
-        for (const char *path : ROOT_FILES) {
-            if (!smb.known) break;
-            RootFileState state;
-            smb.known = read_root_state(smb_config, path, buffer,
-                SdStorage::READ_CHUNK_BYTES, state, smb.error, sizeof(smb.error), run);
-            if (smb.known && !strcmp(path, "/Identification.crc")) identification_crc = state.exists;
-            if (state.exists && !state.confirmed) ++pending;
-        }
-        aircannect::Memory::free(buffer);
-        roots_cached = smb.known && !run_interrupted(run);
-        if (roots_cached) {
-            roots_pending = pending;
-            roots_endpoint = endpoint_hash(smb_config);
-            roots_catalog_generation = catalog.generation;
-        }
-    }
-    if (shq.known) shq.known = count_root_dates(catalog.generation, shq_root_sets, shq);
-    if (shq.known && shq_root_sets) {
-        if (identification_crc < 0) {
-            SdStorage::Reader root;
-            identification_crc = root.open(storage, "/Identification.crc");
-            if (!identification_crc && !root.missing()) {
-                shq.known = false;
-                copy_text(shq.error, sizeof(shq.error), "local_open:/Identification.crc");
-            }
-        }
-        shq.files += shq_root_sets * (2 + identification_crc);
-    }
-    if (smb.known) smb.files += roots_pending;
-    if (smb.known) {
-        run.sd_phase = "smb_oximetry";
-        count_oximetry(smb, Engine::Smb, endpoint_hash(smb_config), "auto", false, run);
-    }
-    if (shq.known) {
-        run.sd_phase = "sleephq_oximetry";
-        count_oximetry(shq, Engine::SleepHq, SleepHqSync::account_hash(shq_config),
-                       shq_config.oximetry_source, shq_config.prefer_bin, run);
+    for (auto *target : targets) target->release();
+    int identification_crc = -1;
+    for (auto *target : targets) {
+        if (!target->total.known) continue;
+        run.section = target->engine.section;
+        run.config_revision = target->total.config_revision;
+        target->finish(run, identification_crc);
+        if (run.storage_yielded || !storage.valid()) break;
     }
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
+    const bool stale = std::any_of(targets.begin(), targets.end(), [](const auto *target) {
+        return Config::revision(target->engine.section) != target->total.config_revision;
+    });
     if (!storage.valid() || !current.ready || current.generation != catalog.generation ||
         EdfCatalog::Sources::revision() != sources ||
         SdStorage::files_revision(SdStorage::FileScope::SessionFiles) != session_files ||
-        SdStorage::files_revision(SdStorage::FileScope::Export) != files_revision ||
-        Config::revision(Config::Section::Smb) != smb_revision ||
-        Config::revision(Config::Section::SleepHq) != shq_revision) {
+        SdStorage::files_revision(SdStorage::FileScope::Export) != files_revision || stale) {
         // An interrupted marker read is not evidence that the marker is absent.
         for (uint32_t i = 0; i < backlog_entry_count; ++i)
-            backlog_entries[i].flags = 0;
+            backlog_entries[i].destinations = {};
         roots_cached = false;
-        storage.end();
-        request_backlog_refresh();
-        return false;
+        return interrupted();
     }
-    if (run.storage_yielded) {
-        storage.end();
-        request_backlog_refresh();
-        return false;
-    }
+    if (run.storage_yielded) return interrupted();
     storage.end();
-    Backlog previous_smb, previous_shq;
-    portENTER_CRITICAL(&status_mux);
-    previous_smb = status.backlog;
-    retain_backlog_counts(smb, previous_smb);
-    status.backlog = smb;
-    portEXIT_CRITICAL(&status_mux);
-    portENTER_CRITICAL(&sleephq_status_mux);
-    previous_shq = sleephq_status.backlog;
-    retain_backlog_counts(shq, previous_shq);
-    sleephq_status.backlog = shq;
-    portEXIT_CRITICAL(&sleephq_status_mux);
-    log_backlog_result("SMB", previous_smb, smb);
-    log_backlog_result("SleepHQ", previous_shq, shq);
+    for (auto *target : targets) target->publish();
     if (run.trace_sd) Log::logf(CAT_EXPORT, LOG_DEBUG, "Backlog finished sessions=%u/%u\n", catalog.entries, catalog.entries);
     progress = {};
     publish_change();
     return true;
+}
+
+static bool refresh_backlog() {
+    SmbInventory smb;
+    SleepHqInventory shq;
+    return refresh_catalog({&smb, &shq});
 }
 
 template <typename T>
@@ -2318,7 +2388,7 @@ constexpr EngineAdapter engines[] = {
      [](const Request &request) {
          return run_logged(request, run_sleephq, get_sleephq_status, false);
      },
-     {false, sleephq_retry_delay, nullptr, &sleephq_hooks}, refresh_backlog},
+     {false, sleephq_retry_delay, nullptr, &sleephq_hooks, true}, refresh_backlog},
 };
 static_assert([] {
     for (size_t i = 0; i < size_t(Engine::Count); ++i)
