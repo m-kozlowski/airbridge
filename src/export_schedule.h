@@ -177,6 +177,8 @@ struct IdleBackfill {
     RetryDelay transfer;
     uint32_t revision = 0;
     uint32_t maintained_ms = 0;
+    uint32_t maintenance_since = 0;
+    bool maintenance_idle = false;
     bool pending = false;
     bool retry_oximetry = false;
     bool maintained = false;
@@ -263,8 +265,10 @@ struct Coordinator {
     uint32_t startup_until = 0;
     uint32_t idle_since = 0;
     bool idle = false;
-    bool maintenance_idle = false;
-    uint32_t maintenance_since = 0;
+
+    void interrupt_maintenance() {
+        for (auto &work : backfill) work.maintenance_idle = false;
+    }
 
     void start(uint32_t now) {
         startup_until = now + TaskCoordination::ReportWaitMs;
@@ -356,7 +360,7 @@ struct Coordinator {
     bool has_backfill(const Destinations &destinations) const {
         for (const auto &engine : destinations) {
             const auto &work = backfill[size_t(engine.id)];
-            if (work.pending && !work.inventory_paused &&
+            if (work.pending && !work.inventory_paused && work.ready(work.revision) &&
                 work.allows(engine.schedule, RequestKind::IdleBackfill, work.revision))
                 return true;
         }

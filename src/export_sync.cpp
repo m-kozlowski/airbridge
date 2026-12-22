@@ -1252,7 +1252,6 @@ static void schedule_destinations(bool startup = false) {
         const bool same_profile = !startup && work.revision == settings.revision;
         const auto previous = work.check;
         work = {};
-        coordinator.maintenance_idle = false;
         const auto i = size_t(engine.id);
         ox_queue.pending[i] = ox_queue.deadline[i] = 0;
         ox_queue.sent[i] = false;
@@ -1315,7 +1314,8 @@ static bool defer_startup_inventory(const TaskCoordination::Activity &tasks, uin
 }
 
 static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog_deferred = false,
-                               const TaskCoordination::Conditions &state = TaskCoordination::conditions()) {
+                               const TaskCoordination::Conditions &state = TaskCoordination::conditions(),
+                               bool *settling = nullptr) {
     if (!coordinator.has_backfill(engines)) return false;
     const uint32_t now = millis();
     bool eligible = false;
@@ -1324,7 +1324,10 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
         if (!work.pending || work.inventory_paused || (catalog_deferred && !engine.inventory_current)) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::IdleBackfill);
         if (!rule || occupied(engine) || !coordinator.can_start(*rule, state, now, &wait_ms)) continue;
-        if (!eligible && !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) return false;
+        if (!eligible && !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) {
+            if (settling) *settling = true;
+            return false;
+        }
         eligible = true;
         const auto settings = engine.settings();
         if (!settings.scheduled()) continue;
@@ -1370,13 +1373,14 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
     constexpr uint32_t quiet_ms = 5 * 60 * 1000UL;
     const auto now = millis();
     const auto state = TaskCoordination::conditions();
-    bool due = false;
     for (const auto &engine : engines) {
         const auto *rule = engine.operations.maintenance();
+        auto &work = coordinator.backfill[size_t(engine.id)];
+        const bool quiet_before = work.maintenance_idle;
+        work.maintenance_idle = false;
         if (!rule || !coordinator.can_start(*rule, state, now, &wait_ms)) continue;
-        const auto &work = coordinator.backfill[size_t(engine.id)];
         const auto cfg = engine.settings();
-        if (work.inventory_paused || !cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
+        if (work.inventory_paused || work.pending || !cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
             !work.allows(engine.schedule, rule->reason, cfg.revision)) continue;
         if (const auto *stamp = engine.schedule.verification) {
             if (!stamp->current(cfg.revision, coordinator.mount) ||
@@ -1388,9 +1392,9 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
                 continue;
             }
         }
-        due = true;
-        if (!coordinator.maintenance_idle) coordinator.maintenance_since = now;
-        const uint32_t quiet = now - coordinator.maintenance_since;
+        work.maintenance_idle = true;
+        if (!quiet_before) work.maintenance_since = now;
+        const uint32_t quiet = now - work.maintenance_since;
         if (quiet < quiet_ms) {
             wait_ms = std::min(wait_ms, quiet_ms - quiet);
             continue;
@@ -1405,7 +1409,6 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
         request.queued_ms = now;
         return true;
     }
-    coordinator.maintenance_idle = due;
     return false;
 }
 
@@ -1442,7 +1445,8 @@ struct Dispatcher {
 
     void submit(const Request &request) {
         if (generation_aborted(request.generation)) return;
-        coordinator.idle = coordinator.maintenance_idle = false;
+        coordinator.idle = false;
+        coordinator.interrupt_maintenance();
         const auto &engine = *engine_adapter(request.engine);
         auto &slot = transfers[size_t(engine.id)];
         Request selected;
@@ -1515,6 +1519,11 @@ struct Dispatcher {
 
     void park(TransferSlot &slot, const char *wait = nullptr) {
         auto &run = slot.context;
+        // A voluntary SD handoff is part of the same walk. Foreground
+        // work or a higher priority destination ends the quiet interval.
+        if (slot.request.kind == RequestKind::Maintenance &&
+            (wait || !coordinator.can_start(slot.request, TaskCoordination::conditions(), millis())) &&
+            (!slot.cursor || !slot.cursor->durable_state_pending())) return discard(slot);
         const bool deferred = slot.cursor->wait_ms != 0;
         slot.paused_at = millis();
         run.storage_yielded = !deferred;
@@ -1720,9 +1729,8 @@ struct Dispatcher {
             bool ready = coordinator.can_start(request, state, millis(), &wait_ms);
             if (request.action == Action::Check && request.kind == RequestKind::Manual)
                 ready = !state.tasks.foreground(false);
-            if (!active && !ready && !slot.cursor &&
-                (request.kind == RequestKind::IdleBackfill || request.kind == RequestKind::Startup ||
-                 request.kind == RequestKind::Maintenance)) {
+            if (!active && !ready && (request.kind == RequestKind::Maintenance ||
+                (!slot.cursor && (request.kind == RequestKind::IdleBackfill || request.kind == RequestKind::Startup)))) {
                 return discard(slot);
             }
             pending = true;
@@ -1783,7 +1791,7 @@ struct Dispatcher {
 
         const bool deferred = awaiting_grant || state.tasks.background_paused() || startup ||
             coordinator.foreground_busy(state.tasks, checked, &wait_ms);
-        if (deferred || pending) coordinator.maintenance_idle = false;
+        if (deferred || pending) coordinator.interrupt_maintenance();
         if (!awaiting_grant && (deferred || catalog_deferred)) {
             storage.end();
             if (state.tasks.background_paused()) discard_inventory();
@@ -1796,15 +1804,16 @@ struct Dispatcher {
             if (counting && !recount) return;
             // A cooperative SD wait may have consumed the reconnect signal.
             const Selection idle;
+            bool settling = false;
             if (pending && (!state.online || !state.standby) && idle.state.network_ready()) return;
             if ((!recount && take_oximetry_request(request, wait_ms, catalog_deferred, idle)) ||
-                take_idle_backfill(request, wait_ms, catalog_deferred || recount, idle.state)) return submit(request);
+                take_idle_backfill(request, wait_ms, catalog_deferred || recount, idle.state, &settling)) return submit(request);
             if (!pending && settled && retire_legacy_receipts()) {
-                coordinator.maintenance_idle = false;
+                coordinator.interrupt_maintenance();
                 return;
             }
-            if (!settled || coordinator.has_backfill(engines) || commands_waiting())
-                coordinator.maintenance_idle = false;
+            if (!settled || settling || commands_waiting())
+                coordinator.interrupt_maintenance();
             else if (!pending && take_maintenance(request, wait_ms)) return submit(request);
         }
         if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
