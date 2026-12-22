@@ -700,11 +700,11 @@ bool scan(bool rings = true, bool live = true, bool incremental = false, bool *c
     return ReportOximetry::finish_scan(!failed_folders.count);
 }
 
-enum class Retry { Failure, Soon, Catalog };
+enum class Retry { Failure, Soon, Wait };
 
 void finish_attempt(unsigned pending, Retry retry = Retry::Failure, const char *reason = "done") {
     pending_work = pending;
-    if (!pending || retry == Retry::Catalog) retry_delay = 0;
+    if (!pending || retry == Retry::Wait) retry_delay = 0;
     else if (retry != Retry::Failure) retry_delay = 100;
     else retry_delay = std::clamp<uint32_t>(retry_delay * 2, 5000, 300000);
 #ifdef AB_OXI_RESTART_PROBE
@@ -726,10 +726,16 @@ void archive_work(unsigned work) {
     Turn::stop = Turn::Stop::None;
     bool capacity_failed = false;
     const unsigned scan_work = work & (ScanRings | ScanLive | RepairDays | ScanExports);
-    if (scan_work && !scan(work & ScanRings, work & ScanLive, true, &capacity_failed)) {
+    auto requested_scan = [&] {
+        const bool ok = scan(work & ScanRings, work & ScanLive, true, &capacity_failed);
+        // A foreground takeover is not evidence of registry damage.
+        if (!ok && Turn::stop == Turn::Stop::Paused) ReportOximetry::discard_scan();
+        return ok;
+    };
+    if (scan_work && !requested_scan()) {
         if (!capacity_failed && ReportOximetry::note_scan_damage()) {
             // Discard the unpublished edit and replay it alongside the repair.
-            if (!scan(work & ScanRings, work & ScanLive, true, &capacity_failed)) {
+            if (!requested_scan()) {
                 if (!capacity_failed) ReportOximetry::note_scan_damage();
                 remaining = scan_work;
             }
@@ -738,7 +744,7 @@ void archive_work(unsigned work) {
     if (remaining && ReportOximetry::repair_blocked()) {
         // An unreadable old recording must not hold an unrelated new day hostage.
         if (!(work & (ScanRings | ScanLive))) { finish_attempt(0); return; }
-        if (scan(work & ScanRings, work & ScanLive, true, &capacity_failed)) remaining = 0;
+        if (requested_scan()) remaining = 0;
         else if (!ReportOximetry::note_scan_damage() && ReportOximetry::repair_blocked()) {
             finish_attempt(0);
             return;
@@ -748,7 +754,8 @@ void archive_work(unsigned work) {
         size_t keep = 0;
         for (size_t i = 0; i < failed_folders.count; ++i) {
             const auto &f = failed_folders.p[i];
-            if (!archive_source(f.source, f.day, nullptr, &capacity_failed)) failed_folders.p[keep++] = f;
+            if (Turn::stop == Turn::Stop::Paused || !archive_source(f.source, f.day, nullptr, &capacity_failed))
+                failed_folders.p[keep++] = f;
             if (capacity_failed) break;
         }
         failed_folders.count = keep;
@@ -764,7 +771,7 @@ void archive_work(unsigned work) {
     }
     if (work & (BuildDays | ScanRings | ScanLive | RepairDays | ScanExports)) {
         remaining |= BuildDays;
-        if (!(remaining & (ScanLive | ScanRings | RepairDays | ScanExports))) {
+        if (!(remaining & scan_work) && Turn::stop != Turn::Stop::Paused) {
             Turn sd;
             if (sd.acquire()) {
                 using T = ReportOximetry::RegistryTurn;
@@ -775,12 +782,13 @@ void archive_work(unsigned work) {
     }
     remaining |= failed_folders.count ? RetryCsv : 0u;
     if (!remaining) finish_attempt(0);
+    else if (Turn::stop == Turn::Stop::Paused) finish_attempt(remaining, Retry::Wait, "foreground");
     else if (Turn::stop == Turn::Stop::NoExecutor) finish_attempt(remaining, Retry::Failure, "no-sd-executor");
     else if (Turn::stop == Turn::Stop::AccessLost || !mounted() || !local_access_allowed() ||
              !AirSenseState::local_background_allowed())
         finish_attempt(remaining, Retry::Soon, "sd-unavailable");
-    else if (waiting_for_catalog) finish_attempt(remaining, Retry::Catalog, "wait-edf");
-    else if (metadata_wait.pending()) finish_attempt(remaining, Retry::Catalog, "wait-edf-metadata");
+    else if (waiting_for_catalog) finish_attempt(remaining, Retry::Wait, "wait-edf");
+    else if (metadata_wait.pending()) finish_attempt(remaining, Retry::Wait, "wait-edf-metadata");
     else if (Turn::stop == Turn::Stop::InputsChanged || epoch != card_epoch() || observed_catalog != EdfCatalog::revision() ||
              rings != files_revision(FileScope::Oximetry) || live != files_revision(FileScope::LiveOximetry))
         finish_attempt(remaining, Retry::Soon, "inputs-changed");
@@ -791,7 +799,8 @@ void archive_work(unsigned work) {
 
 void start_archive() {
     static uint32_t files = UINT32_MAX, csv = UINT32_MAX, exports = UINT32_MAX;
-    if (working.load() || !mounted() || !local_access_allowed() ||
+    if (working.load() || TaskCoordination::runtime.activity().background_paused() ||
+        !mounted() || !local_access_allowed() ||
         !AirSenseState::local_background_allowed())
         return;
     const auto f = files_revision(FileScope::Oximetry), c = EdfCatalog::revision();

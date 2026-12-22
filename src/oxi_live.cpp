@@ -7,6 +7,7 @@
 #include "edf_clock_stamp.h"
 #include "memory_manager.h"
 #include "sd_storage.h"
+#include "task_coordination.h"
 #include "wifi_setup.h"
 #include <FS.h>
 #include <atomic>
@@ -256,7 +257,7 @@ Result step(uint32_t now) {
         consumed = true;
     }
     if (!queued && (!recovered || awaiting_publish) && !recorder.load() && int32_t(now - next_recovery) >= 0 &&
-        AirSenseState::local_background_allowed()) {
+        !TaskCoordination::runtime.activity().background_paused() && AirSenseState::local_background_allowed()) {
         if (recover_partials(!recovered)) {
             recovered = true;
             awaiting_publish = false;

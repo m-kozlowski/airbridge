@@ -813,6 +813,7 @@ static bool refresh_catalog(CatalogTargets targets) {
         request_backlog_refresh();
         return false;
     };
+    if (TaskCoordination::runtime.activity().background_paused()) return interrupted();
     RunContext run{};
     run.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
     run.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
@@ -1076,8 +1077,13 @@ static bool retire_legacy_receipts() {
         account[0] = 0; done = false; select_next = true; revision = current; mount = current_mount;
         if (cleanup) *cleanup = {};
     }
-    if (done || !SdStorage::local_access_allowed() || !AirSenseState::device_standby()) return false;
+    if (done || !SdStorage::local_access_allowed() || !AirSenseState::device_standby() ||
+        TaskCoordination::runtime.activity().background_paused()) return false;
     if (!storage.begin()) return false;
+    if (TaskCoordination::runtime.activity().background_paused() || mount != SdStorage::mount_revision()) {
+        storage.end();
+        return false;
+    }
     if (select_next) {
         char next[sizeof(account)]{};
         SdStorage::Reader root;

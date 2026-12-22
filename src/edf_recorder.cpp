@@ -282,9 +282,14 @@ static void post_error(const char *message) {
               message ? message : "post-processing error");
 }
 
+static bool routine_str_paused() {
+    return TaskCoordination::runtime.activity().background_paused() ||
+        Air10Clock::background_work_pending() || Air10Stream::requested_pending();
+}
+
 static bool post_processing_cancelled() {
     const bool cancelled = !SdStorage::local_access_allowed() || !AirSenseState::device_standby() ||
-           (routine_processing && (Air10Clock::background_work_pending() || Air10Stream::requested_pending())) ||
+           (routine_processing && routine_str_paused()) ||
            __atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) ||
            __atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE);
     post_processing_yielded |= cancelled;
@@ -2158,7 +2163,9 @@ static bool audit_item(const SdStorage::Reader::Entry &entry) {
 }
 
 static bool audit_can_continue() {
-    return !EdfCatalog::Sources::remainder_paused() && AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
+    return !TaskCoordination::runtime.activity().background_paused() &&
+        !EdfCatalog::Sources::remainder_paused() &&
+        AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
         !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
         !uxQueueMessagesWaiting(raw_queue) && !uxQueueMessagesWaiting(control_queue);
@@ -2382,7 +2389,12 @@ static void reconcile_in_standby() {
         segment_state.audit = true;
     }
     if (!audit_can_continue()) {
-        if (audit.maintenance != CatalogAudit::Maintenance::None) SdStorage::cancel_acquire();
+        if (audit.maintenance != CatalogAudit::Maintenance::None) {
+            // Leave STR free to reserve the card after recording. The cursor
+            // still points at the observation or final commit to retry.
+            SdStorage::cancel_acquire();
+            audit.maintenance = CatalogAudit::Maintenance::None;
+        }
         end_audit_read();
         return;
     }
@@ -4680,8 +4692,7 @@ static void metadata_task(void *) {
 
 static void recorder_task(void *) {
     while (true) {
-        if (post_processing_cancelled() || (!status.pending_str &&
-            (Air10Clock::background_work_pending() || Air10Stream::requested_pending())))
+        if (post_processing_cancelled() || (!status.pending_str && routine_str_paused()))
             SdStorage::cancel_acquire();
         if (!AirSenseState::device_standby()) {
             clear_str_collection();
@@ -4754,7 +4765,8 @@ static void recorder_task(void *) {
             reconcile_in_standby();
             trace_recorder_step(step_started, "audit_turn", true);
             if (audit.maintenance == CatalogAudit::Maintenance::None) {
-                if (EdfCatalog::Sources::remainder_paused() && pending_scanned && !status.pending_str)
+                if (pending_scanned && !status.pending_str &&
+                    (EdfCatalog::Sources::remainder_paused() || routine_str_paused()))
                     SdStorage::cancel_acquire();
                 else process_pending();
             }

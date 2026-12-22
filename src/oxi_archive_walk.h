@@ -5,6 +5,7 @@
 #include "sd_storage.h"
 #include "oxi_export_path.h"
 #include "oxi_restart_probe.h"
+#include "task_coordination.h"
 #include <Arduino.h>
 #include <FS.h>
 #include <algorithm>
@@ -16,11 +17,15 @@
 namespace OxiArchive {
 using namespace SdStorage;
 struct Turn : Session {
-    // Only ring_csv takes these turns; live recovery has its own time limit.
-    enum class Stop { None, AccessLost, InputsChanged, NoExecutor };
-    inline static Stop stop = Stop::None;
+    // Live recovery also walks the source tree. Its exit reason must never
+    // change how the archive worker handles an interrupted scan.
+    enum class Stop { None, Paused, AccessLost, InputsChanged, NoExecutor };
+    inline static thread_local Stop stop = Stop::None;
     ~Turn() {
         end();
+    }
+    bool yield_requested() const {
+        return TaskCoordination::runtime.activity().background_paused() || Session::yield_requested();
     }
     bool acquire() {
         const auto epoch = card_epoch();
@@ -28,7 +33,13 @@ struct Turn : Session {
                              xTaskGetCurrentTaskHandle());
         while (mounted() && local_access_allowed() && AirSenseState::local_background_allowed() &&
                card_epoch() == epoch) {
-            if (begin()) return true;
+            const bool paused = TaskCoordination::runtime.activity().background_paused();
+            if (paused || begin()) {
+                if (!paused && !TaskCoordination::runtime.activity().background_paused()) return true;
+                end();
+                stop = Stop::Paused;
+                return false;
+            }
             const auto wait_ms = admission_retry_ms();
             if (!wait_ms) { stop = Stop::NoExecutor; return false; }
             // Release is a hint, not a grant. Refresh the ticket before it
