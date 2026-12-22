@@ -39,6 +39,7 @@
 #include "edf_catalog.h"
 #include "edf_source_observations.h"
 #include "export_sync.h"
+#include "task_coordination.h"
 #include "live_stream.h"
 #include "memory_manager.h"
 #include "oxi_arbiter.h"
@@ -3738,6 +3739,7 @@ static void start_session(const ControlEvent &event) {
     status.csl_records = 1;
     portEXIT_CRITICAL(&status_mux);
 
+    TaskCoordination::runtime.recording(true);
     capture_active = true;
     OxiLive::start_segment(session_clock.captured_ms, session_clock.native_start, session_esp_start);
     EdfCatalog::publish_session(session_metadata());
@@ -4636,7 +4638,8 @@ static bool metadata_allowed() {
     const bool idle = !status.active && !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE);
     portEXIT_CRITICAL(&status_mux);
-    return idle && storage_ready && AirSenseState::local_background_allowed() &&
+    return idle && storage_ready && !TaskCoordination::runtime.activity().background_paused() &&
+        AirSenseState::local_background_allowed() &&
         SdStorage::local_access_allowed() && SdStorage::mounted() &&
         !Air10Clock::background_work_pending() && !Air10Stream::requested_pending() &&
         (EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed());
@@ -4699,6 +4702,7 @@ static void recorder_task(void *) {
             portENTER_CRITICAL(&status_mux);
             status.post_processing = false;
             portEXIT_CRITICAL(&status_mux);
+            TaskCoordination::runtime.recording(false);
             // No normal work or automatic remount while the host owns the card.
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
@@ -4758,6 +4762,12 @@ static void recorder_task(void *) {
             cleanup_pending_import();
             trace_recorder_step(step_started, "pending_cleanup", true);
         }
+        // Keep the claim across ROP going idle and the final close. Only
+        // the just-recorded session can extend it through STR collection.
+        if (!status.active && TaskCoordination::runtime.activity().recording &&
+            (!have_storage || !status.pending_str || !summary_export_pending ||
+             pending_retry_delay_ms || !AirSenseState::device_standby()))
+            TaskCoordination::runtime.recording(false);
     }
 }
 

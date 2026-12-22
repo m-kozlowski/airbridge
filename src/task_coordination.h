@@ -28,27 +28,67 @@ void settings_changed(Section section) {
     if (watched_sections.load() & (uint32_t(1) << unsigned(section))) changed();
 }
 
+struct ReportActivity {
+    bool recent_request = false;
+    bool foreground_pending = false;
+    bool background = false;
+
+    // New reader activity keeps priority even after a stalled job's deadline.
+    const char *delay(bool within_budget, bool startup) const {
+        if (recent_request) return "waiting_reader";
+        if (!within_budget) return nullptr;
+        if (foreground_pending) return "waiting_report";
+        return startup && background ? "waiting_startup" : nullptr;
+    }
+};
+
+// Owner state at a decision boundary. Only the owner of a resource can
+// grant it. Do not retain this view across an SD turn or a network wait.
+struct Activity {
+    ReportActivity reports;
+    bool live, recording, exporting, requested, updating, checking;
+
+    bool foreground(bool respect_pending) const {
+        return live || recording || (respect_pending && reports.foreground_pending);
+    }
+
+    bool background_paused() const { return live || recording || exporting || updating; }
+
+    const char *check_delay(bool within_budget, bool startup) const {
+        if (recording) return "waiting_recorder";
+        if (live) return "waiting_live";
+        if (requested) return "waiting_export";
+        return reports.delay(within_budget, startup);
+    }
+};
+
 // A request in the export queue holds nothing. Only runnable work can
 // interrupt an automatic check. A manual check can get ahead of runnable
 // work, but neither side can enter a transfer held by the other.
-class Network {
+class Runtime {
 public:
     enum class Operation { ScheduledCheck, ManualCheck, Firmware };
 
-    bool export_ready() const { return state.load() & (Demand | Transfer); }
-    bool transferring() const { return state.load() & Transfer; }
-    bool updating() const { return state.load() & Update; }
+    Activity activity(ReportActivity reports = {}) const {
+        const auto bits = state.load();
+        return {reports, bool(bits & Live), bool(bits & Recording), bool(bits & Transfer),
+                bool(bits & (Demand | Transfer)), bool(bits & Update), bool(bits & Check)};
+    }
 
-    // A check only parks cooperative maintenance. Closed-night requests
-    // and recording do not need a network claim.
-    bool checking() const { return state.load() & Check; }
+    bool export_ready() const { return activity().requested; }
+    bool transferring() const { return activity().exporting; }
+    bool updating() const { return activity().updating; }
+    bool checking() const { return activity().checking; }
+
+    void live(bool active) { publish(Live, active); }
+    void recording(bool active) { publish(Recording, active); }
 
     // Only the export worker calls these. Publish demand even when the
     // update wins the race so that the next HTTPS checkpoint sees it.
     bool try_export(bool ready) {
         uint32_t current = state.load();
         do {
-            if (current & Transfer) return false;
+            if (current & (Transfer | Live | Recording)) return false;
             uint32_t next = current & (Update | Check);
             if (ready) next |= Demand;
             if (!(current & Update)) next |= Transfer;
@@ -56,11 +96,14 @@ public:
         } while (true);
     }
 
-    void end_export() { state.fetch_and(~(Transfer | Demand)); }
+    void end_export() {
+        if (state.fetch_and(~(Transfer | Demand)) & Transfer) released();
+    }
 
     // Update starts and releases are serialized by the OTA owner.
     bool try_update(Operation operation) {
-        const uint32_t blocked = Update | Transfer | (operation == Operation::ScheduledCheck ? Demand : 0u);
+        const uint32_t blocked = Update | Transfer | Recording |
+            (operation == Operation::ScheduledCheck ? Demand | Live : 0u);
         const uint32_t claim = operation == Operation::Firmware ? Update : Update | Check;
         uint32_t current = state.load();
         while (!(current & blocked)) {
@@ -75,25 +118,38 @@ public:
     void end_update() {
         if (!updating()) return;
         const auto held = state.fetch_and(~(Update | Check));
-        if (held & Check) {
-            if (auto notify = resume_reports.load()) notify();
+        if (held & Update) {
+            released();
+            changed();
         }
-        if (held & Update) changed();
     }
 
 private:
-    static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8;
+    static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8, Live = 16, Recording = 32;
+
+    static void released() {
+        if (auto notify = resume_reports.load()) notify();
+    }
+
+    void publish(uint32_t flag, bool active) {
+        const auto before = active ? state.fetch_or(flag) : state.fetch_and(~flag);
+        if (bool(before & flag) == active) return;
+        if (!active) released();
+        changed();
+    }
+
     std::atomic<uint32_t> state{0};
 };
 
-inline Network network;
+inline Runtime runtime;
 
 // Capture once per decision. Never keep a snapshot across a wait, an SD
 // grant or a network reservation.
 struct ExportConditions {
     bool standby, local, online, readers, mounted;
+    Activity tasks = runtime.activity();
 
-    bool network_ready() const { return standby && online; }
+    bool network_ready() const { return standby && online && !tasks.foreground(false); }
     bool can_sync() const { return network_ready() && local && mounted; }
 
     const char *blocked(bool configured) const {
@@ -101,12 +157,14 @@ struct ExportConditions {
         if (!mounted) return "sd_unavailable";
         if (!configured) return "not_configured";
         if (!standby) return "not_idle";
+        if (tasks.foreground(false)) return "busy";
         return online ? nullptr : "offline";
     }
 
     const char *wait(const char *operation = nullptr, bool backoff = false) const {
         if (!standby) return "standby";
         if (!local) return "usb";
+        if (tasks.foreground(false)) return "foreground";
         if (operation) return operation;
         if (!online) return "network";
         if (backoff) return "retry_backoff";
@@ -124,21 +182,7 @@ struct UpdateConditions {
         if (!local) return "usb_storage_active";
         if (!device_allowed) return "device_not_idle";
         if (resmed_active) return "resmed_ota_active";
-        return feeding || transferring || waiting_for_exports ? "background_work_active" : nullptr;
-    }
-};
-
-struct ReportActivity {
-    bool recent_request = false;
-    bool foreground_pending = false;
-    bool background = false;
-
-    // New reader activity keeps priority even after a stalled job's deadline.
-    const char *delay(bool within_budget, bool startup) const {
-        if (recent_request) return "waiting_reader";
-        if (!within_budget) return nullptr;
-        if (foreground_pending) return "waiting_report";
-        return startup && background ? "waiting_startup" : nullptr;
+        return feeding || transferring || waiting_for_exports || runtime.activity().recording ? "background_work_active" : nullptr;
     }
 };
 

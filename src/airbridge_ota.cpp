@@ -157,7 +157,7 @@ bool lock(TickType_t timeout = portMAX_DELAY) {
 
 void unlock(bool changed = false) {
     if (changed) status_revision.fetch_add(1);
-    if (!esp_busy_locked()) TaskCoordination::network.end_update();
+    if (!esp_busy_locked()) TaskCoordination::runtime.end_update();
     if (mutex) xSemaphoreGiveRecursive(mutex);
 }
 
@@ -185,10 +185,10 @@ const char *reboot_image_blocked() {
 // Never move the original deadline on interruption or a TLS memory retry.
 // A stalled report must not hide an update that could fix it.
 const char *automatic_delay_locked(bool starting) {
-    if (TaskCoordination::network.export_ready()) return "waiting_export";
     const bool within_budget = !runtime.report_wait_since_ms ||
         uint32_t(millis() - runtime.report_wait_since_ms) < REPORT_WAIT_MS;
-    return EdfReport::activity().delay(within_budget, starting && !runtime.last_check_ms);
+    return TaskCoordination::runtime.activity(EdfReport::activity()).check_delay(
+        within_budget, starting && !runtime.last_check_ms);
 }
 
 // Observe transitions from the main loop even while HTTPS is blocked in a read.
@@ -360,9 +360,9 @@ void check_task(void *argument) {
 
 // Called with the OTA mutex held and OP_CHECK reserved.
 const char *launch_check(bool manual) {
-    using Op = TaskCoordination::Network::Operation;
+    using Op = TaskCoordination::Runtime::Operation;
     if ((!manual && automatic_delay_locked(true)) ||
-        !TaskCoordination::network.try_update(manual ? Op::ManualCheck : Op::ScheduledCheck))
+        !TaskCoordination::runtime.try_update(manual ? Op::ManualCheck : Op::ScheduledCheck))
         return "background_work_active";
     check_timing.enter(manual ? "manual" : "scheduled");
     const auto tls = aircannect::TlsMemory::status();
@@ -661,7 +661,7 @@ const char *update_blocked_locked(UpdateTarget target = UpdateTarget::Bridge, bo
         runtime.operation != (from_upload ? OP_MANUAL : OP_NONE) || runtime.reboot_pending,
         SdStorage::local_access_allowed(),
         flash ? AirSenseState::system_idle() : AirSenseState::esp_update_allowed(),
-        ResmedOta::is_active(), OxiArbiter::is_feeding(), TaskCoordination::network.transferring(),
+        ResmedOta::is_active(), OxiArbiter::is_feeding(), TaskCoordination::runtime.transferring(),
         target != UpdateTarget::Bridge && ExportSync::busy()
     };
     return inputs.blocked();
@@ -742,7 +742,7 @@ bool request_reboot(bool (*prepare)()) {
     }
     const bool changed = !runtime.reboot_pending;
     if (changed) {
-        TaskCoordination::network.reboot_pending();
+        TaskCoordination::runtime.reboot_pending();
         runtime.reboot_pending = true;
         runtime.reboot_at_ms = millis() + REBOOT_DELAY_MS;
         runtime.reboot_prepare = prepare;
@@ -862,7 +862,7 @@ bool request_install(const char **error, const char *url) {
     if (!rejected && !url && ((runtime.result != State::Available && runtime.result != State::Current) ||
                      !available_artifact.size))
         rejected = "update_not_available";
-    if (!rejected && !TaskCoordination::network.try_update(TaskCoordination::Network::Operation::Firmware))
+    if (!rejected && !TaskCoordination::runtime.try_update(TaskCoordination::Runtime::Operation::Firmware))
         rejected = "background_work_active";
     if (!rejected) {
         snprintf(work_url, sizeof(work_url), "%s", url ? url : "");
@@ -1023,7 +1023,7 @@ bool begin_manual_upload(const char **error, bool resmed_staging) {
     if (!lock()) return false;
     const char *blocked = update_blocked_locked(resmed_staging ? UpdateTarget::ResmedStaging : UpdateTarget::Bridge);
     if (!blocked && !resmed_staging &&
-        !TaskCoordination::network.try_update(TaskCoordination::Network::Operation::Firmware))
+        !TaskCoordination::runtime.try_update(TaskCoordination::Runtime::Operation::Firmware))
         blocked = "background_work_active";
     const bool allowed = !blocked;
     if (allowed) {

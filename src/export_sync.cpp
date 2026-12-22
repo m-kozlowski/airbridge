@@ -34,7 +34,6 @@
 #include "export_month.h"
 #include "debug_log.h"
 #include "job_progress_watch.h"
-#include "live_stream.h"
 #include "memory_manager.h"
 #include "sd_storage.h"
 #include "sleephq_sync.h"
@@ -439,7 +438,8 @@ static bool run_aborted(void *context) {
     if (!run) return true;
     const bool network_request = run->sleephq_progress && run->sleephq_progress->network_request;
     if (!run->storage_yielded && !run->network_only && !run->off_card && !network_request &&
-        storage.yield_requested(run->trace_sd ? &run->yield_reason : nullptr)) {
+        (TaskCoordination::runtime.activity().foreground(false) ||
+         storage.yield_requested(run->trace_sd ? &run->yield_reason : nullptr))) {
         run->storage_yielded = true;
         run->yield_phase = run->sd_phase;
     }
@@ -466,7 +466,7 @@ static void wait_for_work(uint32_t delay_ms = UINT32_MAX) {
 static bool resume_export_storage(const Request *request, RunContext &run) {
     const auto cancelled = [&] {
         if (request) return request_aborted(*request);
-        return uxQueueMessagesWaiting(request_queue) || generation_aborted(run.generation) ||
+        return TaskCoordination::runtime.activity().background_paused() || uxQueueMessagesWaiting(request_queue) || generation_aborted(run.generation) ||
                Config::revision(run.section) != run.config_revision || !AirSenseState::device_standby();
     };
     if (!run.off_card) {
@@ -479,8 +479,8 @@ static bool resume_export_storage(const Request *request, RunContext &run) {
     }
     while (!cancelled() && SdStorage::local_access_allowed()) {
         // Even a lost connection can leave a response to journal locally.
-        const bool ready = (run.off_card || !request || WiFi.status() == WL_CONNECTED) &&
-                           AirSenseState::device_standby();
+        const bool ready = (run.off_card || (!TaskCoordination::runtime.activity().foreground(false) &&
+                           (!request || WiFi.status() == WL_CONNECTED))) && AirSenseState::device_standby();
         if (run.off_card && (!ready || !SdStorage::mounted() ||
             run.mount != SdStorage::mount_revision() || run.epoch != SdStorage::card_epoch())) break;
         if (!ready) storage.end();
@@ -1795,8 +1795,12 @@ struct OximetryQueue {
 };
 static OximetryQueue ox_queue;
 
+static bool foreground_busy() {
+    return coordinator.foreground_busy(TaskCoordination::runtime.activity(EdfReport::activity()), millis());
+}
+
 static bool take_oximetry_request(Request &request) {
-    if (!AirSenseState::device_standby()) return false;
+    if (!export_conditions().can_sync() || foreground_busy()) return false;
     for (const auto &engine : engines) {
         const auto i = size_t(engine.id);
         const auto config = Config::revision(engine.section);
@@ -2204,7 +2208,7 @@ static bool refresh_catalog(CatalogTargets targets) {
         if (progress.sample(millis(), i, rate))
             Log::logf(CAT_EXPORT, LOG_INFO, "backlog sessions=%u/%u rate=%u sessions/h\n",
                       progress.frontier, catalog.entries, rate);
-        if (uxQueueMessagesWaiting(request_queue) || TaskCoordination::network.checking() ||
+        if (uxQueueMessagesWaiting(request_queue) || TaskCoordination::runtime.activity().background_paused() ||
             run_aborted(&run)) return interrupted();
         count_session(targets, i, observations);
         const bool aborted = run_aborted(&run);
@@ -2426,7 +2430,7 @@ static bool take_retry(Request &request, uint32_t &wait_ms) {
             wait_ms = std::min(wait_ms, uint32_t(remaining));
             continue;
         }
-        if (!(Config::get().*engine.enabled) || !export_conditions().can_sync() || busy()) continue;
+        if (!(Config::get().*engine.enabled) || !export_conditions().can_sync() || busy() || foreground_busy()) continue;
         if (job.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
             retry.postpone(ExportRetry::HeapCheckMs);
             wait_ms = std::min(wait_ms, ExportRetry::HeapCheckMs);
@@ -2526,11 +2530,6 @@ static void schedule_startup() {
     }
 }
 
-static bool foreground_busy() {
-    return coordinator.foreground_busy(EdfReport::activity(), LiveStream::is_active(),
-                                       TaskCoordination::network.updating(), millis());
-}
-
 static bool take_startup_check(Request &request, uint32_t &wait_ms) {
     for (const auto &engine : engines) {
         auto &work = coordinator.backfill[size_t(engine.id)];
@@ -2541,7 +2540,7 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms) {
         }
         if (work.blocked || !work.due(millis(), wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-        if (!export_conditions().can_sync() || busy() || foreground_busy()) return false;
+        if (!export_conditions().can_sync() || busy() || foreground_busy() || TaskCoordination::runtime.updating()) return false;
         if (__atomic_exchange_n(&check_pending, true, __ATOMIC_ACQ_REL)) return false;
         if (generation_aborted(generation)) {
             __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
@@ -2563,9 +2562,7 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms) {
 static bool defer_startup_inventory(uint32_t &wait_ms) {
     if (!coordinator.startup_until) return false;
     const bool ready = EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed();
-    if (!coordinator.defer_inventory(EdfReport::activity(), ready, millis(), wait_ms)) return false;
-    storage.end(); // Withdraw any outstanding request for an SD turn.
-    return true;
+    return coordinator.defer_inventory(EdfReport::activity(), ready, millis(), wait_ms);
 }
 
 static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
@@ -2574,7 +2571,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
     const auto reports = EdfReport::activity();
     const uint32_t now = millis();
     const bool eligible = conditions.can_sync() && !conditions.readers && !busy() &&
-        !coordinator.foreground_busy(reports, LiveStream::is_active(), TaskCoordination::network.updating(), now);
+        !conditions.tasks.updating && !coordinator.foreground_busy(TaskCoordination::runtime.activity(reports), now);
     if (!coordinator.quiet(eligible, reports.recent_request, now, wait_ms)) return false;
     for (const auto &engine : engines) {
         auto &work = coordinator.backfill[size_t(engine.id)];
@@ -2620,7 +2617,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
 }
 
 static bool claim_transfer() {
-    return TaskCoordination::network.try_export(export_conditions().network_ready());
+    return TaskCoordination::runtime.try_export(export_conditions().network_ready());
 }
 
 static uint32_t backlog_wait(uint32_t wait_ms) {
@@ -2641,12 +2638,13 @@ static bool next_request(Request &request) {
 
     // A network check wakes us on release. Queued requests and a due retry
     // above still preempt a scheduled check at its next HTTPS checkpoint.
-    if (TaskCoordination::network.checking()) {
+    if (TaskCoordination::runtime.activity().background_paused()) {
         storage.end();
         wait_for_work(wait_ms);
         return false;
     }
-    const bool deferred = defer_startup_inventory(wait_ms);
+    const bool deferred = defer_startup_inventory(wait_ms) || foreground_busy();
+    if (deferred) storage.end();
     const bool can_retire = !deferred && refresh_inventories();
     if (uxQueueMessagesWaiting(request_queue)) return false;
     if (!deferred && (take_oximetry_request(request) || take_idle_backfill(request, wait_ms))) return true;
@@ -2671,13 +2669,18 @@ static void export_task(void *) {
         }
         if (request.action == Action::Check) {
             while (!generation_aborted(request.generation)) {
+                if (request.kind == RequestKind::Startup && (foreground_busy() || !export_conditions().can_sync())) {
+                    set_check(request.engine, request.generation, CheckState::NotRun, request.config_revision);
+                    __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
+                    break;
+                }
                 if (claim_transfer()) {
                     run_check(request);
                     break;
                 }
                 wait_for_work();
             }
-            TaskCoordination::network.end_export();
+            TaskCoordination::runtime.end_export();
             continue;
         }
         const auto offline = [&] {
@@ -2685,9 +2688,11 @@ static void export_task(void *) {
         };
         if (request.kind != RequestKind::IdleBackfill && offline()) {
             do {
-                if (!TaskCoordination::network.checking()) refresh_inventories();
+                const bool blocked = TaskCoordination::runtime.activity().background_paused() || foreground_busy();
+                if (blocked) storage.end();
+                else refresh_inventories();
                 // Counting can itself wait for SD and consume the network hint.
-                if (offline()) wait_for_work(TaskCoordination::network.checking() ? UINT32_MAX : backlog_wait(UINT32_MAX));
+                if (offline()) wait_for_work(blocked ? UINT32_MAX : backlog_wait(UINT32_MAX));
             } while (offline());
             storage.end();
         }
@@ -2720,16 +2725,21 @@ static void export_task(void *) {
             progress.queued = false;
             while (!request_aborted(selected)) {
                 const auto conditions = export_conditions();
-                const bool ready = conditions.network_ready();
+                const bool ready = conditions.network_ready() &&
+                    (selected.kind == RequestKind::Manual || !foreground_busy());
                 check_waiting_exports(conditions);
                 const char *wait = conditions.wait();
                 note_export_progress(progress, "admission", wait ? wait : "storage_busy", wait != nullptr);
                 if (selected.kind == RequestKind::IdleBackfill &&
                     (!conditions.can_sync() || conditions.readers ||
-                     uxQueueMessagesWaiting(request_queue) || foreground_busy())) break;
+                     uxQueueMessagesWaiting(request_queue) || !ready)) break;
                 if (!ready) storage.end();
                 if (!ready || !storage.begin()) {
                     wait_for_work();
+                    continue;
+                }
+                if (selected.kind != RequestKind::Manual && foreground_busy()) {
+                    storage.end();
                     continue;
                 }
                 if (!claim_transfer()) {
@@ -2739,14 +2749,14 @@ static void export_task(void *) {
                         do {
                             wait_for_work();
                         } while (!request_aborted(selected) && export_conditions().can_sync() &&
-                                 TaskCoordination::network.updating());
+                                 TaskCoordination::runtime.updating());
                     }
-                    TaskCoordination::network.end_export();
+                    TaskCoordination::runtime.end_export();
                     if (idle) break;
                     continue;
                 }
                 const RunResult result = engine.run(selected);
-                TaskCoordination::network.end_export();
+                TaskCoordination::runtime.end_export();
                 const bool yielded = result == RunResult::Yielded && storage.valid() &&
                     !request_aborted(selected);
                 storage.end();
@@ -2945,7 +2955,7 @@ PublicationStamp publication_stamp() {
         SdStorage::files_revision(SdStorage::FileScope::Export), WiFiSetup::revision(),
         {}, Arbiter::get_state(), AirSenseState::rop(), SdStorage::mounted(), SdStorage::local_access_allowed(),
         __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE),
-        __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)};
+        __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE), TaskCoordination::runtime.activity().foreground(false)};
     for (const auto &engine : engines)
         stamp.config[size_t(engine.id)] = Config::revision(engine.section);
     return stamp;

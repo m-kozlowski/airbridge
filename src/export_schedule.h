@@ -153,10 +153,8 @@ struct Coordinator {
         if (!startup_until) startup_until = 1;
     }
 
-    bool foreground_busy(const TaskCoordination::ReportActivity &reports,
-                         bool live, bool updating, uint32_t now) const {
-        return live || updating ||
-            (reports.foreground_pending && (!startup_until || int32_t(startup_until - now) > 0));
+    bool foreground_busy(const TaskCoordination::Activity &activity, uint32_t now) const {
+        return activity.foreground(!startup_until || int32_t(startup_until - now) > 0);
     }
 
     // A report can publish Ready between GC turns. Wait for actual work
