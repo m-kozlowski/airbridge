@@ -749,6 +749,77 @@ static const char *relative_remote_path(const char *path) {
     return *path == '/' ? path + 1 : path;
 }
 
+static bool import_has_file(SleepHqClient &client, const SleepHqUploadRequest &file, bool &found,
+                            BackgroundOperationControl &operation, Progress &progress,
+                            char *error, size_t error_size) {
+    struct Match { const SleepHqUploadRequest &file; bool found; } match{file, false};
+    auto visit = [](void *ctx, const SleepHqRemoteFile &f) {
+        auto &m = *static_cast<Match *>(ctx);
+        m.found |= m.file.size == f.size && !strcmp(m.file.name, f.name) &&
+            !strcasecmp(relative_remote_path(m.file.path), relative_remote_path(f.path)) &&
+            (!m.file.content_hash || !strcmp(m.file.content_hash, f.content_hash));
+        return true;
+    };
+    bool more = true;
+    for (uint32_t page = 1; more && !match.found; ++page) {
+        size_t count = 0;
+        if (!network_request(progress, operation, [&] {
+            return client.list_import_files(file.import_id, page, visit, &match, count, more, &operation);
+        })) {
+            set_error(error, error_size, client.last_error());
+            return false;
+        }
+        operation.note_progress(millis());
+    }
+    found = match.found;
+    return true;
+}
+
+// A lost POST reply is not a rejection. Check this import on the new
+// connection. An existing STR association cannot prove a later reattach.
+static bool send_file(SleepHqClient &client, SleepHqUploadRequest file, SleepHqUploadResult &result,
+                      BackgroundOperationControl &operation, Progress &progress,
+                      char *error, size_t error_size, bool *uncertain = nullptr,
+                      bool *hash_rejected = nullptr, bool already_present = false) {
+    bool lost = false;
+    if (!network_request(progress, operation, [&] {
+        const bool ok = file.read ? client.upload_file(file, result) :
+            client.attach_file({file.import_id, file.name, file.path, file.content_hash}, result, &operation);
+        if (ok) return true;
+        if (client.reply_lost()) {
+            lost = true;
+            return !already_present;
+        }
+        const char *reason = client.last_error();
+        if (hash_rejected && (!strcmp(reason, "http_400") || !strcmp(reason, "http_406") ||
+                              !strcmp(reason, "http_422"))) {
+            *hash_rejected = true;
+            return true;
+        }
+        return false;
+    }, uncertain)) {
+        set_error(error, error_size, client.last_error());
+        return false;
+    }
+    if (lost) {
+        if (!file.content_hash) file.content_hash = result.content_hash;
+        bool found = false;
+        if (!import_has_file(client, file, found, operation, progress, error, error_size)) return false;
+        if (!found) {
+            set_error(error, error_size, "response_header_failed");
+            return false;
+        }
+    }
+    if (uncertain) *uncertain = false;
+    return true;
+}
+
+// wait_import checks the server generation in both cases. Never replay a
+// process request just because its acknowledgement was lost.
+static bool submit_process(SleepHqClient &client, uint32_t id, BackgroundOperationControl &operation) {
+    return client.process_import(id, &operation) || client.reply_lost();
+}
+
 static bool missing_import(const SleepHqClient &client) {
     const char *request = client.last_request();
     const char *id = request + (strlen(request) < 20 ? strlen(request) : 20);
@@ -1075,26 +1146,9 @@ bool Run::oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &pr
     }
     if (previous.team != team_id_) return true;
     OximetryName upload_name;
-    struct Match { const char *name; uint64_t size; bool found; };
-    Match match{oximetry_name(name, previous, upload_name), previous.bytes, false};
-    bool more = true;
-    for (uint32_t page = 1; more && !match.found; ++page) {
-        size_t count = 0;
-        if (!network_request(progress, operation, [&] {
-            return client_.list_import_files(previous.id, page,
-                [](void *ctx, const aircannect::SleepHqRemoteFile &f) {
-                    auto &m = *static_cast<Match *>(ctx);
-                    m.found |= !strcmp(m.name, f.name) && !strcmp("./", f.path) && m.size == f.size;
-                    return true;
-                }, &match, count, more, &operation);
-        })) {
-            set_error(error, error_size, client_.last_error());
-            return false;
-        }
-        operation.note_progress(millis());
-    }
-    found = match.found;
-    return true;
+    SleepHqUploadRequest file{previous.id, oximetry_name(name, previous, upload_name),
+                               "./", nullptr, previous.bytes};
+    return import_has_file(client_, file, found, operation, progress, error, error_size);
 }
 
 bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint16_t ring_number, int64_t csv_local_start, uint64_t size,
@@ -1160,7 +1214,8 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         SleepHqUploadRequest upload{previous.id, name, "./", nullptr, size, FileReader::read,
                                     FileReader::reset, &reader, &operation};
         SleepHqUploadResult result;
-        if (!request([&] { return client_.upload_file(upload, result); })) return false;
+        if (!send_file(client_, upload, result, operation, progress, error, error_size)) return false;
+        operation.note_progress(millis());
         ++progress.files_uploaded;
         progress.bytes_uploaded += result.bytes;
     } else {
@@ -1188,7 +1243,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     char prior[sizeof(info.processed_at)]{};
     copy_cstr(prior, sizeof(prior), info.processed_at);
     if ((!found || status_needs_process(info.status) || kind == SleepHqImportStatusKind::Failure) &&
-        !request([&] { return client_.process_import(previous.id, &operation); })) return false;
+        !request([&] { return submit_process(client_, previous.id, operation); })) return false;
     bool recheck = false;
     if (wait_import(client_, previous.id, operation, info, prior, progress, callback, context,
                     error, error_size, recheck)) return true;
@@ -1547,11 +1602,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             snprintf(remote_path, sizeof(remote_path), f.root_bit ? "./" : "./DATALOG/%s/", day);
             progress.phase = "attach";
             publish(progress, callback, context);
-            aircannect::SleepHqAttachRequest attach;
-            attach.import_id = state.import_id;
-            attach.name = f.name;
-            attach.path = remote_path;
-            attach.content_hash = f.hash;
+            SleepHqUploadRequest upload{state.import_id, f.name, remote_path, f.hash, f.size};
+            upload.operation = &operation;
             SleepHqUploadResult result;
             ++progress.checkpoint_step;
             progress.checkpoint_units = 0;
@@ -1562,22 +1614,10 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             const bool speculative = !f.available && (f.root_bit || work.resuming_target);
             bool attached = false;
             if (f.available || (speculative && !work.hash_rejected)) {
-                attached = network_request(progress, operation, [&] {
-                    return client_.attach_file(attach, result, &operation);
-                }, &work.upload_unknown);
-                if (!attached) {
-                    const char *reason = client_.last_error();
-                    // Only a completed rejection of a speculative attachment
-                    // permits sending the bytes. A lost response is ambiguous.
-                    if (!speculative || (strcmp(reason, "http_400") && strcmp(reason, "http_406") &&
-                                     strcmp(reason, "http_422"))) {
-                        set_error(error, error_size, reason);
-                        return false;
-                    }
-                    // A storage yield before the body must not replay the same rejected hash.
-                    work.hash_rejected = true;
-                }
-                work.upload_unknown = false;
+                if (!send_file(client_, upload, result, operation, progress, error, error_size,
+                               &work.upload_unknown, speculative ? &work.hash_rejected : nullptr,
+                               f.remote_match == FileMatch::Exact)) return false;
+                attached = !work.hash_rejected;
             }
             if (attached) ++progress.files_attached;
             else {
@@ -1586,21 +1626,12 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 reader.size = f.size;
                 reader.detail = !f.root_bit;
                 file_path(day, f, reader.path, sizeof(reader.path));
-                SleepHqUploadRequest upload;
-                upload.import_id = state.import_id;
-                upload.name = f.name;
-                upload.path = remote_path;
-                upload.content_hash = f.hash;
-                upload.size = f.size;
                 upload.read = FileReader::read;
                 upload.reset = FileReader::reset;
                 upload.ctx = &reader;
-                upload.operation = &operation;
                 progress.phase = "upload";
-                const bool ok = network_request(progress, operation,
-                    [&] { return client_.upload_file(upload, result); }, &work.upload_unknown);
-                if (!ok) { set_error(error, error_size, client_.last_error()); return false; }
-                work.upload_unknown = false;
+                if (!send_file(client_, upload, result, operation, progress, error, error_size,
+                               &work.upload_unknown, nullptr, f.remote_match == FileMatch::Exact)) return false;
                 ++progress.files_uploaded;
                 progress.bytes_uploaded += result.bytes;
             }
@@ -1659,7 +1690,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         checkpoint(progress, WorkStage::Process, "process_import");
         if (!verify_source(source, operation, error, error_size)) return false;
         if (!network_request(progress, operation,
-            [&] { return client_.process_import(state.import_id, &operation); }, &work.process_unknown)) {
+            [&] { return submit_process(client_, state.import_id, operation); },
+            &work.process_unknown)) {
             set_error(error, error_size, client_.last_error());
             return false;
         }

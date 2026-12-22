@@ -69,6 +69,8 @@ public:
 
     bool has_transport() const;
     void disconnect();
+    // On a reused connection the last write may have run without a reply.
+    bool reply_lost() const { return drop_ == Drop::BeforeReply; }
     const char *last_error() const { return last_error_; }
     const char *last_request() const { return last_request_; }
     int last_http_status() const { return last_http_status_; }
@@ -115,6 +117,10 @@ public:
         const BackgroundOperationControl *operation = nullptr);
 
 private:
+    enum class Drop : uint8_t { None, BeforeBody, BeforeReply };
+    template <typename Attempt>
+    bool with_reconnect(bool read_only, Attempt attempt);
+
     uint32_t oximetry_device_id_ = 0;
     bool resolve_oximetry_device(const BackgroundOperationControl *operation);
     bool read_list(const char *path, SleepHqRemoteFileListStreamParser &parser,
@@ -187,6 +193,7 @@ private:
 #endif
     size_t header_capacity_ = 0;
     uint32_t tls_connections_ = 0, requests_sent_ = 0;
+    Drop drop_ = Drop::None;
     const BackgroundOperationControl *operation_ = nullptr;
     LargeTextBuffer access_token_;
     char last_error_[AC_SLEEPHQ_ERROR_MAX] = {};

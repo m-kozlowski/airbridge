@@ -5,6 +5,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <esp_rom_md5.h>
+#include <esp_transport.h>
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
@@ -18,6 +19,10 @@
 
 namespace aircannect {
 namespace {
+
+// IDF emits ON_HEADER only after parsing a header. A truncated status line
+// already counts as a reply. Observe only this task's synchronous header read.
+thread_local int *first_read = nullptr;
 
 static constexpr const char *SLEEPHQ_HOST = "sleephq.com";
 static constexpr uint32_t SLEEPHQ_CONNECT_TIMEOUT_MS = 10000;
@@ -61,6 +66,13 @@ void note_operation_progress(
 
 }  // namespace
 
+extern "C" int __real_esp_transport_read(esp_transport_handle_t, char *, int, int);
+extern "C" int __wrap_esp_transport_read(esp_transport_handle_t t, char *buf, int len, int timeout) {
+    const int n = __real_esp_transport_read(t, buf, len, timeout);
+    if (first_read && !*first_read) *first_read = n;
+    return n;
+}
+
 SleepHqClient::~SleepHqClient() {
     disconnect();
     if (tls_connections_ || requests_sent_)
@@ -69,6 +81,7 @@ SleepHqClient::~SleepHqClient() {
 }
 
 void SleepHqClient::set_error(const char *error) {
+    drop_ = Drop::None;
     copy_cstr(last_error_, sizeof(last_error_), error ? error : "");
 }
 
@@ -260,7 +273,11 @@ bool SleepHqClient::open_request(
     const uint32_t connect_started_ms = millis();
     const esp_err_t opened =
         esp_http_client_open(client_, static_cast<int>(content_length));
-    return finish_open(opened, connect_started_ms);
+    if (finish_open(opened, connect_started_ms)) return true;
+    // IDF sends only headers in open(). A bodyless POST may already have run.
+    if (opened == ESP_ERR_HTTP_WRITE_DATA && !strcmp(last_error_, "connect_failed"))
+        drop_ = content_length ? Drop::BeforeBody : Drop::BeforeReply;
+    return false;
 }
 
 bool SleepHqClient::finish_open(esp_err_t opened, uint32_t connect_started_ms) {
@@ -353,6 +370,24 @@ bool SleepHqClient::consume_body(
     return append_body(out, reinterpret_cast<const char *>(data), len);
 }
 
+template <typename Attempt>
+bool SleepHqClient::with_reconnect(bool read_only, Attempt attempt) {
+    const bool reused = has_transport();
+    const uint32_t connections = tls_connections_;
+    drop_ = Drop::None;
+    if (attempt()) return true;
+    if (!reused || tls_connections_ != connections) drop_ = Drop::None;
+    if (drop_ == Drop::None || (!read_only && reply_lost())) return false;
+
+    // The failed transport was discarded. Recheck cancellation and TLS RAM
+    // on the next open, without replaying a submitted write.
+    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] reconnecting for %s\n", last_request_);
+    drop_ = Drop::None;
+    const bool ok = attempt();
+    drop_ = Drop::None;
+    return ok;
+}
+
 bool SleepHqClient::raw_request(const char *method,
                                 const char *path,
                                 const char *body,
@@ -365,20 +400,16 @@ bool SleepHqClient::raw_request(const char *method,
     out.status = 0;
     out.unauthorized = false;
     out.body.clear();
-    set_error("");
-
     const size_t body_len = body ? strlen(body) : 0;
-    if (!open_request(method, path, content_type, authorize, body_len,
-                      operation)) {
-        return false;
-    }
-
-    if (body_len && !write_all(body, body_len, operation)) {
-        disconnect();
-        return false;
-    }
-
-    return read_response(out, body_callback, body_ctx, operation);
+    return with_reconnect(method && !strcmp(method, "GET"), [&] {
+        set_error("");
+        if (!open_request(method, path, content_type, authorize, body_len, operation)) return false;
+        if (body_len && !write_all(body, body_len, operation)) {
+            disconnect();
+            return false;
+        }
+        return read_response(out, body_callback, body_ctx, operation);
+    });
 }
 
 bool SleepHqClient::read_response(SleepHqHttpResponse &out,
@@ -388,13 +419,16 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
     esp_http_client_set_timeout_ms(client_, SLEEPHQ_READ_WAIT_MS);
     uint32_t progress_ms = millis();
     int64_t content_length = -1;
+    int first = 0;
     while (true) {
         if (!operation_allows(operation, "headers")) {
             disconnect();
             return false;
         }
 
+        first_read = &first;
         content_length = esp_http_client_fetch_headers(client_);
+        first_read = nullptr;
         if (!operation_allows(operation, "headers") || last_error_[0]) {
             disconnect();
             return false;
@@ -407,6 +441,8 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
             static_cast<uint32_t>(millis() - progress_ms) >=
                 SLEEPHQ_HTTP_TIMEOUT_MS) {
             set_error("response_header_failed");
+            if (first < 0 && first != ERR_TCP_TRANSPORT_NO_MEM)
+                drop_ = Drop::BeforeReply;
             disconnect();
             return false;
         }
@@ -553,6 +589,8 @@ bool SleepHqClient::authenticate(
     if (!raw_request("POST", "/oauth/token", body.c_str(),
                      "application/x-www-form-urlencoded", false, response,
                      nullptr, nullptr, operation)) {
+        // The authorized write has not started.
+        drop_ = Drop::None;
         return false;
     }
     return parse_token(response);
@@ -973,7 +1011,8 @@ bool SleepHqClient::upload_file(const SleepHqUploadRequest &request,
     }
 
     SleepHqHttpResponse response;
-    if (upload_file_once(request, out, response)) return true;
+    auto upload = [&] { return upload_file_once(request, out, response); };
+    if (with_reconnect(false, upload)) return true;
     if (!response.unauthorized) return false;
 
     access_token_.clear();
@@ -981,7 +1020,7 @@ bool SleepHqClient::upload_file(const SleepHqUploadRequest &request,
         !authenticate(request.operation)) {
         return false;
     }
-    return upload_file_once(request, out, response);
+    return with_reconnect(false, upload);
 }
 
 bool SleepHqClient::list_processed_day_files(uint32_t team_id,
