@@ -324,7 +324,7 @@ bool resume_export_storage(const Request *request, RunContext &run) {
     // Only the dispatcher can decide whether a queued command may interrupt
     // this transfer. A routine SD handoff must preserve its writer.
     if (current() && (run.off_card || !request ||
-        coordinator.can_start(request->priority, scheduling_conditions(), millis()))) {
+        coordinator.can_start(*request, scheduling_conditions(), millis()))) {
         check_export_progress(run);
         if (!storage.begin()) {
             run.awaiting_sd = true;
@@ -1436,15 +1436,15 @@ struct Dispatcher {
         }
     }
 
-    // One preparation for all targets of a recording, bounded from the
-    // original dequeue even if an unrelated endpoint runs in the meantime.
+    // The recorder and all destinations share the same close deadline.
     bool preparing(TransferSlot &slot, uint32_t &wait_ms) {
         const auto &r = slot.request;
         if (r.kind != RequestKind::PostTherapy || !r.entry.file_prefix[0] || slot.preparation == UINT32_MAX)
             return false;
-        const uint32_t elapsed = millis() - slot.queued;
-        if (elapsed < 60000 && EdfReport::preparation_pending(r.entry.therapy_day, slot.preparation)) {
-            wait_ms = std::min(wait_ms, 60000 - elapsed);
+        const uint32_t elapsed = millis() - r.queued_ms;
+        if (elapsed < TaskCoordination::ReportSettleMs &&
+            EdfReport::preparation_pending(r.entry.therapy_day, slot.preparation)) {
+            wait_ms = std::min(wait_ms, TaskCoordination::ReportSettleMs - elapsed);
             return true;
         }
         for (auto &peer : transfers) {
@@ -1474,7 +1474,7 @@ struct Dispatcher {
         if (slot.cursor) check_export_progress(run);
         else note_export_progress(begin_export_progress(request), "admission", "storage_busy");
         if (!storage.begin()) return false;
-        if (!current(slot) || !coordinator.can_start(request.priority, scheduling_conditions(), millis(), &wait_ms)) {
+        if (!current(slot) || !coordinator.can_start(request, scheduling_conditions(), millis(), &wait_ms)) {
             storage.end();
             return true;
         }
@@ -1523,7 +1523,7 @@ struct Dispatcher {
             run.reply_ready = true;
         } else if (slot.cursor) {
             const auto state = scheduling_conditions();
-            if (!coordinator.can_start(slot.request.priority, state, millis())) {
+            if (!coordinator.can_start(slot.request, state, millis())) {
                 const auto *reason = state.wait(state.tasks.reports.foreground_pending ? "foreground" : nullptr);
                 return park(slot, reason ? reason : "queued");
             }
@@ -1597,7 +1597,7 @@ struct Dispatcher {
             if (active && (request.engine == running || !current(slot) ||
                 !Selection{active}.accepts(engine_adapter(request.engine)->operations.find(request.action, request.kind))))
                 continue;
-            bool ready = coordinator.can_start(request.priority, state, millis(), &wait_ms);
+            bool ready = coordinator.can_start(request, state, millis(), &wait_ms);
             if (request.action == Action::Check && request.kind == RequestKind::Manual)
                 ready = !state.tasks.foreground(false);
             if (!active && !ready && !slot.cursor &&
@@ -1773,7 +1773,7 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
     request.action = Action::Sync;
     request.entry = entry;
     request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-    request.queued_ms = millis();
+    request.queued_ms = entry.file_prefix[0] ? EdfReport::preparation_started(entry.therapy_day, millis()) : millis();
 
     // Config::Guard serializes both producers. Check space for the whole
     // recording before sending any part of it. Consumers only free space.

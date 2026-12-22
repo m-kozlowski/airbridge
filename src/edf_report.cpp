@@ -98,6 +98,8 @@ Result::Result(Result &&other) noexcept
 #include <new>
 
 namespace EdfReport {
+static bool submit_job(const Request &, uint32_t &, const char **, bool automatic);
+
 namespace {
 constexpr uint32_t STATS_CACHE_VERSION = 9;
 constexpr size_t MAX_BINS = 16384;
@@ -408,7 +410,7 @@ struct Job {
     OximetryInputs oxi_inputs{};
     std::atomic<uint16_t> readers{0};
     std::atomic<uint16_t> consumers{1}, deliveries{0};
-    bool cancelled = false, shared = false;
+    bool cancelled = false, shared = false, automatic_only = false;
     bool background = false, recovered_index = false;
     bool card_invalidated = false;
     mutable bool storage_yielded = false;
@@ -590,7 +592,8 @@ uint32_t foreground_epoch = 0;
 uint32_t days_epoch = 0;
 uint8_t foreground_turns = 0;
 uint8_t days_turns = 0;
-uint16_t closed_day = 0;
+uint16_t closed_day = 0, closed_date = 0;
+uint32_t closed_at = 0;
 uint32_t closed_mount = 0, closed_job = 0;
 bool backfill_due = false;
 uint32_t backfill_work_ms = 0;
@@ -3372,7 +3375,7 @@ void foreground_activity() {
     portEXIT_CRITICAL(&status_mux);
 }
 
-bool join_active(const Request &request, uint32_t &id, bool &full) {
+bool join_active(const Request &request, uint32_t &id, bool &full, bool automatic) {
     uint32_t accepted = 0;
     bool promote = false;
     full = false;
@@ -3384,7 +3387,9 @@ bool join_active(const Request &request, uint32_t &id, bool &full) {
         if ((job.state != JobState::Queued && job.state != JobState::Running) ||
             job.cancelled || !(job.request == request)) continue;
         if (job.consumers == UINT16_MAX) { full = true; break; }
+        if (automatic && !job.consumers) job.automatic_only = true;
         ++job.consumers;
+        if (!automatic) job.automatic_only = false;
         job.shared = true;
         promote = job.state == JobState::Queued && job.background;
         if (promote) {
@@ -3397,7 +3402,7 @@ bool join_active(const Request &request, uint32_t &id, bool &full) {
     portEXIT_CRITICAL(&status_mux);
     if (!accepted) return false;
     id = accepted;
-    foreground_activity();
+    if (!automatic) foreground_activity();
     if (promote) xSemaphoreGive(wake);
     return true;
 }
@@ -6003,7 +6008,7 @@ bool work_turn() {
         request.action = Action::Prepare;
         request.day = fresh;
         uint32_t id;
-        if (submit(request, id)) {
+        if (submit_job(request, id, nullptr, true)) {
             portENTER_CRITICAL(&status_mux);
             if (closed_mount == mount_at_start && closed_day == fresh) {
                 closed_job = id;
@@ -6587,17 +6592,19 @@ void artifact_read_released() {
 
 Activity activity() {
     Activity result;
-    result.recent_request = foreground_wait() != 0;
-    result.foreground_pending = __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) != 0;
+    result.quiet_ms = foreground_wait();
+    result.recent_request = result.quiet_ms != 0;
+    result.reading = __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) != 0;
     portENTER_CRITICAL(&status_mux);
     const auto pending = status.jobs.pending();
     for (size_t i = 0; i < jobs.count; ++i) {
         if (!status.jobs.ids[i]) continue;
-        if (jobs.data[i].readers) result.foreground_pending = true;
+        if (jobs.data[i].readers) result.reading = true;
         if (!(pending & (uint32_t(1) << i))) continue;
-        if (jobs.data[i].consumers) result.foreground_pending = true;
+        if (jobs.data[i].consumers && !jobs.data[i].automatic_only) result.foreground_pending = true;
         else result.background = true;
     }
+    result.foreground_pending |= result.reading;
     result.background |= status.available && (background_turn || status.state == State::WaitingStorage);
     portEXIT_CRITICAL(&status_mux);
     return result;
@@ -6743,6 +6750,10 @@ uint32_t revision() {
 }
 
 bool submit(const Request &request, uint32_t &id, const char **error) {
+    return submit_job(request, id, error, false);
+}
+
+static bool submit_job(const Request &request, uint32_t &id, const char **error, bool automatic) {
     auto reject = [&](const char *reason) { if (error) *error = reason; return false; };
     if (!valid(request)) return reject("request_invalid");
     Status publication;
@@ -6760,7 +6771,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     }
     const bool locked = mutex && xSemaphoreTake(mutex, 0) == pdTRUE;
     bool full = false;
-    if (join_active(request, id, full)) {
+    if (join_active(request, id, full, automatic)) {
         if (locked) unlock_jobs();
         return true;
     }
@@ -6795,7 +6806,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
             job.completed_ms = millis();
             id = job.id;
             unlock_jobs();
-            foreground_activity();
+            if (!automatic) foreground_activity();
             portENTER_CRITICAL(&status_mux);
             ++status.revision;
             portEXIT_CRITICAL(&status_mux);
@@ -6838,6 +6849,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     }
     if (!reset_job(*slot)) { unlock_jobs(); return reject("busy"); }
     slot->request = request;
+    slot->automatic_only = automatic;
     slot->id = next_id++;
     if (!next_id) next_id = 1;
     slot->state = JobState::Queued;
@@ -6846,7 +6858,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     __atomic_add_fetch(&foreground_epoch, 1, __ATOMIC_RELEASE);
     id = slot->id;
     unlock_jobs();
-    foreground_activity();
+    if (!automatic) foreground_activity();
     portENTER_CRITICAL(&status_mux);
     ++status.revision;
     portEXIT_CRITICAL(&status_mux);
@@ -6857,7 +6869,8 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
 void session_closed(uint16_t day) {
     const auto mount = SdStorage::mount_revision();
     portENTER_CRITICAL(&status_mux);
-    closed_day = day;
+    closed_date = closed_day = day;
+    closed_at = millis();
     closed_job = 0;
     closed_mount = mount;
     portEXIT_CRITICAL(&status_mux);
@@ -6876,12 +6889,23 @@ bool closed_session_pending() {
     const auto mount = SdStorage::mount_revision();
     portENTER_CRITICAL(&status_mux);
     bool pending = false;
-    if (worker_task && status.available && closed_mount == mount) {
+    if (worker_task && status.available && closed_mount == mount &&
+        uint32_t(millis() - closed_at) < TaskCoordination::ReportSettleMs) {
         pending = closed_day || job_pending_locked(closed_job);
         if (!pending) closed_job = 0;
     }
     portEXIT_CRITICAL(&status_mux);
     return pending;
+}
+
+uint32_t preparation_started(const char *therapy_day, uint32_t now) {
+    uint16_t day;
+    if (!catalog_day(therapy_day, day)) return now;
+    const auto mount = SdStorage::mount_revision();
+    portENTER_CRITICAL(&status_mux);
+    const auto start = day == closed_date && closed_mount == mount ? closed_at : now;
+    portEXIT_CRITICAL(&status_mux);
+    return start;
 }
 
 bool preparation_pending(const char *therapy_day, uint32_t &id) {
@@ -6890,7 +6914,7 @@ bool preparation_pending(const char *therapy_day, uint32_t &id) {
         request.action = Action::Prepare;
         if (!therapy_day || !catalog_day(therapy_day, request.day)) return false;
         const char *error = nullptr;
-        if (!submit(request, id, &error)) return error && !strcmp(error, "busy");
+        if (!submit_job(request, id, &error, true)) return error && !strcmp(error, "busy");
     }
     portENTER_CRITICAL(&status_mux);
     const bool pending = job_pending_locked(id);
@@ -7045,6 +7069,7 @@ bool submit(const Request &, uint32_t &, const char **error) {
 void cancel(uint32_t) {}
 void session_closed(uint16_t) {}
 bool closed_session_pending() { return false; }
+uint32_t preparation_started(const char *, uint32_t now) { return now; }
 bool preparation_pending(const char *, uint32_t &) { return false; }
 StorageBrowser::StartResult open_artifact(const char *, const char *, bool, StorageBrowser::Request &,
     StorageBrowser::Ready, std::weak_ptr<StorageBrowser::Transfer> &) {

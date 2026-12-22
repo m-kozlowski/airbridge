@@ -28,10 +28,14 @@ void settings_changed(Section section) {
     if (watched_sections.load() & (uint32_t(1) << unsigned(section))) changed();
 }
 
+constexpr uint32_t ReportSettleMs = 60000;
+
 struct ReportActivity {
     bool recent_request = false;
     bool foreground_pending = false;
     bool background = false;
+    bool reading = false;
+    uint32_t quiet_ms = 0;
 
     // New reader activity keeps priority even after a stalled job's deadline.
     const char *delay(bool within_budget, bool startup) const {

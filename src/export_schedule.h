@@ -233,6 +233,27 @@ struct Coordinator {
         return activity.foreground(!startup_until || int32_t(startup_until - now) > 0);
     }
 
+    // A queued report with no reader must not extend the recording's
+    // deadline. Keep real readers, live traffic and recording ahead of it.
+    bool can_start(const Request &request, TaskCoordination::ExportConditions state,
+                   uint32_t now, uint32_t *wait_ms = nullptr) const {
+        auto &reports = state.tasks.reports;
+        if (request.kind == RequestKind::PostTherapy && reports.foreground_pending) {
+            const uint32_t elapsed = now - request.queued_ms;
+            if (reports.reading) return false;
+            if (elapsed < TaskCoordination::ReportSettleMs) {
+                if (wait_ms) *wait_ms = std::min(*wait_ms, TaskCoordination::ReportSettleMs - elapsed);
+                return false;
+            }
+            if (reports.quiet_ms) {
+                if (wait_ms) *wait_ms = std::min(*wait_ms, reports.quiet_ms);
+                return false;
+            }
+            reports.foreground_pending = false;
+        }
+        return can_start(request.priority, state, now, wait_ms);
+    }
+
     // Check at selection and again when the SD owner answers. An explicit
     // request can share the card with report readers. Passive work gives
     // way to OTA, whereas a ready command or retry can interrupt a check.
