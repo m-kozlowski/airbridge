@@ -351,17 +351,6 @@ static bool build_file_spec(size_t index, const Journal &journal,
            static_cast<size_t>(remote_length) < sizeof(file.remote_path);
 }
 
-static bool delay_with_abort(BackgroundOperationControl &operation,
-                             uint32_t delay_ms,
-                             char *error, size_t error_size) {
-    const uint32_t started = millis();
-    while (static_cast<uint32_t>(millis() - started) < delay_ms) {
-        if (!operation_allows(operation, error, error_size)) return false;
-        vTaskDelay(pdMS_TO_TICKS(100));
-    }
-    return true;
-}
-
 static bool status_needs_process(const char *status) {
     return !status || !status[0] || strcasecmp(status, "created") == 0 ||
            strcasecmp(status, "new") == 0 ||
@@ -836,6 +825,18 @@ static const char *log_rejection(const SleepHqImportInfo &info) {
     return reason;
 }
 
+static bool wait_for_next_import_check(Progress &progress, BackgroundOperationControl &operation,
+                                       char *error, size_t error_size) {
+    return network_request(progress, operation, [&] {
+        const uint32_t started = millis();
+        while (static_cast<uint32_t>(millis() - started) < IMPORT_POLL_INTERVAL_MS) {
+            if (!operation_allows(operation, error, error_size)) return false;
+            vTaskDelay(pdMS_TO_TICKS(100));
+        }
+        return true;
+    });
+}
+
 static bool wait_import(SleepHqClient &client, uint32_t id,
                          BackgroundOperationControl &operation, SleepHqImportInfo &info,
                          const char *previous, Progress &progress, ProgressCallback callback,
@@ -879,9 +880,7 @@ static bool wait_import(SleepHqClient &client, uint32_t id,
             set_error(error, error_size, "import_process_timeout");
             return false;
         }
-        if (!network_request(progress, operation, [&] {
-                return delay_with_abort(operation, IMPORT_POLL_INTERVAL_MS, error, error_size);
-            })) return false;
+        if (!wait_for_next_import_check(progress, operation, error, error_size)) return false;
     }
 }
 
@@ -1221,7 +1220,17 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     } else {
         ++progress.files_skipped;
     }
-    if (!request([&] { return client_.get_import(previous.id, info, &operation); })) return false;
+
+    auto read_status = [&] { return client_.get_import(previous.id, info, &operation); };
+    if (!request(read_status)) return false;
+
+    // A resumed file can still show "created" after SleepHQ accepted process_files.
+    // Confirm that the import is idle before submitting it again.
+    if (found && status_needs_process(info.status)) {
+        if (!wait_for_next_import_check(progress, operation, error, error_size) ||
+            !request(read_status)) return false;
+    }
+
     const auto kind = sleephq_classify_import_status(info.status);
     auto reject = [&] {
         previous.rejected = 1;
@@ -1242,7 +1251,8 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     if (found && kind == SleepHqImportStatusKind::Success) return true;
     char prior[sizeof(info.processed_at)]{};
     copy_cstr(prior, sizeof(prior), info.processed_at);
-    if ((!found || status_needs_process(info.status) || kind == SleepHqImportStatusKind::Failure) &&
+    const bool idle = info.status[0] && status_needs_process(info.status);
+    if ((!found || idle || kind == SleepHqImportStatusKind::Failure) &&
         !request([&] { return submit_process(client_, previous.id, operation); })) return false;
     bool recheck = false;
     if (wait_import(client_, previous.id, operation, info, prior, progress, callback, context,
