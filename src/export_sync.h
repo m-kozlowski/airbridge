@@ -62,6 +62,7 @@ struct RunOutcome {
 struct Status {
     bool supported;
     State state;
+    bool maintenance;
     uint32_t files_seen;
     bool has_files;
     uint32_t files_uploaded;
@@ -75,6 +76,11 @@ struct Status {
     CheckStatus check;
     Backlog backlog;
     uint32_t result_revision;
+
+    bool occupied(bool manual = false) const {
+        return check.state == CheckState::Pending || check.state == CheckState::Working ||
+            ((state == State::Pending || state == State::Working) && !(manual && maintenance));
+    }
 
     bool bind_results(uint32_t revision) {
         if (result_revision == revision) return false;

@@ -138,7 +138,7 @@ struct EngineAdapter {
     // Called on the worker with no SD grant. Must be idempotent.
     void (*release_inventory)() = nullptr;
 
-    void set_state(State state, const char *error = nullptr) const;
+    void set_state(State state, const char *error = nullptr, bool maintenance = false) const;
 
     struct Settings {
         uint32_t revision;

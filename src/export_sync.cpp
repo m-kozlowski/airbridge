@@ -224,10 +224,11 @@ static void publish_activity(Engine engine, const char *phase, const char *wait,
     publish_change();
 }
 
-void EngineAdapter::set_state(State state, const char *error) const {
+void EngineAdapter::set_state(State state, const char *error, bool maintenance) const {
     auto &out = published.value;
     portENTER_CRITICAL(published.mux);
     __atomic_store_n(&out.state, state, __ATOMIC_RELEASE);
+    if (state != State::Working) out.maintenance = maintenance;
     if (state == State::Pending) out.activity = {};
     if (error) copy_text(out.last_error, sizeof(out.last_error), error);
     else if (state != State::Error) out.last_error[0] = 0;
@@ -244,6 +245,7 @@ static void settle_request(const Request &request) {
         progress.active = false;
     }
     portENTER_CRITICAL(engine.published.mux);
+    engine.published.value.maintenance = false;
     if (engine.published.value.state == State::Pending) engine.published.value.state = State::Idle;
     portEXIT_CRITICAL(engine.published.mux);
     publish_change();
@@ -482,11 +484,9 @@ struct OximetryQueue {
 };
 static OximetryQueue ox_queue;
 
-static bool occupied(const EngineAdapter &engine) {
+static bool occupied(const EngineAdapter &engine, bool manual = false) {
     portENTER_CRITICAL(engine.published.mux);
-    const auto &status = engine.published.value;
-    const bool taken = status.state == State::Pending || status.state == State::Working ||
-        status.check.state == CheckState::Pending || status.check.state == CheckState::Working;
+    const bool taken = engine.published.value.occupied(manual);
     portEXIT_CRITICAL(engine.published.mux);
     return taken;
 }
@@ -1457,7 +1457,7 @@ struct Dispatcher {
                 *published.imports = {};
             portEXIT_CRITICAL(published.mux);
             begin_export_progress(selected).queued = true;
-            engine.set_state(State::Pending);
+            engine.set_state(State::Pending, nullptr, request.kind == RequestKind::Maintenance);
         }
         const auto state = TaskCoordination::conditions();
         publish_slots(state);
@@ -1643,12 +1643,12 @@ struct Dispatcher {
         }
     }
 
-    const Operation *checkpoint() const {
-        const auto &active = transfers[size_t(running)];
+    const Operation *checkpoint(const TransferSlot &active) const {
         const auto &run = active.context;
-        if (!active.cursor || run.off_card || run.awaiting_sd || run.reply_ready ||
-            !active.cursor->can_yield_to_peer()) return nullptr;
-        return engine_adapter(running)->operations.find(active.request.action, active.request.kind);
+        if (run.off_card || run.awaiting_sd || run.reply_ready) return nullptr;
+        if (!active.cursor && active.request.kind != RequestKind::Maintenance) return nullptr;
+        if (active.cursor && !active.cursor->can_yield_to_peer()) return nullptr;
+        return engine_adapter(active.request.engine)->operations.find(active.request.action, active.request.kind);
     }
 
     bool accept_command(const Operation *active) {
@@ -1656,12 +1656,19 @@ struct Dispatcher {
         for (const auto &engine : engines) {
             const size_t i = size_t(engine.id);
             auto queue = request_queues[i];
-            if (transfers[i].pending || !xQueuePeek(queue, &command, 0)) continue;
-            if (active) {
-                const auto *incoming = engine.operations.find(command.action, command.kind);
-                if (!incoming || !active->yields_to(*incoming)) continue;
+            auto &slot = transfers[i];
+            if (slot.pending && slot.request.kind != RequestKind::Maintenance) continue;
+            if (!xQueuePeek(queue, &command, 0)) continue;
+            const auto *incoming = engine.operations.find(command.action, command.kind);
+            if (!incoming || (active && !active->yields_to(*incoming))) continue;
+            if (slot.pending) {
+                const auto *scheduled = checkpoint(slot);
+                if (!scheduled || !scheduled->yields_to(*incoming)) continue;
             }
             if (!xQueueReceive(queue, &command, 0)) continue;
+            // Only a scheduled walk can surrender its own slot. It becomes
+            // eligible again after a fresh quiet interval.
+            if (slot.pending) discard(slot);
             submit(command);
             if (command.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
             if (command.kind == RequestKind::Manual) TaskCoordination::runtime.dequeue_manual();
@@ -1674,7 +1681,7 @@ struct Dispatcher {
         if (TaskCoordination::media_release.load()) release_media();
         const Operation *active = nullptr;
         if (running != Engine::Count) {
-            active = checkpoint();
+            active = checkpoint(transfers[size_t(running)]);
             if (!active || (!active->preemptible && active->exclusive) ||
                 !current(transfers[size_t(running)])) return advance();
         }
@@ -1686,7 +1693,7 @@ struct Dispatcher {
             }
         }
         if (accept_command(active)) {
-            if (active) park(transfers[size_t(running)], "export_queue");
+            if (active && running != Engine::Count) park(transfers[size_t(running)], "export_queue");
             return;
         }
 
@@ -1872,6 +1879,7 @@ void therapy_started() {
     for (const auto &engine : engines) {
         portENTER_CRITICAL(engine.published.mux);
         const CheckStatus check = engine.published.value.check;
+        engine.published.value.maintenance = false;
         if (engine.published.value.state == State::Pending || engine.published.value.state == State::Working)
             engine.published.value.state = State::Idle;
         portEXIT_CRITICAL(engine.published.mux);
@@ -2082,7 +2090,8 @@ const char *action_blocked(Engine id, Action action) {
     const auto *engine = engine_adapter(id);
     if (!engine) return "invalid_engine";
     const auto settings = engine->settings();
-    return action_reason(*engine, action, TaskCoordination::conditions(), settings.enabled, settings.configured, occupied(*engine));
+    return action_reason(*engine, action, TaskCoordination::conditions(), settings.enabled,
+                         settings.configured, occupied(*engine, true));
 }
 
 static const char *backlog_state(const Backlog &backlog, bool configured) {
@@ -2112,7 +2121,7 @@ void Snapshot::capture() {
         target.enabled = cfg.*engine.enabled;
         target.automatic = cfg.*engine.automatic;
         target.configured = engine.configured(cfg);
-        const bool taken = occupied(engine);
+        const bool taken = target.status.occupied(true);
         target.sync_blocked = action_reason(engine, Action::Sync, conditions, target.enabled, target.configured, taken);
         target.check_blocked = action_reason(engine, Action::Check, conditions, target.enabled, target.configured, taken);
         target.backlog_state = backlog_state(target.status.backlog, target.configured);
