@@ -138,8 +138,8 @@ public:
 private:
     static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8, Live = 16, Recording = 32;
 
-    // The upper bits count entries in the four-place export queue plus
-    // a producer between reservation and send.
+    // The upper bits count queued destinations, including reservations
+    // held by the producer before it hands work to each queue.
     static constexpr uint32_t PostSlots = 64, QueuedPost = 128;
     static constexpr uint32_t PostTherapy = PostSlots | ~(QueuedPost - 1);
 

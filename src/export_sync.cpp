@@ -42,7 +42,16 @@ namespace Worker {
 constexpr uint16_t EXPORT_TASK_STACK = 12 * 1024;
 static_assert(sizeof(InventoryWalk) <= 3008, "Recheck the suspended inventory memory budget");
 
-static QueueHandle_t request_queue = nullptr;
+static QueueHandle_t request_queues[size_t(Engine::Count)]{};
+static std::atomic<bool> queues_ready{false};
+
+static bool commands_waiting() {
+    if (!queues_ready) return false;
+    for (auto queue : request_queues)
+        if (queue && uxQueueMessagesWaiting(queue)) return true;
+    return false;
+}
+
 static TaskHandle_t export_task_handle = nullptr;
 SdStorage::Session storage;
 static volatile uint32_t abort_generation = 1;
@@ -106,11 +115,7 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
     if (!rule) return false;
     selected = request;
     selected.priority = rule->priority;
-    if (request.kind == RequestKind::PostTherapy) {
-        if (request.engine != Engine::Count && request.engine != engine.id) return false;
-        if (!engine.accepts_post(request.entry, &selected.config_revision)) return false;
-    } else if (request.engine != engine.id) return false;
-    selected.engine = engine.id;
+    if (request.engine != engine.id) return false;
     return coordinator.backfill[size_t(engine.id)].allows(engine.schedule, selected.kind, selected.config_revision);
 }
 
@@ -191,12 +196,6 @@ static bool generation_aborted(uint32_t generation) {
 bool request_aborted(const Request &request) {
     if (generation_aborted(request.generation)) return true;
     if (request.action != Action::Check && request.mount != SdStorage::mount_revision()) return true;
-    if (request.kind == RequestKind::PostTherapy && request.engine == Engine::Count) {
-        for (const auto &engine : engines) {
-            if (engine.accepts_post(request.entry)) return false;
-        }
-        return true;
-    }
     const auto *engine = engine_adapter(request.engine);
     return !engine || Config::revision(engine->section) != request.config_revision;
 }
@@ -237,18 +236,16 @@ void EngineAdapter::set_state(State state, const char *error) const {
 }
 
 static void settle_request(const Request &request) {
-    for (const auto &engine : engines) {
-        if (request.engine != Engine::Count && request.engine != engine.id) continue;
-        auto &progress = export_progress[size_t(engine.id)];
-        if (progress.queued && progress.queued_ms == request.queued_ms &&
-            progress.generation == request.generation) {
-            progress.queued = false;
-            progress.active = false;
-        }
-        portENTER_CRITICAL(engine.published.mux);
-        if (engine.published.value.state == State::Pending) engine.published.value.state = State::Idle;
-        portEXIT_CRITICAL(engine.published.mux);
+    const auto &engine = *engine_adapter(request.engine);
+    auto &progress = export_progress[size_t(engine.id)];
+    if (progress.queued && progress.queued_ms == request.queued_ms &&
+        progress.generation == request.generation) {
+        progress.queued = false;
+        progress.active = false;
     }
+    portENTER_CRITICAL(engine.published.mux);
+    if (engine.published.value.state == State::Pending) engine.published.value.state = State::Idle;
+    portEXIT_CRITICAL(engine.published.mux);
     publish_change();
 }
 
@@ -309,7 +306,7 @@ static TaskCoordination::ExportConditions scheduling_conditions() {
 bool resume_export_storage(const Request *request, RunContext &run) {
     const auto cancelled = [&] {
         if (request) return request_aborted(*request);
-        return TaskCoordination::runtime.activity().background_paused() || uxQueueMessagesWaiting(request_queue) ||
+        return TaskCoordination::runtime.activity().background_paused() || commands_waiting() ||
                generation_aborted(run.generation) || Config::revision(run.section) != run.config_revision ||
                !AirSenseState::device_standby();
     };
@@ -797,7 +794,7 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
         if (changed || !catalog.ready || pass.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
             return interrupted();
     } else if (!changed) return true;
-    if (uxQueueMessagesWaiting(request_queue) || !catalog.ready ||
+    if (commands_waiting() || !catalog.ready ||
         !AirSenseState::device_standby()) return pass.active ? interrupted() : true;
     if (!storage.begin()) return false;
     if (TaskCoordination::runtime.activity().background_paused()) return interrupted();
@@ -866,7 +863,7 @@ static bool refresh_catalog(CatalogTargets targets, CatalogPass &pass) {
         if (progress.sample(millis(), i, rate))
             Log::logf(CAT_EXPORT, LOG_INFO, "backlog sessions=%u/%u rate=%u sessions/h\n",
                       progress.frontier, catalog.entries, rate);
-        if (uxQueueMessagesWaiting(request_queue) || TaskCoordination::runtime.activity().background_paused())
+        if (commands_waiting() || TaskCoordination::runtime.activity().background_paused())
             return interrupted();
         if (run_aborted(&run)) {
             observations.close();
@@ -1365,27 +1362,21 @@ struct Dispatcher {
         if (generation_aborted(request.generation)) return;
         coordinator.idle = coordinator.maintenance_idle = false;
         if (request.action != Action::Check) request_backlog_refresh();
-        for (const auto &engine : engines) {
-            if (request.engine != Engine::Count && request.engine != engine.id) continue;
-            auto &slot = transfers[size_t(engine.id)];
-            Request selected;
-            if (!select_export_request(request, engine, selected)) {
-                if (request.action == Action::Check) {
-                    set_check(engine.id, request.generation, CheckState::NotRun, request.config_revision);
-                } else {
-                    selected = request;
-                    selected.engine = engine.id;
-                    settle_request(selected);
-                }
-                continue;
-            }
-            slot.request = selected;
-            slot.queued = millis();
-            slot.pending = true;
-            if (selected.action != Action::Check) {
-                begin_export_progress(selected).queued = true;
-                engine.set_state(State::Pending);
-            }
+        const auto &engine = *engine_adapter(request.engine);
+        auto &slot = transfers[size_t(engine.id)];
+        Request selected;
+        if (request_aborted(request) || !select_export_request(request, engine, selected)) {
+            if (request.action == Action::Check)
+                set_check(engine.id, request.generation, CheckState::NotRun, request.config_revision);
+            else settle_request(request);
+            return;
+        }
+        slot.request = selected;
+        slot.queued = millis();
+        slot.pending = true;
+        if (selected.action != Action::Check) {
+            begin_export_progress(selected).queued = true;
+            engine.set_state(State::Pending);
         }
         const auto state = export_conditions();
         if (request.kind == RequestKind::PostTherapy) publish_post(state);
@@ -1558,19 +1549,20 @@ struct Dispatcher {
 
     bool accept_command(const Operation *active) {
         Request command;
-        if (!xQueuePeek(request_queue, &command, 0)) return false;
-        for (const auto &slot : transfers) {
-            if (slot.pending && (command.engine == Engine::Count || slot.request.engine == command.engine))
-                return false;
+        for (const auto &engine : engines) {
+            const size_t i = size_t(engine.id);
+            auto queue = request_queues[i];
+            if (transfers[i].pending || !xQueuePeek(queue, &command, 0)) continue;
+            if (active) {
+                const auto *incoming = engine.operations.find(command.action, command.kind);
+                if (!incoming || !active->yields_to(*incoming)) continue;
+            }
+            if (!xQueueReceive(queue, &command, 0)) continue;
+            submit(command);
+            if (command.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
+            return true;
         }
-        if (active) {
-            const auto *incoming = engine_adapter(command.engine)->operations.find(command.action, command.kind);
-            if (!incoming || !active->yields_to(*incoming)) return false;
-        }
-        if (!xQueueReceive(request_queue, &command, 0)) return false;
-        submit(command);
-        if (command.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
-        return true;
+        return false;
     }
 
     void turn() {
@@ -1650,7 +1642,7 @@ struct Dispatcher {
         if (changed) recount = true;
         if (active) return;
         if (chosen && (!recount || chosen->request.priority < Priority::Idle || startup ||
-                       uxQueueMessagesWaiting(request_queue))) {
+                       commands_waiting())) {
             recount = false;
             next = (size_t(chosen->request.engine) + 1) % size_t(Engine::Count);
             awaiting_grant = false;
@@ -1671,7 +1663,7 @@ struct Dispatcher {
         }
         if (!deferred) {
             const bool counted = refresh_inventories(catalog_deferred);
-            if (uxQueueMessagesWaiting(request_queue) && accept_command(nullptr)) return;
+            if (commands_waiting() && accept_command(nullptr)) return;
             if (recount && (counted || catalog_deferred)) {
                 recount = false;
                 return;
@@ -1684,7 +1676,7 @@ struct Dispatcher {
                 coordinator.maintenance_idle = false;
                 return;
             }
-            if (!counted || coordinator.has_backfill(engines) || uxQueueMessagesWaiting(request_queue))
+            if (!counted || coordinator.has_backfill(engines) || commands_waiting())
                 coordinator.maintenance_idle = false;
             else if (!pending && take_maintenance(request, wait_ms)) return submit(request);
         }
@@ -1717,35 +1709,46 @@ const char *state_name(State value) {
 }
 
 void init() {
-    if (request_queue || !SdStorage::mounted()) return;
-    request_queue = xQueueCreate(4, sizeof(Request));
+    if (queues_ready || !SdStorage::mounted()) return;
+    for (auto &queue : request_queues) {
+        queue = xQueueCreate(4, sizeof(Request));
+        if (!queue) break;
+    }
+    const bool allocated = request_queues[size_t(Engine::Count) - 1];
     schedule_destinations(true);
     BaseType_t created = pdFAIL;
-    if (request_queue && aircannect::Memory::psram_available()) {
+    if (allocated && aircannect::Memory::psram_available()) {
         created = xTaskCreatePinnedToCoreWithCaps(
             export_task, "export", EXPORT_TASK_STACK, nullptr, 1,
             &export_task_handle, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
-    if (request_queue && created != pdPASS) {
+    if (allocated && created != pdPASS) {
         export_task_handle = nullptr;
         created = xTaskCreatePinnedToCore(
             export_task, "export", EXPORT_TASK_STACK, nullptr, 1,
             &export_task_handle, 0);
     }
-    if (!request_queue || created != pdPASS) {
+    if (created != pdPASS) {
+        for (auto &queue : request_queues) {
+            if (queue) vQueueDelete(queue);
+            queue = nullptr;
+        }
         for (const auto &engine : engines)
             engine.set_state(State::Error, "task_initialization_failed");
         Log::logf(CAT_EXPORT, LOG_ERROR, "Task initialization failed\n");
         return;
     }
+    queues_ready = true;
 }
 
 void therapy_started() {
     const uint32_t generation = __atomic_add_fetch(&abort_generation, 1, __ATOMIC_ACQ_REL);
     // Account for each discarded post, including an STR-only request.
     Request dropped;
-    while (request_queue && xQueueReceive(request_queue, &dropped, 0)) {
-        if (dropped.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
+    if (queues_ready) for (auto queue : request_queues) {
+        while (xQueueReceive(queue, &dropped, 0)) {
+            if (dropped.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
+        }
     }
     TaskCoordination::runtime.post_slots(false);
     request_backlog_refresh();
@@ -1762,60 +1765,45 @@ void therapy_started() {
 }
 
 bool request_post_therapy(const EdfCatalog::Entry &entry) {
-    if (!request_queue || AirSenseState::rop() == 1) return false;
+    if (!queues_ready || AirSenseState::rop() == 1) return false;
     Config::Guard guard;
     Request request = {};
     request.mount = SdStorage::mount_revision();
     request.kind = RequestKind::PostTherapy;
-    request.engine = Engine::Count;
     request.action = Action::Sync;
     request.entry = entry;
     request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
     request.queued_ms = millis();
 
-    // A worker on the other core can finish before xQueueSend returns.
-    // Stage Pending first, leaving live transfers and errors untouched.
-    std::array<State, size_t(Engine::Count)> previous;
-    previous.fill(State::Unsupported);
-    size_t targets = 0;
+    // Config::Guard serializes both producers. Check space for the whole
+    // recording before sending any part of it. Consumers only free space.
+    std::array<bool, size_t(Engine::Count)> targets{};
     for (const auto &engine : engines) {
         if (!engine.accepts_post(entry)) continue;
-        ++targets;
-        if (!entry.file_prefix[0] && targets == 1) {
-            request.engine = engine.id;
-            request.config_revision = Config::revision(engine.section);
-        }
+        const size_t i = size_t(engine.id);
+        if (!uxQueueSpacesAvailable(request_queues[i])) return false;
+        targets[i] = true;
+    }
+    for (bool target : targets) if (target) TaskCoordination::runtime.queue_post();
+
+    for (const auto &engine : engines) {
+        const size_t i = size_t(engine.id);
+        if (!targets[i]) continue;
+        request.engine = engine.id;
+        request.config_revision = Config::revision(engine.section);
         auto &state = engine.published.value.state;
         portENTER_CRITICAL(engine.published.mux);
         if ((state == State::Idle || state == State::Disabled) &&
-            request.generation == __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
-            previous[size_t(engine.id)] = state;
-            __atomic_store_n(&state, State::Pending, __ATOMIC_RELEASE);
-        }
-        portEXIT_CRITICAL(engine.published.mux);
-    }
-    if (!targets) return true;
-    if (targets > 1) request.engine = Engine::Count;
-    TaskCoordination::runtime.queue_post();
-    if (!request_aborted(request) && xQueueSend(request_queue, &request, 0) == pdTRUE) {
-        publish_change();
-        TaskCoordination::changed();
-        return true;
-    }
-
-    TaskCoordination::runtime.dequeue_post();
-    for (const auto &engine : engines) {
-        const auto prior = previous[size_t(engine.id)];
-        if (prior == State::Unsupported) continue;
-        auto &state = engine.published.value.state;
-        portENTER_CRITICAL(engine.published.mux);
-        if (state == State::Pending &&
             request.generation == __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
-            __atomic_store_n(&state, prior, __ATOMIC_RELEASE);
+            __atomic_store_n(&state, State::Pending, __ATOMIC_RELEASE);
         portEXIT_CRITICAL(engine.published.mux);
+        if (generation_aborted(request.generation) ||
+            xQueueSend(request_queues[i], &request, 0) != pdTRUE)
+            TaskCoordination::runtime.dequeue_post();
     }
     publish_change();
-    return false;
+    TaskCoordination::changed();
+    return true;
 }
 
 static const char *enqueue_request(Engine id, Action action,
@@ -1824,7 +1812,7 @@ static const char *enqueue_request(Engine id, Action action,
     if (!engine) return "invalid_engine";
     if (!engine->supports(action)) return "unsupported_action";
     const bool check = action == Action::Check;
-    if (!request_queue) return "unavailable";
+    if (!queues_ready) return "unavailable";
     if (AirSenseState::rop() == 1) return "not_idle";
     Request request = {};
     request.mount = SdStorage::mount_revision();
@@ -1839,7 +1827,7 @@ static const char *enqueue_request(Engine id, Action action,
     copy_text(request.to_day, sizeof(request.to_day), to);
     if (check) set_check(id, request.generation, CheckState::Pending, request.config_revision);
     else engine->set_state(State::Pending, nullptr);
-    if (xQueueSend(request_queue, &request, 0) != pdTRUE) {
+    if (xQueueSend(request_queues[size_t(id)], &request, 0) != pdTRUE) {
         if (check) {
             set_check(id, request.generation, CheckState::NotRun, request.config_revision);
         } else engine->set_state(State::Error, "queue_full");
@@ -1908,7 +1896,7 @@ PublicationStamp publication_stamp() {
 }
 
 bool busy() {
-    if (request_queue && uxQueueMessagesWaiting(request_queue)) return true;
+    if (commands_waiting()) return true;
     for (const auto &engine : engines) if (occupied(engine)) return true;
     return false;
 }
@@ -1947,7 +1935,7 @@ static const char *action_reason(const EngineAdapter &engine, Action action,
     if (!engine.supports(action)) return "unsupported_action";
     if (action != Action::Check && !enabled) return "disabled";
     if (auto reason = conditions.blocked(configured)) return reason;
-    if (!request_queue) return "unavailable";
+    if (!queues_ready) return "unavailable";
     return occupied ? "busy" : nullptr;
 }
 

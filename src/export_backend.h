@@ -133,12 +133,10 @@ struct EngineAdapter {
         return {Config::revision(section), cfg.*enabled, cfg.*automatic, configured(cfg)};
     }
 
-    bool accepts_post(const EdfCatalog::Entry &entry, uint32_t *revision = nullptr) const {
+    bool accepts_post(const EdfCatalog::Entry &entry) const {
         if (!supports(Action::Sync, RequestKind::PostTherapy) ||
             (!entry.file_prefix[0] && schedule.post != PostScope::SessionAndStr)) return false;
-        const auto cfg = settings();
-        if (revision) *revision = cfg.revision;
-        return cfg.scheduled();
+        return settings().scheduled();
     }
 
     constexpr bool supports(Action action, RequestKind kind = RequestKind::Manual) const {
