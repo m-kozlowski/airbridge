@@ -198,7 +198,7 @@ public:
     Activity activity() const {
         const auto bits = state.load();
         return {{}, bool(bits & Live), bool(bits & Recording), bool(bits & Transfer),
-                bool(bits & (Demand | Transfer)), bool(bits & Update), bool(bits & Check),
+                bool(bits & ExportDemand), bool(bits & Update), bool(bits & Check),
                 bool(bits & PostTherapy)};
     }
 
@@ -212,6 +212,10 @@ public:
 
     // Reserve before enqueue. A post-therapy sequence defers scheduled
     // checks even between grants, without holding the card or network.
+    void queue_manual() { Guard guard(*this); commit(state + QueuedManual); }
+    void dequeue_manual() { Guard guard(*this); commit(state - QueuedManual); }
+    void manual_slots(bool pending) { flag(ManualSlots, pending); }
+
     void queue_post() { Guard guard(*this); commit(state + QueuedPost); }
     void dequeue_post() { Guard guard(*this); commit(state - QueuedPost); }
     void post_slots(bool pending) { flag(PostSlots, pending); }
@@ -233,7 +237,7 @@ public:
 
     bool try_update(Operation operation) {
         const uint32_t blocked = Update | Transfer | Recording |
-            (operation == Operation::ScheduledCheck ? Demand | Live | PostTherapy : 0u);
+            (operation == Operation::ScheduledCheck ? ExportDemand | Live | PostTherapy : 0u);
         Guard guard(*this);
         if (state & blocked) return false;
         commit(state | Update | (operation == Operation::Firmware ? 0u : Check));
@@ -266,8 +270,12 @@ private:
     };
 
     static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8, Live = 16, Recording = 32;
-    static constexpr uint32_t PostSlots = 64, QueuedPost = 128;
-    static constexpr uint32_t PostTherapy = PostSlots | ~(QueuedPost - 1);
+    // Each queue count has 12 bits. At most four queued commands plus
+    // one producer reservation per destination (8-bit Engine).
+    static constexpr uint32_t PostSlots = 64, ManualSlots = 128;
+    static constexpr uint32_t QueuedPost = 1u << 8, QueuedManual = 1u << 20;
+    static constexpr uint32_t PostTherapy = PostSlots | (QueuedManual - QueuedPost);
+    static constexpr uint32_t ExportDemand = Transfer | Demand | ManualSlots | ~(QueuedManual - 1);
 
     void set(bool &field, bool value) {
         Guard guard(*this);

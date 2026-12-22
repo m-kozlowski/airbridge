@@ -1395,10 +1395,17 @@ struct Dispatcher {
     size_t next = 0, next_inventory = 0;
     bool recount = false;  // Finish counting new recordings before resuming idle work.
 
-    void publish_post(const TaskCoordination::Conditions &state) const {
-        const bool pending = state.can_sync() && std::any_of(std::begin(transfers), std::end(transfers),
-            [](const auto &s) { return s.pending && s.request.kind == RequestKind::PostTherapy; });
-        TaskCoordination::runtime.post_slots(pending);
+    void publish_slots(const TaskCoordination::Conditions &state) const {
+        bool post = false, manual = false;
+        for (const auto &slot : transfers) {
+            if (!slot.pending || !state.can_sync(slot.request.network_only)) continue;
+            post |= slot.request.kind == RequestKind::PostTherapy;
+            // A parked protocol (e.g. SleepHQ waiting for processing)
+            // yields the network. Only reserve through the first grant.
+            manual |= slot.request.kind == RequestKind::Manual && !slot.cursor;
+        }
+        TaskCoordination::runtime.post_slots(post);
+        TaskCoordination::runtime.manual_slots(manual);
     }
 
     void submit(const Request &request) {
@@ -1426,11 +1433,12 @@ struct Dispatcher {
             engine.set_state(State::Pending);
         }
         const auto state = TaskCoordination::conditions();
-        if (request.kind == RequestKind::PostTherapy) publish_post(state);
+        publish_slots(state);
         check_waiting_exports(state);
     }
 
     void release() {
+        publish_slots(TaskCoordination::conditions());
         storage.end();
         TaskCoordination::runtime.end_export();
         awaiting_grant = false;
@@ -1452,9 +1460,7 @@ struct Dispatcher {
             if (!adapter.schedule.retry_pending()) export_progress[size_t(request.engine)].active = false;
             settle_request(request);
         }
-        const bool post = request.kind == RequestKind::PostTherapy;
         slot = {};
-        if (post) publish_post(TaskCoordination::conditions());
         release();
     }
 
@@ -1620,6 +1626,7 @@ struct Dispatcher {
             if (!xQueueReceive(queue, &command, 0)) continue;
             submit(command);
             if (command.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
+            if (command.kind == RequestKind::Manual) TaskCoordination::runtime.dequeue_manual();
             return true;
         }
         return false;
@@ -1648,7 +1655,7 @@ struct Dispatcher {
         uint32_t wait_ms = UINT32_MAX;
         Selection choice{active};
         const auto &state = choice.state;
-        if (!active) publish_post(state);
+        if (!active) publish_slots(state);
         TransferSlot *chosen = nullptr, *network = nullptr;
         bool pending = false;
         const char *preparing_prefix = nullptr;
@@ -1815,9 +1822,11 @@ void therapy_started() {
     if (queues_ready) for (auto queue : request_queues) {
         while (xQueueReceive(queue, &dropped, 0)) {
             if (dropped.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
+            if (dropped.kind == RequestKind::Manual) TaskCoordination::runtime.dequeue_manual();
         }
     }
     TaskCoordination::runtime.post_slots(false);
+    TaskCoordination::runtime.manual_slots(false);
     request_backlog_refresh();
     for (const auto &engine : engines) {
         portENTER_CRITICAL(engine.published.mux);
@@ -1912,7 +1921,9 @@ static const char *enqueue_request(Engine id, Action action,
     copy_text(request.to_day, sizeof(request.to_day), to);
     if (check) set_check(id, request.generation, CheckState::Pending, request.config_revision);
     else engine->set_state(State::Pending, nullptr);
+    TaskCoordination::runtime.queue_manual();
     if (xQueueSend(request_queues[size_t(id)], &request, 0) != pdTRUE) {
+        TaskCoordination::runtime.dequeue_manual();
         if (check) {
             set_check(id, request.generation, CheckState::NotRun, request.config_revision);
         } else engine->set_state(State::Error, "queue_full");
