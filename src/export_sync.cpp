@@ -197,6 +197,7 @@ static bool generation_aborted(uint32_t generation) {
 
 bool request_aborted(const Request &request) {
     if (generation_aborted(request.generation)) return true;
+    if (request.action != Action::Check && request.mount != SdStorage::mount_revision()) return true;
     if (request.kind == RequestKind::PostTherapy && request.engine == Engine::Count) {
         for (const auto &engine : engines) {
             if (engine.accepts_post(request.entry)) return false;
@@ -454,6 +455,7 @@ static bool take_oximetry_request(Request &request, uint32_t &wait_ms) {
         ox_queue.config[i] = config;
         ox_queue.sent[i] = true;
         request = {};
+        request.mount = coordinator.mount;
         request.kind = RequestKind::Oximetry;
         request.engine = engine.id;
         request.action = Action::Sync;
@@ -861,6 +863,7 @@ static RunResult run_logged(const Request &request,
     const auto *retry = engine.schedule.retry;
     const bool supplement = request.kind == RequestKind::Retry && retry && retry->job.supplement;
     const bool success = run(request, context);
+    if (retry && (retry->job.pending || retry->job.blocked)) retry->job.mount = request.mount;
     if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG)
         Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] network without SD=%llums attempt=%lums\n",
             name, (unsigned long long)(context.network_us / 1000), (unsigned long)(millis() - started));
@@ -929,10 +932,11 @@ static void refresh_retries() {
         const auto revision = Config::revision(engine.section);
         const auto &job = retry->job;
         auto &progress = export_progress[size_t(engine.id)];
-        if (job.config_revision != revision) {
+        if (job.config_revision != revision || job.mount != coordinator.mount) {
             progress.active = false;
             const bool failed = job.pending || job.blocked;
             retry->reset(revision);
+            retry->job.mount = coordinator.mount;
             if (failed && __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE) == State::Error)
                 engine.set_state(State::Idle, nullptr);
         }
@@ -954,7 +958,7 @@ static bool take_retry(Request &request, uint32_t &wait_ms) {
             continue;
         }
         const auto settings = engine.settings();
-        if (!engine.supports(job.action) || !settings.enabled || settings.revision != job.config_revision ||
+        if (job.mount != SdStorage::mount_revision() || !engine.supports(job.action) || !settings.enabled || settings.revision != job.config_revision ||
             busy() || !coordinator.can_start(RequestKind::Retry, scheduling_conditions(), millis())) continue;
         if (job.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
             retry.postpone(ExportRetry::HeapCheckMs);
@@ -962,6 +966,7 @@ static bool take_retry(Request &request, uint32_t &wait_ms) {
             continue;
         }
         request = {};
+        request.mount = job.mount;
         request.kind = RequestKind::Retry;
         request.engine = engine.id;
         request.action = job.action;
@@ -1043,10 +1048,20 @@ static bool retire_legacy_receipts() {
 }
 
 static void schedule_destinations(bool startup = false) {
+    // Includes a USB round trip even if the worker missed the unmount.
+    const auto mount = SdStorage::mount_revision();
+    const bool remounted = mount != coordinator.mount;
+    if (remounted) {
+        coordinator.mount = mount;
+        coordinator.idle = false;
+        ox_queue = {};
+        ox_deadline = 0;
+        request_backlog_refresh(true);
+    }
     for (const auto &engine : engines) {
         if (startup) TaskCoordination::watch(engine.section);
         auto &work = coordinator.backfill[size_t(engine.id)];
-        if (!startup && work.revision == Config::revision(engine.section)) continue;
+        if (!startup && !remounted && work.revision == Config::revision(engine.section)) continue;
         const auto settings = engine.settings();
         work = {};
         work.revision = settings.revision;
@@ -1125,6 +1140,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms) {
             continue;
         }
         request = {};
+        request.mount = coordinator.mount;
         request.kind = RequestKind::IdleBackfill;
         request.engine = engine.id;
         request.action = Action::Sync;
@@ -1350,6 +1366,7 @@ bool request_post_therapy(const EdfCatalog::Entry &entry) {
     if (!request_queue || AirSenseState::rop() == 1) return false;
     Config::Guard guard;
     Request request = {};
+    request.mount = SdStorage::mount_revision();
     request.kind = RequestKind::PostTherapy;
     request.engine = Engine::Count;
     request.action = Action::Sync;
@@ -1412,6 +1429,7 @@ static const char *enqueue_request(Engine id, Action action,
     if (check && __atomic_exchange_n(&check_pending, true, __ATOMIC_ACQ_REL))
         return "busy";
     Request request = {};
+    request.mount = SdStorage::mount_revision();
     request.kind = RequestKind::Manual;
     request.engine = id;
     request.action = action;

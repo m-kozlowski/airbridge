@@ -17,6 +17,7 @@ enum class RequestKind : uint8_t {
 };
 
 struct Request {
+    uint32_t mount;
     RequestKind kind;
     Engine engine;
     Action action;
@@ -38,6 +39,7 @@ struct ExportRetry {
     static constexpr uint32_t HeapCheckMs = 10000;
 
     uint32_t config_revision;
+    uint32_t mount;
     uint32_t due_ms;
     uint8_t attempt;
     bool waiting_for_heap;
@@ -152,6 +154,7 @@ struct IdleBackfill {
 // wakes it or how many destinations are enabled.
 struct Coordinator {
     IdleBackfill backfill[size_t(Engine::Count)]{};
+    uint32_t mount = 0;
     uint32_t startup_until = 0;
     uint32_t idle_since = 0;
     bool idle = false;

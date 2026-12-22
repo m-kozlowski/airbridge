@@ -118,7 +118,7 @@ void set_sleephq_retry(uint32_t delay_ms = 0) {
 }
 
 void reset_sleephq_retry(uint32_t revision) {
-    if (sleephq_retry.config_revision != revision) {
+    if (sleephq_retry.config_revision != revision || sleephq_retry.mount != SdStorage::mount_revision()) {
         portENTER_CRITICAL(&sleephq_status_mux);
         sleephq_status.failed_days = 0;
         sleephq_status.first_failed_day[0] = 0;
@@ -130,6 +130,7 @@ void reset_sleephq_retry(uint32_t revision) {
     }
     sleephq_retry = {};
     sleephq_retry.config_revision = revision;
+    sleephq_retry.mount = SdStorage::mount_revision();
     set_sleephq_retry();
 }
 
