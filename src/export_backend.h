@@ -67,10 +67,13 @@ struct TransferSteps {
     virtual Step step() = 0;
     // A peer may take over only between complete operations. Forced
     // suspension and cancellation do not consult this checkpoint.
-    virtual bool can_yield_to_peer() const { return false; }
+    virtual bool durable_state_pending() const { return false; }
+    virtual bool between_operations() const { return false; }
+    bool can_yield_to_peer() const { return !durable_state_pending() && between_operations(); }
     virtual bool pause() = 0;
     virtual void release_transport() {}
     uint32_t wait_ms = 0;
+    virtual const char *wait_reason() const { return "deferred"; }
     virtual bool finish(bool success) = 0;
 
     static void *operator new(size_t size, const std::nothrow_t &) noexcept;
@@ -155,6 +158,11 @@ struct EngineAdapter {
         return operations.find(action, kind) != nullptr;
     }
 
+    constexpr bool network_only(Action action, RequestKind kind = RequestKind::Manual) const {
+        const auto *rule = operations.find(action, kind);
+        return rule && rule->network_only;
+    }
+
     constexpr bool valid() const {
         const auto check = supports(Action::Check) || supports(Action::Check, RequestKind::Startup);
         if (check != bool(check_connection) ||
@@ -170,7 +178,9 @@ struct EngineAdapter {
                 return false;
             if (maintenance && (rule.action != Action::Sync || !rule.preemptible || rule.accepts_range))
                 return false;
-            if (rule.action == Action::Check && rule.accepts_range) return false;
+            if (rule.action == Action::Check && (rule.accepts_range || !rule.network_only)) return false;
+            if (rule.network_only && (rule.reason == RequestKind::PostTherapy ||
+                                      rule.reason == RequestKind::Oximetry)) return false;
         }
         return true;
     }

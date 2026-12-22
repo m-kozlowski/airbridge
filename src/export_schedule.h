@@ -28,12 +28,13 @@ struct Operation {
     bool preemptible = false;
     bool exclusive = true;
     uint32_t interval_ms = 0;
+    bool network_only = action == Action::Check;
 
     // Both operations must allow sharing to alternate at equal priority.
     // The active protocol can still veto a switch until its next checkpoint.
     constexpr bool yields_to(const Operation &incoming) const {
         return (preemptible && incoming.priority < priority) ||
-               (!exclusive && !incoming.exclusive);
+               (incoming.priority == priority && !exclusive && !incoming.exclusive);
     }
 };
 
@@ -66,6 +67,7 @@ struct Request {
     uint32_t queued_ms;
     char from_day[9];
     char to_day[9];
+    bool network_only;
 };
 
 // Compare both admitted and newly due operations before consuming any
@@ -267,15 +269,20 @@ struct Coordinator {
             }
             reports.foreground_pending = false;
         }
-        return can_start(request.priority, state, now, wait_ms);
+        return can_start(request.priority, state, now, wait_ms, request.network_only);
+    }
+
+    bool can_start(const Operation &rule, const TaskCoordination::Conditions &state,
+                   uint32_t now, uint32_t *wait_ms) const {
+        return can_start(rule.priority, state, now, wait_ms, rule.network_only);
     }
 
     // Check at selection and again when the SD owner answers. An explicit
     // request can share the card with report readers. Passive work gives
     // way to OTA, whereas a ready command or retry can interrupt a check.
     bool can_start(Priority priority, const TaskCoordination::Conditions &state,
-                   uint32_t now, uint32_t *wait_ms = nullptr) const {
-        if (!state.can_sync()) return false;
+                   uint32_t now, uint32_t *wait_ms = nullptr, bool network_only = false) const {
+        if (!state.can_sync(network_only)) return false;
         if (priority == Priority::Interactive) return true;
         constexpr uint32_t settle_ms = 15000;
         if (state.online_ms < settle_ms) {
@@ -287,9 +294,9 @@ struct Coordinator {
         if (state.tasks.updating) return false;
         if (priority == Priority::Maintenance) {
             const auto &reports = state.tasks.reports;
-            return !state.readers && !reports.background && !reports.recent_request;
+            return (network_only || !state.readers) && !reports.background && !reports.recent_request;
         }
-        return priority != Priority::Idle || !state.readers;
+        return priority != Priority::Idle || network_only || !state.readers;
     }
 
     // A report can publish Ready between GC turns. Wait for actual work

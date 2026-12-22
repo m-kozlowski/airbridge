@@ -534,10 +534,11 @@ struct SmbTransfer final : TransferSteps {
 
     ~SmbTransfer() override { release_transport(); }
 
-    bool can_yield_to_peer() const override {
-        // The next local step commits the last session or oximetry file.
-        if ((session && index == SessionFiles) || (!uploading && !recordings.selected.local.empty()))
-            return false;
+    bool durable_state_pending() const override {
+        return (session && index == SessionFiles) || (!uploading && !recordings.selected.local.empty());
+    }
+
+    bool between_operations() const override {
         return !closing && file.phase == SmbFile::Phase::Inspect;
     }
 

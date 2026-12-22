@@ -186,11 +186,13 @@ struct Conditions {
     uint32_t online_ms = UINT32_MAX, network_generation = 0;
 
     bool network_ready() const { return standby && online && !tasks.foreground(false); }
-    bool can_sync() const { return network_ready() && local && mounted; }
+    bool can_sync(bool network_only = false) const {
+        return network_ready() && local && (network_only || mounted);
+    }
 
-    const char *blocked(bool configured) const {
+    const char *blocked(bool configured, bool network_only = false) const {
         if (!local) return "usb_storage_active";
-        if (!mounted) return "sd_unavailable";
+        if (!network_only && !mounted) return "sd_unavailable";
         if (!configured) return "not_configured";
         if (!standby) return "not_idle";
         if (tasks.foreground(false)) return "busy";

@@ -285,9 +285,9 @@ struct SleepHqTransfer final : TransferSteps {
 
     void release_transport() override { sync.release_transport(); }
 
-    bool can_yield_to_peer() const override {
-        return !progress.waiting_sd && !sync.upload_active();
-    }
+    bool durable_state_pending() const override { return progress.waiting_sd; }
+    bool between_operations() const override { return !sync.upload_active(); }
+    const char *wait_reason() const override { return "import_status"; }
 
     bool pause() override {
         receipts.clear();
