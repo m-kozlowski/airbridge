@@ -25,11 +25,21 @@ struct RootFileState {
 };
 
 struct SmbInventory final : MonthlyTarget {
-    SmbConfig config{};
+    // Oximetry starts after the last CPAP receipt and root check. Only
+    // the account hash is needed from then on, including after a yield.
+    struct Cpap {
+        SmbConfig config{};
+        RootFileState root;
+    };
+    static_assert(sizeof(OxiExport::SmbListings) <= sizeof(Cpap));
+    // Keep the 8-byte aligned union after the cursor to fit InventoryWalk.
     OxiExport::SmbCursor cursor;
-    RootFileState root;
+    union {
+        Cpap cpap;
+        OxiExport::SmbListings listings;
+    };
     unsigned root_index = 0, pending = 0;
-    SmbInventory() : MonthlyTarget(Engine::Smb) {}
+    SmbInventory() : MonthlyTarget(Engine::Smb), cpap{} {}
 
     bool configure() override;
 

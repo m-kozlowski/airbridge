@@ -164,26 +164,72 @@ bool names(const std::string &path, Items<T> &items, bool dirs, Accept accept,
     return (inherited || owned.acquire()) && names(inherited ? *inherited : owned, path, items, dirs, accept, capacity_failed, only);
 }
 
+// Only the active branch survives a yield. A list that does not fit is
+// read normally on the next turn. Never save a prefix or an SD handle.
+template<size_t Limit, size_t Width>
+struct SavedNames {
+    static_assert(Limit <= UINT8_MAX);
+    char text[Limit][Width];
+    uint8_t count = 0;
+};
+
+template<class T, size_t N, size_t W, class Read>
+bool list_names(Items<T> &items, SavedNames<N,W> *saved, Read read) {
+    static_assert(W <= sizeof(T::text));
+    if (saved && saved->count) {
+        for (size_t i = 0; i < saved->count; ++i) {
+            T item{};
+            strlcpy(item.text, saved->text[i], sizeof(item.text));
+            if (!items.push(item)) return false;
+        }
+        return true;
+    }
+    if (!read()) return false;
+    if (saved && items.count <= N) {
+        for (size_t i = 0; i < items.count; ++i)
+            if (strlcpy(saved->text[i], items.p[i].text, W) >= W) return true;
+        saved->count = items.count;
+    }
+    return true;
+}
+
+struct CalendarCursor {
+    SavedNames<8,5> years;
+    SavedNames<12,3> months;
+    struct Day { uint32_t date, revision; };
+    Day days[31];
+    uint8_t count = 0;
+};
+
 // Calendar traversal closes each listing before descending or calling an
 // owner. The largest list is one month, independent of history length.
 template<class Visit>
 bool calendar_months(const std::string &root, bool sorted, bool *capacity_failed, Visit visit,
-                     const Session *inherited = nullptr, uint32_t first_date = 0) {
+                     const Session *inherited = nullptr, uint32_t first_date = 0,
+                     CalendarCursor *saved = nullptr) {
     Items<Name> years;
-    if (!names(root, years, true, [](auto n) { return digits(n, 4); }, capacity_failed, "", inherited)) return false;
-    if (sorted) sort_names(years);
+    auto list = [&](const std::string &dir, Items<Name> &items, auto *slot, size_t width) {
+        return list_names(items, slot, [&] {
+            if (!names(dir, items, true, [=](auto n) { return digits(n, width); }, capacity_failed, "", inherited))
+                return false;
+            if (sorted) sort_names(items);
+            return true;
+        });
+    };
+    if (!list(root, years, saved ? &saved->years : nullptr, 4)) return false;
     for (size_t y = 0; y < years.count; ++y) {
         if (first_date && unsigned(atoi(years.p[y].text)) < first_date / 10000) continue;
         const auto year = root + "/" + years.p[y].text;
         Items<Name> months;
-        if (!names(year, months, true, [](auto n) { return digits(n, 2); }, capacity_failed, "", inherited)) return false;
-        if (sorted) sort_names(months);
+        if (!list(year, months, saved ? &saved->months : nullptr, 2)) return false;
         for (size_t m = 0; m < months.count; ++m) {
             const auto month = year + "/" + months.p[m].text;
             const uint32_t ym = atoi(years.p[y].text)*100 + atoi(months.p[m].text);
             if (ym >= first_date / 100 && !visit(month, ym)) return false;
         }
+        if (saved) saved->months.count = 0;
     }
+    if (saved) saved->years.count = 0;
     return true;
 }
 
@@ -204,7 +250,7 @@ bool clock_files(const std::string &root, bool sorted, bool *capacity_failed, Vi
 template<class Visit>
 bool recording_days_with_revisions(const std::string &root, const char *day,
                                     bool *capacity_failed, Visit visit, const Session *inherited = nullptr,
-                                    uint32_t first_date = 0) {
+                                    uint32_t first_date = 0, CalendarCursor *saved = nullptr) {
     if (*day) {
         Turn owned;
         const Session &sd = inherited ? *inherited : owned;
@@ -222,7 +268,16 @@ bool recording_days_with_revisions(const std::string &root, const char *day,
     return calendar_months(root,true,capacity_failed,[&](const auto &month,uint32_t ym) {
         struct Date {char text[9]{}; bool directory=false; uint32_t revision=0;};
         Items<Date> dates;
-        {
+        const bool resumed = saved && saved->count;
+        if (resumed) {
+            for (size_t i = 0; i < saved->count; ++i) {
+                Date date{};
+                snprintf(date.text, sizeof(date.text), "%08u", unsigned(saved->days[i].date));
+                date.directory = true;
+                date.revision = saved->days[i].revision;
+                if (!dates.push(date, capacity_failed)) return false;
+            }
+        } else {
             Turn owned;
             const Session &sd = inherited ? *inherited : owned;
             if ((!inherited && !owned.acquire()) || !entries(sd,month,[&](const Reader::Entry &e) {
@@ -238,19 +293,30 @@ bool recording_days_with_revisions(const std::string &root, const char *day,
                 return dates.push(date,capacity_failed);
             })) return false;
         }
-        if (dates.count>1) std::sort(dates.p,dates.p+dates.count,[](const Date &a,const Date &b) {
+        if (!resumed && dates.count>1) std::sort(dates.p,dates.p+dates.count,[](const Date &a,const Date &b) {
             const int order=strcmp(a.text,b.text);
             return order ? order<0 : a.directory>b.directory;
         });
+        // After the first deferred day, copy the remaining dates and their
+        // paired markers without invoking the visitor again.
+        if (saved) saved->count = 0;
         for (size_t i=0;i<dates.count;++i) {
             const auto &d=dates.p[i];
             if (!d.directory || (first_date && strtoul(d.text,nullptr,10) < first_date)) continue;
             const auto revision=i+1<dates.count && !strcmp(d.text,dates.p[i+1].text)
-                ? dates.p[i+1].revision : 0;
-            if (!visit(d.text,revision)) return false;
+                ? dates.p[i+1].revision : d.revision;
+            if (!saved || !saved->count) {
+                if (visit(d.text,revision)) continue;
+                if (!saved) return false;
+            }
+            if (saved->count == std::size(saved->days)) {
+                saved->count = 0;
+                return false;
+            }
+            saved->days[saved->count++] = {uint32_t(strtoul(d.text, nullptr, 10)), revision};
         }
-        return true;
-    }, inherited, first_date);
+        return !saved || !saved->count;
+    }, inherited, first_date, saved);
 }
 
 template<class Visit>

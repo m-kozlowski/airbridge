@@ -297,6 +297,12 @@ public:
     }
 };
 
+struct SmbListings {
+    OxiArchive::SavedNames<3,33> sources;
+    OxiArchive::CalendarCursor calendar;
+    OxiArchive::SavedNames<3,41> files;
+};
+
 // A deferred visitor leaves its day uncommitted. Resume with fresh
 // file stamps and receipts on that day, without retaining an SD reader.
 struct SmbCursor {
@@ -316,7 +322,8 @@ struct SmbCursor {
 
 template<class Visit, class Stop>
 bool walk_smb(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop,
-              SmbCursor *resume = nullptr, ExportSync::LocalBudget *budget = nullptr) {
+              SmbCursor *resume = nullptr, ExportSync::LocalBudget *budget = nullptr,
+              SmbListings *saved = nullptr) {
     using namespace OxiArchive;
     SmbCursor local;
     auto &cursor = resume ? *resume : local;
@@ -333,6 +340,10 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
     ExportRecords::Batch receipts(sd);
     auto &month = progress->month;
     auto walk_day=[&](const Day &day) {
+        if (budget && !budget->left) {
+            budget->more = true;
+            return false;
+        }
         const std::string source=day.source;
         char number[9]; snprintf(number,sizeof(number),"%08u",unsigned(day.date));
         const std::string date=number, dir=OximetryCsv::source_day(source,date);
@@ -340,7 +351,9 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
         if (stop()) return false;
         struct Filename { char text[41]; };
         Items<Filename> files;
-        if (!names(sd,dir,files,false,[&](auto n) { return recording(source,date,n)!=Kind::Other; })) return false;
+        if (!list_names(files, saved ? &saved->files : nullptr, [&] {
+            return names(sd,dir,files,false,[&](auto n) { return recording(source,date,n)!=Kind::Other; });
+        })) return false;
         auto &complete = progress->complete;
         auto &unsent = progress->unsent;
         if (budget && !files.count && !budget->take()) return false;
@@ -369,6 +382,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             if (!check_only && (!save(sd,path,f.stamp,&receipts) || !receipts.finish())) return false;
         }
         if (!complete || unsent) progress->pending_smb(day);
+        if (saved) saved->files.count = 0;
         progress->file = 0;
         complete = true;
         unsent = false;
@@ -388,8 +402,11 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
     }
     if (progress->full || pending_from) {
         Items<Name> sources;
-        if (!names(sd,OximetryCsv::Root,sources,true,O2Ring::valid_source)) return false;
-        sort_names(sources);
+        if (!list_names(sources, saved ? &saved->sources : nullptr, [&] {
+            if (!names(sd,OximetryCsv::Root,sources,true,O2Ring::valid_source)) return false;
+            sort_names(sources);
+            return true;
+        })) return false;
         for (auto &s=cursor.source; s<sources.count; ++s) {
             const auto source=sources.p[s].text;
             const std::string base=std::string(OximetryCsv::Root)+"/"+source;
@@ -397,7 +414,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
                 Day day{};strcpy(day.source,source);day.date=strtoul(date,nullptr,10);
                 cursor.date=day.date;
                 return walk_day(day);
-            }, &sd, std::max(pending_from,cursor.date))) return false;
+            }, &sd, std::max(pending_from,cursor.date), saved ? &saved->calendar : nullptr)) return false;
             cursor.date=0;
         }
     }

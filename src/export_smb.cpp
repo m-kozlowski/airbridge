@@ -448,7 +448,7 @@ static bool snapshot_smb_config(SmbConfig &out,
 template<class Visit>
 static bool walk_smb_recordings(uint32_t endpoint, bool count_only, Visit visit, RunContext &run,
                                 char *error, size_t error_size, uint32_t &pending,
-                                OxiExport::SmbCursor *cursor = nullptr) {
+                                OxiExport::SmbCursor *cursor = nullptr, OxiExport::SmbListings *saved = nullptr) {
     const auto account = ox_account(Engine::Smb, endpoint);
     const auto scope = SdStorage::FileScope::OximetryExport;
     const uint32_t files = SdStorage::files_revision(scope);
@@ -463,7 +463,7 @@ static bool walk_smb_recordings(uint32_t endpoint, bool count_only, Visit visit,
         if (!visit(file) || !current()) return false;
         ++pending;
         return true;
-    }, stop, cursor, &run.budget)) return true;
+    }, stop, cursor, &run.budget, saved)) return true;
     if (run.storage_yielded && storage.valid()) run.budget.more = true;
     if (stale && cursor) *cursor = {};
     if (!stale || !storage.valid() || run_interrupted(run)) return false;
@@ -783,19 +783,20 @@ void SmbInventory::invalidate_files() {
 }
 
 bool SmbInventory::configure() {
-    if (!snapshot_smb_config(config, total.config_revision, total.error, sizeof(total.error), false)) return false;
-    account = endpoint_hash(config);
+    if (!snapshot_smb_config(cpap.config, total.config_revision, total.error, sizeof(total.error), false)) return false;
+    account = endpoint_hash(cpap.config);
     return true;
 }
 
 Receipt SmbInventory::inspect(const EdfCatalog::Entry &entry) {
-    return state_marker_exists(config, entry, &receipts) ? Receipt::Complete : Receipt::Recording;
+    return state_marker_exists(cpap.config, entry, &receipts) ? Receipt::Complete : Receipt::Recording;
 }
 
 bool SmbInventory::roots(RunContext &run, int &identification_crc) {
     if (roots_cached && roots_endpoint == account && roots_catalog_generation == total.catalog_generation)
         return true;
     run.sd_phase = "smb_roots";
+    auto &root = cpap.root;
     auto *buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
     if (!buffer) {
         fail("backlog_alloc");
@@ -803,7 +804,7 @@ bool SmbInventory::roots(RunContext &run, int &identification_crc) {
     }
     for (; root_index < sizeof(ROOT_FILES) / sizeof(*ROOT_FILES); ++root_index) {
         const auto *path = ROOT_FILES[root_index];
-        if (!read_root_state(config, path, buffer, SdStorage::READ_CHUNK_BYTES,
+        if (!read_root_state(cpap.config, path, buffer, SdStorage::READ_CHUNK_BYTES,
                              root, total.error, sizeof(total.error), run)) {
             if (run.storage_yielded) run.budget.more = true;
             if (!run.budget.more) total.known = false;
@@ -823,10 +824,13 @@ bool SmbInventory::roots(RunContext &run, int &identification_crc) {
 }
 
 void SmbInventory::finish(RunContext &run, int &identification_crc) {
-    if (!cursor.progress && !roots(run, identification_crc)) return;
+    if (!cursor.progress) {
+        if (!roots(run, identification_crc)) return;
+        new (&listings) OxiExport::SmbListings{};
+    }
     run.sd_phase = "smb_oximetry";
     if (!walk_smb_recordings(account, true, [](const OxiExport::File &) { return true; },
-                             run, total.error, sizeof(total.error), oximetry_files, &cursor)) {
+                             run, total.error, sizeof(total.error), oximetry_files, &cursor, &listings)) {
         if (!run.budget.more && !run.storage_yielded) fail("oximetry_inventory");
         return;
     }
