@@ -183,7 +183,10 @@ static void publish_station(uint32_t address) {
     const auto now = millis();
     portENTER_CRITICAL(&station_mux);
     const bool changed = address != station_state.address;
-    if (changed) station_state = {address, now, station_state.generation + 1};
+    if (changed) {
+        station_state = {address, now, station_state.generation + 1};
+        TaskCoordination::runtime.station(address != 0, now, station_state.generation);
+    }
     portEXIT_CRITICAL(&station_mux);
     status_revision.fetch_add(1);
     if (changed) TaskCoordination::changed(TaskCoordination::Change::Network);

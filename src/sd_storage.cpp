@@ -839,10 +839,12 @@ void release_lost_card() {
     clear_bus_status();
     local_epoch = 0;
     __atomic_store_n(&status.mounted, false, __ATOMIC_RELEASE);
+    TaskCoordination::runtime.mounted(false);
     portEXIT_CRITICAL(&status_mux);
     end_local_card();
     loss_notified = false;
     __atomic_store_n(&media_lost, false, __ATOMIC_RELEASE);
+    TaskCoordination::runtime.media_lost(false);
 }
 
 // Includes recording startup and the verified catalog commit at close.
@@ -869,6 +871,7 @@ void io_task(void *) {
         if (changed || blocked != readers) {
             local = available;
             readers = blocked;
+            TaskCoordination::runtime.waiting_for_readers(blocked);
             mount = revision;
             using TaskCoordination::Change;
             TaskCoordination::changed(changed ? Change::Card : Change::Export);
@@ -983,6 +986,7 @@ static DRESULT check_media(BYTE drive, DRESULT result) {
     if (mounted_sdmmc && sdmmc_get_status(mounted_sdmmc) == ESP_OK) return result;
 #endif
     __atomic_store_n(&media_lost, true, __ATOMIC_RELEASE);
+    TaskCoordination::runtime.media_lost(true);
     wake_worker();
     return result;
 }
@@ -1519,6 +1523,7 @@ void mount_card(bool known_usb_return) {
         ++file_mutation_revision[i];
     }
     __atomic_store_n(&status.mounted, true, __ATOMIC_RELEASE);
+    TaskCoordination::runtime.mounted(true);
     portEXIT_CRITICAL(&status_mux);
 #if !AB_STORAGE_SPI_SD_ENABLED
     mount_card_info = nullptr;
@@ -1536,6 +1541,13 @@ void mount_card(bool known_usb_return) {
               static_cast<unsigned long long>(card_bytes / (1024 * 1024)));
 }
 
+#if AB_USB_MSC_ENABLED
+void publish_mode(Mode mode) {
+    __atomic_store_n(&status.mode, mode, __ATOMIC_RELEASE);
+    TaskCoordination::runtime.local_access(mode == Mode::Local);
+}
+#endif
+
 void advance_usb() {
 #if AB_USB_MSC_ENABLED
     bool usb_failed = false;
@@ -1546,7 +1558,7 @@ void advance_usb() {
         // Covers an update/reboot admitted just before the handoff request.
         if (OtaManager::busy()) {
             mount_error("update or reboot active");
-            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            publish_mode(Mode::Local);
             return;
         }
         portENTER_CRITICAL(&status_mux);
@@ -1554,17 +1566,17 @@ void advance_usb() {
         portEXIT_CRITICAL(&status_mux);
         if (!recording_closed) {
             mount_error("EDF recovery pending");
-            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            publish_mode(Mode::Local);
             return;
         }
         if (!AirSenseState::local_background_allowed()) {
             mount_error("device_not_idle");
-            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            publish_mode(Mode::Local);
             return;
         }
         if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) || !mounted()) {
             mount_error("SD unavailable for USB");
-            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            publish_mode(Mode::Local);
             return;
         }
         usb_write_started = false;
@@ -1574,6 +1586,7 @@ void advance_usb() {
         local_epoch = 0;
         clear_bus_status();
         __atomic_store_n(&status.mounted, false, __ATOMIC_RELEASE);
+        TaskCoordination::runtime.mounted(false);
         portEXIT_CRITICAL(&status_mux);
         end_local_card();
 #if AB_STORAGE_SPI_SD_ENABLED
@@ -1603,7 +1616,7 @@ void advance_usb() {
 #else
             set_bus_status(&usb_card);
 #endif
-            __atomic_store_n(&status.mode, Mode::Usb, __ATOMIC_RELEASE);
+            publish_mode(Mode::Usb);
             portEXIT_CRITICAL(&status_mux);
 #if AB_STORAGE_SPI_SD_ENABLED
             result = UsbStorage::expose(usb_sectors);
@@ -1617,7 +1630,7 @@ void advance_usb() {
         } else {
             Log::logf(CAT_STORAGE, LOG_ERROR, "USB handoff failed: %s\n", esp_err_to_name(result));
             usb_failed = true;
-            __atomic_store_n(&status.mode, Mode::ToLocal, __ATOMIC_RELEASE);
+            publish_mode(Mode::ToLocal);
         }
     }
     if (__atomic_load_n(&status.mode, __ATOMIC_ACQUIRE) == Mode::ToLocal) {
@@ -1660,7 +1673,7 @@ void advance_usb() {
             return;
         }
         if (usb_failed) mount_error("USB handoff failed");
-        __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+        publish_mode(Mode::Local);
         Log::logf(CAT_STORAGE, LOG_INFO, "SD returned from USB\n");
     }
 #endif
@@ -1696,10 +1709,10 @@ bool request_usb(bool enabled, const char **error) {
             else if (!local_epoch || local_epoch != recorder_checked_epoch) rejected = "EDF recovery pending";
             else {
                 status.error[0] = 0;
-                __atomic_store_n(&status.mode, Mode::ToUsb, __ATOMIC_RELEASE);
+                publish_mode(Mode::ToUsb);
             }
         } else if (!enabled && status.mode == Mode::Usb) {
-            __atomic_store_n(&status.mode, Mode::ToLocal, __ATOMIC_RELEASE);
+            publish_mode(Mode::ToLocal);
         } else if (!enabled && status.mode == Mode::ToLocal && status.error[0]) {
             status.error[0] = 0;
         } else if ((enabled && status.mode != Mode::Usb) ||
@@ -1719,7 +1732,7 @@ void usb_ejected() {
 #if AB_USB_MSC_ENABLED
     portENTER_CRITICAL(&status_mux);
     if (status.mode == Mode::Usb)
-        __atomic_store_n(&status.mode, Mode::ToLocal, __ATOMIC_RELEASE);
+        publish_mode(Mode::ToLocal);
     portEXIT_CRITICAL(&status_mux);
     wake_worker();
 #endif

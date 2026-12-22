@@ -185,7 +185,7 @@ const char *reboot_image_blocked() {
 const char *automatic_delay_locked(bool starting) {
     const bool within_budget = !runtime.report_wait_since_ms ||
         uint32_t(millis() - runtime.report_wait_since_ms) < TaskCoordination::ReportWaitMs;
-    return TaskCoordination::scheduling().tasks.check_delay(
+    return TaskCoordination::conditions().tasks.check_delay(
         within_budget, starting && !runtime.last_check_ms);
 }
 
@@ -768,7 +768,7 @@ void expire_upload_locked() {
 }
 
 static bool manual_report_wait(uint32_t since) {
-    const auto reports = TaskCoordination::scheduling().tasks.reports;
+    const auto reports = TaskCoordination::conditions().tasks.reports;
     return reports.delay(!since || uint32_t(millis() - since) < TaskCoordination::ReportWaitMs, false);
 }
 

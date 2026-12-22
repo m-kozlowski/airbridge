@@ -75,7 +75,7 @@ struct Request {
 struct Selection {
     const Operation *active = nullptr;
     const Request *ready = nullptr;
-    TaskCoordination::Conditions state = TaskCoordination::scheduling();
+    TaskCoordination::Conditions state = TaskCoordination::conditions();
 
     bool accepts(const Operation *incoming) const {
         return incoming && (!active || active->yields_to(*incoming)) &&

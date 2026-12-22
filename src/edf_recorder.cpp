@@ -284,11 +284,8 @@ static void post_error(const char *message) {
 }
 
 static bool routine_str_paused() {
-    auto tasks = TaskCoordination::runtime.activity();
-    if (tasks.background_paused() || Air10Clock::background_work_pending() ||
-        Air10Stream::requested_pending()) return true;
-    tasks.reports = EdfReport::activity();
-    return tasks.maintenance_paused();
+    return TaskCoordination::runtime.snapshot().at(millis()).tasks.maintenance_paused() ||
+        Air10Clock::background_work_pending() || Air10Stream::requested_pending();
 }
 
 static bool post_processing_cancelled() {
@@ -4525,7 +4522,7 @@ static void cleanup_pending_import() {
         files = current_files; mount = current_mount; finished = false;
     }
     if (finished || journals_deferred || !audit_can_continue() ||
-        TaskCoordination::runtime.activity(EdfReport::activity()).maintenance_paused() ||
+        TaskCoordination::runtime.snapshot().at(millis()).tasks.maintenance_paused() ||
         !SdStorage::try_acquire_idle()) return;
     if (!work) {
         void *memory = aircannect::Memory::alloc_large(sizeof(EdfPending::Store::Cleanup));

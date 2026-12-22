@@ -264,7 +264,7 @@ bool run_aborted(void *context) {
     if (!run) return true;
     const bool network_request = run->transfer_progress && run->transfer_progress->network_request;
     if (run->request && (run->network_only || run->off_card || network_request)) {
-        const auto state = TaskCoordination::scheduling();
+        const auto state = TaskCoordination::conditions();
         const bool changed = !state.online || state.network_generation != run->network_generation;
         const bool interruptible = !network_request || run->transfer_progress->lookup;
         if (changed || (interruptible && !coordinator.can_start(*run->request, state, millis()))) {
@@ -327,7 +327,7 @@ bool resume_export_storage(const Request *request, RunContext &run) {
     // Only the dispatcher can decide whether a queued command may interrupt
     // this transfer. A routine SD handoff must preserve its writer.
     if (current() && (run.off_card || !request ||
-        coordinator.can_start(*request, TaskCoordination::scheduling(), millis()))) {
+        coordinator.can_start(*request, TaskCoordination::conditions(), millis()))) {
         check_export_progress(run);
         if (!storage.begin()) {
             run.awaiting_sd = true;
@@ -1125,7 +1125,7 @@ static bool retire_legacy_receipts() {
     }
     const auto paused = [] {
         return !SdStorage::local_access_allowed() || !AirSenseState::device_standby() ||
-            TaskCoordination::runtime.activity(EdfReport::activity()).maintenance_paused();
+            TaskCoordination::runtime.snapshot().at(millis()).tasks.maintenance_paused();
     };
     if (done || paused() || !storage.begin()) return false;
     if (paused() || mount != SdStorage::mount_revision()) {
@@ -1261,7 +1261,7 @@ static bool defer_startup_inventory(const TaskCoordination::Activity &tasks, uin
 }
 
 static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog_deferred = false,
-                               const TaskCoordination::Conditions &state = TaskCoordination::scheduling()) {
+                               const TaskCoordination::Conditions &state = TaskCoordination::conditions()) {
     if (!coordinator.has_backfill(engines)) return false;
     const uint32_t now = millis();
     bool eligible = false;
@@ -1315,7 +1315,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
 static bool take_maintenance(Request &request, uint32_t &wait_ms) {
     constexpr uint32_t quiet_ms = 5 * 60 * 1000UL;
     const auto now = millis();
-    const auto state = TaskCoordination::scheduling();
+    const auto state = TaskCoordination::conditions();
     bool due = false;
     for (const auto &engine : engines) {
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::Maintenance);
@@ -1486,7 +1486,7 @@ struct Dispatcher {
         }
         if (request.action == Action::Check) {
             storage.end();
-            if (!runtime.try_export(TaskCoordination::scheduling().network_ready())) return false;
+            if (!runtime.try_export(TaskCoordination::conditions().network_ready())) return false;
             running = request.engine;
             advance();
             return true;
@@ -1500,7 +1500,7 @@ struct Dispatcher {
             else note_export_progress(begin_export_progress(request), "admission", "storage_busy");
             if (!storage.begin()) return false;
         }
-        const auto admitted = TaskCoordination::scheduling();
+        const auto admitted = TaskCoordination::conditions();
         if (!current(slot) || !coordinator.can_start(request, admitted, millis(), &wait_ms)) {
             storage.end();
             return true;
@@ -1554,7 +1554,7 @@ struct Dispatcher {
             if (run.storage_yielded) return park(slot);
             run.reply_ready = true;
         } else if (slot.cursor && !slot.cursor->durable_state_pending()) {
-            const auto state = TaskCoordination::scheduling();
+            const auto state = TaskCoordination::conditions();
             if (run.network_generation != state.network_generation) return park(slot, "network");
             if (!coordinator.can_start(slot.request, state, millis())) {
                 const auto *reason = state.wait(state.tasks.reports.foreground_pending ? "foreground" : nullptr);

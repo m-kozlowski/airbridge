@@ -84,6 +84,7 @@ static void accept_rop(const char *text, Arbiter::VarResult result,
         airsense_seen_ms = millis();
         const int new_rop = text[3] - '0';
         const int prev_rop = cached_rop.exchange(new_rop);
+        TaskCoordination::runtime.blower_stopped(new_rop == 0);
         const auto state = Arbiter::get_state();
         if (new_rop == 1 && state == SYS_IDLE) {
             Arbiter::set_state(SYS_THERAPY);

@@ -111,7 +111,6 @@ constexpr size_t INTERNAL_WORK = 8 * 1024;
 constexpr uint32_t REPORT_STACK_BYTES = 9216;
 constexpr uint32_t RETAIN_MS = 6 * 60 * 60 * 1000;
 constexpr uint32_t DELIVERY_MS = 30000;
-constexpr uint32_t FOREGROUND_QUIET_MS = 1000;
 constexpr uint8_t FOREGROUND_BURST = 3;
 constexpr uint32_t FOREGROUND_TURN_MS = 5000;
 constexpr uint32_t BACKGROUND_TURN_MS = 100;
@@ -851,12 +850,40 @@ ReportArtifact::Lookup lookup_publication(const SdStorage::Session &session,
     return state;
 }
 
+// Called under status_mux when demand changes. A network callback must
+// never scan report jobs or acquire this lock.
+void publish_demand_locked(bool foreground = false) {
+    if (foreground) {
+        foreground_at = millis();
+        foreground_seen = true;
+    }
+    TaskCoordination::ReportDemand demand;
+    demand.last_request = foreground_at;
+    demand.recent = foreground_seen;
+    demand.reading = __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) != 0;
+    demand.background = status.available && (background_turn || status.state == State::WaitingStorage);
+    const auto pending = status.jobs.pending();
+    for (size_t i = 0; i < jobs.count; ++i) {
+        if (!status.jobs.ids[i]) continue;
+        const auto &job = jobs.data[i];
+        if (job.readers) demand.reading = true;
+        if (!(pending & (uint32_t(1) << i))) continue;
+        if (!job.consumers || job.automatic_only) demand.background = true;
+        else if (!demand.pending || int32_t(job.admitted_ms - demand.admitted) > 0) {
+            demand.admitted = job.admitted_ms;
+            demand.pending = true;
+        }
+    }
+    TaskCoordination::runtime.reports(demand);
+}
+
 void publish(State state, const char *error = "") {
     portENTER_CRITICAL(&status_mux);
     const bool changed = status.state != state;
     if (changed || strcmp(status.error, error)) {
         status.state = state;
         snprintf(status.error, sizeof(status.error), "%s", error);
+        if (changed) publish_demand_locked();
         ++status.revision;
     }
     portEXIT_CRITICAL(&status_mux);
@@ -885,6 +912,7 @@ bool reset_job(Job &job) {
     status.jobs.ids[slot] = 0;
     status.jobs.ready &= ~(uint32_t(1) << slot);
     status.jobs.stale &= ~(uint32_t(1) << slot);
+    publish_demand_locked();
     portEXIT_CRITICAL(&status_mux);
     if (job.state == JobState::Complete && job.code == 200 &&
         (job.request.action == Action::Days || job.request.action == Action::Prepare))
@@ -931,6 +959,7 @@ void complete_job(Job &job, uint32_t generation) {
     job.state = JobState::Complete;
     if (inputs.stale(job, status.data_revision)) withdraw_result(slot);
     else status.jobs.ready |= uint32_t(1) << slot;
+    publish_demand_locked();
     ++status.revision;
     portEXIT_CRITICAL(&status_mux);
     TaskCoordination::changed(TaskCoordination::Change::Reports);
@@ -963,6 +992,7 @@ void admit_job(Job &job) {
     portENTER_CRITICAL(&status_mux);
     status.jobs.ids[&job - jobs.data] = job.id;
     status.jobs.last_admitted = job.id;
+    publish_demand_locked(job.consumers && !job.automatic_only);
     if (!job.background && (short_read(job.request.action) ||
         (job.request.action == Action::History && (closed_day || closed_job))))
         __atomic_add_fetch(&days_epoch, 1, __ATOMIC_RELEASE);
@@ -3361,17 +3391,12 @@ bool days_json(const SdStorage::Session &session, Job &job, bool include_archive
 }
 
 uint32_t foreground_wait() {
-    portENTER_CRITICAL(&status_mux);
-    const uint32_t elapsed = millis() - foreground_at;
-    const uint32_t wait = foreground_seen && elapsed < FOREGROUND_QUIET_MS ? FOREGROUND_QUIET_MS - elapsed : 0;
-    portEXIT_CRITICAL(&status_mux);
-    return wait;
+    return activity().quiet_ms;
 }
 
-void foreground_activity() {
+void update_demand(bool foreground = false) {
     portENTER_CRITICAL(&status_mux);
-    foreground_at = millis();
-    foreground_seen = true;
+    publish_demand_locked(foreground);
     portEXIT_CRITICAL(&status_mux);
 }
 
@@ -3397,12 +3422,12 @@ bool join_active(const Request &request, uint32_t &id, bool &full, bool automati
             __atomic_add_fetch(&foreground_epoch, 1, __ATOMIC_RELEASE);
         }
         accepted = job.id;
+        publish_demand_locked(!automatic);
         break;
     }
     portEXIT_CRITICAL(&status_mux);
     if (!accepted) return false;
     id = accepted;
-    if (!automatic) foreground_activity();
     if (promote) xSemaphoreGive(wake);
     return true;
 }
@@ -5011,8 +5036,11 @@ struct DayCleanup {
             if (use) ++job.readers;
             unlock_jobs();
             if (!use) continue;
+            update_demand();
             const bool ok = visit(job.body);
-            --job.readers;
+            const bool last = !--job.readers;
+            update_demand();
+            if (last) TaskCoordination::changed(TaskCoordination::Change::Reports);
             if (!ok) return false;
         }
         return true;
@@ -6096,6 +6124,7 @@ bool work_turn() {
         (before ? append_generation && outside_append(*job, affected, before) : job == early_job);
     const bool interactive_trend = trend_turn && job == trend;
     background_turn = !job || job->background;
+    publish_demand_locked();
     if (job) {
         job->state = JobState::Running;
         job->protected_turn = interactive_trend || protected_backfill || (protected_foreground && !serve_night);
@@ -6539,7 +6568,10 @@ bool work_once() {
     // Keep background work visible between consecutive turns, including when a
     // turn publishes Ready but the inventory or collector still has work.
     const bool more = work_turn();
-    if (!more && background_turn.exchange(false)) TaskCoordination::changed(TaskCoordination::Change::Reports);
+    if (!more && background_turn.exchange(false)) {
+        update_demand();
+        TaskCoordination::changed(TaskCoordination::Change::Reports);
+    }
     return more;
 }
 
@@ -6583,34 +6615,16 @@ void worker(void *) {
 }
 
 void artifact_read_released() {
-    foreground_activity();
-    if (!__atomic_sub_fetch(&artifact_reads, 1, __ATOMIC_ACQ_REL)) TaskCoordination::changed(TaskCoordination::Change::Reports);
+    const bool last = !__atomic_sub_fetch(&artifact_reads, 1, __ATOMIC_ACQ_REL);
+    update_demand(true);
+    if (last) TaskCoordination::changed(TaskCoordination::Change::Reports);
     if (wake) xSemaphoreGive(wake);
 }
 
 }  // namespace
 
 Activity activity() {
-    Activity result;
-    result.quiet_ms = foreground_wait();
-    result.recent_request = result.quiet_ms != 0;
-    result.reading = __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) != 0;
-    portENTER_CRITICAL(&status_mux);
-    const auto pending = status.jobs.pending();
-    const auto now = millis();
-    for (size_t i = 0; i < jobs.count; ++i) {
-        if (!status.jobs.ids[i]) continue;
-        if (jobs.data[i].readers) result.reading = true;
-        if (!(pending & (uint32_t(1) << i))) continue;
-        if (jobs.data[i].consumers && !jobs.data[i].automatic_only) {
-            const uint32_t age = now - jobs.data[i].admitted_ms;
-            if (!result.foreground_pending || age < result.pending_age_ms) result.pending_age_ms = age;
-            result.foreground_pending = true;
-        } else result.background = true;
-    }
-    result.background |= status.available && (background_turn || status.state == State::WaitingStorage);
-    portEXIT_CRITICAL(&status_mux);
-    return result;
+    return TaskCoordination::runtime.snapshot().reports.at(millis());
 }
 
 void init() {
@@ -6685,6 +6699,7 @@ void tick() {
         changed = true;
     }
     if (status.available != available) { status.available = available; changed = true; }
+    if (changed) publish_demand_locked();
     if (status.report_before != before) {
         // The calendar and day=0 change even before the catalog does.
         status.report_before = before;
@@ -6809,7 +6824,7 @@ static bool submit_job(const Request &request, uint32_t &id, const char **error,
             job.completed_ms = millis();
             id = job.id;
             unlock_jobs();
-            if (!automatic) foreground_activity();
+            if (!automatic) update_demand(true);
             portENTER_CRITICAL(&status_mux);
             ++status.revision;
             portEXIT_CRITICAL(&status_mux);
@@ -6861,7 +6876,6 @@ static bool submit_job(const Request &request, uint32_t &id, const char **error,
     __atomic_add_fetch(&foreground_epoch, 1, __ATOMIC_RELEASE);
     id = slot->id;
     unlock_jobs();
-    if (!automatic) foreground_activity();
     portENTER_CRITICAL(&status_mux);
     ++status.revision;
     portEXIT_CRITICAL(&status_mux);
@@ -6980,8 +6994,8 @@ StorageBrowser::StartResult open_artifact(const char *day, const char *digest,
     if (before && (!parsed || parsed >= before)) return StorageBrowser::StartResult::Unavailable;
     operation.report_day = parsed;
     // Admission pins artifact graphs against GC, not unrelated report work.
-    foreground_activity();
     __atomic_add_fetch(&artifact_reads, 1, __ATOMIC_ACQ_REL);
+    update_demand(true);
     operation.kind = StorageBrowser::Kind::Immutable;
     operation.selection[0] = 0;
     if (root) {
@@ -7011,6 +7025,7 @@ int poll(uint32_t id, Result &out) {
         else {
             job = jobs.data + i;
             ++job->readers;
+            publish_demand_locked();
         }
         break;
     }
@@ -7041,8 +7056,9 @@ void Result::reset() {
     auto *readers = std::exchange(readers_, nullptr);
     data_ = nullptr;
     length_ = 0;
-    foreground_activity();
-    if (readers->fetch_sub(1, std::memory_order_release) == 1) TaskCoordination::changed(TaskCoordination::Change::Reports);
+    const bool last = readers->fetch_sub(1, std::memory_order_release) == 1;
+    update_demand(true);
+    if (last) TaskCoordination::changed(TaskCoordination::Change::Reports);
     if (xSemaphoreTake(mutex, 0) == pdTRUE) {
         for (auto &job : jobs) if (job.id == released) {
             if (reusable(job)) reset_job(job);

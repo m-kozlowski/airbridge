@@ -2,6 +2,11 @@
 
 #include <atomic>
 #include <stdint.h>
+#ifdef ESP_PLATFORM
+#include <freertos/FreeRTOS.h>
+#else
+#include <mutex>
+#endif
 
 namespace TaskCoordination {
 
@@ -90,100 +95,12 @@ struct Activity {
     }
 };
 
-// A post-therapy sequence defers scheduled checks even between grants.
-// Only the transfer itself reserves the network against manual checks.
-class Runtime {
-public:
-    enum class Operation { ScheduledCheck, ManualCheck, Firmware };
-
-    Activity activity(ReportActivity reports = {}) const {
-        const auto bits = state.load();
-        return {reports, bool(bits & Live), bool(bits & Recording), bool(bits & Transfer),
-                bool(bits & (Demand | Transfer)), bool(bits & Update), bool(bits & Check),
-                bool(bits & PostTherapy)};
-    }
-
-    bool export_ready() const { return activity().requested; }
-    bool transferring() const { return activity().exporting; }
-    bool updating() const { return activity().updating; }
-    bool checking() const { return activity().checking; }
-
-    void live(bool active) { publish(Live, active); }
-    void recording(bool active) { publish(Recording, active); }
-
-    // Queue entries are counted before send. The worker publishes the
-    // selected destinations before dropping the queue claim. Neither
-    // representation holds SD or prevents preparing a report.
-    void queue_post() { state.fetch_add(QueuedPost); }
-    void dequeue_post() { state.fetch_sub(QueuedPost); }
-    void post_slots(bool pending) {
-        if (pending) state.fetch_or(PostSlots);
-        else state.fetch_and(~PostSlots);
-    }
-
-    // Only the export worker calls these. Publish demand even when the
-    // update wins the race so that the next HTTPS checkpoint sees it.
-    bool try_export(bool ready) {
-        uint32_t current = state.load();
-        do {
-            if (current & (Transfer | Live | Recording)) return false;
-            uint32_t next = current & ~Demand;
-            if (ready) next |= Demand;
-            if (!(current & Update)) next |= Transfer;
-            if (state.compare_exchange_weak(current, next)) return next & Transfer;
-        } while (true);
-    }
-
-    void end_export() {
-        if (state.fetch_and(~(Transfer | Demand)) & Transfer) changed(Change::ExportEnded);
-    }
-
-    // Update starts and releases are serialized by the OTA owner.
-    bool try_update(Operation operation) {
-        const uint32_t blocked = Update | Transfer | Recording |
-            (operation == Operation::ScheduledCheck ? Demand | Live | PostTherapy : 0u);
-        const uint32_t claim = operation == Operation::Firmware ? Update : Update | Check;
-        uint32_t current = state.load();
-        while (!(current & blocked)) {
-            if (state.compare_exchange_weak(current, current | claim)) return true;
-        }
-        return false;
-    }
-
-    // A reboot may already be requested during a transfer. Prevent new work.
-    void reboot_pending() { state.fetch_or(Update); }
-
-    void end_update() {
-        if (!updating()) return;
-        const auto held = state.fetch_and(~(Update | Check));
-        if (held & Update) changed(Change::Released);
-    }
-
-private:
-    static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8, Live = 16, Recording = 32;
-
-    // The upper bits count queued destinations, including reservations
-    // held by the producer before it hands work to each queue.
-    static constexpr uint32_t PostSlots = 64, QueuedPost = 128;
-    static constexpr uint32_t PostTherapy = PostSlots | ~(QueuedPost - 1);
-
-    void publish(uint32_t flag, bool active) {
-        const auto before = active ? state.fetch_or(flag) : state.fetch_and(~flag);
-        if (bool(before & flag) == active) return;
-        changed(active ? Change::Export : Change::Released);
-    }
-
-    std::atomic<uint32_t> state{0};
-};
-
-inline Runtime runtime;
-
 // Capture once per decision. Never keep a snapshot across a wait, an SD
 // grant or a network reservation.
 struct Conditions {
     bool standby, local, online, readers, mounted;
-    Activity tasks = runtime.activity();
-    uint32_t online_ms = UINT32_MAX, network_generation = 0;
+    Activity tasks{};
+    uint32_t online_ms = UINT32_MAX, network_generation = 0, generation = 0;
 
     bool network_ready() const { return standby && online && !tasks.foreground(false); }
     bool can_sync(bool network_only = false) const {
@@ -210,10 +127,185 @@ struct Conditions {
     }
 };
 
-// Progress callbacks need only published scalars. At a scheduling boundary
-// also include the current report demand and its remaining quiet interval.
-Conditions conditions(ReportActivity reports = {});
-Conditions scheduling();
+// Store timestamps, not remaining delays. Deadlines advance even when
+// the worker that published a pending job stops making progress.
+struct ReportDemand {
+    bool recent = false, pending = false, background = false, reading = false;
+    uint32_t last_request = 0, admitted = 0;
+
+    ReportActivity at(uint32_t now) const {
+        constexpr uint32_t quiet = 1000;
+        const auto elapsed = now - last_request;
+        const auto left = recent && elapsed < quiet ? quiet - elapsed : 0;
+        return {left != 0, pending, background, reading, left, pending ? now - admitted : 0};
+    }
+};
+
+struct Snapshot {
+    Conditions state{};
+    ReportDemand reports;
+    uint32_t online_since = 0;
+
+    Conditions at(uint32_t now) const {
+        auto result = state;
+        result.tasks.reports = reports.at(now);
+        result.online_ms = state.online ? now - online_since : 0;
+        return result;
+    }
+};
+
+// All owners update this one generation. Hold the lock only to change or
+// copy scalars. No callbacks, owner locks or wakeups under this lock.
+class Runtime {
+public:
+    enum class Operation { ScheduledCheck, ManualCheck, Firmware };
+
+    Snapshot snapshot() const {
+        Guard guard(*this);
+        auto copy = inputs;
+        copy.state.standby = idle && stopped;
+        copy.state.local = local && !lost;
+        copy.state.tasks = activity();
+        return copy;
+    }
+
+    void station(bool connected, uint32_t since, uint32_t generation) {
+        Guard guard(*this);
+        inputs.state.online = connected;
+        inputs.online_since = since;
+        inputs.state.network_generation = generation;
+        ++inputs.state.generation;
+    }
+
+    void system_idle(bool value) { set(idle, value); }
+    void blower_stopped(bool value) { set(stopped, value); }
+    void local_access(bool value) { set(local, value); }
+    void media_lost(bool value) { set(lost, value); }
+    void mounted(bool value) { set(inputs.state.mounted, value); }
+    void waiting_for_readers(bool value) { set(inputs.state.readers, value); }
+
+    void reports(const ReportDemand &value) {
+        Guard guard(*this);
+        auto &old = inputs.reports;
+        if (value.recent == old.recent && value.last_request == old.last_request &&
+            value.pending == old.pending && value.admitted == old.admitted &&
+            value.background == old.background && value.reading == old.reading) return;
+        old = value;
+        ++inputs.state.generation;
+    }
+
+    // Fast path for owners interested only in resource claims.
+    Activity activity() const {
+        const auto bits = state.load();
+        return {{}, bool(bits & Live), bool(bits & Recording), bool(bits & Transfer),
+                bool(bits & (Demand | Transfer)), bool(bits & Update), bool(bits & Check),
+                bool(bits & PostTherapy)};
+    }
+
+    bool export_ready() const { return activity().requested; }
+    bool transferring() const { return activity().exporting; }
+    bool updating() const { return activity().updating; }
+    bool checking() const { return activity().checking; }
+
+    void live(bool active) { publish(Live, active); }
+    void recording(bool active) { publish(Recording, active); }
+
+    // Reserve before enqueue. A post-therapy sequence defers scheduled
+    // checks even between grants, without holding the card or network.
+    void queue_post() { Guard guard(*this); commit(state + QueuedPost); }
+    void dequeue_post() { Guard guard(*this); commit(state - QueuedPost); }
+    void post_slots(bool pending) { flag(PostSlots, pending); }
+
+    bool try_export(bool ready) {
+        Guard guard(*this);
+        const uint32_t current = state;
+        if (current & (Transfer | Live | Recording)) return false;
+        uint32_t next = current & ~Demand;
+        if (ready) next |= Demand;
+        if (!(current & Update)) next |= Transfer;
+        commit(next);
+        return next & Transfer;
+    }
+
+    void end_export() {
+        if (flag(Transfer | Demand, false) & Transfer) changed(Change::ExportEnded);
+    }
+
+    bool try_update(Operation operation) {
+        const uint32_t blocked = Update | Transfer | Recording |
+            (operation == Operation::ScheduledCheck ? Demand | Live | PostTherapy : 0u);
+        Guard guard(*this);
+        if (state & blocked) return false;
+        commit(state | Update | (operation == Operation::Firmware ? 0u : Check));
+        return true;
+    }
+
+    void reboot_pending() { flag(Update, true); }
+
+    void end_update() {
+        if (flag(Update | Check, false) & Update) changed(Change::Released);
+    }
+
+private:
+    struct Guard {
+        const Runtime &owner;
+        explicit Guard(const Runtime &runtime) : owner(runtime) {
+#ifdef ESP_PLATFORM
+            portENTER_CRITICAL(&owner.mux);
+#else
+            owner.mux.lock();
+#endif
+        }
+        ~Guard() {
+#ifdef ESP_PLATFORM
+            portEXIT_CRITICAL(&owner.mux);
+#else
+            owner.mux.unlock();
+#endif
+        }
+    };
+
+    static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8, Live = 16, Recording = 32;
+    static constexpr uint32_t PostSlots = 64, QueuedPost = 128;
+    static constexpr uint32_t PostTherapy = PostSlots | ~(QueuedPost - 1);
+
+    void set(bool &field, bool value) {
+        Guard guard(*this);
+        if (field == value) return;
+        field = value;
+        ++inputs.state.generation;
+    }
+
+    void commit(uint32_t next) {
+        if (state == next) return;
+        state = next;
+        ++inputs.state.generation;
+    }
+
+    uint32_t flag(uint32_t mask, bool active) {
+        Guard guard(*this);
+        const uint32_t before = state;
+        commit(active ? before | mask : before & ~mask);
+        return before;
+    }
+
+    void publish(uint32_t mask, bool active) {
+        if (bool(flag(mask, active) & mask) != active)
+            changed(active ? Change::Export : Change::Released);
+    }
+
+#ifdef ESP_PLATFORM
+    mutable portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+#else
+    mutable std::mutex mux;
+#endif
+    std::atomic<uint32_t> state{0};
+    Snapshot inputs;
+    bool idle = true, stopped = false, local = true, lost = false;
+};
+
+inline Runtime runtime;
+Conditions conditions();
 
 struct UpdateConditions {
     bool initialized, occupied, device_allowed, resmed_active;
