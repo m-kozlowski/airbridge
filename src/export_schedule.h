@@ -172,10 +172,14 @@ struct Coordinator {
     // request can share the card with report readers. Passive work gives
     // way to OTA, whereas a ready command or retry can interrupt a check.
     bool can_start(RequestKind kind, const TaskCoordination::ExportConditions &state,
-                   uint32_t now) const {
+                   uint32_t now, uint32_t *wait_ms = nullptr) const {
         if (!state.can_sync()) return false;
         if (kind == RequestKind::Manual) return true;
-        if (foreground_busy(state.tasks, now)) return false;
+        if (foreground_busy(state.tasks, now)) {
+            if (wait_ms && startup_until && int32_t(startup_until - now) > 0)
+                *wait_ms = std::min(*wait_ms, startup_until - now);
+            return false;
+        }
         if (kind == RequestKind::Retry || kind == RequestKind::PostTherapy) return true;
         if (state.tasks.updating) return false;
         return kind != RequestKind::IdleBackfill || !state.readers;
