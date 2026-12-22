@@ -36,8 +36,8 @@ struct ChangedMonths {
         return month == Count ? months.all() : months[month];
     }
 };
-inline ChangedMonths changed_months[unsigned(ExportSync::Engine::Count)];
-inline ChangedMonths &changes_for(ExportSync::Engine id) { return changed_months[unsigned(id)]; }
+inline ChangedMonths changed_months[ExportSync::receipt_columns.count];
+inline ChangedMonths &changes_for(ExportSync::Engine id) { return changed_months[ExportSync::receipt_columns[id]]; }
 
 struct Address {
     char account[80]{}, month[160]{}, key[64]{};

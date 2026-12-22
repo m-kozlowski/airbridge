@@ -541,11 +541,11 @@ static uint32_t backlog_files_revision = UINT32_MAX;
 
 struct BacklogEntry {
     uint8_t recording_files;
-    std::array<Receipt, size_t(Engine::Count)> destinations;
+    std::array<Receipt, receipt_columns.count> destinations;
 
-    Receipt &at(Engine id) { return destinations[size_t(id)]; }
+    Receipt &at(Engine id) { return destinations[receipt_columns[id]]; }
 };
-static_assert(sizeof(BacklogEntry) == 1 + size_t(Engine::Count));
+static_assert(sizeof(BacklogEntry) == 1 + receipt_columns.count);
 static BacklogEntry *backlog_entries = nullptr;
 static uint32_t backlog_entry_count = 0;
 static uint32_t backlog_source_revision = UINT32_MAX;
@@ -585,6 +585,7 @@ Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::St
 }
 
 std::string ox_account(Engine id, uint32_t hash) {
+    if (!destination_keys[unsigned(id)].prefix[0]) return {};
     char dir[32];
     snprintf(dir, sizeof(dir), "/airbridge/%s_%08lx", destination_keys[unsigned(id)].prefix, (unsigned long)hash);
     return dir;

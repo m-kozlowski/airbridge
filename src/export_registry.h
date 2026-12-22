@@ -45,6 +45,7 @@ struct Destination {
     EngineAdapter adapter;
 
     constexpr bool valid() const {
+        if (destination_keys[unsigned(adapter.id)].catalog != bool(sizeof...(Target))) return false;
         if constexpr (sizeof...(Target))
             return !adapter.inventory && !adapter.inventory_current && !adapter.release_inventory;
         return adapter.inventory && adapter.inventory_current && adapter.release_inventory;

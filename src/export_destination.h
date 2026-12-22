@@ -1,5 +1,6 @@
 #pragma once
 
+#include <assert.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -13,9 +14,10 @@ enum class LegacyReceipts : uint8_t { None, FileMarkers, ImportJournals };
 struct DestinationKey {
     Engine id;
     const char *name;
-    char prefix[4];
-    bool therapy_dates;
+    char prefix[4] = {};
+    bool therapy_dates = false;
     LegacyReceipts legacy = LegacyReceipts::None;
+    bool catalog = prefix[0] != 0;
 };
 
 inline constexpr DestinationKey destination_keys[] = {
@@ -27,6 +29,11 @@ static_assert([] {
     if (sizeof(destination_keys) / sizeof(*destination_keys) != unsigned(Engine::Count)) return false;
     for (const auto &key : destination_keys) {
         if (&destination_keys[unsigned(key.id)] != &key) return false;
+        if (!key.prefix[0]) {
+            if (key.legacy != LegacyReceipts::None) return false;
+            continue;
+        }
+        if (!key.catalog || key.prefix[3]) return false;
         for (unsigned i = 0; i < 3; ++i)
             if (key.prefix[i] < 'a' || key.prefix[i] > 'z') return false;
         for (const auto &prior : destination_keys) {
@@ -36,11 +43,29 @@ static_assert([] {
         }
     }
     return true;
-}(), "Register a unique receipt prefix for every destination in Engine order");
+}(), "Register destinations in Engine order with unique optional receipt prefixes");
+
+// Only catalog participants need a column for every session. Positions
+// are private to RAM. An account on the card is always addressed by prefix.
+struct ReceiptColumns {
+    uint8_t count = 0;
+    uint8_t positions[unsigned(Engine::Count)]{};
+
+    constexpr ReceiptColumns() {
+        for (const auto &key : destination_keys)
+            if (key.catalog) positions[unsigned(key.id)] = count++;
+    }
+
+    unsigned operator[](Engine id) const {
+        assert(id < Engine::Count && destination_keys[unsigned(id)].catalog);
+        return positions[unsigned(id)];
+    }
+};
+inline constexpr ReceiptColumns receipt_columns{};
 
 inline const DestinationKey *account_key(const char *name) {
     for (const auto &key : destination_keys)
-        if (!strncmp(name, key.prefix, 3) && name[3] == '_') return &key;
+        if (key.prefix[0] && !strncmp(name, key.prefix, 3) && name[3] == '_') return &key;
     return nullptr;
 }
 
