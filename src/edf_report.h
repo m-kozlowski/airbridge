@@ -88,6 +88,9 @@ StorageBrowser::StartResult open_artifact(const char *day, const char *digest,
 // invalidation also changes status.data_revision. JSON carries both revisions.
 bool submit(const Request &request, uint32_t &id, const char **error = nullptr);
 void session_closed(uint16_t day);
+// A verified STR record or absence releases that date. Zero releases the
+// wait when journals cannot progress, without discarding the recorder's retry.
+void str_attempt_finished(uint16_t day);
 bool closed_session_pending();
 // Start with id=0. Retry busy admission within the same bounded wait as the job.
 bool preparation_pending(const char *therapy_day, uint32_t &id);

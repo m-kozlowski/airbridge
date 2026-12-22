@@ -98,6 +98,9 @@ Result::Result(Result &&other) noexcept
 #include <new>
 
 namespace EdfReport {
+enum class Delivery { CompletionOnly, Http };
+static bool submit_job(const Request &request, uint32_t &id, Delivery delivery, const char **error = nullptr);
+
 namespace {
 constexpr uint32_t STATS_CACHE_VERSION = 9;
 constexpr size_t MAX_BINS = 16384;
@@ -407,7 +410,7 @@ struct Job {
     ReportOximetry::Identity archive;
     OximetryInputs oxi_inputs{};
     std::atomic<uint16_t> readers{0};
-    std::atomic<uint16_t> consumers{1}, deliveries{0};
+    std::atomic<uint16_t> consumers{0}, deliveries{0};
     bool cancelled = false, shared = false;
     bool background = false;
     bool card_invalidated = false;
@@ -591,6 +594,7 @@ uint32_t days_epoch = 0;
 uint8_t foreground_turns = 0;
 uint8_t days_turns = 0;
 uint16_t closed_day = 0;
+bool waiting_for_str = false;
 uint32_t closed_mount = 0, closed_job = 0;
 bool backfill_due = false;
 uint32_t backfill_work_ms = 0;
@@ -793,7 +797,7 @@ void recheck_all_dates() {
     for (size_t i = 0; i < publication_count; ++i) publications[i].match = KeyMatch::Unknown;
 }
 
-void recheck_date(uint16_t day) {
+void recheck_date(uint16_t day, bool detail_changed = true) {
     if (!day) return;
     cleanup_due.add(day);
     backfill_dates.add(day);
@@ -801,6 +805,7 @@ void recheck_date(uint16_t day) {
         entry->match = KeyMatch::Unknown;
         entry->inventoried = false;
     }
+    if (!detail_changed) return;
     // At most six period heads follow the day entries. Each has its own end.
     for (size_t i = publication_count; i && publications[i - 1].period; --i) {
         auto &entry = publications[i - 1];
@@ -1288,7 +1293,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
             next.bounds_known = index[i].bounds_known;
         }
         if (inputs_changed && !index_scan.full) {
-            recheck_date(next.day);
+            recheck_date(next.day, changed);
             if (index[i].day != next.day) recheck_date(index[i].day);
         }
         if (!changed && next.key == index[i].key)
@@ -2606,8 +2611,11 @@ bool publication_key(const Request &request, uint8_t (&key)[32], uint16_t before
         // Earlier manifests marked complete EDF sets partial when a sidecar was absent.
         if (entry.key.present == 31 && entry.key.checksums != 31) identity.print("/edf-complete");
         if (entry.unreadable_file) identity.print("/unreadable:%u", unsigned(entry.unreadable_file));
+        // Only a night reads historical STR settings and fallback statistics.
+        const bool night = request.view == View::Day;
         identity.print("/%u:%s:%s:%u:%u:%u:%u", unsigned(i), entry.entry.therapy_day,
-            entry.entry.file_prefix, entry.entry.flags, entry.entry.str_digest,
+            entry.entry.file_prefix, night ? entry.entry.flags : entry.entry.flags & EdfCatalog::ENTRY_LIVE_COMPLETE,
+            night ? entry.entry.str_digest : 0u,
             entry.key.present, entry.key.checksums);
         for (size_t k = 0; k < 5; ++k) {
             identity.print(":%llu:%lu:", static_cast<unsigned long long>(entry.key.sizes[k]),
@@ -3420,7 +3428,7 @@ void foreground_activity() {
     portEXIT_CRITICAL(&status_mux);
 }
 
-bool join_active(const Request &request, uint32_t &id, bool &full) {
+bool join_active(const Request &request, uint32_t &id, bool &full, Delivery delivery) {
     uint32_t accepted = 0;
     bool promote = false;
     full = false;
@@ -3431,8 +3439,10 @@ bool join_active(const Request &request, uint32_t &id, bool &full) {
         auto &job = jobs.data[i];
         if ((job.state != JobState::Queued && job.state != JobState::Running) ||
             job.cancelled || !(job.request == request)) continue;
-        if (job.consumers == UINT16_MAX) { full = true; break; }
-        ++job.consumers;
+        if (delivery == Delivery::Http) {
+            if (job.consumers == UINT16_MAX) { full = true; break; }
+            ++job.consumers;
+        }
         job.shared = true;
         promote = job.state == JobState::Queued && job.background;
         if (promote) {
@@ -3445,7 +3455,7 @@ bool join_active(const Request &request, uint32_t &id, bool &full) {
     portEXIT_CRITICAL(&status_mux);
     if (!accepted) return false;
     id = accepted;
-    foreground_activity();
+    if (delivery == Delivery::Http) foreground_activity();
     if (promote) xSemaphoreGive(wake);
     return true;
 }
@@ -5619,12 +5629,13 @@ void start_backfill(uint32_t current) {
     }
     const auto last = last_day(Request{});
     if (backfill_dates.full || last != build_inventory.last || background_retry) backfill_period = 0;
-    else {
-        // Keep unfinished periods. All rolling windows share the same end.
-        for (unsigned i = 0; i < backfill_dates.count; ++i) {
-            const auto day = backfill_dates.dates[i];
-            if (day > last) continue;
-            while (backfill_period && last - day < PERIODS[backfill_period - 1]) --backfill_period;
+    // Keep unfinished work. Only a changed EDF input invalidates a
+    // completed window, even if an STR update arrived in the meantime.
+    for (unsigned i = 0; i < backfill_period; ++i) {
+        const auto *entry = publication_entry(last, PERIODS[i], false);
+        if (!entry || entry->match != KeyMatch::Current) {
+            backfill_period = i;
+            break;
         }
     }
 
@@ -5717,6 +5728,14 @@ bool enqueue_backfill(const SdStorage::Session &session) {
         if (!build_inventory.last) backfill_period = std::size(PERIODS);
     }
     if (!day && backfill_period >= sizeof(PERIODS) / sizeof(PERIODS[0])) return false;
+    if (day) {
+        // The catalog can reach EOF while the recorder is still reading STR.
+        // Leave this cursor in place until the recorder wakes the worker.
+        portENTER_CRITICAL(&status_mux);
+        const bool pending = waiting_for_str && day == closed_day;
+        portEXIT_CRITICAL(&status_mux);
+        if (pending) return false;
+    }
     if (!dataset(session)) return false;
     Request request; request.action = Action::Prepare; request.day = day;
     if (!day) {
@@ -5750,7 +5769,6 @@ bool enqueue_backfill(const SdStorage::Session &session) {
         slot->progress.check(millis());
         slot->background = true;
         slot->foreground_epoch = __atomic_load_n(&foreground_epoch, __ATOMIC_ACQUIRE);
-        slot->consumers = 0;
         admit_job(*slot);
     }
     unlock_jobs();
@@ -5831,17 +5849,20 @@ bool work_turn() {
         __atomic_add_fetch(&eviction_generation, 1, __ATOMIC_RELEASE);
     }
     portENTER_CRITICAL(&status_mux);
-    if (closed_mount != mount_at_start) closed_day = 0;
-    const auto fresh = closed_day;
+    if (closed_mount != mount_at_start) {
+        closed_day = 0;
+        waiting_for_str = false;
+    }
+    const auto fresh = waiting_for_str ? 0 : closed_day;
     portEXIT_CRITICAL(&status_mux);
     if (fresh && AirSenseState::local_background_allowed() && SdStorage::local_access_allowed()) {
         Request request;
         request.action = Action::Prepare;
         request.day = fresh;
         uint32_t id;
-        if (submit(request, id)) {
+        if (submit_job(request, id, Delivery::CompletionOnly)) {
             portENTER_CRITICAL(&status_mux);
-            if (closed_mount == mount_at_start && closed_day == fresh) {
+            if (closed_mount == mount_at_start && closed_day == fresh && !waiting_for_str) {
                 closed_job = id;
                 closed_day = 0;
             }
@@ -5877,6 +5898,9 @@ bool work_turn() {
     for (auto &candidate : jobs) {
         if (candidate.state != JobState::Queued) continue;
         if (before && (candidate.background || !closed_read(candidate.request, before))) continue;
+        // An older preparation can have yielded to a new session on this date.
+        if (!before && waiting_for_str && candidate.request.action == Action::Prepare &&
+            candidate.request.view == View::Day && (!candidate.request.day || candidate.request.day == closed_day)) continue;
         Job *&oldest = candidate.background ? backfill :
             short_read(candidate.request.action) ? days : foreground;
         if (!oldest || int32_t(candidate.id - oldest->id) < 0) oldest = &candidate;
@@ -6308,7 +6332,7 @@ bool work_turn() {
         job->code = 0;
         job->wait_reason = interrupted ? "not_idle" : changed ? "data_changed" : "storage_yield";
         portENTER_CRITICAL(&status_mux);
-        if (job->consumers) job->background = false;
+        if (job->shared) job->background = false;
         job->state = JobState::Queued;
         portEXIT_CRITICAL(&status_mux);
         unlock_jobs();
@@ -6395,7 +6419,7 @@ Activity activity() {
         if (!status.jobs.ids[i]) continue;
         if (jobs.data[i].readers) result.foreground_pending = true;
         if (!(pending & (uint32_t(1) << i))) continue;
-        if (jobs.data[i].consumers) result.foreground_pending = true;
+        if (!jobs.data[i].background || jobs.data[i].consumers) result.foreground_pending = true;
         else result.background = true;
     }
     result.background |= status.available && (background_turn || status.state == State::WaitingStorage);
@@ -6545,6 +6569,10 @@ uint32_t revision() {
 }
 
 bool submit(const Request &request, uint32_t &id, const char **error) {
+    return submit_job(request, id, Delivery::Http, error);
+}
+
+static bool submit_job(const Request &request, uint32_t &id, Delivery delivery, const char **error) {
     auto reject = [&](const char *reason) { if (error) *error = reason; return false; };
     if (!valid(request)) return reject("request_invalid");
     Status publication;
@@ -6562,7 +6590,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     }
     const bool locked = mutex && xSemaphoreTake(mutex, 0) == pdTRUE;
     bool full = false;
-    if (join_active(request, id, full)) {
+    if (join_active(request, id, full, delivery)) {
         if (locked) unlock_jobs();
         return true;
     }
@@ -6591,12 +6619,15 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
             ((request.action != Action::Summary && request.action != Action::History && request.action != Action::Days && request.action != Action::Prepare) ||
              job.cache_generation == __atomic_load_n(request.action == Action::Prepare ? &eviction_generation : &cache_generation, __ATOMIC_ACQUIRE)) &&
             uint32_t(millis() - job.completed_ms) < RETAIN_MS) {
-            if (job.consumers == UINT16_MAX) { unlock_jobs(); return reject("busy"); }
-            ++job.consumers;
-            job.shared = true;
-            job.completed_ms = millis();
+            if (delivery == Delivery::Http) {
+                if (job.consumers == UINT16_MAX) { unlock_jobs(); return reject("busy"); }
+                ++job.consumers;
+                job.shared = true;
+                job.completed_ms = millis();
+            }
             id = job.id;
             unlock_jobs();
+            if (delivery == Delivery::CompletionOnly) return true;
             foreground_activity();
             portENTER_CRITICAL(&status_mux);
             ++status.revision;
@@ -6640,6 +6671,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     }
     if (!reset_job(*slot)) { unlock_jobs(); return reject("busy"); }
     slot->request = request;
+    slot->consumers = delivery == Delivery::Http;
     slot->id = next_id++;
     if (!next_id) next_id = 1;
     slot->state = JobState::Queued;
@@ -6648,7 +6680,7 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     __atomic_add_fetch(&foreground_epoch, 1, __ATOMIC_RELEASE);
     id = slot->id;
     unlock_jobs();
-    foreground_activity();
+    if (delivery == Delivery::Http) foreground_activity();
     portENTER_CRITICAL(&status_mux);
     ++status.revision;
     portEXIT_CRITICAL(&status_mux);
@@ -6660,10 +6692,19 @@ void session_closed(uint16_t day) {
     const auto mount = SdStorage::mount_revision();
     portENTER_CRITICAL(&status_mux);
     closed_day = day;
+    waiting_for_str = true;
     closed_job = 0;
     closed_mount = mount;
     portEXIT_CRITICAL(&status_mux);
     if (wake) xSemaphoreGive(wake);
+}
+
+void str_attempt_finished(uint16_t day) {
+    portENTER_CRITICAL(&status_mux);
+    const bool release = waiting_for_str && (!day || day == closed_day);
+    if (release) waiting_for_str = false;
+    portEXIT_CRITICAL(&status_mux);
+    if (release && wake) xSemaphoreGive(wake);
 }
 
 // Caller holds status_mux. A result stays published even while the worker
@@ -6692,7 +6733,7 @@ bool preparation_pending(const char *therapy_day, uint32_t &id) {
         request.action = Action::Prepare;
         if (!therapy_day || !catalog_day(therapy_day, request.day)) return false;
         const char *error = nullptr;
-        if (!submit(request, id, &error)) return error && !strcmp(error, "busy");
+        if (!submit_job(request, id, Delivery::CompletionOnly, &error)) return error && !strcmp(error, "busy");
     }
     portENTER_CRITICAL(&status_mux);
     const bool pending = job_pending_locked(id);
@@ -6841,6 +6882,7 @@ bool submit(const Request &, uint32_t &, const char **error) {
 }
 void cancel(uint32_t) {}
 void session_closed(uint16_t) {}
+void str_attempt_finished(uint16_t) {}
 bool closed_session_pending() { return false; }
 bool preparation_pending(const char *, uint32_t &) { return false; }
 StorageBrowser::StartResult open_artifact(const char *, const char *, bool, StorageBrowser::Request &,

@@ -4297,7 +4297,11 @@ enum class PendingResult : uint8_t { Idle, More, Deferred, Failed };
 
 static PendingResult sync_pending() {
     AirSenseState::Identity identity;
-    if (!AirSenseState::identity(identity)) { str_results.clear(); return PendingResult::Deferred; }
+    if (!AirSenseState::identity(identity)) {
+        str_results.clear();
+        EdfReport::str_attempt_finished(0);
+        return PendingResult::Deferred;
+    }
     if (str_results.records && str_results.device != identity.generation) str_results.clear();
     if (str_collected.day && (!str_collected.current(identity) ||
         (status.pending_str && !str_collected.pending_prefix[0]))) {
@@ -4314,6 +4318,7 @@ static PendingResult sync_pending() {
         SdStorage::release();
         SdStorage::finish_maintenance();
         if (!scanned) return PendingResult::Failed;
+        if (!status.pending_str) EdfReport::str_attempt_finished(0);
     }
     if (selected.prefix[0]) {
         uint32_t generation = 0;
@@ -4330,6 +4335,7 @@ static PendingResult sync_pending() {
             }
             const bool complete = refresh_str_day(selected.native_day, generation, identity, true, "pending");
             if (complete) {
+                EdfReport::str_attempt_finished(selected.native_day);
                 memcpy(pending_cursor, selected.prefix, sizeof(pending_cursor));
                 clear_str_collection();
                 return PendingResult::More;
@@ -4473,6 +4479,9 @@ static void process_pending() {
     SdStorage::finish_maintenance();
     routine_processing = false;
     if (result == PendingResult::Failed) {
+        // A yield or ZEN change continues the attempt. Only an actual
+        // failure releases the night while the journal backs off.
+        EdfReport::str_attempt_finished(0);
         // A bad file/transfer must not repeatedly preempt every SD consumer.
         SdStorage::cancel_acquire();
         if (str_collected.day && (str_collected.day != previous_day ||
@@ -4683,6 +4692,8 @@ static void recorder_task(void *) {
         if (!AirSenseState::device_standby()) {
             clear_str_collection();
             str_results.clear();
+            if (status.pending_str && AirSenseState::local_background_allowed())
+                EdfReport::str_attempt_finished(0);
         }
         if (!SdStorage::local_access_allowed()) {
             clear_str_collection();
