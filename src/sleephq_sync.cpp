@@ -155,11 +155,13 @@ static bool operation_allows(const BackgroundOperationControl &operation,
 
 template <typename F>
 static bool network_request(Progress &progress, BackgroundOperationControl &operation, F &&request,
-                            bool *uncertain = nullptr) {
+                            bool *uncertain = nullptr, bool lookup = false) {
     // Observe a pending yield before the bounded response begins. Once latched,
     // the client's normal abort path rejects it without starting another request.
     const auto stop = operation.stop_reason(millis());
     const bool previous = progress.network_request;
+    const bool previous_lookup = progress.lookup;
+    progress.lookup = lookup;
     progress.network_request = true;
     progress.issued = true;
     // A rejected preflight cannot leave an unknown remote write to reconcile.
@@ -169,6 +171,7 @@ static bool network_request(Progress &progress, BackgroundOperationControl &oper
     const bool released = !handoff || run->storage_access(false);
     const bool ok = released && request();
     progress.network_request = previous;
+    progress.lookup = previous_lookup;
     const bool needs_card = handoff && !progress.waiting_sd;
     const bool resumed = released && (!needs_card || run->storage_access(true) || progress.waiting_sd);
     if (run && run->take_client_step()) {
@@ -781,7 +784,7 @@ static bool import_has_file(SleepHqClient &client, const SleepHqUploadRequest &f
     size_t count = 0;
     if (!network_request(progress, operation, [&] {
         return client.list_import_files(file.import_id, page, visit, &match, count, more, &operation);
-    })) {
+    }, nullptr, true)) {
         set_error(error, error_size, client.last_error());
         return false;
     }
@@ -872,7 +875,7 @@ static bool read_import(SleepHqClient &client, uint32_t id, SleepHqImportInfo &i
     auto &reply = progress.pending_status;
     if (reply.id != id) {
         reply = {};
-        if (!network_request(progress, operation, [&] { return client.get_import(id, reply, &operation); })) {
+        if (!network_request(progress, operation, [&] { return client.get_import(id, reply, &operation); }, nullptr, true)) {
             reply = {};
             return false;
         }
@@ -1035,7 +1038,7 @@ struct Run::DayWork {
                                                        count, more, &operation, path);
             return client.list_import_files(state.import_id, remote_page, match, &page,
                                             count, more, &operation);
-        })) return false;
+        }, nullptr, true)) return false;
         for (size_t i = 0; i < snapshot.files.count; ++i) {
             auto &f = snapshot.files.items[i];
             f.remote_match = std::max(f.remote_match, f.page_match);
@@ -1217,7 +1220,7 @@ bool Run::oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &pr
     if (!team_id_) {
         if (!network_request(progress, operation, [&] {
                 return client_.resolve_team_id(team_id_, &operation);
-            })) {
+            }, nullptr, true)) {
             set_error(error, error_size, client_.last_error());
             return false;
         }
@@ -1260,8 +1263,8 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     progress.import_id = 0;
     progress.import_status[0] = 0;
     publish(progress, callback, context);
-    auto request = [&](auto call) {
-        if (!network_request(progress, operation, call)) {
+    auto request = [&](auto call, bool lookup = false) {
+        if (!network_request(progress, operation, call, nullptr, lookup)) {
             set_error(error, error_size, client_.last_error());
             return false;
         }
@@ -1289,7 +1292,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         return false;
     }
     if (!team_id_) {
-        if (!request([&] { return client_.resolve_team_id(team_id_, &operation); })) return false;
+        if (!request([&] { return client_.resolve_team_id(team_id_, &operation); }, true)) return false;
         return progress.again();
     }
     const bool resume = previous.team == team_id_ && same;
@@ -1573,7 +1576,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         if (!team_id_) {
             if (!network_request(progress, operation, [&] {
                     return client_.resolve_team_id(team_id_, &operation);
-                })) {
+                }, nullptr, true)) {
                 set_error(error, error_size, client_.last_error());
                 return false;
             }

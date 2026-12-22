@@ -27,8 +27,9 @@ struct TransferProgress {
     // Attempt-local traversal cursor; the export owner retains its high-water.
     uint32_t checkpoint_step = 0;
     uint64_t checkpoint_units = 0;
-    // A bounded response must finish; hard cancellation is never deferred.
-    bool network_request = false;
+    // A reader may interrupt a lookup. Preserve replies that identify
+    // newly created imports or acknowledge writes.
+    bool network_request = false, lookup = false;
     bool waiting_sd = false;
 };
 

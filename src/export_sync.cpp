@@ -261,8 +261,15 @@ bool run_aborted(void *context) {
     RunContext *run = static_cast<RunContext *>(context);
     if (!run) return true;
     const bool network_request = run->transfer_progress && run->transfer_progress->network_request;
-    if (run->network_only && TaskCoordination::runtime.activity().foreground(false))
-        run->storage_yielded = true;
+    if (run->request && (run->network_only || run->off_card || network_request)) {
+        const auto state = TaskCoordination::scheduling();
+        const bool changed = !state.online || state.network_generation != run->network_generation;
+        const bool interruptible = !network_request || run->transfer_progress->lookup;
+        if (changed || (interruptible && !coordinator.can_start(*run->request, state, millis()))) {
+            run->storage_yielded = true;
+            run->yield_phase = changed ? "network" : "foreground";
+        }
+    }
     if (!run->storage_yielded && !run->network_only && !run->off_card && !network_request &&
         (TaskCoordination::runtime.activity().foreground(false) ||
          storage.yield_requested(run->trace_sd ? &run->yield_reason : nullptr))) {
@@ -325,17 +332,16 @@ bool resume_export_storage(const Request *request, RunContext &run) {
             return false;
         }
         if (current()) {
-            run.storage_yielded = false;
+            // Preserve a transport cancellation through SD reacquisition.
+            if (!run.off_card) run.storage_yielded = false;
             run.off_card = false;
+            run.operation.note_progress(millis());
+            check_export_progress(run);
+            return true;
         }
     }
-    if (run.off_card || run.storage_yielded || !storage.valid()) {
-        storage.end();
-        return false;
-    }
-    run.operation.note_progress(millis());
-    check_export_progress(run);
-    return true;
+    storage.end();
+    return false;
 }
 
 // Called only on the export worker. A network wait owns neither an SD
@@ -370,6 +376,8 @@ static bool run_check(TransferSlot &slot) {
         set_check(request.engine, request.generation, CheckState::Working, request.config_revision);
         run.generation = request.generation;
         run.network_only = true;
+        run.request = &request;
+        run.network_generation = TaskCoordination::conditions().network_generation;
         run.config_revision = request.config_revision;
         run.section = engine.section;
         // Waiting behind a protected transfer spends no connection timeout.
@@ -477,6 +485,7 @@ static Step advance_transfer(TransferSlot &slot) {
     if (!run.reply_ready && run_aborted(&run)) return run.storage_yielded ? Step::Paused : Step::Failed;
     run.budget = {};
     const auto result = slot.cursor->step();
+    if (run.storage_yielded && run.awaiting_sd) return Step::Next;
     if (result == Step::Next && run.storage_yielded && !run.off_card &&
         !resume_export_storage(run.request, run) && !run.awaiting_sd) return Step::Paused;
     return result == Step::Failed && run.storage_yielded ? Step::Paused : result;
@@ -1480,7 +1489,8 @@ struct Dispatcher {
         if (slot.cursor) check_export_progress(run);
         else note_export_progress(begin_export_progress(request), "admission", "storage_busy");
         if (!storage.begin()) return false;
-        if (!current(slot) || !coordinator.can_start(request, TaskCoordination::scheduling(), millis(), &wait_ms)) {
+        const auto admitted = TaskCoordination::scheduling();
+        if (!current(slot) || !coordinator.can_start(request, admitted, millis(), &wait_ms)) {
             storage.end();
             return true;
         }
@@ -1490,6 +1500,9 @@ struct Dispatcher {
         }
         running = request.engine;
         slot.epoch = SdStorage::card_epoch();
+        if (slot.cursor && run.network_generation != admitted.network_generation)
+            slot.cursor->release_transport();
+        run.network_generation = admitted.network_generation;
         if (slot.cursor) {
             slot.cursor->wait_ms = 0;
             run.storage_yielded = false;
@@ -1526,9 +1539,11 @@ struct Dispatcher {
                 return;
             }
             if (!reply) return;
+            if (run.storage_yielded) return park(slot);
             run.reply_ready = true;
         } else if (slot.cursor) {
             const auto state = TaskCoordination::scheduling();
+            if (run.network_generation != state.network_generation) return park(slot, "network");
             if (!coordinator.can_start(slot.request, state, millis())) {
                 const auto *reason = state.wait(state.tasks.reports.foreground_pending ? "foreground" : nullptr);
                 return park(slot, reason ? reason : "queued");

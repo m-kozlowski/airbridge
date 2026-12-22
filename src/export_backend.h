@@ -46,6 +46,7 @@ struct RunContext {
     bool off_card;
     bool awaiting_sd = false, reply_ready = false;
     uint32_t mount, released_at;
+    uint32_t network_generation = 0;
     uint64_t epoch, network_us;
     bool trace_sd;
     SdStorage::Session::YieldReason yield_reason;
