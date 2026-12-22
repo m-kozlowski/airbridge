@@ -828,6 +828,13 @@ struct StrReadTrace {
     uint32_t generation = 0;
     uint16_t probes = 0;
     bool generation_read = false;
+    // A committed change survives a yield before journal cleanup.
+    bool identification_changed = false, ready_changed = false;
+    bool content_changed = false, file_changed = false;
+
+    bool changed() const {
+        return identification_changed || ready_changed || content_changed || file_changed;
+    }
 
     bool check_generation(uint32_t expected, bool required) {
         generation_read = read_u32_variable("ZEN", generation);
@@ -4055,12 +4062,13 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
     if (!str_collected.ready && !str_collected.metadata_pending) {
         str_collected.ready = collect_str_summary(record, generation, trace,
             str_collected.cursor, compare_saved && !required && !str_collected.force_full_read);
-        if (required && (AB_EDF_PROFILE_ENABLED || !str_collected.ready)) {
+        if ((required && AB_EDF_PROFILE_ENABLED) ||
+            (!str_collected.ready && (required || !post_processing_yielded))) {
             const bool observed = trace.generation_read && (str_collected.ready ||
                 !strcmp(trace.result, "ZEN_changed") || !strcmp(trace.result, "interrupted"));
             Log::logf(CAT_EDF, LOG_DEBUG,
-                "STR pending read day=%s result=%s ZEN=%lu->%lld yielded=%u elapsed_ms=%lu probes=%u\n",
-                day_text, trace.result, (unsigned long)generation,
+                "STR %s read day=%s result=%s ZEN=%lu->%lld yielded=%u elapsed_ms=%lu probes=%u\n",
+                reason, day_text, trace.result, (unsigned long)generation,
                 observed ? static_cast<long long>(trace.generation) : -1LL, unsigned(post_processing_yielded),
                 (unsigned long)(millis() - trace.started_ms), unsigned(trace.probes));
         }
@@ -4081,7 +4089,6 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
     const uint32_t read_ms = millis() - read_started;
     uint32_t sd_ms = 0;
     bool success = true, summary_ready = str_collected.ready;
-    bool identification_changed = false, ready_changed = false, content_changed = false;
     bool file_changed = false;
     if (!str_collected.published) {
         const uint32_t publish_started = millis();
@@ -4128,6 +4135,7 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
                 str_results.forget(day);
                 const uint32_t started = AB_EDF_PROFILE_ENABLED ? millis() : 0;
                 summary_ready = update_str_file(record, latest, identity, &file_changed);
+                trace.file_changed |= file_changed;
                 if (AB_EDF_PROFILE_ENABLED)
                     Log::logf(CAT_EDF, LOG_DEBUG, "STR timeline day=%s elapsed_ms=%lu\n",
                               day_text, (unsigned long)(millis() - started));
@@ -4166,10 +4174,10 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
                 if (success) {
                     EdfCatalog::Sources::str_committed(day);
                     catalog_changed = true;
-                    identification_changed |= !(old_flags & EdfCatalog::ENTRY_IDENTIFICATION_READY);
-                    ready_changed |= !(old_flags & EdfCatalog::ENTRY_STR_READY) &&
+                    trace.identification_changed |= !(old_flags & EdfCatalog::ENTRY_IDENTIFICATION_READY);
+                    trace.ready_changed |= !(old_flags & EdfCatalog::ENTRY_STR_READY) &&
                         (entry.flags & EdfCatalog::ENTRY_STR_READY);
-                    content_changed |= old_digest != entry.str_digest;
+                    trace.content_changed |= old_digest != entry.str_digest;
                 } else {
                     trace.result = "catalog_failed";
                 }
@@ -4194,13 +4202,24 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         sd_ms += millis() - publish_started;
         if (file_changed && !count) ExportSync::request_backlog_refresh(true);
         if (success) str_collected.metadata_pending = false;
-        if (!success || !summary_ready) return false;
+        if (!success || !summary_ready) {
+            if (str_collected.ready && !post_processing_yielded)
+                Log::logf(CAT_EDF, LOG_DEBUG, "STR %s day=%s result=%s\n", reason, day_text, trace.result);
+            return false;
+        }
         str_collected.published = true;
     }
     if (!str_collected.generation_checked) {
         trace.generation_read = read_u32_variable("ZEN", trace.generation);
-        if (!trace.generation_read) { str_results.clear(); return false; }
+        if (!trace.generation_read) {
+            Log::logf(CAT_EDF, LOG_DEBUG, "STR %s day=%s result=ZEN_read_failed\n", reason, day_text);
+            str_results.clear();
+            return false;
+        }
         if (trace.generation != generation || !str_collected.current(identity)) {
+            Log::logf(CAT_EDF, LOG_DEBUG, "STR %s day=%s result=%s ZEN=%lu->%lu\n", reason, day_text,
+                trace.generation != generation ? "ZEN_changed" : "context_changed",
+                (unsigned long)generation, (unsigned long)trace.generation);
             str_results.clear();
             clear_str_collection();
             post_processing_yielded = true;
@@ -4257,12 +4276,13 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         SdStorage::finish_maintenance();
         sd_ms += millis() - cleanup_started;
     }
-    Log::logf(CAT_EDF, LOG_DEBUG,
-        "STR refresh %s %s %s ZEN=%lu->%lu read=%lums sd=%lums%s%s%s%s\n",
-        day_text, reason, success ? trace.result : "journal_failed",
-        (unsigned long)generation, (unsigned long)trace.generation,
-        (unsigned long)read_ms, (unsigned long)sd_ms, identification_changed ? " id+" : "",
-        ready_changed ? " ready+" : "", content_changed ? " rev+" : "", file_changed ? " file" : "");
+    if (AB_EDF_PROFILE_ENABLED || required || !success || trace.changed())
+        Log::logf(CAT_EDF, LOG_DEBUG,
+            "STR refresh %s %s %s ZEN=%lu->%lu read=%lums sd=%lums%s%s%s%s\n",
+            day_text, reason, success ? trace.result : "journal_failed",
+            (unsigned long)generation, (unsigned long)trace.generation,
+            (unsigned long)read_ms, (unsigned long)sd_ms, trace.identification_changed ? " id+" : "",
+            trace.ready_changed ? " ready+" : "", trace.content_changed ? " rev+" : "", trace.file_changed ? " file" : "");
     if (success && summary_ready && str_results.current(identity.generation, generation))
         str_results.remember(day, record, Air10Edf::record_size(Air10Edf::str_schema()));
     if (success && post_error_active) {
@@ -4304,6 +4324,23 @@ struct RoutineStrPass {
     uint16_t next_day = 0, saved_day = 0;
     bool selected = false;
     uint16_t retry_day = UINT16_MAX;
+    uint32_t started_ms = 0;
+    uint16_t days = 0, absent = 0, changed = 0, cached = 0;
+
+    void log_summary() const {
+        if (!days) return;
+        auto date = [](uint16_t value) {
+            int year;
+            unsigned month, day;
+            epoch_day_to_civil(value, year, month, day);
+            return year * 10000u + month * 100u + day;
+        };
+        Log::logf(CAT_EDF, LOG_DEBUG,
+            "STR catch_up %u-%u days=%u absent=%u unchanged=%u changed=%u cached=%u ZEN=%lu elapsed_ms=%lu\n",
+            date(saved_day - days + 1), date(saved_day), unsigned(days), unsigned(absent),
+            unsigned(days - absent - changed), unsigned(changed), unsigned(cached),
+            (unsigned long)generation, (unsigned long)(millis() - started_ms));
+    }
 };
 static RoutineStrPass routine_str;
 
@@ -4431,12 +4468,17 @@ static PendingResult sync_pending() {
             first = max(min(first, routine_str.retry_day), oldest);
             routine_str = {true, !same_device, device, generation,
                            SdStorage::files_revision(SdStorage::FileScope::Recording), first, uint16_t(saved_day)};
+            routine_str.started_ms = millis();
         }
     }
     if (routine_str.active) {
         if (!refresh_str_day(routine_str.next_day, generation, identity, false,
                              "catch_up", routine_str.compare_saved ||
                              uint32_t(routine_str.next_day) + 1 < routine_str.saved_day)) return PendingResult::Failed;
+        ++routine_str.days;
+        if (str_collected.trace.changed()) ++routine_str.changed;
+        else if (!str_collected.record) ++routine_str.absent;
+        if (str_collected.cache_hit) ++routine_str.cached;
         routine_str.files = str_collected.files;
         clear_str_collection();
         if (routine_str.next_day++ < routine_str.saved_day) return PendingResult::More;
@@ -4445,6 +4487,7 @@ static PendingResult sync_pending() {
     }
     uint32_t final_day = 0;
     if (!read_u32_variable("SSD", final_day) || !read_u32_variable("ZEN", after)) {
+        Log::logf(CAT_EDF, LOG_DEBUG, "STR catch_up final check failed days=%u\n", unsigned(routine_str.days));
         str_results.clear();
         return PendingResult::Failed;
     }
@@ -4456,11 +4499,16 @@ static PendingResult sync_pending() {
         synced_saved_day = saved_day;
         synced_files_revision = routine_str.files;
         have_synced_generation = true;
+        routine_str.log_summary();
         routine_str = {};
         clear_str_collection();
         request_summary_export();
         return PendingResult::Idle;
     }
+    if (after != generation || final_day != saved_day)
+        Log::logf(CAT_EDF, LOG_DEBUG, "STR catch_up discarded days=%u SSD=%lu->%lu ZEN=%lu->%lu\n",
+                  unsigned(routine_str.days), (unsigned long)saved_day, (unsigned long)final_day,
+                  (unsigned long)generation, (unsigned long)after);
     str_results.clear();
     return PendingResult::Deferred;
 }
