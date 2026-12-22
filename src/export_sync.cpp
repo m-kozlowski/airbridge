@@ -1048,14 +1048,14 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
 
 static bool refresh_inventories(size_t &next, uint32_t &wait_ms, bool catalog_deferred, bool &recount) {
     LocalBudget budget;
-    bool complete = !catalog_deferred;
+    bool settled = true;
     if (catalog_deferred) recount = false;
     for (size_t i = 0; i < engines.size(); ++i) {
         const size_t index = (next + i) % engines.size();
         const auto &engine = engines[index];
         const bool shared = std::any_of(std::begin(engines), &engine,
             [&](const auto &prior) { return prior.inventory == engine.inventory; });
-        if (shared || (catalog_deferred && !engine.inventory_current)) continue;
+        if (shared) continue;
         if (!budget.left) {
             // Give the first skipped source the full allowance next turn.
             next = index;
@@ -1063,12 +1063,19 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, bool catalog_de
             return false;
         }
         budget.more = false;
-        const auto step = engine.inventory(budget);
-        if (step == Step::Next) wait_ms = 0;
-        if (step == Step::Next || step == Step::Paused) complete = false;
-        else if (!engine.inventory_current) recount = false;
+        const auto step = catalog_deferred && !engine.inventory_current
+            ? Step::Paused : engine.inventory(budget);
+        // A paused source has no runnable work. Only its own destinations
+        // must wait for the next source notification.
+        for (const auto &dest : engines)
+            if (dest.inventory == engine.inventory)
+                coordinator.backfill[size_t(dest.id)].inventory_paused = step == Step::Paused;
+        if (step == Step::Next) {
+            wait_ms = 0;
+            settled = false;
+        } else if (step != Step::Paused && !engine.inventory_current) recount = false;
     }
-    return complete;
+    return settled;
 }
 
 static void refresh_retries() {
@@ -1295,7 +1302,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
     bool eligible = false;
     for (const auto &engine : engines) {
         auto &work = coordinator.backfill[size_t(engine.id)];
-        if (!work.pending || (catalog_deferred && !engine.inventory_current)) continue;
+        if (!work.pending || work.inventory_paused || (catalog_deferred && !engine.inventory_current)) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::IdleBackfill);
         if (!rule || occupied(engine) || !coordinator.can_start(*rule, state, now, &wait_ms)) continue;
         if (!eligible && !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) return false;
@@ -1350,7 +1357,7 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
         if (!rule || !coordinator.can_start(*rule, state, now, &wait_ms)) continue;
         const auto &work = coordinator.backfill[size_t(engine.id)];
         const auto cfg = engine.settings();
-        if (!cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
+        if (work.inventory_paused || !cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
             !work.allows(engine.schedule, rule->reason, cfg.revision)) continue;
         const uint32_t elapsed = now - work.maintained_ms;
         if (work.maintained && elapsed < rule->interval_ms) {
@@ -1724,7 +1731,8 @@ struct Dispatcher {
         if (automatic) return submit(request);
         if (changed) recount = true;
         if (active) return;
-        if (chosen && (!recount || chosen->request.priority < Priority::Idle || startup ||
+        if (chosen && (!recount || engine_adapter(chosen->request.engine)->inventory_current ||
+                       chosen->request.priority < Priority::Idle || startup ||
                        commands_waiting())) {
             recount = false;
             awaiting_grant = false;
@@ -1744,26 +1752,26 @@ struct Dispatcher {
 
         const bool deferred = awaiting_grant || state.tasks.background_paused() || startup ||
             coordinator.foreground_busy(state.tasks, checked, &wait_ms);
-        if (deferred || pending || catalog_deferred) coordinator.maintenance_idle = false;
+        if (deferred || pending) coordinator.maintenance_idle = false;
         if (!awaiting_grant && (deferred || catalog_deferred)) {
             storage.end();
             if (state.tasks.background_paused()) discard_inventory();
         }
         if (!deferred && state.local && state.mounted) {
             const bool counting = recount;
-            const bool counted = refresh_inventories(next_inventory, wait_ms, catalog_deferred, recount);
+            const bool settled = refresh_inventories(next_inventory, wait_ms, catalog_deferred, recount);
             if (commands_waiting() && accept_command(nullptr)) return;
             if (counting && !recount) return;
             // A cooperative SD wait may have consumed the reconnect signal.
             const Selection idle;
             if (pending && (!state.online || !state.standby) && idle.state.network_ready()) return;
-            if (!recount && (take_oximetry_request(request, wait_ms, catalog_deferred, idle) ||
-                take_idle_backfill(request, wait_ms, catalog_deferred, idle.state))) return submit(request);
-            if (!pending && counted && retire_legacy_receipts()) {
+            if ((!recount && take_oximetry_request(request, wait_ms, catalog_deferred, idle)) ||
+                take_idle_backfill(request, wait_ms, catalog_deferred || recount, idle.state)) return submit(request);
+            if (!pending && settled && retire_legacy_receipts()) {
                 coordinator.maintenance_idle = false;
                 return;
             }
-            if (!counted || coordinator.has_backfill(engines) || commands_waiting())
+            if (!settled || coordinator.has_backfill(engines) || commands_waiting())
                 coordinator.maintenance_idle = false;
             else if (!pending && take_maintenance(request, wait_ms)) return submit(request);
         }

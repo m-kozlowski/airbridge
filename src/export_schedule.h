@@ -152,6 +152,7 @@ struct IdleBackfill {
     bool pending = false;
     bool retry_oximetry = false;
     bool maintained = false;
+    bool inventory_paused = false;
 
     bool ready(uint32_t config) const {
         return revision == config && !check.required && !transfer.blocked;
@@ -325,7 +326,8 @@ struct Coordinator {
     bool has_backfill(const Destinations &destinations) const {
         for (const auto &engine : destinations) {
             const auto &work = backfill[size_t(engine.id)];
-            if (work.pending && work.allows(engine.schedule, RequestKind::IdleBackfill, work.revision))
+            if (work.pending && !work.inventory_paused &&
+                work.allows(engine.schedule, RequestKind::IdleBackfill, work.revision))
                 return true;
         }
         return false;
