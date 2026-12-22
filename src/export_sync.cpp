@@ -1762,46 +1762,64 @@ void therapy_started() {
     publish_change();
 }
 
-bool request_post_therapy(const EdfCatalog::Entry &entry) {
+bool request_post_therapy(const EdfCatalog::Entry &entry, PostTargets &targets) {
     if (!queues_ready || AirSenseState::rop() == 1) return false;
     Config::Guard guard;
+    if (!targets.selected) {
+        targets.mount = SdStorage::mount_revision();
+        targets.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
+        targets.queued_ms = entry.file_prefix[0] ? EdfReport::preparation_started(entry.therapy_day, millis()) : millis();
+        for (const auto &engine : engines) {
+            const size_t i = size_t(engine.id);
+            targets.pending[i] = engine.accepts_post(entry);
+            targets.revision[i] = Config::revision(engine.section);
+        }
+        targets.selected = true;
+    }
+
     Request request = {};
-    request.mount = SdStorage::mount_revision();
+    request.mount = targets.mount;
+    request.generation = targets.generation;
+    request.queued_ms = targets.queued_ms;
     request.kind = RequestKind::PostTherapy;
     request.action = Action::Sync;
     request.entry = entry;
-    request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-    request.queued_ms = entry.file_prefix[0] ? EdfReport::preparation_started(entry.therapy_day, millis()) : millis();
 
-    // Config::Guard serializes both producers. Check space for the whole
-    // recording before sending any part of it. Consumers only free space.
-    std::array<bool, size_t(Engine::Count)> targets{};
-    for (const auto &engine : engines) {
-        if (!engine.accepts_post(entry)) continue;
-        const size_t i = size_t(engine.id);
-        if (!uxQueueSpacesAvailable(request_queues[i])) return false;
-        targets[i] = true;
-    }
-    for (bool target : targets) if (target) TaskCoordination::runtime.queue_post();
-
+    // Reserve all remaining sends before the consumer can finish the first.
+    // A full FIFO keeps only its own destination for the recorder's next try.
+    for (bool pending : targets.pending) if (pending) TaskCoordination::runtime.queue_post();
+    bool complete = true, sent = false;
     for (const auto &engine : engines) {
         const size_t i = size_t(engine.id);
-        if (!targets[i]) continue;
+        if (!targets.pending[i]) continue;
         request.engine = engine.id;
-        request.config_revision = Config::revision(engine.section);
-        auto &state = engine.published.value.state;
-        portENTER_CRITICAL(engine.published.mux);
-        if ((state == State::Idle || state == State::Disabled) &&
-            request.generation == __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
-            __atomic_store_n(&state, State::Pending, __ATOMIC_RELEASE);
-        portEXIT_CRITICAL(engine.published.mux);
-        if (generation_aborted(request.generation) ||
-            xQueueSend(request_queues[i], &request, 0) != pdTRUE)
-            TaskCoordination::runtime.dequeue_post();
+        request.config_revision = targets.revision[i];
+        if (request_aborted(request)) {
+            targets.pending[i] = false;
+        } else if (uxQueueSpacesAvailable(request_queues[i])) {
+            auto &state = engine.published.value.state;
+            portENTER_CRITICAL(engine.published.mux);
+            if ((state == State::Idle || state == State::Disabled) &&
+                request.generation == __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
+                __atomic_store_n(&state, State::Pending, __ATOMIC_RELEASE);
+            portEXIT_CRITICAL(engine.published.mux);
+            // Config::Guard serializes producers. Only a new therapy
+            // can cancel this reservation between the check and handoff.
+            if (!generation_aborted(request.generation) &&
+                xQueueSend(request_queues[i], &request, 0) == pdTRUE) {
+                sent = true;
+                targets.pending[i] = false;
+                continue;
+            }
+        }
+        TaskCoordination::runtime.dequeue_post();
+        if (targets.pending[i]) complete = false;
     }
-    publish_change();
-    TaskCoordination::changed();
-    return true;
+    if (sent) {
+        publish_change();
+        TaskCoordination::changed();
+    }
+    return complete;
 }
 
 static const char *enqueue_request(Engine id, Action action,
@@ -2051,7 +2069,7 @@ uint32_t revision() { return 0; }
 PublicationStamp publication_stamp() { return {}; }
 bool busy() { return false; }
 void therapy_started() {}
-bool request_post_therapy(const EdfCatalog::Entry &) { return false; }
+bool request_post_therapy(const EdfCatalog::Entry &, PostTargets &) { return false; }
 bool request_manual(Engine, Action, const char *, const char *, const char **error) {
     if (error) *error = "unsupported";
     return false;

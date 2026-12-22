@@ -113,9 +113,17 @@ struct PublicationStamp {
     }
 };
 
+// Retained by the recorder only while a destination FIFO is full.
+struct PostTargets {
+    uint32_t mount = 0, generation = 0, queued_ms = 0;
+    std::array<uint32_t, unsigned(Engine::Count)> revision{};
+    std::array<bool, unsigned(Engine::Count)> pending{};
+    bool selected = false;
+};
+
 void init();
 void therapy_started();
-bool request_post_therapy(const EdfCatalog::Entry &entry);
+bool request_post_therapy(const EdfCatalog::Entry &entry, PostTargets &targets);
 // A repair range is inclusive; one date selects a day, empty selects all local days.
 // Engines reject operations they cannot implement, without enqueuing any work.
 bool request_manual(Engine engine, Action action = Action::Sync,

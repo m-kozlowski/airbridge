@@ -181,6 +181,7 @@ static uint16_t synced_saved_day = 0;
 static bool have_synced_generation = false;
 static bool summary_export_pending = false;
 static EdfCatalog::Entry summary_export_entry = {};
+static ExportSync::PostTargets summary_targets{};
 static char pending_cursor[16] = {};
 static StreamSchema stream_schemas[STREAM_COUNT];
 static LiveStream::internal_handle_t stream_leases[STREAM_COUNT];
@@ -3810,6 +3811,7 @@ static void close_segment(uint32_t captured_ms) {
     EdfCatalog::publish_session(published);
     if (complete) {
         summary_export_entry = catalog_entry;
+        summary_targets = {};
         summary_export_pending = true;
         EdfReport::session_closed(session_native_day);
     } else storage_ready = false;
@@ -4179,6 +4181,7 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         if (success && summary_ready && (catalog_changed || file_changed) &&
             (!summary_export_pending || !summary_export_entry.file_prefix[0])) {
             summary_export_entry = latest;
+            summary_targets = {};
             summary_export_pending = true;
         }
         aircannect::Memory::free(entries);
@@ -4249,6 +4252,7 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
             for (uint32_t i = 1; i < count; ++i)
                 if (strcmp(entries[i].file_prefix, entries[latest].file_prefix) > 0) latest = i;
             summary_export_entry = entries[latest];
+            summary_targets = {};
             summary_export_pending = true;
         }
         aircannect::Memory::free(entries);
@@ -4295,7 +4299,7 @@ static bool scan_pending(EdfPending::Record *selected = nullptr) {
 
 static void request_summary_export() {
     if (!status.pending_str && summary_export_pending &&
-        ExportSync::request_post_therapy(summary_export_entry))
+        ExportSync::request_post_therapy(summary_export_entry, summary_targets))
         summary_export_pending = false;
 }
 
