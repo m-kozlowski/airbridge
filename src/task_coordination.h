@@ -44,17 +44,18 @@ void settings_changed(Section section) {
 }
 
 constexpr uint32_t ReportSettleMs = 60000;
+constexpr uint32_t ReportWaitMs = 120000;
 
 struct ReportActivity {
     bool recent_request = false;
     bool foreground_pending = false;
     bool background = false;
     bool reading = false;
-    uint32_t quiet_ms = 0;
+    uint32_t quiet_ms = 0, pending_age_ms = 0;
 
     // New reader activity keeps priority even after a stalled job's deadline.
     const char *delay(bool within_budget, bool startup) const {
-        if (recent_request) return "waiting_reader";
+        if (reading || recent_request) return "waiting_reader";
         if (!within_budget) return nullptr;
         if (foreground_pending) return "waiting_report";
         return startup && background ? "waiting_startup" : nullptr;

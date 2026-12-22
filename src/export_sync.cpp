@@ -373,7 +373,7 @@ static bool run_check(TransferSlot &slot) {
         run.config_revision = request.config_revision;
         run.section = engine.section;
         // Waiting behind a protected transfer spends no connection timeout.
-        run.operation.started_ms = slot.queued;
+        run.operation.started_ms = millis();
         run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
         run.operation.should_abort = run_aborted;
         run.operation.ctx = &run;
@@ -1364,7 +1364,6 @@ struct Dispatcher {
             return;
         }
         slot.request = selected;
-        slot.queued = millis();
         slot.pending = true;
         if (selected.action != Action::Check) {
             begin_export_progress(selected).queued = true;
@@ -1651,7 +1650,7 @@ struct Dispatcher {
         }
 
         const bool deferred = awaiting_grant || state.tasks.background_paused() || startup ||
-            coordinator.foreground_busy(state.tasks, checked);
+            coordinator.foreground_busy(state.tasks, checked, &wait_ms);
         if (deferred || pending || catalog_deferred) coordinator.maintenance_idle = false;
         if (!awaiting_grant && (deferred || catalog_deferred)) {
             storage.end();

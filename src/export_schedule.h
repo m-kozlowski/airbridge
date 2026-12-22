@@ -226,12 +226,25 @@ struct Coordinator {
     uint32_t maintenance_since = 0;
 
     void start(uint32_t now) {
-        startup_until = now + 120000;
+        startup_until = now + TaskCoordination::ReportWaitMs;
         if (!startup_until) startup_until = 1;
     }
 
-    bool foreground_busy(const TaskCoordination::Activity &activity, uint32_t now) const {
-        return activity.foreground(!startup_until || int32_t(startup_until - now) > 0);
+    bool foreground_busy(const TaskCoordination::Activity &activity, uint32_t now,
+                         uint32_t *wait_ms = nullptr) const {
+        const auto &reports = activity.reports;
+        if (activity.foreground(false) || reports.reading) return true;
+        uint32_t delay = reports.quiet_ms;
+        if (reports.foreground_pending) {
+            // Startup has one deadline. Later requests inherit the age of
+            // the job they joined, even across SD and network handoffs.
+            const auto left = startup_until ? int32_t(startup_until - now) :
+                int32_t(TaskCoordination::ReportWaitMs) -
+                    int32_t(std::min(reports.pending_age_ms, TaskCoordination::ReportWaitMs));
+            if (left > 0) delay = std::max(delay, uint32_t(left));
+        }
+        if (delay && wait_ms) *wait_ms = std::min(*wait_ms, delay);
+        return delay != 0;
     }
 
     // A queued report with no reader must not extend the recording's
@@ -267,16 +280,12 @@ struct Coordinator {
             if (wait_ms) *wait_ms = std::min(*wait_ms, settle_ms - state.online_ms);
             return false;
         }
-        if (foreground_busy(state.tasks, now)) {
-            if (wait_ms && startup_until && int32_t(startup_until - now) > 0)
-                *wait_ms = std::min(*wait_ms, startup_until - now);
-            return false;
-        }
+        if (foreground_busy(state.tasks, now, wait_ms)) return false;
         if (priority == Priority::Urgent) return true;
         if (state.tasks.updating) return false;
         if (priority == Priority::Maintenance) {
             const auto &reports = state.tasks.reports;
-            return !state.readers && !reports.background && !reports.foreground_pending && !reports.recent_request;
+            return !state.readers && !reports.background && !reports.recent_request;
         }
         return priority != Priority::Idle || !state.readers;
     }

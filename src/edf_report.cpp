@@ -6597,14 +6597,17 @@ Activity activity() {
     result.reading = __atomic_load_n(&artifact_reads, __ATOMIC_ACQUIRE) != 0;
     portENTER_CRITICAL(&status_mux);
     const auto pending = status.jobs.pending();
+    const auto now = millis();
     for (size_t i = 0; i < jobs.count; ++i) {
         if (!status.jobs.ids[i]) continue;
         if (jobs.data[i].readers) result.reading = true;
         if (!(pending & (uint32_t(1) << i))) continue;
-        if (jobs.data[i].consumers && !jobs.data[i].automatic_only) result.foreground_pending = true;
-        else result.background = true;
+        if (jobs.data[i].consumers && !jobs.data[i].automatic_only) {
+            const uint32_t age = now - jobs.data[i].admitted_ms;
+            if (!result.foreground_pending || age < result.pending_age_ms) result.pending_age_ms = age;
+            result.foreground_pending = true;
+        } else result.background = true;
     }
-    result.foreground_pending |= result.reading;
     result.background |= status.available && (background_turn || status.state == State::WaitingStorage);
     portEXIT_CRITICAL(&status_mux);
     return result;
@@ -7038,6 +7041,7 @@ void Result::reset() {
     auto *readers = std::exchange(readers_, nullptr);
     data_ = nullptr;
     length_ = 0;
+    foreground_activity();
     if (readers->fetch_sub(1, std::memory_order_release) == 1) TaskCoordination::changed(TaskCoordination::Change::Reports);
     if (xSemaphoreTake(mutex, 0) == pdTRUE) {
         for (auto &job : jobs) if (job.id == released) {
@@ -7047,7 +7051,6 @@ void Result::reset() {
         unlock_jobs();
     }
     // Collection may be asleep solely because this response pinned selectors.
-    foreground_activity();
     if (wake) xSemaphoreGive(wake);
 }
 

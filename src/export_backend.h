@@ -84,7 +84,7 @@ struct TransferSlot {
     Request request{};
     RunContext context{};
     std::unique_ptr<TransferSteps> cursor;
-    uint32_t started = 0, preparation = 0, queued = 0, paused_at = 0;
+    uint32_t started = 0, preparation = 0, paused_at = 0;
     uint64_t epoch = 0;
     bool pending = false, supplement = false;
 };

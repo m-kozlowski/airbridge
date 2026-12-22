@@ -34,7 +34,6 @@ static constexpr size_t MANIFEST_MAX_BYTES = 4 * 1024;
 static constexpr size_t RELEASE_NOTES_MAX_BYTES = 32 * 1024;
 static constexpr size_t RELEASE_NOTES_INTERNAL_BYTES = 4 * 1024;
 static constexpr uint32_t INITIAL_CHECK_DELAY_MS = 60 * 1000;
-static constexpr uint32_t REPORT_WAIT_MS = 120 * 1000;
 static constexpr uint32_t CHECK_INTERVAL_MS = 24UL * 60 * 60 * 1000;
 static constexpr uint32_t RETRY_INTERVAL_MS = 60UL * 60 * 1000;
 static constexpr uint32_t HEAP_RETRY_MS = 10000;
@@ -183,7 +182,7 @@ const char *reboot_image_blocked() {
 // A stalled report must not hide an update that could fix it.
 const char *automatic_delay_locked(bool starting) {
     const bool within_budget = !runtime.report_wait_since_ms ||
-        uint32_t(millis() - runtime.report_wait_since_ms) < REPORT_WAIT_MS;
+        uint32_t(millis() - runtime.report_wait_since_ms) < TaskCoordination::ReportWaitMs;
     return TaskCoordination::scheduling().tasks.check_delay(
         within_budget, starting && !runtime.last_check_ms);
 }
