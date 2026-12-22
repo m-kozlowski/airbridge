@@ -296,17 +296,33 @@ public:
     }
 };
 
-// Do not hold a directory reader across an upload or a storage yield.
+// A deferred visitor leaves its day uncommitted. Resume with fresh
+// file stamps and receipts on that day, without retaining an SD reader.
+struct SmbCursor {
+    struct Free {
+        void operator()(Progress *p) const { p->~Progress(); aircannect::Memory::free(p); }
+    };
+    std::unique_ptr<Progress,Free> progress;
+    uint32_t pending_from = 0, date = 0;
+    unsigned index = 0;
+    size_t source = 0;
+};
+
 template<class Visit, class Stop>
-bool walk_smb(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop) {
+bool walk_smb(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop,
+              SmbCursor *resume = nullptr) {
     using namespace OxiArchive;
-    auto *mem=aircannect::Memory::alloc_large(sizeof(Progress),sizeof(Progress)<=4096);
-    if (!mem) return false;
-    const auto destroy=[](Progress *p) { p->~Progress(); aircannect::Memory::free(p); };
-    std::unique_ptr<Progress,decltype(destroy)> progress(new(mem) Progress{},destroy);
-    uint32_t pending_from = 0;
-    progress->begin(sd,account,Progress::SmbPolicy,&pending_from);
-    progress->release_changes();
+    SmbCursor local;
+    auto &cursor = resume ? *resume : local;
+    auto &progress = cursor.progress;
+    auto &pending_from = cursor.pending_from;
+    if (!progress) {
+        auto *mem=aircannect::Memory::alloc_large(sizeof(Progress),sizeof(Progress)<=4096);
+        if (!mem) return false;
+        progress.reset(new(mem) Progress{});
+        progress->begin(sd,account,Progress::SmbPolicy,&pending_from);
+        progress->release_changes();
+    }
     ExportRecords::Batch receipts(sd);
     SmbMonthReceipts month;
     auto walk_day=[&](const Day &day) {
@@ -351,7 +367,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
                 const int order=strcmp(a.source,b.source);
                 return order ? order<0 : a.date<b.date;
             });
-        for (unsigned i=0; i<progress->count; ++i) {
+        for (auto &i=cursor.index; i<progress->count; ++i) {
             const auto &day=progress->days[i];
             if (pending_from && day.date >= pending_from) continue;
             if (!walk_day(day)) return false;
@@ -360,13 +376,16 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
     if (progress->full || pending_from) {
         Items<Name> sources;
         if (!names(sd,OximetryCsv::Root,sources,true,O2Ring::valid_source)) return false;
-        for (size_t s=0; s<sources.count; ++s) {
+        sort_names(sources);
+        for (auto &s=cursor.source; s<sources.count; ++s) {
             const auto source=sources.p[s].text;
             const std::string base=std::string(OximetryCsv::Root)+"/"+source;
             if (stop() || !recording_days_with_revisions(base,"",nullptr,[&](const char *date,uint32_t) {
                 Day day{};strcpy(day.source,source);day.date=strtoul(date,nullptr,10);
+                cursor.date=day.date;
                 return walk_day(day);
-            }, &sd, pending_from)) return false;
+            }, &sd, std::max(pending_from,cursor.date))) return false;
+            cursor.date=0;
         }
     }
     const bool already_counted = check_only && !progress->full && progress->checkpoint.generation==progress->generation;

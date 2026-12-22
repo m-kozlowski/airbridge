@@ -13,6 +13,9 @@ enum class VisitResult { Confirmed, Rejected, Deferred, Error };
 struct Cursor {
     OxiDayRegistry::V6::RecordingRow before{};
     OxiExport::Progress::Checkpoint checkpoint{};
+    unsigned overlap = 0;
+    bool checked = false, reserved = false, counterpart = false, remember = false;
+    bool visiting = false;
     uint64_t archive = 0;
     uint32_t version = 0, files = 0, generation = 0;
     unsigned date_index = 0;

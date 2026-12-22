@@ -28,9 +28,16 @@ struct Progress : ExportSync::TransferProgress {
     char first_failed_oximetry_day[9]{};
     char import_status[aircannect::AC_SLEEPHQ_STATUS_MAX];
     class Run *transfer = nullptr;
-    // A false return with a delay suspends this step. Resume the same
-    // Run after the interval instead of scheduling a failed attempt.
+    // On false, next_step continues this Run immediately, poll_delay_ms
+    // suspends it. Only a failure leaves both clear. A recording walk may
+    // issue at most one network request across all its callbacks per turn.
     uint32_t poll_delay_ms = 0;
+    bool issued = false, next_step = false;
+
+    bool again() {
+        next_step = true;
+        return false;
+    }
 };
 
 using ProgressCallback = void (*)(void *context, const Progress &progress);
@@ -44,9 +51,14 @@ struct BacklogChanges {
 
 bool configured(const Config &config);
 uint32_t account_hash(const Config &config);
-bool check_account(const Config &config,
-                   aircannect::BackgroundOperationControl &operation,
-                   char *error, size_t error_size);
+struct AccountCheck {
+    aircannect::SleepHqClient client;
+    uint32_t team = 0, device = 0, page = 0;
+    bool initialized = false;
+
+    bool step(const Config &config, aircannect::BackgroundOperationControl &operation,
+              char *error, size_t error_size, bool &done);
+};
 bool complete(SdStorage::Session &storage, const Config &config,
               const EdfCatalog::Entry &entry);
 enum class PendingFiles : uint8_t { None, Roots, Recording };
@@ -65,6 +77,7 @@ public:
     Run &operator=(const Run &) = delete;
     // Only the export worker calls this, including multipart source reads.
     bool storage_access(bool acquire, bool detail = false);
+    bool take_client_step() { return client_.take_next_step(); }
     // Call only after I/O unwinds, before ending a still-valid yielded lease.
     bool pause_for_yield(const SdStorage::Session &storage);
     void release_transport() { client_.disconnect(); }
@@ -101,12 +114,15 @@ private:
     void *access_context_ = nullptr;
     SdStorage::Session *day_storage_ = nullptr;
     uint32_t oximetry_revision_ = 0;
-    // Re-enter the pending status GET after the archive selects this same
-    // journal. A zero deadline means the pre-process idle check is pending.
-    struct {
+    uint32_t reservation_id_ = 0, reservation_page_ = 1;
+    struct OximetryWork {
+        enum class Phase { Select, Destination, Inventory, Upload, Status, Recheck, Process, Wait };
+        Phase phase = Phase::Select;
         uint32_t id = 0, deadline = 0;
         char prior[sizeof(aircannect::SleepHqImportInfo::processed_at)]{};
-        bool failed = false;
+        bool failed = false, found = false;
+        aircannect::SleepHqUploadResult ack{};
+        uint32_t page = 0;
     } ox_check_;
     ExportRecords::SessionReceipts *receipts_;
     bool refresh_pending_ = false;

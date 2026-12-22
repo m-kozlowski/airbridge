@@ -54,8 +54,8 @@ struct Candidate : Original {
     bool check_reservation(bool count_only, const CheckUpload &check_upload) {
         // A count cannot consult SleepHQ. Keep the pending import in the queue.
         if (!reserved || checked || count_only) return true;
-        checked = true;
-        return check_upload && check_upload(name, prior, reserved);
+        checked = check_upload && check_upload(name, prior, reserved);
+        return checked;
     }
     bool suppressed_by(const Candidate &other, bool counted = false) {
         if (!other.published || !overlaps(*this, other)) return false;
@@ -319,6 +319,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         date_index = resume->date_index;
         complete = resume->complete;
     }
+    bool restoring = resume && resume->restored;
     if (resume) resume->archive = 0;
     const uint32_t first = *from ? strtoul(from,nullptr,10) : 0;
     const uint32_t last = *from ? strtoul(to,nullptr,10) : UINT32_MAX;
@@ -347,16 +348,51 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
             const auto *d = receipts.lookup(c);
             if (!d || !receipts.inspect(c)) return false;
             folder = *d;
+            // The archive key above guards both cursors. A status check
+            // for an overlapping import may itself take several pages.
+            unsigned overlap = 0;
+            bool visiting = false;
+            if (resume && restoring) {
+                restoring = false;
+                visiting = resume->visiting;
+                overlap = resume->overlap;
+                c.checked = resume->checked;
+                if (c.checked) c.reserved = resume->reserved;
+                c.counterpart = resume->counterpart;
+                c.remember = resume->remember;
+            }
+            auto defer = [&](bool upload) {
+                if (resume && !stale() && records.finish()) {
+                    resume->before = before;
+                    resume->date_index = before_index;
+                    resume->complete = complete;
+                    resume->checkpoint = progress.checkpoint;
+                    resume->overflow = progress.overflow;
+                    resume->full = progress.full;
+                    resume->generation = progress.generation;
+                    resume->archive = id.id;
+                    resume->version = id.version;
+                    resume->files = files;
+                    resume->overlap = overlap;
+                    resume->checked = c.checked;
+                    resume->reserved = c.reserved;
+                    resume->counterpart = c.counterpart;
+                    resume->remember = c.remember;
+                    resume->visiting = upload;
+                }
+                return false;
+            };
             // A late BIN changes the registry, and disabling downloads changes the policy key.
             // Neither case needs a permanent pending entry for the live CSV.
-            if (prefer_bin && c.live && downloads(c.device)) {
-                if (!c.check_reservation(count_only, check_upload)) return false;
+            if (!visiting && prefer_bin && c.live && downloads(c.device)) {
+                if (!c.check_reservation(count_only, check_upload)) return defer(false);
                 if (!c.reserved) continue;
             }
             if (c.pending()) {
                 UtcIndex::Cursor cursor{};
+                unsigned ordinal = 0;
                 const auto own = key.refs.address / 3;
-                for (;;) {
+                while (!visiting) {
                     if (stop()) return false;
                     Candidate other{};
                     uint32_t token;
@@ -364,16 +400,20 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                     if (hit == Lookup::Missing) break;
                     if (hit != Lookup::Found) return false;
                     if (token == own || !overlaps(c,other)) continue;
+                    // The UTC cursor borrows a scratch page. Seek back to the
+                    // same overlap without repeating prior remote lookups.
+                    if (ordinal++ < overlap) continue;
+                    overlap = ordinal - 1;
                     bool simulated = false;
                     if (!receipts.inspect(other) ||
                         (count_only && !work->counted.mark(sd,token,false,simulated,stop))) return false;
                     if (other.pending() && !simulated &&
                         (!c.check_reservation(count_only, check_upload) ||
-                         !other.check_reservation(count_only, check_upload))) return false;
+                         !other.check_reservation(count_only, check_upload))) return defer(false);
                     if (c.suppressed_by(other,simulated)) { c.blocked = true; break; }
                     c.remember |= other.published && !other.confirmed;
                 }
-                if (c.pending() && !c.reserved && !prefer_bin && c.wait_for_noon(downloads, now, deadline)) c.blocked = true;
+                if (!visiting && c.pending() && !c.reserved && !prefer_bin && c.wait_for_noon(downloads, now, deadline)) c.blocked = true;
                 if (c.pending()) {
                     auto f = receipts.file(c);
                     if (!count_only && strcmp(c.device, "udp")) {
@@ -384,21 +424,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                     if (stop()) return false;
                     const auto result = visit(f);
                     if (result == VisitResult::Error || stale()) return false;
-                    if (result == VisitResult::Deferred) {
-                        if (resume && records.finish()) {
-                            resume->before = before;
-                            resume->date_index = before_index;
-                            resume->complete = complete;
-                            resume->checkpoint = progress.checkpoint;
-                            resume->overflow = progress.overflow;
-                            resume->full = progress.full;
-                            resume->generation = progress.generation;
-                            resume->archive = id.id;
-                            resume->version = id.version;
-                            resume->files = files;
-                        }
-                        return false;
-                    }
+                    if (result == VisitResult::Deferred) return defer(true);
                     if (result == VisitResult::Rejected) {
                         complete = false;
                         continue;

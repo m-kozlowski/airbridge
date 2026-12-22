@@ -64,6 +64,14 @@ struct TransferSteps {
     static void operator delete(void *ptr) noexcept;
 };
 
+struct ConnectionCheck : TransferSteps {
+    RunContext &run;
+    char error[96]{};
+    explicit ConnectionCheck(RunContext &context) : run(context) {}
+    bool pause() final { return false; }
+    bool finish(bool success) final { return success; }
+};
+
 // One stable address per destination. Protocol callbacks can retain the
 // context across turns, but the SD observer is installed only while running.
 struct TransferSlot {
@@ -97,7 +105,7 @@ struct EngineAdapter {
     bool AirBridgeConfig::*automatic;
     bool (*configured)(const AirBridgeConfig &);
     EndpointStatus published;
-    bool (*check_connection)(RunContext &, char *, size_t);
+    ConnectionCheck *(*check_connection)(RunContext &);
     RunResult (*run)(TransferSlot &);
     Schedule schedule;
     bool (*inventory)();

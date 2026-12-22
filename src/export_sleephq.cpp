@@ -184,6 +184,7 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
     // If the archive changed, the walk starts over. Count earlier
     // rejections again only on that fresh pass.
     bool first = true;
+    progress.next_step = false;
     const auto begin_walk = [&] {
         if (first && !cursor.restored) {
             progress.failed_oximetry_files = 0;
@@ -194,13 +195,17 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
     const auto ok = selected_oximetry(ox_account(Engine::SleepHq, SleepHqSync::account_hash(config)),
         config.oximetry_source, request.from_day, request.to_day, config.prefer_bin, false, [&](const OxiExport::File &f) {
             begin_walk();
+            if (progress.issued) {
+                progress.next_step = true;
+                return VisitResult::Deferred;
+            }
             const auto journal = f.receipt + ".import";
             if (!storage.ensure_parent(journal.c_str(), false)) return VisitResult::Error;
             if (sync.sync_oximetry_file(storage, f.local.c_str(), f.ring_number, f.csv_local_start,
                     f.size, journal.c_str(), f.stamp.modified, f.stamp.prefix, run.operation, progress,
                     publish_sleephq_progress, &run, error, error_size, request.action == Action::Repair))
                 return VisitResult::Confirmed;
-            if (progress.poll_delay_ms) return VisitResult::Deferred;
+            if (progress.poll_delay_ms || progress.next_step) return VisitResult::Deferred;
             if (strcmp(error, "import_failed")) return VisitResult::Error;
             if (!progress.failed_oximetry_files)
                 copy_text(progress.first_failed_oximetry_day, sizeof(progress.first_failed_oximetry_day), progress.current_day);
@@ -210,10 +215,12 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
             error[0] = 0;
             return VisitResult::Rejected;
         }, run, error, error_size, [&](const char *name, const auto &prior, bool &found) {
+            if (progress.issued) return progress.again();
             return sync.oximetry_uploaded(name, prior, found, run.operation, progress, error, error_size);
         }, &cursor);
     if (ok) begin_walk();
-    if (progress.poll_delay_ms && !cursor.archive) {
+    if ((progress.poll_delay_ms || progress.next_step) && !cursor.archive) {
+        progress.next_step = false;
         progress.poll_delay_ms = 0;
         copy_text(error, error_size, "oximetry_checkpoint");
         return false;
@@ -293,6 +300,7 @@ struct SleepHqTransfer final : TransferSteps {
     Step step() override {
         error[0] = 0;
         progress.poll_delay_ms = 0;
+        progress.issued = false;
         // Hold the date across yields. A resumed upload must not pass
         // through visited() or the receipt check a second time.
         if (phase == Phase::Catalog && !remaining) phase = Phase::Oximetry;
@@ -310,6 +318,7 @@ struct SleepHqTransfer final : TransferSteps {
                     run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes);
             }
             backlog_changed |= changes.other_entries;
+            if (progress.next_step) return Step::Next;
             if (progress.poll_delay_ms) {
                 wait_ms = progress.poll_delay_ms;
                 return Step::Paused;
@@ -488,14 +497,26 @@ bool start_sleephq(TransferSlot &slot) {
     return false;
 }
 
-bool check_sleephq(RunContext &run, char *error, size_t error_size) {
-    SleepHqSync::Config config = {};
-    if (!aircannect::TlsMemory::status().installed) {
-        copy_text(error, error_size, "tls_allocator_install");
-        return false;
+struct SleepHqCheck final : ConnectionCheck {
+    using ConnectionCheck::ConnectionCheck;
+    SleepHqSync::Config config{};
+    SleepHqSync::AccountCheck account;
+
+    Step step() override {
+        if (!aircannect::TlsMemory::status().installed) {
+            copy_text(error, sizeof(error), "tls_allocator_install");
+            return Step::Failed;
+        }
+        if (!account.initialized && !snapshot_sleephq_config(config, run.config_revision, error, sizeof(error), false))
+            return Step::Failed;
+        bool done;
+        if (!account.step(config, run.operation, error, sizeof(error), done)) return Step::Failed;
+        return done ? Step::Done : Step::Next;
     }
-    return snapshot_sleephq_config(config, run.config_revision, error, error_size, false) &&
-        SleepHqSync::check_account(config, run.operation, error, error_size);
+};
+
+ConnectionCheck *check_sleephq(RunContext &run) {
+    return new (std::nothrow) SleepHqCheck(run);
 }
 
 bool SleepHqInventory::configure() {

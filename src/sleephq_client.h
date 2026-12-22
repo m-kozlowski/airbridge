@@ -67,6 +67,13 @@ public:
     bool configure(const SleepHqConfig &config);
     bool configured() const;
 
+    // A false result with another step pending resumes the same operation.
+    // Consume this flag before interpreting a failure or advancing a cursor.
+    bool take_next_step() {
+        const bool next = next_step_;
+        next_step_ = false;
+        return next;
+    }
     bool has_transport() const;
     void disconnect();
     // On a reused connection the last write may have run without a reply.
@@ -121,7 +128,12 @@ private:
     template <typename Attempt>
     bool with_reconnect(bool read_only, Attempt attempt);
 
-    uint32_t oximetry_device_id_ = 0;
+    template <typename Attempt>
+    bool authorized(const BackgroundOperationControl *operation, SleepHqHttpResponse &response,
+                    Attempt attempt, const SleepHqUploadRequest *upload = nullptr);
+    bool defer();
+    bool next_step_ = false, refreshed_ = false;
+    uint32_t oximetry_device_id_ = 0, device_page_ = 1;
     bool resolve_oximetry_device(const BackgroundOperationControl *operation);
     bool read_list(const char *path, SleepHqRemoteFileListStreamParser &parser,
                    size_t &count, bool &has_more,

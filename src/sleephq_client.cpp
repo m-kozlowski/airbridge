@@ -89,6 +89,8 @@ bool SleepHqClient::configure(const SleepHqConfig &config) {
     disconnect();
     config_ = config;
     oximetry_device_id_ = 0;
+    device_page_ = 1;
+    next_step_ = refreshed_ = false;
     access_token_.clear();
     set_error("");
     last_request_[0] = 0;
@@ -382,10 +384,14 @@ bool SleepHqClient::with_reconnect(bool read_only, Attempt attempt) {
     // The failed transport was discarded. Recheck cancellation and TLS RAM
     // on the next open, without replaying a submitted write.
     Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] reconnecting for %s\n", last_request_);
+    return defer();
+}
+
+bool SleepHqClient::defer() {
     drop_ = Drop::None;
-    const bool ok = attempt();
-    drop_ = Drop::None;
-    return ok;
+    set_error("");
+    next_step_ = true;
+    return false;
 }
 
 bool SleepHqClient::raw_request(const char *method,
@@ -522,6 +528,26 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
     return true;
 }
 
+template <typename Attempt>
+bool SleepHqClient::authorized(const BackgroundOperationControl *operation,
+                               SleepHqHttpResponse &response, Attempt attempt,
+                               const SleepHqUploadRequest *upload) {
+    if (!access_token_.length()) {
+        if (!authenticate(operation)) return false;
+        return defer();
+    }
+    const bool ok = attempt();
+    if (next_step_) return false;
+    if (!ok && response.unauthorized && !refreshed_) {
+        if (upload && (!upload->reset || !upload->reset(upload->ctx))) return false;
+        access_token_.clear();
+        refreshed_ = true;
+        return defer();
+    }
+    refreshed_ = false;
+    return ok;
+}
+
 bool SleepHqClient::request(const char *method,
                             const char *path,
                             const char *body,
@@ -531,20 +557,11 @@ bool SleepHqClient::request(const char *method,
                             SleepHqResponseBodyCallback body_callback,
                             void *body_ctx,
                             const BackgroundOperationControl *operation) {
-    if (authorize && access_token_.length() == 0 &&
-        !authenticate(operation)) {
-        return false;
-    }
-    if (raw_request(method, path, body, content_type, authorize, out,
-                    body_callback, body_ctx, operation)) {
-        return true;
-    }
-    if (!authorize || !out.unauthorized) return false;
-
-    access_token_.clear();
-    if (!authenticate(operation)) return false;
-    return raw_request(method, path, body, content_type, true, out,
-                       body_callback, body_ctx, operation);
+    auto attempt = [&] {
+        return raw_request(method, path, body, content_type, authorize, out,
+                           body_callback, body_ctx, operation);
+    };
+    return authorize ? authorized(operation, out, attempt) : attempt();
 }
 
 bool SleepHqClient::form_encode_append(LargeTextBuffer &out,
@@ -660,31 +677,21 @@ bool SleepHqClient::parse_team_id(const SleepHqHttpResponse &response,
 }
 
 bool SleepHqClient::resolve_oximetry_device(const BackgroundOperationControl *operation) {
-    if (oximetry_device_id_) return true;
-
+    if (!device_page_) return true;
     constexpr unsigned page_size = 20;
-    uint32_t ring_id = 0;
-    for (unsigned page = 1; ; ++page) {
-        char path[72];
-        snprintf(path, sizeof(path), "/api/v1/devices?page=%u&per_page=%u", page, page_size);
-
-        SleepHqHttpResponse response;
-        if (!request("GET", path, nullptr, nullptr, true, response,
-                     nullptr, nullptr, operation)) return false;
-
-        size_t count = 0;
-        if (!sleephq_parse_devices_page(response.body.c_str(), ring_id, count,
-                                        last_error_, sizeof(last_error_))) return false;
-
-        if (count < page_size) break;
-    }
-
-    if (!ring_id) {
+    char path[72];
+    snprintf(path, sizeof(path), "/api/v1/devices?page=%u&per_page=%u", unsigned(device_page_), page_size);
+    SleepHqHttpResponse response;
+    if (!request("GET", path, nullptr, nullptr, true, response, nullptr, nullptr, operation)) return false;
+    size_t count = 0;
+    if (!sleephq_parse_devices_page(response.body.c_str(), oximetry_device_id_, count,
+                                   last_error_, sizeof(last_error_))) return false;
+    if (count < page_size && !oximetry_device_id_) {
         set_error("oximetry_device_missing");
         return false;
     }
-    oximetry_device_id_ = ring_id;
-    return true;
+    device_page_ = count < page_size ? 0 : device_page_ + 1;
+    return defer();
 }
 
 bool SleepHqClient::create_import(
@@ -1006,21 +1013,10 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
 
 bool SleepHqClient::upload_file(const SleepHqUploadRequest &request,
                                 SleepHqUploadResult &out) {
-    if (access_token_.length() == 0 && !authenticate(request.operation)) {
-        return false;
-    }
-
     SleepHqHttpResponse response;
-    auto upload = [&] { return upload_file_once(request, out, response); };
-    if (with_reconnect(false, upload)) return true;
-    if (!response.unauthorized) return false;
-
-    access_token_.clear();
-    if (!request.reset || !request.reset(request.ctx) ||
-        !authenticate(request.operation)) {
-        return false;
-    }
-    return with_reconnect(false, upload);
+    return authorized(request.operation, response, [&] {
+        return with_reconnect(false, [&] { return upload_file_once(request, out, response); });
+    }, &request);
 }
 
 bool SleepHqClient::list_processed_day_files(uint32_t team_id,

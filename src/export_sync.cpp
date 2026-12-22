@@ -366,21 +366,23 @@ bool export_storage_access(void *context, bool acquire) {
     return ready;
 }
 
-static void run_check(const Request &request) {
+static bool run_check(TransferSlot &slot) {
+    const auto &request = slot.request;
     const auto &engine = *engine_adapter(request.engine);
-    char error[96] = {};
+    auto &run = slot.context;
+    char error[96]{};
     bool success = false;
-    set_check(request.engine, request.generation, CheckState::Working, request.config_revision);
-    RunContext run = {};
-    run.generation = request.generation;
-    run.network_only = true;
-    run.config_revision = request.config_revision;
-    run.section = engine.section;
-    run.operation.started_ms = request.queued_ms;
-    run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
-    run.operation.should_abort = run_aborted;
-    run.operation.ctx = &run;
-
+    if (!slot.cursor) {
+        set_check(request.engine, request.generation, CheckState::Working, request.config_revision);
+        run.generation = request.generation;
+        run.network_only = true;
+        run.config_revision = request.config_revision;
+        run.section = engine.section;
+        run.operation.started_ms = request.queued_ms;
+        run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
+        run.operation.should_abort = run_aborted;
+        run.operation.ctx = &run;
+    }
     if (run.operation.stop_reason(millis()) != aircannect::BackgroundOperationStop::None) {
         copy_text(error, sizeof(error), "preempted_or_timed_out");
     } else if (Config::revision(run.section) != request.config_revision) {
@@ -390,13 +392,21 @@ static void run_check(const Request &request) {
     } else if (!AirSenseState::device_standby()) {
         copy_text(error, sizeof(error), "standby_required");
     } else {
-        success = engine.check_connection(run, error, sizeof(error));
+        if (!slot.cursor) slot.cursor.reset(engine.check_connection(run));
+        if (!slot.cursor) copy_text(error, sizeof(error), "allocation_failed");
+        else {
+            auto &check = static_cast<ConnectionCheck &>(*slot.cursor);
+            const auto result = check.step();
+            if (result == Step::Next) return false;
+            success = result == Step::Done;
+            copy_text(error, sizeof(error), check.error);
+        }
     }
-    if (request.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) return;
+    if (request.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) return true;
     const bool stopped = run_aborted(&run);
     if (run.storage_yielded && request.kind == RequestKind::Startup) {
         set_check(request.engine, request.generation, CheckState::NotRun, request.config_revision);
-        return;
+        return true;
     }
     if (stopped) {
         success = false;
@@ -410,6 +420,7 @@ static void run_check(const Request &request) {
     Log::logf(CAT_EXPORT, success ? LOG_INFO : LOG_ERROR, "[%s] Check %s%s%s\n",
               engine_name(request.engine), success ? "passed" : "failed",
               error[0] ? ": " : "", error);
+    return true;
 }
 
 // Owned by the export task. A recording publication does not invalidate
@@ -456,7 +467,7 @@ static bool occupied(const EngineAdapter &engine) {
 
 static Step advance_transfer(TransferSlot &slot) {
     auto &run = slot.context;
-    if (request_aborted(slot.request) || !storage.valid()) return Step::Failed;
+    if (request_aborted(slot.request) || (!run.off_card && !storage.valid())) return Step::Failed;
     if (run_aborted(&run)) return run.storage_yielded ? Step::Paused : Step::Failed;
     const auto result = slot.cursor->step();
     return result == Step::Failed && run.storage_yielded ? Step::Paused : result;
@@ -1335,9 +1346,8 @@ struct Dispatcher {
         if (request.action == Action::Check) {
             storage.end();
             if (!runtime.try_export(scheduling_conditions().network_ready())) return false;
-            run_check(request);
-            slot = {};
-            release();
+            running = request.engine;
+            advance();
             return true;
         }
         auto &run = slot.context;
@@ -1368,7 +1378,14 @@ struct Dispatcher {
     void advance() {
         auto &slot = transfers[size_t(running)];
         const auto &adapter = *engine_adapter(running);
-        if (!current(slot) || !storage.valid()) return discard(slot);
+        if (slot.request.action == Action::Check) {
+            if (run_check(slot)) {
+                slot = {};
+                release();
+            } else if (slot.context.off_card) wait_for_work(10);
+            return;
+        }
+        if (!current(slot) || (!slot.context.off_card && !storage.valid())) return discard(slot);
         if (slot.cursor) {
             if (accept_command()) return park(slot, "export_queue");
             const auto state = scheduling_conditions();
@@ -1378,7 +1395,9 @@ struct Dispatcher {
             }
         }
         switch (adapter.run(slot)) {
-            case RunResult::Next: break;
+            case RunResult::Next:
+                if (slot.context.off_card) wait_for_work(10);
+                break;
             case RunResult::Yielded: park(slot); break;
             case RunResult::Finished: discard(slot); break;
         }
