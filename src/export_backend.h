@@ -213,6 +213,10 @@ void check_export_progress(RunContext &run, const char *wait_reason = nullptr,
 void advance_export(RunContext &run, uint64_t units, const char *phase,
                      const char *file = nullptr);
 void publish_change();
+// Called by the worker when a count finishes. Independent sources use
+// files_revision to distinguish successive batches of recordings.
+void publish_inventory(const EngineAdapter &engine, Backlog &total,
+                       uint32_t oximetry_files, uint32_t deadline);
 void copy_text(char *dst, size_t capacity, const char *src);
 bool request_aborted(const Request &request);
 bool run_aborted(void *context);

@@ -441,6 +441,13 @@ struct OximetryQueue {
         if (selection[size_t(engine.id)] != Config::selection_revision(engine.section)) return true;
         const auto due = deadline[size_t(engine.id)];
         if (due && time(nullptr) >= due) return true;
+        if (engine.inventory_current) {
+            const auto &published = engine.published;
+            portENTER_CRITICAL(published.mux);
+            const auto total = published.value.backlog;
+            portEXIT_CRITICAL(published.mux);
+            return !engine.inventory_current(total);
+        }
         if (SdStorage::files_revision(SdStorage::FileScope::OximetryExport) != observed) return true;
         return engine.schedule.oximetry == OximetryScope::Selected &&
             (report != ReportOximetry::export_identity().version || devices != OxiBle::recordings_revision());
@@ -464,7 +471,7 @@ struct OximetryQueue {
                 selection[i] = revision;
                 deadline[i] = 0;
                 sent[i] = false;
-                sources |= refresh;
+                sources |= refresh && !engine.inventory_current;
             }
         }
         const auto now = SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
@@ -510,13 +517,16 @@ static bool take_oximetry_request(Request &request, uint32_t &wait_ms, bool cata
         const auto config = settings.revision;
         if (!settings.scheduled() || !work.allows(engine.schedule, RequestKind::Oximetry, config)) continue;
         if (!work.ready(config) || !work.transfer.due(millis(), wait_ms)) continue;
-        if (recount && ox_queue.unseen(engine)) {
-            *recount = true;
+        if (work.inventory_paused) continue;
+        if ((recount || engine.inventory_current) && ox_queue.unseen(engine)) {
+            if (recount) *recount = true;
             continue;
         }
         if (!ox_queue.pending[i]) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-        const bool same = ox_queue.sent[i] && ox_queue.requested[i] == ox_queue.observed &&
+        // Independent counts rearm their own batch at publication.
+        const bool same_source = engine.inventory_current || ox_queue.requested[i] == ox_queue.observed;
+        const bool same = ox_queue.sent[i] && same_source &&
             ox_queue.config[i] == config && ox_queue.generation[i] == generation;
         if (same && !work.retry_oximetry) continue;
         ox_queue.generation[i] = generation;
@@ -633,7 +643,8 @@ static void retain_backlog_counts(Backlog &current, const Backlog &previous) {
 
 Receipt &CatalogTarget::at(uint32_t i) const { return backlog_entries[i].at(engine.id); }
 
-void CatalogTarget::publish() {
+void publish_inventory(const EngineAdapter &engine, Backlog &total,
+                       uint32_t oximetry_files, uint32_t deadline) {
     const auto &published = engine.published;
     portENTER_CRITICAL(published.mux);
     const Backlog previous = published.value.backlog;
@@ -641,9 +652,17 @@ void CatalogTarget::publish() {
     published.value.backlog = total;
     portEXIT_CRITICAL(published.mux);
     const auto i = size_t(engine.id);
-    ox_queue.pending[i] = total.known ? oximetry_files : 0;
-    ox_queue.deadline[i] = total.known && !total.error[0] ? next_oximetry() : 0;
+    if (engine.inventory_current && (previous.files_revision != total.files_revision || !ox_queue.pending[i]))
+        ox_queue.sent[i] = false;
+    const bool ready = total.known && !total.error[0];
+    ox_queue.pending[i] = ready ? oximetry_files : 0;
+    ox_queue.deadline[i] = ready ? deadline : 0;
     log_backlog_result(engine_name(engine.id), previous, total);
+    if (engine.inventory_current) publish_change();
+}
+
+void CatalogTarget::publish() {
+    publish_inventory(engine, total, oximetry_files, next_oximetry());
 }
 
 void MonthlyTarget::restore(uint32_t index) {
@@ -789,12 +808,10 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     if (!enabled) {
         pass.active = false;
         progress = {};
-        ox_queue = {};
         __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
         storage.end();
         return Step::Done;
     }
-    if (ox_queue.changed()) request_backlog_refresh();
     const auto files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
     const auto sources = EdfCatalog::Sources::revision();
     const auto session_files = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
@@ -1050,6 +1067,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
 
 static bool refresh_inventories(size_t &next, uint32_t &wait_ms, bool catalog_deferred, bool &recount) {
     LocalBudget budget;
+    if (ox_queue.changed()) request_backlog_refresh();
     bool settled = true;
     if (catalog_deferred) recount = false;
     for (size_t i = 0; i < engines.size(); ++i) {
@@ -1067,11 +1085,10 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, bool catalog_de
         budget.more = false;
         const auto step = catalog_deferred && !engine.inventory_current
             ? Step::Paused : engine.inventory(budget);
-        // A paused source has no runnable work. Only its own destinations
-        // must wait for the next source notification.
+        // A partial count cannot authorize a transfer from its old rows.
         for (const auto &dest : engines)
             if (dest.inventory == engine.inventory)
-                coordinator.backfill[size_t(dest.id)].inventory_paused = step == Step::Paused;
+                coordinator.backfill[size_t(dest.id)].inventory_paused = step == Step::Paused || step == Step::Next;
         if (step == Step::Next) {
             wait_ms = 0;
             settled = false;
