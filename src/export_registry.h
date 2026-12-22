@@ -1,5 +1,8 @@
 #pragma once
 
+#include <tuple>
+#include <utility>
+
 #include "export_smb.h"
 #include "export_sleephq.h"
 
@@ -12,45 +15,7 @@ template <typename T>
 static RunResult run_logged(TransferSlot &, bool (*)(TransferSlot &),
                             void (*)(T &), bool generic_error = true);
 
-// Keep only a suspended pass. Normal status wakes and short counts
-// need no allocation, and starting a transfer releases the month rows.
-struct InventoryWalk {
-    CatalogPass pass;
-    SmbInventory smb;
-    SleepHqInventory shq;
-    struct Free {
-        void operator()(InventoryWalk *walk) const {
-            walk->~InventoryWalk();
-            aircannect::Memory::free(walk);
-        }
-    };
-};
-static std::unique_ptr<InventoryWalk, InventoryWalk::Free> inventory;
-
-static void discard_inventory() {
-    if (!inventory) return;
-    inventory.reset();
-    request_backlog_refresh();
-}
-
-static bool refresh_backlog() {
-    InventoryWalk local{};
-    auto &walk = inventory ? *inventory : local;
-    const bool done = refresh_catalog({&walk.smb, &walk.shq}, walk.pass);
-    if (!walk.pass.active) inventory.reset();
-    else if (!inventory) {
-        auto *memory = aircannect::Memory::alloc_large(sizeof(InventoryWalk), sizeof(InventoryWalk) <= 4096);
-        if (memory) inventory.reset(new (memory) InventoryWalk(std::move(local)));
-        else {
-            for (auto *target : CatalogTargets{&walk.smb, &walk.shq}) {
-                if (target->total.known) target->fail("backlog_alloc");
-                target->publish();
-            }
-            return true;
-        }
-    }
-    return done;
-}
+static bool refresh_backlog();
 
 constexpr RetryHooks sleephq_hooks{sleephq_retry, reset_sleephq_retry,
                                     prepare_sleephq_retry, sleephq_resource_wait};
@@ -71,26 +36,105 @@ constexpr Operation sleephq_operations[] = {
     {Action::Repair, RequestKind::Retry, Priority::Urgent, true, true},
 };
 
-constexpr EngineAdapter engines[] = {
-    {Engine::Smb, Config::Section::Smb, smb_operations,
+// A destination contributes one target to the shared catalog pass or
+// supplies its own inventory and freshness callbacks.
+template<class... Target>
+struct Destination {
+    static_assert(sizeof...(Target) <= 1);
+    using Targets = std::tuple<Target...>;
+    EngineAdapter adapter;
+
+    constexpr bool valid() const {
+        if constexpr (sizeof...(Target)) return !adapter.inventory && !adapter.inventory_current;
+        return adapter.inventory && adapter.inventory_current;
+    }
+
+    constexpr EngineAdapter bind() const {
+        auto result = adapter;
+        if constexpr (sizeof...(Target)) result.inventory = refresh_backlog;
+        return result;
+    }
+};
+
+template<class... Entries>
+struct Registry {
+    using Targets = decltype(std::tuple_cat(std::declval<typename Entries::Targets>()...));
+    std::array<EngineAdapter, sizeof...(Entries)> adapters;
+    bool valid;
+    constexpr Registry(Entries... entries) : adapters{entries.bind()...}, valid((entries.valid() && ...)) {}
+};
+
+constexpr Registry registry{
+    Destination<SmbInventory>{{Engine::Smb, Config::Section::Smb, smb_operations,
      &AirBridgeConfig::smb_enabled, &AirBridgeConfig::smb_auto_after_therapy,
      [](const auto &cfg) { return !cfg.smb_endpoint.isEmpty(); },
      {smb_status, smb_status_mux}, check_smb,
      [](TransferSlot &slot) { return run_logged(slot, start_smb, get_status); },
-     {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All, true}, refresh_backlog},
-    {Engine::SleepHq, Config::Section::SleepHq, sleephq_operations,
+     {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All, true}}},
+    Destination<SleepHqInventory>{{Engine::SleepHq, Config::Section::SleepHq, sleephq_operations,
      &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy,
      [](const auto &cfg) { return !cfg.sleephq_client_id.isEmpty() && !cfg.sleephq_client_secret.isEmpty(); },
      {sleephq_status, sleephq_status_mux}, check_sleephq,
      [](TransferSlot &slot) {
          return run_logged(slot, start_sleephq, get_sleephq_status, false);
      },
-     {PostScope::Session, sleephq_retry_delay, nullptr, &sleephq_hooks, OximetryScope::Selected}, refresh_backlog},
+     {PostScope::Session, sleephq_retry_delay, nullptr, &sleephq_hooks, OximetryScope::Selected}}},
 };
+constexpr decltype(registry.adapters) engines = registry.adapters;
+static_assert(registry.valid, "Choose one catalog target or both independent inventory callbacks");
 static_assert([] {
     for (size_t i = 0; i < size_t(Engine::Count); ++i)
         if (size_t(engines[i].id) != i || !engines[i].valid()) return false;
     return true;
 }(), "Register each export destination once in Engine order");
+
+// Keep only a suspended pass. Normal status wakes and short counts
+// need no allocation, and starting a transfer releases the month rows.
+struct InventoryWalk {
+    CatalogPass pass;
+    decltype(registry)::Targets targets;
+
+    template<class Visit>
+    auto with_targets(Visit visit) {
+        return std::apply([&](auto &...item) { return visit(CatalogTargets{&item...}); }, targets);
+    }
+
+    struct Free {
+        void operator()(InventoryWalk *walk) const {
+            walk->~InventoryWalk();
+            aircannect::Memory::free(walk);
+        }
+    };
+};
+static std::unique_ptr<InventoryWalk, InventoryWalk::Free> inventory;
+
+static void discard_inventory() {
+    if (!inventory) return;
+    inventory.reset();
+    request_backlog_refresh();
+}
+
+static bool refresh_backlog() {
+    InventoryWalk local{};
+    auto &walk = inventory ? *inventory : local;
+    const bool done = walk.with_targets([&](CatalogTargets targets) {
+        return refresh_catalog(targets, walk.pass);
+    });
+    if (!walk.pass.active) inventory.reset();
+    else if (!inventory) {
+        auto *memory = aircannect::Memory::alloc_large(sizeof(InventoryWalk), sizeof(InventoryWalk) <= 4096);
+        if (memory) inventory.reset(new (memory) InventoryWalk(std::move(local)));
+        else {
+            walk.with_targets([](CatalogTargets targets) {
+                for (auto *target : targets) {
+                    if (target->total.known) target->fail("backlog_alloc");
+                    target->publish();
+                }
+            });
+            return true;
+        }
+    }
+    return done;
+}
 
 }  // namespace ExportSync::Worker

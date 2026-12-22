@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <array>
 #include <memory>
 #include <type_traits>
 
@@ -113,7 +114,7 @@ struct EngineAdapter {
     ConnectionCheck *(*check_connection)(RunContext &);
     RunResult (*run)(TransferSlot &);
     Schedule schedule;
-    bool (*inventory)();
+    bool (*inventory)() = nullptr;
     // Independent inventories supply their own freshness test.
     bool (*inventory_current)(const Backlog &) = nullptr;
 
@@ -154,13 +155,18 @@ struct EngineAdapter {
             const auto &rule = operations.rules[i];
             if (operations.find(rule.action, rule.reason) != &rule) return false;
             if (rule.reason == RequestKind::Retry && !schedule.retry) return false;
+            const bool maintenance = rule.reason == RequestKind::Maintenance;
+            if (maintenance != (rule.interval_ms != 0) || maintenance != (rule.priority == Priority::Maintenance))
+                return false;
+            if (maintenance && (rule.action != Action::Sync || !rule.preemptible || rule.accepts_range))
+                return false;
             if (rule.action == Action::Check && rule.accepts_range) return false;
         }
         return true;
     }
 };
 
-extern const EngineAdapter engines[size_t(Engine::Count)];
+extern const std::array<EngineAdapter, size_t(Engine::Count)> engines;
 inline const EngineAdapter *engine_adapter(Engine id) {
     return id < Engine::Count ? &engines[size_t(id)] : nullptr;
 }

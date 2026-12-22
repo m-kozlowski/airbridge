@@ -670,7 +670,8 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
         void *grown = aircannect::Memory::realloc_large(backlog_entries,
             catalog.entries * sizeof(BacklogEntry), catalog.entries <= 128);
         if (!grown) {
-            for (auto *target : targets) target->fail("backlog_alloc");
+            for (auto *target : targets)
+                if (target->total.known) target->fail("backlog_alloc");
             pass.invalidate_row = catalog.entries;
             return;
         }
@@ -958,6 +959,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
                   request.action == Action::Repair ? "repair" : request.kind == RequestKind::Retry ? "retry" :
                   request.kind == RequestKind::PostTherapy ? "post_therapy" :
                   request.kind == RequestKind::Oximetry ? "oximetry" :
+                  request.kind == RequestKind::Maintenance ? "maintenance" :
                   request.kind == RequestKind::IdleBackfill ? "idle_backfill" : "manual",
                   (unsigned long)(slot.started - request.queued_ms));
         context.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
@@ -1185,6 +1187,7 @@ static void schedule_destinations(bool startup = false) {
         if (!startup && !remounted && work.revision == Config::revision(engine.section)) continue;
         const auto settings = engine.settings();
         work = {};
+        coordinator.maintenance_idle = false;
         const auto i = size_t(engine.id);
         ox_queue.pending[i] = ox_queue.deadline[i] = 0;
         ox_queue.sent[i] = false;
@@ -1246,7 +1249,7 @@ static bool defer_startup_inventory(const TaskCoordination::Activity &tasks, uin
 }
 
 static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog_deferred = false) {
-    if (!coordinator.has_backfill()) return false;
+    if (!coordinator.has_backfill(engines)) return false;
     const auto state = scheduling_conditions();
     const uint32_t now = millis();
     bool eligible = false;
@@ -1295,6 +1298,45 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
     return false;
 }
 
+// Maintenance is opt-in. A completed attempt starts a new interval,
+// including a failed attempt. Interruptions restart just the quiet time.
+static bool take_maintenance(Request &request, uint32_t &wait_ms) {
+    constexpr uint32_t quiet_ms = 5 * 60 * 1000UL;
+    const auto now = millis();
+    bool due = false;
+    for (const auto &engine : engines) {
+        const auto *rule = engine.operations.find(Action::Sync, RequestKind::Maintenance);
+        if (!rule || !coordinator.can_start(rule->priority, scheduling_conditions(), now, &wait_ms)) continue;
+        const auto &work = coordinator.backfill[size_t(engine.id)];
+        const auto cfg = engine.settings();
+        if (!cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
+            !work.allows(engine.schedule, rule->reason, cfg.revision)) continue;
+        const uint32_t elapsed = now - work.maintained_ms;
+        if (work.maintained && elapsed < rule->interval_ms) {
+            wait_ms = std::min(wait_ms, rule->interval_ms - elapsed);
+            continue;
+        }
+        due = true;
+        if (!coordinator.maintenance_idle) coordinator.maintenance_since = now;
+        const uint32_t quiet = now - coordinator.maintenance_since;
+        if (quiet < quiet_ms) {
+            wait_ms = std::min(wait_ms, quiet_ms - quiet);
+            continue;
+        }
+        request = {};
+        request.mount = coordinator.mount;
+        request.kind = rule->reason;
+        request.engine = engine.id;
+        request.action = rule->action;
+        request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
+        request.config_revision = cfg.revision;
+        request.queued_ms = now;
+        return true;
+    }
+    coordinator.maintenance_idle = due;
+    return false;
+}
+
 static uint32_t backlog_wait(uint32_t wait_ms) {
     for (const auto deadline : ox_queue.deadline) {
         if (!deadline) continue;
@@ -1321,7 +1363,7 @@ struct Dispatcher {
 
     void submit(const Request &request) {
         if (generation_aborted(request.generation)) return;
-        coordinator.idle = false;
+        coordinator.idle = coordinator.maintenance_idle = false;
         if (request.action != Action::Check) request_backlog_refresh();
         for (const auto &engine : engines) {
             if (request.engine != Engine::Count && request.engine != engine.id) continue;
@@ -1566,8 +1608,9 @@ struct Dispatcher {
             bool ready = coordinator.can_start(request.priority, state, millis(), &wait_ms);
             if (request.action == Action::Check && request.kind == RequestKind::Manual)
                 ready = !state.tasks.foreground(false);
-            if (!active && !ready && !slot.cursor && (request.kind == RequestKind::IdleBackfill ||
-                                          request.kind == RequestKind::Startup)) {
+            if (!active && !ready && !slot.cursor &&
+                (request.kind == RequestKind::IdleBackfill || request.kind == RequestKind::Startup ||
+                 request.kind == RequestKind::Maintenance)) {
                 return discard(slot);
             }
             pending = true;
@@ -1621,6 +1664,7 @@ struct Dispatcher {
 
         const bool deferred = awaiting_grant || state.tasks.background_paused() || startup ||
             coordinator.foreground_busy(state.tasks, checked);
+        if (deferred || pending || catalog_deferred) coordinator.maintenance_idle = false;
         if (!awaiting_grant && (deferred || catalog_deferred)) {
             storage.end();
             if (state.tasks.background_paused()) discard_inventory();
@@ -1636,7 +1680,13 @@ struct Dispatcher {
             if (pending && (!state.online || !state.standby) && export_conditions().network_ready()) return;
             if (!recount && (take_oximetry_request(request, wait_ms, catalog_deferred) ||
                 take_idle_backfill(request, wait_ms, catalog_deferred))) return submit(request);
-            if (!pending && counted && retire_legacy_receipts()) return;
+            if (!pending && counted && retire_legacy_receipts()) {
+                coordinator.maintenance_idle = false;
+                return;
+            }
+            if (!counted || coordinator.has_backfill(engines) || uxQueueMessagesWaiting(request_queue))
+                coordinator.maintenance_idle = false;
+            else if (!pending && take_maintenance(request, wait_ms)) return submit(request);
         }
         if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
         wait_for_work(deferred ? wait_ms : backlog_wait(wait_ms));

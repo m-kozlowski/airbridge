@@ -14,10 +14,11 @@ enum class RequestKind : uint8_t {
     IdleBackfill,
     Oximetry,
     Retry,
+    Maintenance,
 };
 
 // Lower values run first. Live and recording always win.
-enum class Priority : uint8_t { Interactive, Urgent, Normal, Idle };
+enum class Priority : uint8_t { Interactive, Urgent, Normal, Idle, Maintenance };
 
 struct Operation {
     Action action;
@@ -26,6 +27,7 @@ struct Operation {
     bool accepts_range = false;
     bool preemptible = false;
     bool exclusive = true;
+    uint32_t interval_ms = 0;
 
     // Both operations must allow sharing to alternate at equal priority.
     // The active protocol can still veto a switch until its next checkpoint.
@@ -125,10 +127,12 @@ struct IdleBackfill {
     bool pending = false;
     bool blocked = false;
     bool retry_oximetry = false;
+    bool maintained = false;
     uint8_t attempts = 0;
     uint32_t revision = 0;
     uint32_t delay_ms = 0;
     uint32_t since_ms = 0;
+    uint32_t maintained_ms = 0;
 
     bool ready(uint32_t config) const {
         return revision == config && !check_on_start && !blocked;
@@ -170,6 +174,13 @@ struct IdleBackfill {
 
     void completed(const Schedule &policy, const Request &request, bool success,
                    bool interrupted, bool supplement, const char *error, uint32_t now) {
+        if (request.kind == RequestKind::Maintenance) {
+            if (!interrupted && revision == request.config_revision) {
+                maintained = true;
+                maintained_ms = now;
+            }
+            return;
+        }
         const bool full = request.action == Action::Sync && request.kind != RequestKind::PostTherapy &&
             request.kind != RequestKind::Oximetry && !request.entry.therapy_day[0] && !supplement;
         const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
@@ -210,6 +221,8 @@ struct Coordinator {
     uint32_t startup_until = 0;
     uint32_t idle_since = 0;
     bool idle = false;
+    bool maintenance_idle = false;
+    uint32_t maintenance_since = 0;
 
     void start(uint32_t now) {
         startup_until = now + 120000;
@@ -239,6 +252,10 @@ struct Coordinator {
         }
         if (priority == Priority::Urgent) return true;
         if (state.tasks.updating) return false;
+        if (priority == Priority::Maintenance) {
+            const auto &reports = state.tasks.reports;
+            return !state.readers && !reports.background && !reports.foreground_pending && !reports.recent_request;
+        }
         return priority != Priority::Idle || !state.readers;
     }
 
@@ -258,9 +275,13 @@ struct Coordinator {
         return true;
     }
 
-    bool has_backfill() const {
-        for (const auto &work : backfill)
-            if (work.pending) return true;
+    template<class Destinations>
+    bool has_backfill(const Destinations &destinations) const {
+        for (const auto &engine : destinations) {
+            const auto &work = backfill[size_t(engine.id)];
+            if (work.pending && work.allows(engine.schedule, RequestKind::IdleBackfill, work.revision))
+                return true;
+        }
         return false;
     }
 
