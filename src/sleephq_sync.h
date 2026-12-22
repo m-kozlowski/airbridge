@@ -28,6 +28,9 @@ struct Progress : ExportSync::TransferProgress {
     char first_failed_oximetry_day[9]{};
     char import_status[aircannect::AC_SLEEPHQ_STATUS_MAX];
     class Run *transfer = nullptr;
+    // A false return with a delay suspends this step. Resume the same
+    // Run after the interval instead of scheduling a failed attempt.
+    uint32_t poll_delay_ms = 0;
 };
 
 using ProgressCallback = void (*)(void *context, const Progress &progress);
@@ -64,6 +67,7 @@ public:
     bool storage_access(bool acquire, bool detail = false);
     // Call only after I/O unwinds, before ending a still-valid yielded lease.
     bool pause_for_yield(const SdStorage::Session &storage);
+    void release_transport() { client_.disconnect(); }
     bool visited(uint32_t ordinal) const;
     bool refresh_pending() const { return refresh_pending_; }
     void clear_refresh() { refresh_pending_ = false; }
@@ -97,6 +101,13 @@ private:
     void *access_context_ = nullptr;
     SdStorage::Session *day_storage_ = nullptr;
     uint32_t oximetry_revision_ = 0;
+    // Re-enter the pending status GET after the archive selects this same
+    // journal. A zero deadline means the pre-process idle check is pending.
+    struct {
+        uint32_t id = 0, deadline = 0;
+        char prior[sizeof(aircannect::SleepHqImportInfo::processed_at)]{};
+        bool failed = false;
+    } ox_check_;
     ExportRecords::SessionReceipts *receipts_;
     bool refresh_pending_ = false;
 };

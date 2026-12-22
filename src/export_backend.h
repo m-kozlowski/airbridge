@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <memory>
 #include <type_traits>
 
 #include "app_config.h"
@@ -49,7 +50,30 @@ struct RunContext {
     const char *sd_phase, *yield_phase;
 };
 
-enum class RunResult : uint8_t { Finished, Yielded };
+enum class RunResult : uint8_t { Finished, Next, Yielded };
+
+struct TransferSteps {
+    virtual ~TransferSteps() = default;
+    virtual Step step() = 0;
+    virtual bool pause() = 0;
+    virtual void release_transport() {}
+    uint32_t wait_ms = 0;
+    virtual bool finish(bool success) = 0;
+
+    static void *operator new(size_t size, const std::nothrow_t &) noexcept;
+    static void operator delete(void *ptr) noexcept;
+};
+
+// One stable address per destination. Protocol callbacks can retain the
+// context across turns, but the SD observer is installed only while running.
+struct TransferSlot {
+    Request request{};
+    RunContext context{};
+    std::unique_ptr<TransferSteps> cursor;
+    uint32_t started = 0, preparation = 0, queued = 0, paused_at = 0;
+    uint64_t epoch = 0;
+    bool pending = false, supplement = false;
+};
 
 // Bind all publication fields and their lock as one unit. An adapter
 // cannot accidentally report a failed run in another destination's slot.
@@ -74,7 +98,7 @@ struct EngineAdapter {
     bool (*configured)(const AirBridgeConfig &);
     EndpointStatus published;
     bool (*check_connection)(RunContext &, char *, size_t);
-    RunResult (*run)(const Request &);
+    RunResult (*run)(TransferSlot &);
     Schedule schedule;
     bool (*inventory)();
     // Independent inventories supply their own freshness test.
@@ -148,7 +172,6 @@ bool request_aborted(const Request &request);
 bool run_aborted(void *context);
 bool run_interrupted(const RunContext &run);
 bool export_storage_access(void *context, bool acquire);
-bool drive_steps(RunContext &run, TransferSteps steps);
 bool resume_export_storage(const Request *request, RunContext &run);
 
 }  // namespace ExportSync::Worker

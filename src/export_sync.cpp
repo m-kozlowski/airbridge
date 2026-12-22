@@ -47,7 +47,6 @@ static TaskHandle_t export_task_handle = nullptr;
 SdStorage::Session storage;
 static volatile uint32_t abort_generation = 1;
 static uint32_t status_revision = 0;
-static bool check_pending = false;
 static bool backlog_refresh = true;
 static bool backlog_files_changed = false;
 
@@ -135,15 +134,6 @@ static void check_waiting_exports(const TaskCoordination::ExportConditions &cond
         }
         note_export_progress(progress, "admission", wait ? wait : "export_queue", wait != nullptr);
     }
-}
-
-static void initialize_export_progress(const Request &request) {
-    for (const auto &engine : engines) {
-        Request selected;
-        if (!select_export_request(request, engine, selected)) continue;
-        begin_export_progress(selected).queued = true;
-    }
-    check_waiting_exports(export_conditions());
 }
 
 void check_export_progress(RunContext &run, const char *wait_reason,
@@ -305,7 +295,17 @@ static void wait_for_work(uint32_t delay_ms = UINT32_MAX) {
     ulTaskNotifyTake(pdTRUE, ticks);
 }
 
-static bool acquire_transfer(const Request &, RunContext *);
+void *TransferSteps::operator new(size_t size, const std::nothrow_t &) noexcept {
+    return aircannect::Memory::alloc_large(size);
+}
+
+void TransferSteps::operator delete(void *ptr) noexcept {
+    aircannect::Memory::free(ptr);
+}
+
+static TaskCoordination::ExportConditions scheduling_conditions() {
+    return export_conditions(EdfReport::activity());
+}
 
 bool resume_export_storage(const Request *request, RunContext &run) {
     const auto cancelled = [&] {
@@ -322,26 +322,23 @@ bool resume_export_storage(const Request *request, RunContext &run) {
         storage.end();
         Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync paused for storage\n", request ? engine_name(request->engine) : "backlog");
     }
-    if (request && !run.off_card) {
-        TaskCoordination::runtime.end_export();
-        if (!acquire_transfer(*request, &run)) return false;
-        run.storage_yielded = false;
-    } else {
-        // A completed network operation may need to journal its reply even
-        // after Wi-Fi drops. Inventory waits here without a network claim.
-        while (!cancelled() && AirSenseState::device_standby() &&
-               run.mount == SdStorage::mount_revision() && run.epoch == SdStorage::card_epoch()) {
-            check_export_progress(run);
-            if (storage.begin()) break;
-            wait_for_work();
-        }
-        if (!storage.valid() || cancelled() || run.mount != SdStorage::mount_revision() ||
-            run.epoch != SdStorage::card_epoch()) {
-            storage.end();
-            return false;
-        }
-        if (!run.off_card) run.storage_yielded = false;
+    // Finish an outstanding reply (including its journal) on the same
+    // medium. Between SMB chunks only wait for a short SD handoff while
+    // this transfer is still eligible and no command needs the worker.
+    while (!cancelled() && AirSenseState::device_standby() &&
+           run.mount == SdStorage::mount_revision() && run.epoch == SdStorage::card_epoch()) {
+        if (request && !run.off_card && (uxQueueMessagesWaiting(request_queue) ||
+            !coordinator.can_start(request->priority, scheduling_conditions(), millis()))) break;
+        check_export_progress(run);
+        if (storage.begin()) break;
+        wait_for_work();
     }
+    if (!storage.valid() || cancelled() || run.mount != SdStorage::mount_revision() ||
+        run.epoch != SdStorage::card_epoch()) {
+        storage.end();
+        return false;
+    }
+    if (!run.off_card) run.storage_yielded = false;
     run.operation.note_progress(millis());
     check_export_progress(run);
     return true;
@@ -399,7 +396,6 @@ static void run_check(const Request &request) {
     const bool stopped = run_aborted(&run);
     if (run.storage_yielded && request.kind == RequestKind::Startup) {
         set_check(request.engine, request.generation, CheckState::NotRun, request.config_revision);
-        __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
         return;
     }
     if (stopped) {
@@ -411,7 +407,6 @@ static void run_check(const Request &request) {
     }
     set_check(request.engine, request.generation, success ? CheckState::Passed : CheckState::Failed,
               request.config_revision, success ? "" : error[0] ? error : "check_failed");
-    __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
     Log::logf(CAT_EXPORT, success ? LOG_INFO : LOG_ERROR, "[%s] Check %s%s%s\n",
               engine_name(request.engine), success ? "passed" : "failed",
               error[0] ? ": " : "", error);
@@ -446,79 +441,32 @@ struct OximetryQueue {
 };
 static OximetryQueue ox_queue;
 
-static TaskCoordination::ExportConditions scheduling_conditions() {
-    return export_conditions(EdfReport::activity());
+// Each destination owns its request and unfinished step. Only the chosen
+// slot can use the shared SD session or hold the network.
+static TransferSlot transfers[size_t(Engine::Count)];
+
+static bool occupied(const EngineAdapter &engine) {
+    portENTER_CRITICAL(engine.published.mux);
+    const auto &status = engine.published.value;
+    const bool taken = status.state == State::Pending || status.state == State::Working ||
+        status.check.state == CheckState::Pending || status.check.state == CheckState::Working;
+    portEXIT_CRITICAL(engine.published.mux);
+    return taken;
 }
 
-// Only this worker claims the network. A suspended step keeps its cursor,
-// never a reservation, while another owner uses the card or the network.
-static bool acquire_transfer(const Request &request, RunContext *resume) {
-    auto &runtime = TaskCoordination::runtime;
-    const bool optional = !resume && request.priority == Priority::Idle;
-    while (!request_aborted(request)) {
-        uint32_t delay = UINT32_MAX;
-        const auto state = scheduling_conditions();
-        const bool ready = coordinator.can_start(request.priority, state, millis(), &delay);
-        if (resume) {
-            if (!state.local || !state.mounted || resume->epoch != SdStorage::card_epoch()) break;
-            check_export_progress(*resume);
-        } else {
-            check_waiting_exports(state);
-            const auto wait = state.wait();
-            note_export_progress(export_progress[size_t(request.engine)], "admission",
-                                 wait ? wait : "storage_busy", wait != nullptr);
-        }
-        if (optional && (!ready || uxQueueMessagesWaiting(request_queue))) break;
-        if (!ready) storage.end();
-        if (!ready || !storage.begin()) {
-            wait_for_work(delay);
-            continue;
-        }
-        if (request_aborted(request) || (resume && resume->epoch != SdStorage::card_epoch())) break;
-        if (!coordinator.can_start(request.priority, scheduling_conditions(), millis())) {
-            storage.end();
-            continue;
-        }
-        if (runtime.try_export(true)) return true;
-        storage.end();
-        while (!optional && !request_aborted(request) && runtime.updating()) {
-            if (!coordinator.can_start(request.priority, scheduling_conditions(), millis())) break;
-            wait_for_work();
-        }
-        runtime.end_export();
-        if (optional) break;
-    }
-    storage.end();
-    return false;
-}
-
-// The cursor and protocol client stay on the worker stack. Check ownership
-// between steps even for a destination without any I/O abort callbacks.
-bool drive_steps(RunContext &run, TransferSteps steps) {
-    const auto &request = *run.request;
-    for (;;) {
-        if (request_aborted(request) || !storage.valid()) return false;
-        if (!run_aborted(&run)) {
-            const auto state = scheduling_conditions();
-            if (coordinator.can_start(request.priority, state, millis())) {
-                switch (steps.step()) {
-                case Step::Next: continue;
-                case Step::Done: return true;
-                case Step::Failed: return false;
-                case Step::Paused: break;
-                }
-            }
-            run.storage_yielded = true;
-        }
-        if (!run.storage_yielded || !steps.pause() || !resume_export_storage(&request, run)) return false;
-    }
+static Step advance_transfer(TransferSlot &slot) {
+    auto &run = slot.context;
+    if (request_aborted(slot.request) || !storage.valid()) return Step::Failed;
+    if (run_aborted(&run)) return run.storage_yielded ? Step::Paused : Step::Failed;
+    const auto result = slot.cursor->step();
+    return result == Step::Failed && run.storage_yielded ? Step::Paused : result;
 }
 
 static bool take_oximetry_request(Request &request, uint32_t &wait_ms, bool catalog_deferred = false) {
     for (const auto &engine : engines) {
         const auto i = size_t(engine.id);
         auto &work = coordinator.backfill[i];
-        if (work.check_on_start || !ox_queue.pending[i] || (catalog_deferred && !engine.inventory_current)) continue;
+        if (occupied(engine) || work.check_on_start || !ox_queue.pending[i] || (catalog_deferred && !engine.inventory_current)) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::Oximetry);
         if (!rule || !coordinator.can_start(rule->priority, scheduling_conditions(), millis(), &wait_ms)) continue;
         const auto settings = engine.settings();
@@ -913,36 +861,46 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
 }
 
 template <typename T>
-static RunResult run_logged(const Request &request,
-                             bool (*run)(const Request &, RunContext &),
-                             void (*snapshot)(T &), bool generic_error) {
+static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
+                            void (*snapshot)(T &), bool generic_error) {
+    const auto &request = slot.request;
+    auto &context = slot.context;
     const char *name = engine_name(request.engine);
     const auto &engine = *engine_adapter(request.engine);
     const auto section = engine.section;
     const uint32_t config_revision = request.config_revision;
-    if (request_aborted(request)) {
-        return RunResult::Finished;
-    }
-    const uint32_t started = millis();
-    Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync started reason=%s wait=%lums\n", name,
-              request.action == Action::Repair ? "repair" : request.kind == RequestKind::Retry ? "retry" :
-              request.kind == RequestKind::PostTherapy ? "post_therapy" :
-              request.kind == RequestKind::Oximetry ? "oximetry" :
-              request.kind == RequestKind::IdleBackfill ? "idle_backfill" : "manual",
-              (unsigned long)(started - request.queued_ms));
-    RunContext context = {};
-    context.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
-    context.generation = request.generation;
-    context.request = &request;
-    context.section = section;
-    context.config_revision = config_revision;
-    context.progress = &begin_export_progress(request);
-    context.progress->watch.attempt();
-    note_export_progress(*context.progress, "admission", "working");
-    storage.set_io_observer(export_storage_wait, &context);
     const auto *retry = engine.schedule.retry;
-    const bool supplement = request.kind == RequestKind::Retry && retry && retry->job.supplement;
-    const bool success = run(request, context);
+    if (request_aborted(request)) return RunResult::Finished;
+    if (!slot.cursor) {
+        slot.supplement = request.kind == RequestKind::Retry && retry && retry->job.supplement;
+        slot.started = millis();
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync started reason=%s wait=%lums\n", name,
+                  request.action == Action::Repair ? "repair" : request.kind == RequestKind::Retry ? "retry" :
+                  request.kind == RequestKind::PostTherapy ? "post_therapy" :
+                  request.kind == RequestKind::Oximetry ? "oximetry" :
+                  request.kind == RequestKind::IdleBackfill ? "idle_backfill" : "manual",
+                  (unsigned long)(slot.started - request.queued_ms));
+        context.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
+        context.generation = request.generation;
+        context.request = &request;
+        context.section = section;
+        context.config_revision = config_revision;
+        context.progress = &begin_export_progress(request);
+        context.progress->watch.attempt();
+        note_export_progress(*context.progress, "admission", "working");
+    }
+    storage.set_io_observer(export_storage_wait, &context);
+    bool success = slot.cursor || start(slot);
+    if (slot.cursor) {
+        const auto result = advance_transfer(slot);
+        if (result == Step::Next || result == Step::Paused) {
+            storage.set_io_observer(nullptr, nullptr);
+            return result == Step::Next ? RunResult::Next : RunResult::Yielded;
+        }
+        success = slot.cursor->finish(result == Step::Done);
+        slot.cursor.reset();
+    }
+    const auto started = slot.started;
     if (retry && (retry->job.pending || retry->job.blocked)) retry->job.mount = request.mount;
     if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG)
         Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] network without SD=%llums attempt=%lums\n",
@@ -951,7 +909,7 @@ static RunResult run_logged(const Request &request,
     check_export_progress(context);
     T result;
     snapshot(result);
-    record_backfill_outcome(request, success, run_interrupted(context), supplement, result.last_error);
+    record_backfill_outcome(request, success, run_interrupted(context), slot.supplement, result.last_error);
     const bool retry_pending = retry && retry->job.pending;
     if (!success && !run_interrupted(context) && result.state == State::Error &&
         !(retry_pending && retry->job.waiting_for_heap))
@@ -969,11 +927,6 @@ static RunResult run_logged(const Request &request,
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync interrupted: %s\n", name,
                   Config::revision(section) != config_revision ? "configuration changed" :
                   generation_aborted(request.generation) ? "therapy started" : "storage changed");
-    } else if (!success && context.storage_yielded) {
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Restarting sync attempt phase=%s reason=%s client=%s queued_ms=%lu\n",
-            name, context.yield_phase ? context.yield_phase : context.progress->phase,
-            context.yield_reason.reason ? context.yield_reason.reason : "-",
-            context.yield_reason.client[0] ? context.yield_reason.client : "-", (unsigned long)request.queued_ms);
     } else if (!success) {
         if (generic_error)
             Log::logf(CAT_EXPORT, LOG_ERROR, "[%s] Sync failed: %s\n", name, result.last_error);
@@ -993,7 +946,7 @@ static RunResult run_logged(const Request &request,
     Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Worker stack minimum free=%u/%u bytes\n",
               name, (unsigned)uxTaskGetStackHighWaterMark(nullptr),
               (unsigned)EXPORT_TASK_STACK);
-    return !success && context.storage_yielded ? RunResult::Yielded : RunResult::Finished;
+    return RunResult::Finished;
 }
 
 static bool refresh_inventories(bool catalog_deferred = false) {
@@ -1041,7 +994,7 @@ static bool take_retry(Request &request, uint32_t &wait_ms) {
         const auto settings = engine.settings();
         const auto *rule = engine.operations.find(job.action, RequestKind::Retry);
         if (!rule || job.mount != SdStorage::mount_revision() || !settings.enabled ||
-            settings.revision != job.config_revision || busy() ||
+            settings.revision != job.config_revision || occupied(engine) ||
             !coordinator.can_start(rule->priority, scheduling_conditions(), millis(), &wait_ms)) continue;
         if (job.waiting_for_heap && !aircannect::TlsMemory::admission().available) {
             retry.postpone(ExportRetry::HeapCheckMs);
@@ -1170,12 +1123,10 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms) {
         if (work.blocked || !work.due(millis(), wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
-        if (!rule || busy() || !coordinator.can_start(rule->priority, scheduling_conditions(), millis(), &wait_ms)) continue;
-        if (__atomic_exchange_n(&check_pending, true, __ATOMIC_ACQ_REL)) return false;
-        if (generation_aborted(generation)) {
-            __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
-            return false;
-        }
+        if (!rule || !coordinator.can_start(rule->priority, scheduling_conditions(), millis(), &wait_ms)) continue;
+        // Serialize the pending check with request_manual for this destination.
+        Config::Guard guard;
+        if (occupied(engine) || generation_aborted(generation)) continue;
         request = {};
         request.priority = rule->priority;
         request.kind = RequestKind::Startup;
@@ -1218,7 +1169,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
         auto &work = coordinator.backfill[size_t(engine.id)];
         if (!work.pending || (catalog_deferred && !engine.inventory_current)) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::IdleBackfill);
-        if (!rule || busy() || !coordinator.can_start(rule->priority, state, now, &wait_ms)) continue;
+        if (!rule || occupied(engine) || !coordinator.can_start(rule->priority, state, now, &wait_ms)) continue;
         if (!eligible && !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) return false;
         eligible = true;
         if (work.check_on_start) continue;
@@ -1300,89 +1251,281 @@ static bool next_request(Request &request) {
     return false;
 }
 
+// A command can fan out, but completing one destination never consumes
+// another destination's request or resets its retry policy.
+struct Dispatcher {
+    Engine running = Engine::Count;
+    size_t next = 0;
+
+    void submit(const Request &request) {
+        if (generation_aborted(request.generation)) return;
+        coordinator.idle = false;
+        if (request.action != Action::Check) request_backlog_refresh();
+        for (const auto &engine : engines) {
+            if (request.engine != Engine::Count && request.engine != engine.id) continue;
+            auto &slot = transfers[size_t(engine.id)];
+            Request selected;
+            if (!select_export_request(request, engine, selected)) {
+                if (request.action == Action::Check) {
+                    set_check(engine.id, request.generation, CheckState::NotRun, request.config_revision);
+                } else {
+                    selected = request;
+                    selected.engine = engine.id;
+                    settle_request(selected);
+                }
+                continue;
+            }
+            slot.request = selected;
+            slot.queued = millis();
+            slot.pending = true;
+            if (selected.action != Action::Check) {
+                begin_export_progress(selected).queued = true;
+                engine.set_state(State::Pending);
+            }
+        }
+        check_waiting_exports(export_conditions());
+    }
+
+    void release() {
+        storage.end();
+        TaskCoordination::runtime.end_export();
+        running = Engine::Count;
+    }
+
+    void discard(TransferSlot &slot) {
+        const auto &request = slot.request;
+        if (request.action == Action::Check) {
+            set_check(request.engine, request.generation, CheckState::NotRun, request.config_revision);
+        } else {
+            const auto &adapter = *engine_adapter(request.engine);
+            if (slot.cursor) {
+                slot.cursor->release_transport();
+                slot.cursor.reset();
+                adapter.set_state(State::Idle);
+                record_backfill_outcome(request, false, true, slot.supplement, "");
+            }
+            if (!adapter.schedule.retry_pending()) export_progress[size_t(request.engine)].active = false;
+            settle_request(request);
+        }
+        slot = {};
+    }
+
+    bool current(const TransferSlot &slot) const {
+        return !request_aborted(slot.request) && (!slot.cursor ||
+            (slot.epoch == SdStorage::card_epoch() && SdStorage::local_access_allowed() && SdStorage::mounted()));
+    }
+
+    void park(TransferSlot &slot, const char *wait = nullptr) {
+        auto &run = slot.context;
+        const bool deferred = slot.cursor->wait_ms != 0;
+        slot.paused_at = millis();
+        run.storage_yielded = !deferred;
+        const bool saved = current(slot) && slot.cursor->pause();
+        release();
+        if (!saved) {
+            discard(slot);
+            return;
+        }
+        if (!deferred) slot.cursor->release_transport();
+        if (deferred || wait) {
+            note_export_progress(*run.progress, run.progress->phase, deferred ? "import_status" : wait, true);
+        } else {
+            check_export_progress(run);
+            Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync paused for storage phase=%s reason=%s client=%s\n",
+                      engine_name(slot.request.engine), run.yield_phase ? run.yield_phase : run.progress->phase,
+                      run.yield_reason.reason ? run.yield_reason.reason : "-",
+                      run.yield_reason.client[0] ? run.yield_reason.client : "-");
+        }
+    }
+
+    // One preparation for all targets of a recording, bounded from the
+    // original dequeue even if an unrelated endpoint runs in the meantime.
+    bool preparing(TransferSlot &slot, uint32_t &wait_ms) {
+        const auto &r = slot.request;
+        if (r.kind != RequestKind::PostTherapy || !r.entry.file_prefix[0] || slot.preparation == UINT32_MAX)
+            return false;
+        const uint32_t elapsed = millis() - slot.queued;
+        if (elapsed < 60000 && EdfReport::preparation_pending(r.entry.therapy_day, slot.preparation)) {
+            wait_ms = std::min(wait_ms, 60000 - elapsed);
+            return true;
+        }
+        for (auto &peer : transfers) {
+            if (peer.pending && peer.request.kind == RequestKind::PostTherapy &&
+                !strcmp(peer.request.entry.file_prefix, r.entry.file_prefix)) peer.preparation = UINT32_MAX;
+        }
+        return false;
+    }
+
+    // Re-evaluate the grants after SD answers. A denied ticket stays in
+    // the SD queue, without reserving the network or waiting on this stack.
+    bool start(TransferSlot &slot, uint32_t &wait_ms) {
+        auto &runtime = TaskCoordination::runtime;
+        auto &request = slot.request;
+        for (auto &peer : transfers) {
+            if (peer.cursor && peer.cursor->wait_ms && &peer != &slot) peer.cursor->release_transport();
+        }
+        if (request.action == Action::Check) {
+            storage.end();
+            if (!runtime.try_export(scheduling_conditions().network_ready())) return false;
+            run_check(request);
+            slot = {};
+            release();
+            return true;
+        }
+        auto &run = slot.context;
+        if (slot.cursor) check_export_progress(run);
+        else note_export_progress(begin_export_progress(request), "admission", "storage_busy");
+        if (!storage.begin()) return false;
+        if (!current(slot) || !coordinator.can_start(request.priority, scheduling_conditions(), millis(), &wait_ms)) {
+            storage.end();
+            return true;
+        }
+        if (!runtime.try_export(true)) {
+            storage.end();
+            return false;
+        }
+        running = request.engine;
+        slot.epoch = SdStorage::card_epoch();
+        if (slot.cursor) {
+            slot.cursor->wait_ms = 0;
+            run.storage_yielded = false;
+            run.yield_reason = {};
+            run.yield_phase = nullptr;
+            run.operation.note_progress(millis());
+            check_export_progress(run);
+        } else begin_export_progress(request).queued = false;
+        return true;
+    }
+
+    bool advance() {
+        auto &slot = transfers[size_t(running)];
+        const auto &adapter = *engine_adapter(running);
+        if (!current(slot) || !storage.valid()) {
+            discard(slot);
+            release();
+            return true;
+        }
+        if (slot.cursor) {
+            if (accept_command()) {
+                park(slot, "export_queue");
+                return true;
+            }
+            const auto state = scheduling_conditions();
+            if (!coordinator.can_start(slot.request.priority, state, millis())) {
+                const auto *reason = state.wait(state.tasks.reports.foreground_pending ? "foreground" : nullptr);
+                park(slot, reason ? reason : "queued");
+                return true;
+            }
+        }
+        switch (adapter.run(slot)) {
+            case RunResult::Next: break;
+            case RunResult::Yielded: park(slot); break;
+            case RunResult::Finished:
+                discard(slot);
+                release();
+                break;
+        }
+        return true;
+    }
+
+    bool accept_command() {
+        if (!uxQueueMessagesWaiting(request_queue)) return false;
+        Request command;
+        if (!xQueuePeek(request_queue, &command, 0)) return false;
+        for (const auto &slot : transfers) {
+            if (slot.pending && (command.engine == Engine::Count || slot.request.engine == command.engine))
+                return false;
+        }
+        if (!xQueueReceive(request_queue, &command, 0)) return false;
+        submit(command);
+        return true;
+    }
+
+    bool turn() {
+        if (running != Engine::Count) return advance();
+        for (auto &slot : transfers) {
+            if (slot.pending && !current(slot)) discard(slot);
+        }
+        if (accept_command()) return true;
+        uint32_t wait_ms = UINT32_MAX;
+        const auto state = scheduling_conditions();
+        TransferSlot *chosen = nullptr, *check = nullptr;
+        bool pending = false, preparation_wait = false;
+        for (size_t i = 0; i < size_t(Engine::Count); ++i) {
+            auto &slot = transfers[(next + i) % size_t(Engine::Count)];
+            if (!slot.pending) continue;
+            auto &request = slot.request;
+            bool ready = coordinator.can_start(request.priority, state, millis(), &wait_ms);
+            if (request.action == Action::Check && request.kind == RequestKind::Manual)
+                ready = !state.tasks.foreground(false);
+            if (!ready && !slot.cursor && (request.kind == RequestKind::IdleBackfill ||
+                                          request.kind == RequestKind::Startup)) {
+                discard(slot);
+                continue;
+            }
+            pending = true;
+            if (slot.cursor && slot.cursor->wait_ms) {
+                if (!ready || state.tasks.updating) slot.cursor->release_transport();
+                const uint32_t elapsed = millis() - slot.paused_at;
+                if (elapsed < slot.cursor->wait_ms) {
+                    wait_ms = std::min(wait_ms, slot.cursor->wait_ms - elapsed);
+                    continue;
+                }
+            }
+            if (!ready) continue;
+            if (request.kind == RequestKind::PostTherapy) {
+                if (preparation_wait || preparing(slot, wait_ms)) {
+                    preparation_wait = true;
+                    continue;
+                }
+            }
+            auto &candidate = request.action == Action::Check ? check : chosen;
+            if (!candidate || request.priority < candidate->request.priority) candidate = &slot;
+        }
+        if (!pending) {
+            release();
+            return false;
+        }
+        check_waiting_exports(state);
+        if (check && (!chosen || check->request.priority <= chosen->request.priority)) chosen = check;
+        if (chosen) {
+            next = (size_t(chosen->request.engine) + 1) % size_t(Engine::Count);
+            if (start(*chosen, wait_ms)) return true;
+            // A refused SD ticket cannot hold up a network-only check.
+            if (check && check != chosen && start(*check, wait_ms)) return true;
+        } else {
+            release();
+            if ((!state.online || AirSenseState::rop() < 0) && !state.tasks.background_paused() &&
+                !coordinator.foreground_busy(state.tasks, millis())) {
+                refresh_inventories();
+                if (export_conditions().online && AirSenseState::rop() >= 0) return true;
+                wait_ms = backlog_wait(wait_ms);
+            }
+        }
+        Request peer;
+        bool catalog_deferred = false;
+        if (take_startup_check(peer, wait_ms) || take_retry(peer, wait_ms) ||
+            (!defer_startup_inventory(state.tasks, wait_ms, catalog_deferred) &&
+             (take_oximetry_request(peer, wait_ms, catalog_deferred) ||
+              take_idle_backfill(peer, wait_ms, catalog_deferred)))) {
+            submit(peer);
+            return true;
+        }
+        wait_for_work(wait_ms);
+        return true;
+    }
+};
+
 static void export_task(void *) {
     TaskCoordination::notify_worker.store([] { xTaskNotifyGive(export_task_handle); });
     storage.set_admission_notify([](void *) { TaskCoordination::changed(); });
-
+    Dispatcher dispatcher;
     while (true) {
         Request request;
         if (!next_request(request)) continue;
-        storage.end(); // Withdraw any pending maintenance ticket before network/report waits.
-        coordinator.idle = false;
-        if (request.generation !=
-            __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
-            continue;
-        }
-        if (request.action == Action::Check) {
-            while (!generation_aborted(request.generation)) {
-                const auto state = scheduling_conditions();
-                if (request.kind == RequestKind::Startup && !coordinator.can_start(request.priority, state, millis())) {
-                    set_check(request.engine, request.generation, CheckState::NotRun, request.config_revision);
-                    __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
-                    break;
-                }
-                if (TaskCoordination::runtime.try_export(state.network_ready())) {
-                    run_check(request);
-                    break;
-                }
-                wait_for_work();
-            }
-            TaskCoordination::runtime.end_export();
-            continue;
-        }
-        const auto offline = [&] {
-            return (!export_conditions().online || AirSenseState::rop() < 0) && !request_aborted(request);
-        };
-        if (request.kind != RequestKind::IdleBackfill && offline()) {
-            do {
-                const auto tasks = scheduling_conditions().tasks;
-                const bool blocked = tasks.background_paused() || coordinator.foreground_busy(tasks, millis());
-                if (blocked) storage.end();
-                else refresh_inventories();
-                // Counting can itself wait for SD and consume the network hint.
-                if (offline()) wait_for_work(blocked ? UINT32_MAX : backlog_wait(UINT32_MAX));
-            } while (offline());
-            storage.end();
-        }
-        if (request_aborted(request)) {
-            settle_request(request);
-            continue;
-        }
-
-        if (request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0]) {
-            uint32_t preparation = 0;
-            const uint32_t started = millis();
-            while (!request_aborted(request) && uint32_t(millis() - started) < 60000 &&
-                   EdfReport::preparation_pending(request.entry.therapy_day, preparation)) {
-                const uint32_t elapsed = millis() - started;
-                if (elapsed < 60000) wait_for_work(60000 - elapsed);
-            }
-        }
-        if (request_aborted(request)) {
-            settle_request(request);
-            continue;
-        }
-        request_backlog_refresh();
-
-        initialize_export_progress(request);
-        for (const auto &engine : engines) {
-            if (generation_aborted(request.generation)) break;
-            Request selected;
-            if (!select_export_request(request, engine, selected)) continue;
-            auto &progress = begin_export_progress(selected);
-            progress.queued = false;
-            while (acquire_transfer(selected, nullptr)) {
-                const RunResult result = engine.run(selected);
-                TaskCoordination::runtime.end_export();
-                const bool yielded = result == RunResult::Yielded && storage.valid() &&
-                    !request_aborted(selected);
-                storage.end();
-                if (!yielded) break;
-            }
-            storage.end();
-            if (request_aborted(selected) && !engine.schedule.retry_pending()) progress.active = false;
-        }
-        settle_request(request);
+        storage.end();
+        dispatcher.submit(request);
+        while (dispatcher.turn()) {}
     }
 }
 
@@ -1430,14 +1573,13 @@ void therapy_started() {
     const uint32_t generation = __atomic_add_fetch(&abort_generation, 1, __ATOMIC_ACQ_REL);
     if (request_queue) xQueueReset(request_queue);
     request_backlog_refresh();
-    const bool checking = __atomic_exchange_n(&check_pending, false, __ATOMIC_ACQ_REL);
     for (const auto &engine : engines) {
         portENTER_CRITICAL(engine.published.mux);
         const CheckStatus check = engine.published.value.check;
         if (engine.published.value.state == State::Pending || engine.published.value.state == State::Working)
             engine.published.value.state = State::Idle;
         portEXIT_CRITICAL(engine.published.mux);
-        if (checking && (check.state == CheckState::Pending || check.state == CheckState::Working))
+        if (check.state == CheckState::Pending || check.state == CheckState::Working)
             set_check(engine.id, generation, CheckState::Failed, check.config_revision, "preempted");
     }
     publish_change();
@@ -1506,9 +1648,6 @@ static const char *enqueue_request(Engine id, Action action,
     const bool check = action == Action::Check;
     if (!request_queue) return "unavailable";
     if (AirSenseState::rop() == 1) return "not_idle";
-    if (__atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) return "busy";
-    if (check && __atomic_exchange_n(&check_pending, true, __ATOMIC_ACQ_REL))
-        return "busy";
     Request request = {};
     request.mount = SdStorage::mount_revision();
     request.kind = RequestKind::Manual;
@@ -1525,7 +1664,6 @@ static const char *enqueue_request(Engine id, Action action,
     if (xQueueSend(request_queue, &request, 0) != pdTRUE) {
         if (check) {
             set_check(id, request.generation, CheckState::NotRun, request.config_revision);
-            __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);
         } else engine->set_state(State::Error, "queue_full");
         return "queue_full";
     }
@@ -1585,7 +1723,7 @@ PublicationStamp publication_stamp() {
         SdStorage::files_revision(SdStorage::FileScope::Export), WiFiSetup::revision(),
         {}, Arbiter::get_state(), AirSenseState::rop(), SdStorage::mounted(), SdStorage::local_access_allowed(),
         __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE),
-        __atomic_load_n(&check_pending, __ATOMIC_ACQUIRE), TaskCoordination::runtime.activity().foreground(false)};
+        TaskCoordination::runtime.activity().foreground(false)};
     for (const auto &engine : engines)
         stamp.config[size_t(engine.id)] = Config::revision(engine.section);
     return stamp;
@@ -1593,11 +1731,7 @@ PublicationStamp publication_stamp() {
 
 bool busy() {
     if (request_queue && uxQueueMessagesWaiting(request_queue)) return true;
-    if (__atomic_load_n(&check_pending, __ATOMIC_ACQUIRE)) return true;
-    for (const auto &engine : engines) {
-        const State state = __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE);
-        if (state == State::Pending || state == State::Working) return true;
-    }
+    for (const auto &engine : engines) if (occupied(engine)) return true;
     return false;
 }
 
@@ -1643,7 +1777,7 @@ const char *action_blocked(Engine id, Action action) {
     const auto *engine = engine_adapter(id);
     if (!engine) return "invalid_engine";
     const auto settings = engine->settings();
-    return action_reason(*engine, action, export_conditions(), settings.enabled, settings.configured, busy());
+    return action_reason(*engine, action, export_conditions(), settings.enabled, settings.configured, occupied(*engine));
 }
 
 static const char *backlog_state(const Backlog &backlog, bool configured) {
@@ -1656,7 +1790,6 @@ void Snapshot::capture() {
     Config::Guard guard;
     const auto &cfg = Config::get();
     const auto conditions = export_conditions();
-    const bool occupied = busy();
     mounted = conditions.mounted;
     idle = conditions.standby;
     online = conditions.online;
@@ -1670,8 +1803,9 @@ void Snapshot::capture() {
         target.enabled = cfg.*engine.enabled;
         target.automatic = cfg.*engine.automatic;
         target.configured = engine.configured(cfg);
-        target.sync_blocked = action_reason(engine, Action::Sync, conditions, target.enabled, target.configured, occupied);
-        target.check_blocked = action_reason(engine, Action::Check, conditions, target.enabled, target.configured, occupied);
+        const bool taken = occupied(engine);
+        target.sync_blocked = action_reason(engine, Action::Sync, conditions, target.enabled, target.configured, taken);
+        target.check_blocked = action_reason(engine, Action::Check, conditions, target.enabled, target.configured, taken);
         target.backlog_state = backlog_state(target.status.backlog, target.configured);
     }
 }

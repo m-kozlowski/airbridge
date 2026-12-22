@@ -1,11 +1,23 @@
 #pragma once
 
 #include "oxi_export.h"
+#include "oxi_registry_pages.h"
 #include <functional>
 
 namespace SleepHqOximetry {
 using Stop = std::function<bool()>;
-enum class VisitResult { Confirmed, Rejected, Error };
+enum class VisitResult { Confirmed, Rejected, Deferred, Error };
+
+// Resume at the unacknowledged recording. Never retain the open catalog,
+// SD lease or receipt batch across a status wait.
+struct Cursor {
+    OxiDayRegistry::V6::RecordingRow before{};
+    OxiExport::Progress::Checkpoint checkpoint{};
+    uint64_t archive = 0;
+    uint32_t version = 0, files = 0, generation = 0;
+    unsigned date_index = 0;
+    bool complete = true, full = false, overflow = false, restored = false;
+};
 using Visit = std::function<VisitResult(const OxiExport::File &)>;
 using Downloads = std::function<bool(const char *)>;
 struct Journal;
@@ -16,5 +28,5 @@ using CheckUpload = std::function<bool(const char *name, const Journal &, bool &
 bool sync(const SdStorage::Session &sd, const std::string &account, std::string_view preference,
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
           const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin = false,
-          uint32_t download_policy = 0, const CheckUpload &check_upload = {});
+          uint32_t download_policy = 0, const CheckUpload &check_upload = {}, Cursor *resume = nullptr);
 }

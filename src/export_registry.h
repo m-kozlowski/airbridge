@@ -9,7 +9,7 @@ namespace ExportSync::Worker {
 
 static bool refresh_catalog(CatalogTargets targets);
 template <typename T>
-static RunResult run_logged(const Request &, bool (*)(const Request &, RunContext &),
+static RunResult run_logged(TransferSlot &, bool (*)(TransferSlot &),
                             void (*)(T &), bool generic_error = true);
 
 // The shared catalog runs once even if multiple destinations request it.
@@ -42,14 +42,14 @@ constexpr EngineAdapter engines[] = {
      &AirBridgeConfig::smb_enabled, &AirBridgeConfig::smb_auto_after_therapy,
      [](const auto &cfg) { return !cfg.smb_endpoint.isEmpty(); },
      {smb_status, smb_status_mux}, check_smb,
-     [](const Request &request) { return run_logged(request, run_smb, get_status); },
+     [](TransferSlot &slot) { return run_logged(slot, start_smb, get_status); },
      {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All}, refresh_backlog},
     {Engine::SleepHq, Config::Section::SleepHq, sleephq_operations,
      &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy,
      [](const auto &cfg) { return !cfg.sleephq_client_id.isEmpty() && !cfg.sleephq_client_secret.isEmpty(); },
      {sleephq_status, sleephq_status_mux}, check_sleephq,
-     [](const Request &request) {
-         return run_logged(request, run_sleephq, get_sleephq_status, false);
+     [](TransferSlot &slot) {
+         return run_logged(slot, start_sleephq, get_sleephq_status, false);
      },
      {PostScope::Session, sleephq_retry_delay, nullptr, &sleephq_hooks, OximetryScope::Selected}, refresh_backlog},
 };

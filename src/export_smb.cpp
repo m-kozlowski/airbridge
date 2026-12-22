@@ -580,7 +580,150 @@ static bool smb_oximetry(const SmbConfig &config, StorageSmbClient &client, uint
         }, run, error, error_size, pending);
 }
 
-bool run_smb(const Request &request, RunContext &run) {
+struct SmbTransfer final : TransferSteps {
+    const Request &request;
+    RunContext &run;
+    EdfCatalog::Status catalog;
+    const uint32_t files_revision;
+    ExportRecords::SessionReceipts receipts;
+    uint32_t first = catalog.entries, waiting_sessions = 0;
+    SmbConfig config;
+    char error[64]{};
+    StorageSmbClient client;
+    size_t buffer_size = 0;
+    uint8_t *buffer = nullptr;
+    const bool single = request.kind == RequestKind::PostTherapy;
+    bool roots = request.kind != RequestKind::Oximetry;
+    uint32_t remaining = !roots ? 0 : single ? unsigned(request.entry.file_prefix[0] != 0) : catalog.entries;
+    const uint32_t account = endpoint_hash(config);
+
+    SmbTransfer(TransferSlot &slot, const EdfCatalog::Status &index, uint32_t revision,
+                     const SmbConfig &settings)
+        : request(slot.request), run(slot.context), catalog(index), files_revision(revision),
+          config(settings) { run.sd_phase = "sessions"; }
+
+    ~SmbTransfer() override { heap_caps_free(buffer); }
+
+    void release_transport() override { client.abort_connection(); }
+
+    bool pause() override {
+        heap_caps_free(buffer);
+        buffer = nullptr;
+        receipts.clear();
+        return true;
+    }
+
+    bool connect() {
+        buffer_size = UPLOAD_BUFFER_PSRAM;
+        buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(buffer_size, false));
+        if (!buffer) {
+            buffer_size = UPLOAD_BUFFER_FALLBACK;
+            buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(buffer_size));
+        }
+        if (!buffer) {
+            copy_text(error, sizeof(error), "upload_buffer_alloc");
+            return false;
+        }
+        if (!client.configure(config.endpoint, config.user, config.password, error, sizeof(error)) ||
+            !wait_resolve(client, run, error, sizeof(error)) ||
+            !wait_connect(client, run, error, sizeof(error))) return false;
+        run.operation.note_progress(millis());
+        return true;
+    }
+
+    Step step() override {
+        error[0] = 0;
+        if (!buffer && !connect()) return Step::Failed;
+        if (!remaining) {
+            if (roots) {
+                receipts.clear();
+                run.sd_phase = "smb_roots";
+                run.progress_step = uint64_t(catalog.entries + 1) << 32;
+                if (!sync_root_files(client, config, buffer, buffer_size, run, error, sizeof(error)))
+                    return Step::Failed;
+                roots = false;
+                return single ? Step::Done : Step::Next;
+            }
+            run.sd_phase = "smb_oximetry";
+            return smb_oximetry(config, client, buffer, buffer_size, run, error, sizeof(error))
+                ? Step::Done : Step::Failed;
+        }
+        if (!single && skip_complete_month(remaining, first, request.engine, account, catalog.generation, receipts)) {
+            --remaining;
+            return Step::Next;
+        }
+        uint32_t ordinal = remaining - 1;
+        EdfCatalog::Entry entry = {};
+        run.progress_step = uint64_t(single ? 1 : catalog.entries - ordinal) << 32;
+        if (!storage.run([&](fs::FS &) {
+            if (!single) return EdfCatalog::read(ordinal, entry);
+            return EdfCatalog::lookup(request.entry.file_prefix, &entry, &ordinal) != EdfCatalog::Lookup::Unavailable;
+        })) {
+            copy_text(error, sizeof(error), "catalog_read");
+            return Step::Failed;
+        }
+        advance_export(run, 0, "catalog");
+        --remaining;
+        if (!entry.recording_ready()) {
+            ++waiting_sessions;
+            return Step::Next;
+        }
+        if (state_marker_exists(config, entry, single ? nullptr : &receipts)) return Step::Next;
+        invalidate_backlog_entry(ordinal, request.engine);
+        portENTER_CRITICAL(&smb_status_mux);
+        copy_text(smb_status.current_day, sizeof(smb_status.current_day), entry.therapy_day);
+        portEXIT_CRITICAL(&smb_status_mux);
+        publish_change();
+        if (!sync_session_files(client, entry, buffer, buffer_size, run, error, sizeof(error))) {
+            if (run.storage_yielded) ++remaining;
+            return Step::Failed;
+        }
+        if (files_revision != SdStorage::files_revision(SdStorage::FileScope::Export)) {
+            copy_text(error, sizeof(error), "source_changed");
+            return Step::Failed;
+        }
+        if (!write_state_marker(config, entry)) {
+            copy_text(error, sizeof(error), "state_marker_write");
+            return Step::Failed;
+        }
+        return Step::Next;
+    }
+
+    bool finish(bool success) override {
+        const auto &engine = *engine_adapter(request.engine);
+        if (client.connected()) disconnect(client, run);
+        else client.abort_connection();
+        if (!success || run_interrupted(run)) {
+            if (run_interrupted(run)) engine.set_state(State::Idle);
+            else engine.set_state(State::Error, error[0] ? error : "smb_sync_failed");
+            return false;
+        }
+
+        const Backlog completed = request.kind == RequestKind::Oximetry || request.kind == RequestKind::PostTherapy ? Backlog{} :
+            completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
+        const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
+        portENTER_CRITICAL(&smb_status_mux);
+        smb_status.last_sync_epoch = epoch;
+        smb_status.current_day[0] = 0;
+        smb_status.backlog = completed;
+        capture_run_outcome(smb_status.last_run, smb_status, true, epoch);
+        __atomic_store_n(&smb_status.state, State::Idle, __ATOMIC_RELEASE);
+        smb_status.last_error[0] = 0;
+        portEXIT_CRITICAL(&smb_status_mux);
+        if (request.kind != RequestKind::Oximetry) {
+            roots_pending = 0;
+            roots_cached = completed.known;
+            roots_endpoint = endpoint_hash(config);
+            roots_catalog_generation = catalog.generation;
+        }
+        publish_change();
+        return true;
+    }
+};
+
+bool start_smb(TransferSlot &slot) {
+    const auto &request = slot.request;
+    auto &run = slot.context;
     const auto &engine = *engine_adapter(request.engine);
     portENTER_CRITICAL(&smb_status_mux);
     smb_status.files_seen = 0;
@@ -610,17 +753,6 @@ bool run_smb(const Request &request, RunContext &run) {
         return false;
     }
 
-    size_t buffer_size = UPLOAD_BUFFER_PSRAM;
-    uint8_t *buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(buffer_size, false));
-    if (!buffer) {
-        buffer_size = UPLOAD_BUFFER_FALLBACK;
-        buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(buffer_size));
-    }
-    if (!buffer) {
-        engine.set_state(State::Error, "upload_buffer_alloc");
-        return false;
-    }
-
     run.operation.started_ms = millis();
     run.operation.last_progress_ms = run.operation.started_ms;
     run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
@@ -628,103 +760,10 @@ bool run_smb(const Request &request, RunContext &run) {
     run.operation.should_abort = run_aborted;
     run.operation.ctx = &run;
 
-    StorageSmbClient client;
-    bool success = client.configure(config.endpoint, config.user,
-                                    config.password, error, sizeof(error)) &&
-                   wait_resolve(client, run, error, sizeof(error)) &&
-                   wait_connect(client, run, error, sizeof(error));
-    if (success) run.operation.note_progress(millis());
-
-    uint32_t waiting_sessions = 0;
-    ExportRecords::SessionReceipts receipts;
-    const bool single = request.kind == RequestKind::PostTherapy;
-    bool roots = request.kind != RequestKind::Oximetry;
-    uint32_t first = catalog.entries;
-    uint32_t remaining = !roots ? 0 : single ? unsigned(request.entry.file_prefix[0] != 0) : catalog.entries;
-    const auto account = endpoint_hash(config);
-    run.sd_phase = "sessions";
-    auto next = [&]() -> Step {
-        if (!remaining) {
-            if (roots) {
-                receipts.clear();
-                run.sd_phase = "smb_roots";
-                run.progress_step = uint64_t(catalog.entries + 1) << 32;
-                if (!sync_root_files(client, config, buffer, buffer_size, run, error, sizeof(error)))
-                    return Step::Failed;
-                roots = false;
-                return single ? Step::Done : Step::Next;
-            }
-            run.sd_phase = "smb_oximetry";
-            return smb_oximetry(config, client, buffer, buffer_size, run, error, sizeof(error))
-                ? Step::Done : Step::Failed;
-        }
-        if (!single && skip_complete_month(remaining, first, request.engine, account, catalog.generation, receipts)) {
-            --remaining;
-            return Step::Next;
-        }
-        uint32_t ordinal = --remaining;
-        EdfCatalog::Entry entry = {};
-        run.progress_step = uint64_t(single ? 1 : catalog.entries - remaining) << 32;
-        if (!storage.run([&](fs::FS &) {
-            if (!single) return EdfCatalog::read(ordinal, entry);
-            return EdfCatalog::lookup(request.entry.file_prefix, &entry, &ordinal) != EdfCatalog::Lookup::Unavailable;
-        })) {
-            copy_text(error, sizeof(error), "catalog_read");
-            return Step::Failed;
-        }
-        advance_export(run, 0, "catalog");
-        if (!entry.recording_ready()) {
-            ++waiting_sessions;
-            return Step::Next;
-        }
-        if (state_marker_exists(config, entry, single ? nullptr : &receipts)) return Step::Next;
-        invalidate_backlog_entry(ordinal, request.engine);
-        portENTER_CRITICAL(&smb_status_mux);
-        copy_text(smb_status.current_day, sizeof(smb_status.current_day), entry.therapy_day);
-        portEXIT_CRITICAL(&smb_status_mux);
-        publish_change();
-        if (!sync_session_files(client, entry, buffer, buffer_size, run, error, sizeof(error)))
-            return Step::Failed;
-        if (files_revision != SdStorage::files_revision(SdStorage::FileScope::Export)) {
-            copy_text(error, sizeof(error), "source_changed");
-            return Step::Failed;
-        }
-        if (!write_state_marker(config, entry)) {
-            copy_text(error, sizeof(error), "state_marker_write");
-            return Step::Failed;
-        }
-        return Step::Next;
-    };
-    auto save = [] { return true; }; // Open file offsets belong to SmbSource.
-    if (success) success = drive_steps(run, {next, save});
-    if (client.connected()) disconnect(client, run);
-    else client.abort_connection();
-    heap_caps_free(buffer);
-    if (!success || run_interrupted(run)) {
-        if (run_interrupted(run)) engine.set_state(State::Idle);
-        else engine.set_state(State::Error, error[0] ? error : "smb_sync_failed");
-        return false;
-    }
-
-    const Backlog completed = request.kind == RequestKind::Oximetry || request.kind == RequestKind::PostTherapy ? Backlog{} :
-        completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
-    const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
-    portENTER_CRITICAL(&smb_status_mux);
-    smb_status.last_sync_epoch = epoch;
-    smb_status.current_day[0] = 0;
-    smb_status.backlog = completed;
-    capture_run_outcome(smb_status.last_run, smb_status, true, epoch);
-    __atomic_store_n(&smb_status.state, State::Idle, __ATOMIC_RELEASE);
-    smb_status.last_error[0] = 0;
-    portEXIT_CRITICAL(&smb_status_mux);
-    if (request.kind != RequestKind::Oximetry) {
-        roots_pending = 0;
-        roots_cached = completed.known;
-        roots_endpoint = endpoint_hash(config);
-        roots_catalog_generation = catalog.generation;
-    }
-    publish_change();
-    return true;
+    slot.cursor.reset(new (std::nothrow) SmbTransfer(slot, catalog, files_revision, config));
+    if (slot.cursor) return true;
+    engine.set_state(State::Error, "upload_buffer_alloc");
+    return false;
 }
 
 bool check_smb(RunContext &run, char *error, size_t error_size) {

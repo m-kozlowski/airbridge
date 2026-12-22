@@ -28,7 +28,7 @@ struct SmbInventory final : MonthlyTarget {
 extern Status smb_status;
 extern portMUX_TYPE smb_status_mux;
 bool check_smb(RunContext &, char *, size_t);
-bool run_smb(const Request &, RunContext &);
+bool start_smb(TransferSlot &);
 uint32_t smb_retry_delay(const char *, uint8_t);
 
 }  // namespace ExportSync::Worker
