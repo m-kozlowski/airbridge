@@ -178,6 +178,16 @@ static bool network_request(Progress &progress, BackgroundOperationControl &oper
     return ok && resumed;
 }
 
+static bool create_destination(SleepHqClient &client, uint32_t team, SleepHqImportInfo &info,
+                               BackgroundOperationControl &operation, Progress &progress, bool oximetry) {
+    progress.needs_receipt = true;
+    const bool created = network_request(progress, operation, [&] {
+        return client.create_import(team, info, &operation, oximetry);
+    });
+    progress.needs_receipt = false;
+    return created;
+}
+
 static void publish(const Progress &progress, ProgressCallback callback,
                     void *context) {
     if (callback) callback(context, progress);
@@ -1334,8 +1344,12 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     const bool resume = previous.team == team_id_ && same;
     aircannect::SleepHqImportInfo info{};
     if (!resume) {
-        const bool created = request([&] { return client_.create_import(team_id_, info, &operation, true); });
-        if (!created && !(refresh_pending_ && info.id && storage.valid())) return false;
+        const bool created = create_destination(client_, team_id_, info, operation, progress, true);
+        if (created) operation.note_progress(millis());
+        else {
+            set_error(error, error_size, client_.last_error());
+            if (!(refresh_pending_ && info.id && storage.valid())) return false;
+        }
         work.replacing = previous.rejected;
         work.destination = {size, modified, prefix, team_id_, info.id, ring_number, 0, csv_local_start};
         work.journal = journal;
@@ -1748,7 +1762,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         if (!verify_source(source, operation, error, error_size)) return false;
         if (!state.import_id) {
             progress.phase = "create_import";
-            if (!network_request(progress, operation, [&] { return client_.create_import(team_id_, info, &operation); })) {
+            if (!create_destination(client_, team_id_, info, operation, progress, false)) {
                 set_error(error, error_size, client_.last_error());
                 return false;
             }

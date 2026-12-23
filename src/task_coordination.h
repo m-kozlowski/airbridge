@@ -35,9 +35,9 @@ inline void changed(Change reason = Change::Export) {
     }
 }
 
-// Only one USB handoff can be pending. SD closes local admission before
-// asking the export worker to drop its cursors. Neither worker waits
-// on the other's stack, and a build without an export task has no hold.
+// Only one USB handoff can be pending. A previously reserved receipt
+// must reach its original card before the worker drops its cursors.
+// Neither worker waits on the other's stack.
 inline std::atomic<Wake> media_release{nullptr};
 
 inline void request_media_release(Wake notify) {
@@ -198,6 +198,18 @@ public:
     void mounted(bool value) { set(inputs.state.mounted, value); }
     void waiting_for_readers(bool value) { set(inputs.state.readers, value); }
 
+    // Serialize the last cancellable point before a non-repeatable request
+    // with USB closing local admission. No lock spans the remote request.
+    bool reserve_receipt() {
+        Guard guard(*this);
+        if (!local || lost || (state & Receipt)) return false;
+        commit(state | Receipt);
+        return true;
+    }
+
+    bool receipt_reserved() const { return state.load() & Receipt; }
+    void release_receipt() { flag(Receipt, false); }
+
     void reports(const ReportDemand &value) {
         Guard guard(*this);
         auto &old = inputs.reports;
@@ -264,7 +276,7 @@ public:
     }
 
     bool try_update(Operation operation) {
-        const uint32_t blocked = Update | Transfer | Recording |
+        const uint32_t blocked = Update | Transfer | Recording | Receipt |
             (operation == Operation::ScheduledCheck ? ExportDemand | Live | PostTherapy : 0u);
         Guard guard(*this);
         if (state & blocked) return false;
@@ -302,6 +314,7 @@ private:
     // A closed recording can still be waiting for STR or a free FIFO
     // slot after the recorder has released the card and the network.
     static constexpr uint32_t QueuedPost = 256, NightHandoff = 512, QueuedManual = 1024;
+    static constexpr uint32_t Receipt = 2048;
     static constexpr uint32_t PostTherapy = NightHandoff | PostSlots | QueuedPost;
     static constexpr uint32_t ExportDemand = Transfer | Demand | ManualSlots | QueuedManual;
 

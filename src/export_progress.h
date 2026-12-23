@@ -33,6 +33,7 @@ struct TransferProgress {
     // A reader may interrupt a lookup. Preserve replies that identify
     // newly created imports or acknowledge writes.
     bool network_request = false, lookup = false;
+    bool needs_receipt = false;
     bool waiting_sd = false;
 };
 

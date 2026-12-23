@@ -262,7 +262,7 @@ bool run_interrupted(const RunContext &run) {
         (!run.shared_catalog && Config::revision(run.section) != run.config_revision)) return true;
     if (run.network_only) return !AirSenseState::device_standby();
     if (!run.off_card) return !storage.valid();
-    return !AirSenseState::device_standby() || !SdStorage::local_access_allowed() ||
+    return !AirSenseState::device_standby() || (!run.receipt_reserved && !SdStorage::local_access_allowed()) ||
            !SdStorage::mounted() || run.mount != SdStorage::mount_revision() ||
            run.epoch != SdStorage::card_epoch();
 }
@@ -337,7 +337,7 @@ bool resume_export_storage(const Request *request, RunContext &run) {
     if (current() && (run.off_card || !request ||
         coordinator.can_start(*request, TaskCoordination::conditions(), millis()))) {
         check_export_progress(run);
-        if (!storage.begin()) {
+        if (!storage.valid() && !storage.begin()) {
             run.awaiting_sd = true;
             check_export_progress(run);
             return false;
@@ -364,6 +364,10 @@ bool export_storage_access(void *context, bool acquire) {
         run.mount = SdStorage::mount_revision();
         run.epoch = SdStorage::card_epoch();
         if (!storage.valid()) return false;
+        if (run.transfer_progress && run.transfer_progress->needs_receipt) {
+            if (!TaskCoordination::runtime.reserve_receipt()) return false;
+            run.receipt_reserved = true;
+        }
         storage.end();
         run.off_card = true;
         if (run.trace_sd) run.released_at = micros();
@@ -510,6 +514,7 @@ static Step advance_transfer(TransferSlot &slot) {
     if (!run.reply_ready && run_aborted(&run)) return run.storage_yielded ? Step::Paused : Step::Failed;
     run.budget = {};
     const auto result = slot.cursor->step();
+    if (!slot.cursor->durable_state_pending()) run.release_receipt();
     if (run.storage_yielded && run.awaiting_sd) return Step::Next;
     if (result == Step::Next && run.storage_yielded && !run.network_only && !run.off_card &&
         !resume_export_storage(run.request, run) && !run.awaiting_sd) return Step::Paused;
@@ -1515,6 +1520,7 @@ static uint32_t backlog_wait(uint32_t wait_ms, InventoryPlan plan = InventoryPla
 // another destination's request or resets its retry policy.
 struct Dispatcher {
     Engine running = Engine::Count;
+    Engine returning = Engine::Count;
     Grant waiting = Grant::None;
     size_t next = 0, next_inventory = 0;
 
@@ -1575,6 +1581,7 @@ struct Dispatcher {
 
     void release(Grant pending = Grant::None) {
         publish_slots(TaskCoordination::conditions());
+        if (returning != Engine::Count) pending = Grant::Storage;
         if (pending != Grant::Storage) storage.end();
         TaskCoordination::runtime.end_export();
         waiting = pending;
@@ -1583,6 +1590,11 @@ struct Dispatcher {
 
     void discard(TransferSlot &slot) {
         const auto &request = slot.request;
+        slot.context.release_receipt();
+        if (returning == request.engine) {
+            returning = Engine::Count;
+            storage.end();
+        }
         if (request.action == Action::Check) {
             set_check(request.engine, request.generation, CheckState::NotRun, request.config_revision);
         } else {
@@ -1615,7 +1627,8 @@ struct Dispatcher {
     bool current(const TransferSlot &slot) const {
         if (request_aborted(slot.request) || slot.context.selection_changed()) return false;
         return slot.request.network_only || !slot.cursor ||
-            (slot.epoch == SdStorage::card_epoch() && SdStorage::local_access_allowed() && SdStorage::mounted());
+            (slot.epoch == SdStorage::card_epoch() && SdStorage::mounted() &&
+             (slot.context.receipt_reserved || SdStorage::local_access_allowed()));
     }
 
     void park(TransferSlot &slot, const char *wait = nullptr) {
@@ -1680,15 +1693,16 @@ struct Dispatcher {
             if (peer.cursor && peer.cursor->wait_ms && &peer != &slot) peer.cursor->release_transport();
         }
         if (request.action == Action::Check) {
-            storage.end();
+            if (returning == Engine::Count) storage.end();
             if (!grant(TaskCoordination::conditions().can_sync(request.network_only))) return Grant::Network;
             advance();
             return Grant::None;
         }
         auto &run = slot.context;
         run.network_only = request.network_only;
-        if (run.network_only) storage.end();
-        else {
+        if (run.network_only) {
+            if (returning == Engine::Count) storage.end();
+        } else {
             if (slot.cursor) check_export_progress(run);
             else note_export_progress(begin_export_progress(request), "admission", "storage_busy");
             if (!storage.begin()) {
@@ -1699,11 +1713,11 @@ struct Dispatcher {
         }
         const auto admitted = TaskCoordination::conditions();
         if (!current(slot) || !coordinator.can_start(request, admitted, millis(), &wait_ms)) {
-            storage.end();
+            if (!run.network_only) storage.end();
             return Grant::None;
         }
         if (!grant(true)) {
-            storage.end();
+            if (!run.network_only) storage.end();
             return Grant::Network;
         }
         if (!run.network_only) {
@@ -1752,7 +1766,7 @@ struct Dispatcher {
                 return;
             }
             if (!reply) return;
-            if (run.storage_yielded) return park(slot);
+            if (run.storage_yielded && !slot.cursor->durable_state_pending()) return park(slot);
             run.reply_ready = true;
         } else if (slot.cursor && !slot.cursor->durable_state_pending()) {
             const auto state = TaskCoordination::conditions();
@@ -1767,9 +1781,13 @@ struct Dispatcher {
         run.reply_ready = false;
         switch (result) {
             case RunResult::Next:
-                // A local handoff at a safe boundary can reuse the ordinary
-                // admission path. Keep the FIFO ticket until a peer takes over.
-                if (run.awaiting_sd && checkpoint(slot)) {
+                // At a safe boundary the ordinary admission path can resume.
+                // A reply already in hand needs the same SD ticket first.
+                if (run.awaiting_sd && run.off_card) {
+                    returning = running;
+                    if (run.receipt_reserved) slot.cursor->release_transport();
+                    release(Grant::Storage);
+                } else if (run.awaiting_sd && checkpoint(slot)) {
                     slot.cursor->release_transport();
                     release(Grant::Storage);
                 } else if (run.off_card && !run.awaiting_sd) wait_for_work(10);
@@ -1785,6 +1803,28 @@ struct Dispatcher {
         if (!active.cursor && active.request.kind != RequestKind::Maintenance) return nullptr;
         if (active.cursor && !active.cursor->can_yield_to_peer()) return nullptr;
         return engine_adapter(active.request.engine)->operations.find(active.request.action, active.request.kind);
+    }
+
+    // The slot owns the parsed reply and the existing FIFO ticket. It
+    // needs neither the network nor a second SD queue while waiting.
+    bool resume_reply() {
+        auto &slot = transfers[size_t(returning)];
+        if (!current(slot) || !AirSenseState::device_standby()) {
+            discard(slot);
+            return true;
+        }
+        check_export_progress(slot.context);
+        waiting = Grant::Storage;
+        if (!storage.begin()) return false;
+        if (!TaskCoordination::runtime.try_export(false)) {
+            storage.end();
+            return false;
+        }
+        running = returning;
+        returning = Engine::Count;
+        waiting = Grant::None;
+        advance();
+        return true;
     }
 
     bool accept_command(const Operation *active) {
@@ -1842,6 +1882,10 @@ struct Dispatcher {
             auto &slot = transfers[(next + i) % size_t(Engine::Count)];
             if (!slot.pending) continue;
             auto &request = slot.request;
+            if (choice.off_card && !request.network_only) {
+                choice.pending = true;
+                continue;
+            }
             if (active && (request.engine == running || !current(slot) ||
                 !choice.eligible(engine_adapter(request.engine)->operations.find(request.action, request.kind))))
                 continue;
@@ -1880,7 +1924,14 @@ struct Dispatcher {
     }
 
     void turn() {
-        if (TaskCoordination::media_release.load()) release_media();
+        const auto releasing = [] {
+            return TaskCoordination::media_release.load() && !TaskCoordination::runtime.receipt_reserved();
+        };
+        if (releasing()) release_media();
+        if (running == Engine::Count && returning != Engine::Count && resume_reply()) {
+            if (releasing()) release_media();
+            return;
+        }
         const Operation *active = nullptr;
         if (running != Engine::Count) {
             active = checkpoint(transfers[size_t(running)]);
@@ -1901,6 +1952,7 @@ struct Dispatcher {
         const auto checked = millis();
         uint32_t wait_ms = UINT32_MAX;
         Selection choice{active};
+        choice.off_card = returning != Engine::Count;
         const auto &state = choice.state;
         if (!active) publish_slots(state);
         if (auto *expired = select_ready(choice, wait_ms)) return discard(*expired);
@@ -1942,7 +1994,7 @@ struct Dispatcher {
                     return submit(request);
                 if (choice.network && try_start(transfers[size_t(choice.network->engine)])) return;
             }
-        } else if (waiting != Grant::None) {
+        } else if (waiting != Grant::None && returning == Engine::Count) {
             release();
         }
 

@@ -46,6 +46,7 @@ struct RunContext {
     const Request *request;
     bool off_card;
     bool awaiting_sd = false, reply_ready = false;
+    bool receipt_reserved = false;
     uint32_t mount, released_at;
     uint32_t network_generation = 0;
     uint64_t epoch, network_us;
@@ -58,6 +59,12 @@ struct RunContext {
 
     bool selection_changed() const {
         return selecting && selection_revision != Config::selection_revision(section);
+    }
+
+    void release_receipt() {
+        if (!receipt_reserved) return;
+        TaskCoordination::runtime.release_receipt();
+        receipt_reserved = false;
     }
 };
 

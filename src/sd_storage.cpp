@@ -114,6 +114,7 @@ uint32_t file_scope_mask(const char *path) {
         {"/airbridge/pending", recording},
         {"/airbridge/strjobs", recording | (1u << unsigned(FileScope::PendingBanks))},
         {"/airbridge/exports", receipts | (1u << unsigned(FileScope::ReceiptBanks))},
+        {"/airbridge/oxi-index/count.tmp", 1u << unsigned(FileScope::Receipts)},
         {"/airbridge/report", reports},
         {"/airbridge/report-v2", reports},
         {"/airbridge/report-v2-gc.bin", reports},
@@ -498,13 +499,22 @@ bool reader_conflict(FileScope writes) {
     return false;
 }
 
+// USB closes ordinary admission immediately. Only the export lease can
+// finish a receipt reserved while the original card was still local.
+bool receipt_handoff() {
+    return __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE) == Mode::ToUsb &&
+        TaskCoordination::runtime.receipt_reserved() && !__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE);
+}
+
 BackgroundWaiter *refresh_background_waiters(uint32_t remove = 0) {
     size_t next = 0;
     bool expired = false;
     BackgroundWaiter *ready = nullptr;
     const BackgroundWaiter *peer = nullptr;
+    const bool closing = receipt_handoff();
     for (const auto &waiting : background_waiters) {
         if (waiting.token && waiting.token != remove &&
+            (!closing || waiting.writes == FileScope::Receipts) &&
             uint32_t(millis() - waiting.requested_ms) < BACKGROUND_RESUME_MS) {
             auto &slot = background_waiters[next++];
             slot = waiting;
@@ -581,8 +591,9 @@ uint32_t retain_file(OpenFile &slot, const fs::File &file, uint32_t owner) {
     return slot.id;
 }
 
-ExclusiveBlock background_block(bool recording_active) {
-    if (!local_access_allowed()) return ExclusiveBlock::Usb;
+ExclusiveBlock background_block(bool recording_active, FileScope writes = FileScope::Count) {
+    if (!local_access_allowed() && !(writes == FileScope::Receipts && receipt_handoff()))
+        return ExclusiveBlock::Usb;
     if (!mounted()) return ExclusiveBlock::Unmounted;
     if (recording_active || __atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE))
         return ExclusiveBlock::Recording;
@@ -604,28 +615,30 @@ bool background_slot(Access access) {
     return access == Access::Background || access == Access::LiveOximetry || access == Access::BackgroundOnRelease;
 }
 
-bool access_allowed(Access access, uint16_t before) {
+bool access_allowed(Access access, uint16_t before, FileScope writes) {
     if (before) return access == Access::ReadOnly && before == recording_before() &&
         local_access_allowed() && !__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE);
     if (access == Access::Firmware) return firmware_allowed();
     if (access == Access::LiveOximetry)
         return local_access_allowed() && !__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE) &&
                AirSenseState::live_oximetry_allowed();
-    return background_allowed();
+    return background_block(__atomic_load_n(&recording_owner, __ATOMIC_ACQUIRE) != nullptr, writes)
+        == ExclusiveBlock::None;
 }
 
 bool background_allowed(uint32_t expected) {
     if (!expected) return false;
     for (const Lease &session : sessions)
         if (expected == __atomic_load_n(&session.generation, __ATOMIC_ACQUIRE))
-            return access_allowed(session.access, session.report_before);
+            return access_allowed(session.access, session.report_before, session.writes);
     return false;
 }
 
 void notify_background_waiter() {
     if (!background_waiters[0].token) return;
     auto *waiting = refresh_background_waiters();
-    if (!waiting || !mounted() || !background_allowed() || maintenance_pending() ||
+    if (!waiting || !access_allowed(Access::Background, 0, waiting->writes) ||
+        (maintenance_pending() && !receipt_handoff()) ||
         direct_owner || exclusive_waiter || sessions[0].generation) return;
     const auto notify = waiting->notify;
     waiting->notify = nullptr;
@@ -713,11 +726,11 @@ void process_request(Request &value) {
 #endif
     } else if (request->kind == Request::Begin) {
         refresh_background_waiters();
-        if (!mounted() || !access_allowed(request->access, request->report_before)) return;
+        if (!mounted() || !access_allowed(request->access, request->report_before, request->writes)) return;
         const bool background = background_slot(request->access);
         const bool background_turn = background &&
             request_background_turn(*request);
-        if (maintenance_pending()) return;
+        if (maintenance_pending() && !receipt_handoff()) return;
         if (request->access == Access::Exclusive || request->access == Access::Firmware) {
             if (!exclusive_waiter) {
                 if (protected_background || (background_resume_pending &&
@@ -1015,7 +1028,7 @@ void *diagnostic_caller() {
 // Confirm a final transfer failure with one status command before declaring loss.
 static DRESULT check_media(BYTE drive, DRESULT result) {
     if ((result != RES_ERROR && result != RES_NOTRDY) ||
-        drive != local_fat_drive || !mounted() || !local_access_allowed()) return result;
+        drive != local_fat_drive || !mounted() || (!local_access_allowed() && !receipt_handoff())) return result;
 #if AB_STORAGE_SPI_SD_ENABLED
     if (!(disk_status(drive) & (STA_NODISK | STA_NOINIT))) return result;
 #else
@@ -1579,8 +1592,9 @@ void mount_card(bool known_usb_return) {
 
 #if AB_USB_MSC_ENABLED
 void publish_mode(Mode mode) {
+    if (mode == Mode::ToUsb) TaskCoordination::runtime.local_access(false);
     __atomic_store_n(&status.mode, mode, __ATOMIC_RELEASE);
-    TaskCoordination::runtime.local_access(mode == Mode::Local);
+    if (mode != Mode::ToUsb) TaskCoordination::runtime.local_access(mode == Mode::Local);
     if (mode == Mode::ToUsb) TaskCoordination::request_media_release(wake_worker);
 }
 #endif
@@ -1590,6 +1604,14 @@ void advance_usb() {
     bool usb_failed = false;
     const Mode mode = __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE);
     if (mode == Mode::ToUsb) {
+        if (TaskCoordination::runtime.receipt_reserved()) {
+            // An existing receipt grant can be between two journal writes.
+            // Evict unrelated readers, including a stalled receipt download.
+            if (!sessions[0].generation || sessions[0].writes != FileScope::Receipts) {
+                if (active_sessions || exclusive_waiter) revoke_sessions();
+            }
+            return;
+        }
         revoke_sessions();
         if (direct_owner || recording_owner) return;
         // ToUsb becomes visible before request_usb finishes registering
@@ -1818,7 +1840,7 @@ uint32_t mount_revision() {
 uint64_t card_epoch() {
 #if AB_STORAGE_HAS_SDCARD
     portENTER_CRITICAL(&status_mux);
-    const uint64_t value = status.mounted && local_access_allowed() ? local_epoch : 0;
+    const uint64_t value = status.mounted && (local_access_allowed() || receipt_handoff()) ? local_epoch : 0;
     portEXIT_CRITICAL(&status_mux);
     return value;
 #else
