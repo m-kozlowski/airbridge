@@ -2510,7 +2510,9 @@ function reportPldChannel(id) {
 
 function reportExactTrack(track, view, px) {
   const span = view[1]-view[0], full = reportPlot.full;
-  return full && span < full[1]-full[0] && span/track.step <= Math.min(4096,px*2)
+  // Even the finest Flow cells span 1.28 s and lose the shape of each breath.
+  const detail = track.id==='Flow' ? span<=30*60*1000 : span/track.step<=Math.min(4096,px*2);
+  return full && span < full[1]-full[0] && detail
     && view[1]>track.origin && view[0]<track.origin+track.samples*track.step;
 }
 
