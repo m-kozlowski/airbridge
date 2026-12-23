@@ -515,7 +515,8 @@ static bool take_supplement(Request &request, uint32_t &wait_ms, InventoryPlan p
         auto &work = coordinator.backfill[i];
         if (!plan.includes(engine)) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::Supplement);
-        if (!choice.accepts(rule) || !coordinator.can_start(*rule, choice.state, millis(), &wait_ms)) continue;
+        if (!choice.accepts(rule) ||
+            !coordinator.can_start(*rule, engine.schedule, work.revision, choice.state, millis(), &wait_ms)) continue;
         if ((!recount && !supplements.pending[i]) || occupied(engine)) continue;
         const auto settings = engine.settings();
         const auto config = settings.revision;
@@ -1211,7 +1212,8 @@ static bool take_retry(Request &request, uint32_t &wait_ms,
         if (!choice.accepts(rule) || (!rule->network_only && job.mount != SdStorage::mount_revision()) ||
             !settings.enabled ||
             settings.revision != job.config_revision || occupied(engine) ||
-            !coordinator.can_start(*rule, choice.state, millis(), &wait_ms)) continue;
+            !coordinator.can_start(*rule, engine.schedule, job.config_revision, choice.state, millis(), &wait_ms))
+            continue;
         request = {};
         if (retry.prepare) {
             const uint32_t delay = retry.prepare(request);
@@ -1350,7 +1352,8 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms,
             !work.check.due(millis(), wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
-        if (!choice.accepts(rule) || !coordinator.can_start(*rule, choice.state, millis(), &wait_ms)) continue;
+        if (!choice.accepts(rule) ||
+            !coordinator.can_start(*rule, engine.schedule, work.revision, choice.state, millis(), &wait_ms)) continue;
         // Serialize the pending check with request_manual for this destination.
         Config::Guard guard;
         if (occupied(engine) || generation_aborted(generation)) continue;
@@ -1397,7 +1400,8 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
         auto &work = coordinator.backfill[size_t(engine.id)];
         if (!work.pending || work.counting() || !plan.includes(engine)) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::IdleBackfill);
-        if (!rule || occupied(engine) || !coordinator.can_start(*rule, state, now, &wait_ms)) continue;
+        if (!rule || occupied(engine) ||
+            !coordinator.can_start(*rule, engine.schedule, work.revision, state, now, &wait_ms)) continue;
         if (!eligible && !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) {
             if (settling) *settling = true;
             return false;
@@ -1450,7 +1454,7 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
         auto &work = coordinator.backfill[size_t(engine.id)];
         const bool quiet_before = work.maintenance_idle;
         work.maintenance_idle = false;
-        if (!rule || !coordinator.can_start(*rule, state, now, &wait_ms)) continue;
+        if (!rule || !coordinator.can_start(*rule, engine.schedule, work.revision, state, now, &wait_ms)) continue;
         const auto cfg = engine.settings();
         if (work.counting() || work.pending || !cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
             !work.allows(engine.schedule, rule->reason, cfg.revision)) continue;
@@ -1507,7 +1511,7 @@ struct Dispatcher {
         bool post = false, manual = false;
         for (const auto &slot : transfers) {
             if (!slot.pending || !state.can_sync(slot.request.network_only)) continue;
-            if (engine_adapter(slot.request.engine)->schedule.server_wait(slot.request.config_revision, millis()))
+            if (!engine_adapter(slot.request.engine)->schedule.server_ready(slot.request.config_revision, millis()))
                 continue;
             post |= slot.request.kind == RequestKind::PostTherapy;
             // A parked protocol (e.g. SleepHQ waiting for processing)
@@ -1520,8 +1524,6 @@ struct Dispatcher {
 
     void submit(const Request &request) {
         if (generation_aborted(request.generation)) return;
-        coordinator.idle = false;
-        coordinator.interrupt_maintenance();
         const auto &engine = *engine_adapter(request.engine);
         auto &slot = transfers[size_t(engine.id)];
         Request selected;
@@ -1642,13 +1644,19 @@ struct Dispatcher {
     Grant start(TransferSlot &slot, uint32_t &wait_ms) {
         auto &runtime = TaskCoordination::runtime;
         auto &request = slot.request;
+        const auto grant = [&](bool ready) {
+            if (!runtime.try_export(ready)) return false;
+            running = request.engine;
+            coordinator.idle = false;
+            coordinator.interrupt_maintenance();
+            return true;
+        };
         for (auto &peer : transfers) {
             if (peer.cursor && peer.cursor->wait_ms && &peer != &slot) peer.cursor->release_transport();
         }
         if (request.action == Action::Check) {
             storage.end();
-            if (!runtime.try_export(TaskCoordination::conditions().network_ready())) return Grant::Network;
-            running = request.engine;
+            if (!grant(TaskCoordination::conditions().network_ready())) return Grant::Network;
             advance();
             return Grant::None;
         }
@@ -1666,11 +1674,10 @@ struct Dispatcher {
             storage.end();
             return Grant::None;
         }
-        if (!runtime.try_export(true)) {
+        if (!grant(true)) {
             storage.end();
             return Grant::Network;
         }
-        running = request.engine;
         if (!run.network_only) slot.epoch = SdStorage::card_epoch();
         if (slot.cursor && run.network_generation != admitted.network_generation)
             slot.cursor->release_transport();
@@ -1758,7 +1765,9 @@ struct Dispatcher {
             if (!incoming || (active && !active->yields_to(*incoming))) continue;
             if (slot.pending) {
                 const auto *scheduled = checkpoint(slot);
-                if (!scheduled || !scheduled->yields_to(*incoming)) continue;
+                if (!scheduled || !scheduled->yields_to(*incoming) ||
+                    !coordinator.can_start(*incoming, engine.schedule, command.config_revision,
+                                           TaskCoordination::conditions(), millis())) continue;
             }
             if (!xQueueReceive(queue, &command, 0)) continue;
             // Only a scheduled walk can surrender its own slot. It becomes
@@ -1785,7 +1794,8 @@ struct Dispatcher {
             if (settings.scheduled() && work.ready(settings.revision) &&
                 work.allows(engine.schedule, rule->reason, settings.revision) &&
                 work.transfer.due(millis(), wait_ms) &&
-                coordinator.can_start(*rule, choice.state, millis(), &wait_ms)) return true;
+                coordinator.can_start(*rule, engine.schedule, settings.revision, choice.state, millis(), &wait_ms))
+                return true;
         }
         return false;
     }
@@ -1801,13 +1811,10 @@ struct Dispatcher {
             if (active && (request.engine == running || !current(slot) ||
                 !choice.eligible(engine_adapter(request.engine)->operations.find(request.action, request.kind))))
                 continue;
-            const auto delay = engine_adapter(request.engine)->schedule.server_wait(request.config_revision, millis());
-            if (delay) {
-                wait_ms = std::min(wait_ms, delay);
-                continue;
-            }
+            const auto &policy = engine_adapter(request.engine)->schedule;
+            if (!policy.server_ready(request.config_revision, millis(), &wait_ms)) continue;
             bool ready = coordinator.can_start(request, state, millis(), &wait_ms);
-            if (request.action == Action::Check && request.kind == RequestKind::Manual)
+            if (!active && request.action == Action::Check && request.kind == RequestKind::Manual)
                 ready = !state.tasks.foreground(false);
             if (!active && !ready && (request.kind == RequestKind::Maintenance ||
                 (!slot.cursor && (request.kind == RequestKind::IdleBackfill || request.kind == RequestKind::Startup)))) {
@@ -1823,7 +1830,8 @@ struct Dispatcher {
                 }
             }
             if (!ready) continue;
-            if (request.kind == RequestKind::PostTherapy) {
+            // Preparing a report may submit work. Release the old grants first.
+            if (!active && request.kind == RequestKind::PostTherapy) {
                 const auto *prefix = request.entry.file_prefix;
                 if (preparing_prefix && !strcmp(preparing_prefix, prefix)) continue;
                 if (preparing(slot, wait_ms)) {
@@ -1851,10 +1859,9 @@ struct Dispatcher {
                 if (slot.pending && !current(slot)) discard(slot);
             }
         }
-        if (accept_command(active)) {
-            if (active && running != Engine::Count) park(transfers[size_t(running)], "export_queue");
-            return;
-        }
+        // Dequeuing a command does not make it runnable. Let select_ready
+        // compare it with the active transfer at the same checkpoint.
+        if (accept_command(active)) return;
 
         const auto checked = millis();
         uint32_t wait_ms = UINT32_MAX;

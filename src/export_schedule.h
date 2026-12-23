@@ -238,6 +238,11 @@ struct Schedule {
     uint32_t server_wait(uint32_t config, uint32_t now) const {
         return retry && retry->server ? retry->server->remaining(config, now) : 0;
     }
+    bool server_ready(uint32_t config, uint32_t now, uint32_t *wait_ms = nullptr) const {
+        const auto delay = server_wait(config, now);
+        if (delay && wait_ms) *wait_ms = std::min(*wait_ms, delay);
+        return !delay;
+    }
 };
 
 struct RetryDelay {
@@ -428,9 +433,11 @@ struct Coordinator {
         return can_start(request.priority, state, now, wait_ms, request.network_only);
     }
 
-    bool can_start(const Operation &rule, const TaskCoordination::Conditions &state,
-                   uint32_t now, uint32_t *wait_ms) const {
-        return can_start(rule.priority, state, now, wait_ms, rule.network_only);
+    // Test a new operation before it consumes a retry or replaces a peer.
+    bool can_start(const Operation &rule, const Schedule &schedule, uint32_t revision,
+                   const TaskCoordination::Conditions &state, uint32_t now, uint32_t *wait_ms = nullptr) const {
+        return schedule.server_ready(revision, now, wait_ms) &&
+            can_start(rule.priority, state, now, wait_ms, rule.network_only);
     }
 
     // Check at selection and again when the SD owner answers. An explicit
