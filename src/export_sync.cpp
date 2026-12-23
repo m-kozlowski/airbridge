@@ -111,6 +111,7 @@ struct RunContext {
     bool storage_yielded;
     ExportProgress *progress;
     uint64_t progress_step;
+    uint32_t smb_days;
     const SleepHqSync::Progress *sleephq_progress;
     const Request *request;
     bool off_card;
@@ -899,11 +900,12 @@ static bool read_root_state(const SmbConfig &config, const char *path,
     }
 }
 
-static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
-                          const RootFileState *root, uint8_t *buffer,
-                          size_t buffer_size, RunContext &run,
-                          char *error, size_t error_size, const SmbConfig *config = nullptr,
-                          const char *archive_path = nullptr, bool optional_crc = false) {
+static bool transfer_smb_file(StorageSmbClient &client, const char *local_path,
+                              const RootFileState *root, uint8_t *buffer,
+                              size_t buffer_size, RunContext &run,
+                              char *error, size_t error_size, const SmbConfig *config,
+                              const char *archive_path, bool optional_crc,
+                              char (&remote)[aircannect::AC_STORAGE_SMB_REMOTE_PATH_MAX]) {
     bool counted = false;
     if (root && !root->source.valid()) {
         copy_text(error, error_size, "source_changed");
@@ -939,8 +941,8 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
         }
         const uint64_t local_size = input.size();
         source.size = local_size;
-        char remote[aircannect::AC_STORAGE_SMB_REMOTE_PATH_MAX];
         if (!client.make_remote_path(archive_path ? archive_path : local_path, remote, sizeof(remote))) {
+            remote[0] = 0;
             input.close();
             copy_text(error, error_size, "remote_path_too_long");
             return false;
@@ -1027,12 +1029,30 @@ static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
             copy_text(error, error_size, "state_marker_write");
             return false;
         }
-        Log::logf(CAT_EXPORT, LOG_DEBUG,
-                  "[SMB] uploaded %s bytes=%llu\n", local_path,
-                  static_cast<unsigned long long>(sent));
+        // 84 path bytes leave room for a 20-digit size and both terminators.
+        if (strlen(local_path) <= 84) {
+            Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] uploaded %s bytes=%llu\n",
+                      local_path, static_cast<unsigned long long>(sent));
+        } else {
+            aircannect::log_smb_field(LOG_DEBUG, "uploaded", local_path);
+            Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] bytes=%llu\n", static_cast<unsigned long long>(sent));
+        }
         advance_export(run, UINT64_MAX, "file_complete");
         return true;
     }
+}
+
+static bool sync_smb_file(StorageSmbClient &client, const char *local_path,
+                          const RootFileState *root, uint8_t *buffer,
+                          size_t buffer_size, RunContext &run,
+                          char *error, size_t error_size, const SmbConfig *config = nullptr,
+                          const char *archive_path = nullptr, bool optional_crc = false) {
+    char remote[aircannect::AC_STORAGE_SMB_REMOTE_PATH_MAX] = {};
+    const bool ok = transfer_smb_file(client, local_path, root, buffer, buffer_size, run,
+                                      error, error_size, config, archive_path, optional_crc, remote);
+    if (!ok && remote[0] && !run_interrupted(run))
+        aircannect::log_smb_field(LOG_ERROR, "remote", remote);
+    return ok;
 }
 
 static bool sync_session_files(StorageSmbClient &client,
@@ -1192,6 +1212,7 @@ static bool skip_complete_month(uint32_t &remaining, uint32_t &first, bool smb,
 }
 
 static bool run_smb(const Request &request, RunContext &run) {
+    run.smb_days = 0;
     portENTER_CRITICAL(&status_mux);
     status.files_seen = 0;
     status.files_uploaded = 0;
@@ -1251,6 +1272,13 @@ static bool run_smb(const Request &request, RunContext &run) {
     if (success && request.kind != RequestKind::Oximetry) {
         ExportRecords::SessionReceipts receipts;
         const bool single = request.kind == RequestKind::PostTherapy;
+        EdfCatalog::DayIndex days;
+        bool group_days = !single;
+        auto confirmed = [&](const EdfCatalog::Entry &entry, uint32_t ordinal) {
+            if (!days.visited(ordinal)) return;
+            ++run.smb_days;
+            Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] DATALOG day complete day=%s\n", entry.therapy_day);
+        };
         uint32_t first = catalog.entries;
         const uint32_t candidates = single ? unsigned(request.entry.file_prefix[0] != 0) : catalog.entries;
         for (uint32_t i = candidates; success && i > 0; i--) {
@@ -1260,8 +1288,19 @@ static bool run_smb(const Request &request, RunContext &run) {
                 success = false;
                 break;
             }
+            const uint32_t end = i;
             if (!single && skip_complete_month(i, first, true, endpoint_hash(config),
-                                               catalog.generation, receipts)) continue;
+                                               catalog.generation, receipts)) {
+                if (days.empty()) continue;
+                // A late session can belong to a day ending in a sealed month.
+                for (uint32_t j = end; j >= i; --j) {
+                    if (!days.visited(j - 1)) continue;
+                    EdfCatalog::Entry saved;
+                    if (storage.run([&](fs::FS &) { return EdfCatalog::read(j - 1, saved); }))
+                        confirmed(saved, j - 1);
+                }
+                continue;
+            }
             uint32_t ordinal = i - 1;
             EdfCatalog::Entry entry = {};
             run.progress_step = uint64_t(single ? 1 : catalog.entries - i + 1) << 32;
@@ -1279,7 +1318,10 @@ static bool run_smb(const Request &request, RunContext &run) {
                 ++waiting_sessions;
                 continue;
             }
-            if (state_marker_exists(config, entry, single ? nullptr : &receipts)) continue;
+            if (state_marker_exists(config, entry, single ? nullptr : &receipts)) {
+                confirmed(entry, ordinal);
+                continue;
+            }
             invalidate_backlog_entry(ordinal, SMB_VALID);
             portENTER_CRITICAL(&status_mux);
             copy_text(status.current_day, sizeof(status.current_day), entry.therapy_day);
@@ -1295,6 +1337,12 @@ static bool run_smb(const Request &request, RunContext &run) {
                 copy_text(error, sizeof(error), "state_marker_write");
                 success = false;
             }
+            if (success) {
+                if (group_days) group_days = days.mark_first_ready(entry.therapy_day, catalog.generation);
+                if (group_days) confirmed(entry, ordinal);
+                else Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] DATALOG session complete day=%s session=%s\n",
+                               entry.therapy_day, entry.file_prefix);
+            }
         }
         receipts.clear();
         if (success) {
@@ -1307,6 +1355,7 @@ static bool run_smb(const Request &request, RunContext &run) {
 
     if (success && request.kind != RequestKind::PostTherapy) {
         run.sd_phase = "smb_oximetry";
+        advance_export(run, 0, "oximetry");
         success = smb_oximetry(config, client, buffer, buffer_size, run, error, sizeof(error));
     }
     if (client.connected()) disconnect(client, run);
@@ -2317,6 +2366,7 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
     if (request.engine == Engine::Smb && !success && !strcmp(error, "smb_access_denied")) {
         work.pending = true;
         work.blocked = true;
+        Log::logf(CAT_EXPORT, LOG_WARN, "[SMB] Backfill blocked: access denied\n");
         return;
     }
     if (!full && !post) return;
@@ -2329,9 +2379,9 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
             return;
         }
         work.delay_ms = export_retry_delay(work.attempts);
-        if (work.attempts < 2) ++work.attempts;
-        Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] Backfill deferred %lus: %s\n",
-                  (unsigned long)(work.delay_ms / 1000), error);
+        if (work.attempts < UINT8_MAX) ++work.attempts;
+        Log::logf(CAT_EXPORT, LOG_WARN, "[SMB] Backfill retry=%lus attempt=%u\n",
+                  (unsigned long)(work.delay_ms / 1000), unsigned(work.attempts));
     } else {
         work.delay_ms = 0;
         work.attempts = 0;
@@ -2379,9 +2429,9 @@ static RunResult run_logged(const Request &request,
     check_export_progress(context);
     T result;
     snapshot(result);
-    record_backfill_outcome(request, success, run_interrupted(context), supplement, result.last_error);
+    const bool stopped = run_interrupted(context);
     const bool retry_pending = request.engine == Engine::SleepHq && sleephq_retry.pending;
-    if (!success && !run_interrupted(context) && result.state == State::Error &&
+    if (!success && !stopped && result.state == State::Error &&
         !(retry_pending && sleephq_retry.waiting_for_heap))
         publish_run_outcome(result, false);
     if (success && result.state != State::Disabled) {
@@ -2392,8 +2442,9 @@ static RunResult run_logged(const Request &request,
         note_export_progress(*context.progress, context.progress->phase, "retry_backoff", true);
     else if (!context.storage_yielded)
         context.progress->active = false;
-    if (!success && (generation_aborted(request.generation) || !storage.valid() ||
-                     Config::revision(section) != config_revision)) {
+    const bool interrupted = !success && (generation_aborted(request.generation) ||
+        !storage.valid() || Config::revision(section) != config_revision);
+    if (interrupted) {
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync interrupted: %s\n", name,
                   Config::revision(section) != config_revision ? "configuration changed" :
                   generation_aborted(request.generation) ? "therapy started" : "storage changed");
@@ -2403,8 +2454,11 @@ static RunResult run_logged(const Request &request,
             context.yield_reason.reason ? context.yield_reason.reason : "-",
             context.yield_reason.client[0] ? context.yield_reason.client : "-", (unsigned long)request.queued_ms);
     } else if (!success) {
-        if (generic_error)
-            Log::logf(CAT_EXPORT, LOG_ERROR, "[%s] Sync failed: %s\n", name, result.last_error);
+        if (generic_error) {
+            const char *error = !strncmp(result.last_error, "local_open:", 11) ?
+                "local_open" : result.last_error;
+            Log::logf(CAT_EXPORT, LOG_ERROR, "[%s] Sync failed: %s\n", name, error);
+        }
     } else if (result.state == State::Disabled) {
         Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync skipped: disabled\n", name);
     } else {
@@ -2419,6 +2473,19 @@ static RunResult run_logged(const Request &request,
                       name, result.files_uploaded, result.files_skipped, (unsigned long long)result.bytes_uploaded, elapsed);
         }
     }
+    if constexpr (std::is_same<T, Status>::value) {
+        if (!success && (interrupted || !context.storage_yielded)) {
+            const auto level = interrupted ? LOG_INFO : LOG_ERROR;
+            Log::logf(CAT_EXPORT, level, "[SMB] phase=%s elapsed=%lums seen=%u\n",
+                      result.activity.phase, (unsigned long)(millis() - started), result.files_seen);
+            if (result.activity.file[0])
+                aircannect::log_smb_field(level, "local", result.activity.file);
+            Log::logf(CAT_EXPORT, level, "[SMB] Partial days=%u uploaded=%u skipped=%u bytes=%llu\n",
+                      context.smb_days, result.files_uploaded, result.files_skipped,
+                      (unsigned long long)result.bytes_uploaded);
+        }
+    }
+    record_backfill_outcome(request, success, stopped, supplement, result.last_error);
     Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Worker stack minimum free=%u/%u bytes\n",
               name, (unsigned)uxTaskGetStackHighWaterMark(nullptr),
               (unsigned)EXPORT_TASK_STACK);

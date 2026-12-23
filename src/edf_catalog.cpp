@@ -714,7 +714,36 @@ bool DayIndex::prepare() {
 }
 
 bool DayIndex::visited(uint32_t ordinal) const {
-    return ordinal < count_ && revision_ == revision() && visited_[ordinal];
+    return ordinal < count_ && revision_ == revision() && visited_[ordinal] == Marked;
+}
+
+uint32_t DayIndex::lower_bound(const char *day) const {
+    return std::lower_bound(order_, order_ + count_, day, [](uint16_t i, const char *key) {
+        return memcmp(entries + size_t(i) * entry_stride, key, 8) < 0;
+    }) - order_;
+}
+
+bool DayIndex::mark_first_ready(const char *day, uint32_t generation) {
+    if (!mutex || !day || !valid_digits(day, 8) || xSemaphoreTake(mutex, 0) != pdTRUE) return false;
+    Status current;
+    get_status(current);
+    bool ok = current.ready && current.generation == generation && current.entries && prepare();
+    if (ok) {
+        const auto first = lower_bound(day);
+        ok = first < count_ && !memcmp(entries + size_t(order_[first]) * entry_stride, day, 8);
+        if (ok && !visited_[order_[first]]) {
+            // Remember incomplete groups too, so another receipt doesn't rescan them.
+            auto &mark = visited_[order_[first]];
+            mark = Marked;
+            for (auto i = first; i < count_; ++i) {
+                const auto *row = entries + size_t(order_[i]) * entry_stride;
+                if (memcmp(row, day, 8)) break;
+                if (!receipt_in_month(row, false)) { mark = Incomplete; break; }
+            }
+        }
+    }
+    xSemaphoreGive(mutex);
+    return ok;
 }
 
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
@@ -731,12 +760,7 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index
     uint32_t first = 0, capacity = 0;
     if (success && index && status.entries) {
         success = index->prepare();
-        if (success) {
-            auto *rows = index->order_;
-            first = std::lower_bound(rows, rows + status.entries, day, [](uint16_t i, const char *key) {
-                return memcmp(entries + size_t(i) * entry_stride, key, 8) < 0;
-            }) - rows;
-        }
+        if (success) first = index->lower_bound(day);
     }
     for (uint32_t i = first; success && i < status.entries; i++) {
         const uint32_t ordinal = index ? index->order_[i] : i;
@@ -760,7 +784,7 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index
         out[count++] = entry;
     }
     if (success && index)
-        for (uint32_t i = first; i < first + count; ++i) index->visited_[index->order_[i]] = 1;
+        for (uint32_t i = first; i < first + count; ++i) index->visited_[index->order_[i]] = DayIndex::Marked;
     xSemaphoreGive(mutex);
     if (!success) {
         aircannect::Memory::free(out);

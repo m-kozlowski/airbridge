@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "background_operation_control.h"
+#include "debug_log.h"
 #include "storage_path.h"
 
 struct smb2_context;
@@ -14,6 +15,8 @@ namespace aircannect {
 
 struct StorageSmbPendingOperation;
 struct StorageSmbDnsResult;
+
+void log_smb_field(log_level_t level, const char *key, const char *value);
 
 static constexpr size_t AC_STORAGE_SMB_REMOTE_PATH_MAX = 256;
 static constexpr size_t AC_STORAGE_SMB_ENDPOINT_HOST_MAX = 96;

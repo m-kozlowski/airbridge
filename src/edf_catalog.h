@@ -154,10 +154,16 @@ public:
     DayIndex(const DayIndex &) = delete;
     DayIndex &operator=(const DayIndex &) = delete;
     bool visited(uint32_t ordinal) const;
+    bool empty() const { return !count_; }
+    // For descending walks, mark only the last ordinal reached for a day
+    // whose sessions are all ready. Uses the loaded catalog without SD I/O.
+    bool mark_first_ready(const char *day, uint32_t generation);
 
 private:
     friend bool snapshot_day(const char *, Entry *&, uint32_t &, DayIndex *);
+    enum : uint8_t { Marked = 1, Incomplete = 2 };
     bool prepare();
+    uint32_t lower_bound(const char *day) const;
 
     uint16_t *order_ = nullptr;
     uint8_t *visited_ = nullptr;
