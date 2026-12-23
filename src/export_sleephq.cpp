@@ -709,8 +709,9 @@ void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
         ++supplement_files;
         return SleepHqOximetry::VisitResult::Confirmed;
     };
-    if (!selected_oximetry(ox_account(profile.id, account), source, "", "",
-                            prefer_bin, true, pending, run, nullptr, 0, {}, &cursor, &deadline_epoch)) {
+    if (!reuse_supplement &&
+        !selected_oximetry(ox_account(profile.id, account), source, "", "", prefer_bin,
+                           true, pending, run, nullptr, 0, {}, &cursor, &deadline_epoch)) {
         if (!run.budget.more) fail("oximetry_inventory");
         return;
     }

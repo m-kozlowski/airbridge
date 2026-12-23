@@ -150,8 +150,11 @@ static std::unique_ptr<InventoryWalk, InventoryWalk::Free> inventory;
 
 static void discard_inventory() {
     if (!inventory) return;
+    inventory->with_targets([](CatalogTargets targets) {
+        for (auto *target : targets)
+            if (target->requested) request_target_count(target->engine.id);
+    });
     inventory.reset();
-    request_backlog_refresh();
 }
 
 static Step refresh_backlog(LocalBudget &budget) {

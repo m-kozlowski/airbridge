@@ -456,6 +456,9 @@ struct SupplementQueue {
     SourceWindow observed[Count]{};
     uint32_t pending[Count]{}, generation[Count]{}, selection[Count]{}, deadline[Count]{};
     bool sent[Count]{};
+    // A published empty count is reusable too. A transfer or a changed
+    // source invalidates it independently of the idle sync schedule.
+    bool counted[Count]{};
 
     bool unseen(const EngineAdapter &engine, Step inventory) const {
         const auto i = size_t(engine.id);
@@ -488,26 +491,24 @@ struct SupplementQueue {
         return choice.verification != engine.id;
     }
 
-    bool changed(InventoryPlan plan = InventoryPlan()) {
-        bool recount = false;
+    void refresh(InventoryPlan plan = InventoryPlan()) {
         for (const auto &engine : engines) {
             if (!engine.schedule.supplement || !plan.includes(engine)) continue;
             const auto i = size_t(engine.id);
             const auto revision = Config::selection_revision(engine.section);
             const auto window = engine.schedule.supplement();
-            const bool refresh = window != observed[i] || (deadline[i] && time(nullptr) >= deadline[i]);
-            if (selection[i] == revision && !refresh) continue;
+            const bool changed = window != observed[i] || (deadline[i] && time(nullptr) >= deadline[i]);
+            if (selection[i] == revision && !changed) continue;
             // A new window needs its own successful count. Never attach a
             // previous count to it if the new inventory pauses or fails.
             pending[i] = 0;
             selection[i] = revision;
             observed[i] = window;
             deadline[i] = 0;
-            sent[i] = false;
+            sent[i] = counted[i] = false;
             // A preference change already dirties just this destination.
-            recount |= refresh && !engine.inventory_current;
+            if (changed && !engine.inventory_current) request_target_count(engine.id, true);
         }
-        return recount;
     }
 };
 static SupplementQueue supplements;
@@ -619,8 +620,6 @@ static uint32_t backlog_session_files_revision = UINT32_MAX;
 static uint32_t backlog_revisions[size_t(Engine::Count)]{};
 static uint32_t backlog_selections[size_t(Engine::Count)]{};
 
-static uint32_t backlog_receipt_writes = 0;
-
 void invalidate_backlog_entry(uint32_t index, Engine id) {
     if (index < backlog_entry_count) backlog_entries[index].set(id, Receipt::Unknown);
     request_target_count(id);
@@ -698,6 +697,15 @@ static void retain_backlog_counts(Backlog &current, const Backlog &previous) {
 Receipt CatalogTarget::at(uint32_t i) const { return backlog_entries[i].at(engine.id); }
 void CatalogTarget::set(uint32_t i, Receipt value) { backlog_entries[i].set(engine.id, value); }
 
+static void remember_supplement(const EngineAdapter &engine, bool ready, uint32_t files, uint32_t deadline) {
+    const auto i = size_t(engine.id);
+    supplements.counted[i] = ready;
+    if (engine.schedule.supplement) {
+        supplements.pending[i] = ready ? files : 0;
+        supplements.deadline[i] = ready ? deadline : 0;
+    }
+}
+
 void publish_inventory(const EngineAdapter &engine, Backlog &total,
                        uint32_t supplement_files, uint32_t deadline) {
     const auto &published = engine.published;
@@ -708,10 +716,7 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
     portEXIT_CRITICAL(published.mux);
     const auto i = size_t(engine.id);
     const bool ready = total.known && !total.error[0];
-    if (engine.schedule.supplement) {
-        supplements.pending[i] = ready ? supplement_files : 0;
-        supplements.deadline[i] = ready ? deadline : 0;
-    }
+    remember_supplement(engine, ready, supplement_files, deadline);
     if (ready && engine.supports(Action::Sync, RequestKind::IdleBackfill)) {
         const auto settings = engine.settings();
         auto &work = coordinator.backfill[i];
@@ -731,7 +736,8 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
 }
 
 void CatalogTarget::publish() {
-    publish_inventory(engine, total, supplement_files, next_supplement());
+    const auto deadline = reuse_supplement ? supplements.deadline[size_t(engine.id)] : next_supplement();
+    publish_inventory(engine, total, supplement_files, deadline);
 }
 
 void MonthlyTarget::restore(uint32_t index) {
@@ -747,7 +753,7 @@ void MonthlyTarget::seal(uint32_t index, bool interrupted) {
         set(index, Receipt::Unknown);
         return;
     }
-    if (!total.known || ExportRecords::writes != backlog_receipt_writes ||
+    if (!total.known || changes.recount ||
         backlog_files_revision != SdStorage::files_revision(SdStorage::FileScope::Export)) return;
     const auto verified = [](uint32_t i, void *owner) {
         return static_cast<MonthlyTarget *>(owner)->at(i) == Receipt::Complete;
@@ -784,8 +790,8 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
             target->total.config_revision != backlog_revisions[size_t(target->engine.id)];
         if (target->invalidate) {
             for (uint32_t i = 0; i < backlog_entry_count; ++i) target->set(i, Receipt::Unknown);
-        } else if (target->changes) {
-            months_changed |= target->changes->months.any();
+        } else {
+            months_changed |= target->changes.months.any();
         }
     }
     for (uint32_t i = keep_counts; i < backlog_entry_count; ++i)
@@ -800,7 +806,6 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
         backlog_revisions[i] = target->total.config_revision;
         backlog_selections[i] = target->total.selection_revision;
     }
-    backlog_receipt_writes = ExportRecords::writes;
     backlog_catalog_generation = catalog.generation;
     backlog_files_revision = files_revision;
     backlog_source_revision = sources;
@@ -869,11 +874,12 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             target->total.selection_revision = Config::selection_revision(engine.section);
             target->total.known = settings.enabled;
             const auto i = size_t(engine.id);
-            target->requested = (target->changes && target->changes->recount) ||
+            target->requested = target->changes.recount ||
                 settings.revision != backlog_revisions[i] ||
                 target->total.selection_revision != backlog_selections[i];
             requested |= target->requested;
-        } else if (!target->current()) {
+        } else if (!target->current() ||
+                   (target->changes.recount && (!pass.rows_done || target->changes.supplement))) {
             target->total.known = false;
         }
     }
@@ -897,14 +903,14 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
         return Step::Paused;
     };
     const bool shared_change = __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&backlog_files_changed, __ATOMIC_ACQUIRE) ||
         sources != backlog_source_revision || session_files != backlog_session_files_revision ||
         catalog.generation != backlog_catalog_generation ||
         files_revision != backlog_files_revision;
-    const bool changed = shared_change || backlog_receipt_writes != ExportRecords::writes;
     if (pass.active) {
-        if (changed || !catalog.ready || pass.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
+        if (shared_change || !catalog.ready || pass.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
             return interrupted();
-    } else if (!changed && !requested) return Step::Done;
+    } else if (!shared_change && !requested) return Step::Done;
     if (commands_waiting() || !catalog.ready ||
         !AirSenseState::device_standby()) return pass.active ? interrupted() : Step::Paused;
     if (!storage.begin()) return Step::Paused;
@@ -926,6 +932,19 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             total.catalog_generation = catalog.generation;
             total.files_revision = files_revision;
             target->requested |= shared_change;
+            // A CPAP receipt cannot change this account's oximetry count.
+            // Consume the request now, but keep the dirty month mask until
+            // the entire invalidation has finished.
+            const auto i = size_t(target->engine.id);
+            if (target->requested) {
+                target->reuse_supplement = !shared_change && target->engine.schedule.supplement &&
+                    supplements.counted[i] && !target->changes.supplement &&
+                    backlog_revisions[i] == total.config_revision &&
+                    backlog_selections[i] == total.selection_revision;
+                if (target->reuse_supplement) target->supplement_files = supplements.pending[i];
+                else supplements.counted[i] = false;
+                target->changes.recount = target->changes.supplement = false;
+            }
             total.known = total.known && target->requested && target->configure();
         }
         prepare_backlog(targets, pass, changes, incremental, files_changed, sources, session_files, files_revision);
@@ -949,9 +968,9 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
         pass.invalidate_row = end;
         if (end < catalog.entries) return more();
     }
-    if (!pass.row) {
+    if (!pass.row && backlog_entry_count >= catalog.entries) {
         for (auto *target : targets)
-            if (target->changes) *target->changes = {};
+            if (!target->changes.recount) target->changes.months.reset();
     }
 
     SdStorage::Reader observations;
@@ -997,6 +1016,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     }
     observations.close();
     run.shared_catalog = false;
+    pass.rows_done = true;
     for (auto *target : targets) target->release();
     for (; pass.target < targets.size(); ++pass.target) {
         auto *target = targets.begin()[pass.target];
@@ -1025,7 +1045,13 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     bool retry = false;
     for (auto *target : targets) {
         if (!target->current()) retry = true;
-        else if (target->requested) target->publish();
+        else if (target->changes.recount) {
+            // A status reply can confirm CPAP after the oximetry scan
+            // started. Retain its result, never publish the old CPAP total.
+            if (target->total.known && !target->reuse_supplement && !target->changes.supplement)
+                remember_supplement(target->engine, true, target->supplement_files, target->next_supplement());
+            retry = true;
+        } else if (target->requested) target->publish();
     }
     if (run.trace_sd) Log::logf(CAT_EXPORT, LOG_DEBUG, "Backlog finished sessions=%u/%u\n", catalog.entries, catalog.entries);
     progress = {};
@@ -1156,7 +1182,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
 
 static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan plan) {
     LocalBudget budget;
-    if (supplements.changed(plan)) request_backlog_refresh();
+    supplements.refresh(plan);
     bool settled = true, catalog_visited = false;
     for (size_t i = 0; i < engines.size(); ++i) {
         const size_t index = (next + i) % engines.size();
@@ -1165,6 +1191,12 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan p
         // A parked independent transfer owns its last published revision.
         const bool catalog = destination_keys[index].catalog;
         if (catalog ? catalog_visited : transfers[index].pending) continue;
+        if (!catalog && supplements.counted[index]) {
+            auto previous = published_backlog(engine);
+            validate_backlog(previous, engine.section, engine.inventory_current);
+            if (previous.known && !previous.error[0] && !coordinator.backfill[index].recount) continue;
+            supplements.counted[index] = false;
+        }
         if (!budget.left) {
             // Give the first skipped source the full allowance next turn.
             next = index;
@@ -1358,7 +1390,7 @@ static void schedule_destinations(bool startup = false) {
         const auto i = size_t(engine.id);
         supplements.observed[i] = {};
         supplements.pending[i] = supplements.deadline[i] = 0;
-        supplements.sent[i] = false;
+        supplements.sent[i] = supplements.counted[i] = false;
         work.revision = settings.revision;
         if (startup || __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE) == State::Error)
             engine.set_state(settings.enabled ? State::Idle : State::Disabled);
@@ -1448,7 +1480,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
         if (!counts.known || counts.error[0]) {
             // An unavailable catalog or a pending SD turn will wake us.
             if (counts.error[0]) {
-                request_backlog_refresh();
+                request_target_count(engine.id);
                 work.transfer.since_ms = now;
                 work.transfer.delay_ms = export_retry_delay(0);
                 wait_ms = std::min(wait_ms, work.transfer.delay_ms);
@@ -1577,6 +1609,8 @@ struct Dispatcher {
             else settle_request(request);
             return;
         }
+        if (engine.inventory_current && selected.action != Action::Check)
+            supplements.counted[size_t(engine.id)] = false;
         if (!selected.network_only) request_target_count(engine.id);
         slot.request = selected;
         slot.pending = true;

@@ -19,6 +19,9 @@ struct ChangedMonths {
     static constexpr unsigned Count = (2106 - 1970 + 1) * 12;
     std::bitset<Count> months;
     bool recount = false; // Also includes root files and oximetry outside the session months.
+    bool supplement = false;
+
+    void mark_supplement() { supplement = recount = true; }
 
     static unsigned index(const char *date) {
         unsigned year = 0;
@@ -47,6 +50,7 @@ struct Address {
     const ExportSync::DestinationKey *destination = nullptr;
     ChangedMonths *changes = nullptr;
     unsigned index = 0;
+    bool supplement = false;
 };
 inline bool address(const char *legacy, Address &out) {
     constexpr const char *root = "/airbridge/";
@@ -59,7 +63,8 @@ inline bool address(const char *legacy, Address &out) {
     const char *key = name + 13;
     if (!*key) return false;
     snprintf(out.account, sizeof(out.account), "/airbridge/exports/%.3s/%.2s/%.8s", name, name + 4, name + 4);
-    if (!strncmp(key, "ox/", 3)) {
+    out.supplement = !strncmp(key, "ox/", 3);
+    if (out.supplement) {
         const char *source = key + 3, *slash = strchr(source, '/');
         if (!slash || slash - source > 32 || slash == source ||
             strspn(source, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_-") != size_t(slash - source)) return false;
@@ -165,9 +170,12 @@ inline bool raw_write(const SdStorage::Session &session, const Address &where,
     // A failed readback can leave a new bank on disk.
     if (!unchanged) {
         ++writes;
-        changes_for(where.destination->id).recount = true;
         if (where.changes) where.changes->mark(where.index);
-        else if (!strcmp(where.key, "inflight.bin")) ++inflight_writes;
+        else if (where.supplement) changes_for(where.destination->id).mark_supplement();
+        else {
+            changes_for(where.destination->id).recount = true;
+            if (!strcmp(where.key, "inflight.bin")) ++inflight_writes;
+        }
     }
     return ok;
 }
@@ -682,7 +690,7 @@ private:
         if (!Table::Traits::path(slot.month,0,w.reader.path) || !sd.ensure_parent(w.reader.path,false)) return false;
         revision=SdStorage::files_revision(SdStorage::FileScope::Export);
         ++ExportRecords::writes;
-        slot.changes->recount = true;
+        slot.changes->mark_supplement();
         const bool ok=Table::rewrite_on(sd,slot.month,w,[](const Table::Row &row,void *ctx) {
             const auto &s=*static_cast<Slot *>(ctx);
             for (const auto &r:s.records) if (r.dirty && matches(s,row,r)) return false;

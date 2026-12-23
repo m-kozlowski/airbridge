@@ -977,7 +977,8 @@ void SmbInventory::finish(RunContext &run, int &identification_crc) {
     }
     run.sd_phase = "smb_oximetry";
     auto &listings = std::get<OxiExport::SmbListings>(work);
-    if (!walk_smb_recordings(engine.id, account, true, [](const OxiExport::File &) { return true; },
+    if (!reuse_supplement &&
+        !walk_smb_recordings(engine.id, account, true, [](const OxiExport::File &) { return true; },
                              run, total.error, sizeof(total.error), supplement_files, &cursor, &listings)) {
         if (!run.budget.more && !run.storage_yielded) fail("oximetry_inventory");
         return;

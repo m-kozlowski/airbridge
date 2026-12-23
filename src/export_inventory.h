@@ -20,12 +20,13 @@ struct CatalogTarget {
     const EngineAdapter &engine;
     Backlog total{};
     uint32_t supplement_files = 0, uploads = 0;
-    ExportRecords::ChangedMonths *const changes;
+    ExportRecords::ChangedMonths &changes;
     const bool journal_dates;
-    bool invalidate = false, requested = false;
+    bool invalidate = false, requested = false, reuse_supplement = false;
 
-    explicit CatalogTarget(Engine id, ExportRecords::ChangedMonths *months = nullptr, bool journal = false)
-        : engine(*engine_adapter(id)), changes(months), journal_dates(journal) {}
+    explicit CatalogTarget(Engine id)
+        : engine(*engine_adapter(id)), changes(ExportRecords::changes_for(id)),
+          journal_dates(destination_keys[unsigned(id)].therapy_dates) {}
     virtual bool configure() = 0;
     virtual Receipt inspect(const EdfCatalog::Entry &) = 0;
     virtual void finish(RunContext &, int &) {}
@@ -42,8 +43,8 @@ struct CatalogTarget {
     }
 
     bool changed(const EdfCatalog::Entry &entry) const {
-        return changes && (changes->contains(entry.file_prefix) ||
-                           (journal_dates && changes->contains(entry.therapy_day)));
+        return changes.contains(entry.file_prefix) ||
+               (journal_dates && changes.contains(entry.therapy_day));
     }
 
     Receipt at(uint32_t i) const;
@@ -64,8 +65,7 @@ struct MonthlyTarget : CatalogTarget {
     ExportRecords::MonthProof proof;
     virtual ExportRecords::SessionReceipts &monthly_rows() = 0;
 
-    explicit MonthlyTarget(Engine id)
-        : CatalogTarget(id, &ExportRecords::changes_for(id), destination_keys[unsigned(id)].therapy_dates) {}
+    using CatalogTarget::CatalogTarget;
 
     void restore(uint32_t index) override;
 
@@ -81,17 +81,18 @@ struct CatalogPass {
     uint32_t row = 0, target = 0, generation = 0;
     uint32_t invalidate_row = 0;
     int identification_crc = -1;
-    bool active = false;
+    bool active = false, rows_done = false;
 };
 
 using CatalogTargets = std::initializer_list<CatalogTarget *>;
 
 // Requests from inside the worker concern just the selected account.
 // Shared source changes still use request_backlog_refresh().
-inline void request_target_count(Engine id) {
-    const auto &key = destination_keys[size_t(id)];
-    if (key.prefix[0]) ExportRecords::changes_for(id).recount = true;
-    else if (key.catalog) request_backlog_refresh();
+inline void request_target_count(Engine id, bool supplement = false) {
+    if (!destination_keys[size_t(id)].catalog) return;
+    auto &changes = ExportRecords::changes_for(id);
+    if (supplement) changes.mark_supplement();
+    else changes.recount = true;
 }
 
 void invalidate_backlog_entry(uint32_t index, Engine id);
