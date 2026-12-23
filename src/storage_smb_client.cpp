@@ -27,6 +27,20 @@ extern "C" {
 
 namespace aircannect {
 
+void log_smb_field(log_level_t level, const char *key, const char *value) {
+    // Leave room for the prefix, continuation sign, newline and terminator.
+    if (!value) return;
+    const char *end = value + strlen(value);
+    for (const char *p = value; p < end;) {
+        const char *next = end - p > 104 ? p + 104 : end;
+        while (next > p && (static_cast<unsigned char>(*next) & 0xc0) == 0x80) --next;
+        if (next == p) next = p + 104; // Malformed input from the server.
+        Log::logf(CAT_EXPORT, level, "[SMB] %s%s=%.*s\n", key, p == value ? "" : "+",
+                  int(next - p), p);
+        p = next;
+    }
+}
+
 struct StorageSmbAsyncResult {
     bool finished = false;
     bool orphaned = false;
@@ -245,7 +259,7 @@ void StorageSmbClient::set_smb_error(char *error_out,
         case SMB2_STATUS_ACCOUNT_EXPIRED:
         case SMB2_STATUS_PASSWORD_EXPIRED:
         case SMB2_STATUS_PASSWORD_MUST_CHANGE:
-            Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] %s: %s\n", operation, last_error());
+            log_smb_field(LOG_DEBUG, operation, last_error());
             set_error(error_out, error_out_size, "smb_access_denied");
             return;
     }
@@ -471,8 +485,7 @@ StorageSmbOperationResult StorageSmbClient::resolve_host(
 
         Log::logf(CAT_EXPORT,
                   LOG_DEBUG,
-                  "[SMB] resolved host=%s address=%s ms=%lu\n",
-                  host,
+                  "[SMB] resolved address=%s ms=%lu\n",
                   resolved_address_,
                   static_cast<unsigned long>(
                       millis() - host_resolution_started_ms_));
@@ -703,8 +716,8 @@ StorageSmbOperationResult StorageSmbClient::step_connect(
             return StorageSmbOperationResult::Error;
         }
 
-        Log::logf(CAT_EXPORT, LOG_DEBUG,
-                  "[SMB] connecting //%s/%s\n", server_, share_);
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] connecting server=%s\n", server_);
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] share=%s\n", share_);
 
         const int rc = smb2_connect_share_async(
             ctx_, resolved_server_, share_, nullptr,
@@ -906,11 +919,9 @@ StorageSmbOperationResult StorageSmbClient::step_mkdir(
 
     set_smb_error(error_out, error_out_size, "mkdir", status);
     clear_operation();
-    Log::logf(CAT_EXPORT,
-              LOG_DEBUG,
-              "[SMB] mkdir failed path=%s error=%s\n",
-              remote_path ? remote_path : "--",
+    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] mkdir failed error=%s\n",
               error_out && error_out[0] ? error_out : "mkdir_failed");
+    log_smb_field(LOG_DEBUG, "directory", remote_path);
     return StorageSmbOperationResult::Error;
 }
 

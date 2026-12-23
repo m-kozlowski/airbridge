@@ -1022,10 +1022,13 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
     const auto settings = engine.settings();
     if (!settings.automatic || !settings.enabled || settings.revision != request.config_revision) return;
     work.completed(engine.schedule, request, success, interrupted, error, millis());
-    if (!success && !interrupted && !work.transfer.blocked &&
-        (work.pending || work.retry_supplement) && work.transfer.delay_ms)
-        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Backfill deferred %lus: %s\n",
-                  engine_name(engine.id), (unsigned long)(work.transfer.delay_ms / 1000), error);
+    if (success || interrupted) return;
+    if (work.transfer.blocked)
+        Log::logf(CAT_EXPORT, LOG_WARN, "[%s] Backfill blocked: access denied\n", engine_name(engine.id));
+    else if ((work.pending || work.retry_supplement) && work.transfer.delay_ms)
+        Log::logf(CAT_EXPORT, LOG_WARN, "[%s] Backfill retry=%lus attempt=%u\n",
+                  engine_name(engine.id), (unsigned long)(work.transfer.delay_ms / 1000),
+                  unsigned(work.transfer.attempts));
 }
 
 template <typename T>
@@ -1101,7 +1104,8 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
                   generation_aborted(request.generation) ? "therapy started" : "storage changed");
     } else if (!success) {
         if (generic_error)
-            Log::logf(CAT_EXPORT, LOG_ERROR, "[%s] Sync failed: %s\n", name, result.last_error);
+            Log::logf(CAT_EXPORT, LOG_ERROR, "[%s] Sync failed: %s\n", name,
+                      !strncmp(result.last_error, "local_open:", 11) ? "local_open" : result.last_error);
     } else if (result.state == State::Disabled) {
         Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync skipped: disabled\n", name);
     } else {

@@ -355,7 +355,7 @@ struct IdleBackfill {
             transfer.delay_ms = policy.retry_delay(error, transfer.attempts);
             if (supplement) retry_supplement = transfer.delay_ms != 0;
             else pending = transfer.delay_ms != 0;
-            if (transfer.delay_ms && transfer.attempts < 2) ++transfer.attempts;
+            if (transfer.delay_ms && transfer.attempts < UINT8_MAX) ++transfer.attempts;
         } else {
             transfer.delay_ms = transfer.attempts = 0;
         }

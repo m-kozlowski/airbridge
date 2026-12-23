@@ -360,8 +360,13 @@ struct SmbFile {
                     copy_text(error, n, "state_marker_write");
                     return Step::Failed;
                 }
-                Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] uploaded %s bytes=%llu\n", path,
-                          static_cast<unsigned long long>(source.offset));
+                if (strlen(path) <= 84) {
+                    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] uploaded %s bytes=%llu\n", path,
+                              static_cast<unsigned long long>(source.offset));
+                } else {
+                    aircannect::log_smb_field(LOG_DEBUG, "uploaded", path);
+                    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] bytes=%llu\n", (unsigned long long)source.offset);
+                }
             } else if (!rewrite && match && ((run.request && run.request->action == Action::Reconcile) ||
                                              (!archive && (!root || root->confirmed)))) {
                 note_skipped(profile);
@@ -545,7 +550,107 @@ struct SmbTransfer final : TransferSteps {
     RootFileState root;
     char path[128]{};
     RecordingFiles files;
-    bool session = false, uploading = false, closing = false;
+    bool session = false, uploading = false, closing = false, covered = false;
+
+    // The catalog can interleave dates, even across a sealed receipt month.
+    // Count remaining sessions only when there is a new one to report.
+    // A missing or ambiguous count can only reduce the detail of the log.
+    struct DayLog {
+        // The high bit marks a fresh receipt, 0xff reserves an incomplete date.
+        // 64 months cover five years across calendar boundaries in 2368 bytes.
+        static constexpr uint8_t Changed = 0x80, Incomplete = 0xff;
+        static constexpr uint32_t MaxMonths = 64;
+        struct Month {
+            char key[6];
+            uint8_t left[31];
+        };
+        std::unique_ptr<Month, decltype(&heap_caps_free)> months{nullptr, heap_caps_free};
+        uint32_t scanned = 0, count = 0, completed = 0;
+        bool disabled = false;
+
+        uint8_t *counter(const char *date, bool create) {
+            const unsigned day = unsigned(date[6] - '0') * 10 + unsigned(date[7] - '0');
+            if (!day || day > 31) return nullptr;
+            auto *rows = months.get();
+            unsigned i = count;
+            while (i && memcmp(rows[i - 1].key, date, 6)) --i;
+            if (!i) {
+                if (!create || count == MaxMonths) return nullptr;
+                i = ++count;
+                rows[i - 1] = {};
+                memcpy(rows[i - 1].key, date, 6);
+            }
+            return &rows[i - 1].left[day - 1];
+        }
+
+        bool prepare(const EdfCatalog::Status &catalog, uint32_t ordinal) {
+            if (disabled || scanned == catalog.entries) return true;
+            if (!months) {
+                const size_t bytes = std::min(catalog.entries, MaxMonths) * sizeof(Month);
+                months.reset(static_cast<Month *>(aircannect::Memory::alloc_large(bytes, false)));
+            }
+            const auto end = std::min<uint32_t>(scanned + LocalBudget::Limit, catalog.entries);
+            if (!months || !EdfCatalog::visit_loaded(catalog.generation, [&](uint32_t i, const auto &row) {
+                if (i > ordinal && row.recording_ready()) return true;
+                auto *n = counter(row.therapy_day, true);
+                if (!n) return false;
+                if (!row.recording_ready()) *n = Incomplete;
+                else if (*n != Incomplete) {
+                    if (*n == Changed - 2) return false;
+                    ++*n;
+                }
+                return true;
+            }, scanned, end)) {
+                months.reset();
+                disabled = true;
+                return true;
+            }
+            scanned = end;
+            return false;
+        }
+
+        bool last(const EdfCatalog::Entry &row, bool fresh) {
+            auto *n = counter(row.therapy_day, false);
+            if (!n || !*n || *n == Incomplete) return false;
+            if (fresh) *n |= Changed;
+            return --*n == Changed;
+        }
+
+        void report(const char *date, uint32_t generation) {
+            EdfCatalog::Status now;
+            EdfCatalog::get_status(now);
+            if (!now.ready || now.generation != generation) {
+                months.reset();
+                return;
+            }
+            ++completed;
+            Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] DATALOG day complete day=%s\n", date);
+        }
+
+        void confirm(const EdfCatalog::Entry &row, bool fresh, uint32_t generation) {
+            if (!months) {
+                if (fresh)
+                    Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] DATALOG session complete day=%s session=%s\n",
+                              row.therapy_day, row.file_prefix);
+            } else if (last(row, fresh)) report(row.therapy_day, generation);
+        }
+
+        void sealed(uint32_t generation, uint32_t &end, uint32_t first, uint8_t *scratch) {
+            // No upload is in flight. Stage dates in the upload buffer so
+            // logging happens outside the catalog lock.
+            static_assert(LocalBudget::Limit * 9 <= UPLOAD_BUFFER_FALLBACK);
+            auto *dates = reinterpret_cast<char *>(scratch);
+            unsigned n = 0;
+            const auto start = end - std::min<uint32_t>(end - first, LocalBudget::Limit);
+            if (EdfCatalog::visit_loaded(generation, [&](uint32_t, const auto &row) {
+                if (last(row, false)) memcpy(dates + 9 * n++, row.therapy_day, 9);
+                return true;
+            }, start, end)) {
+                while (months && n) report(dates + 9 * --n, generation);
+            } else months.reset();
+            end = months ? start : first;
+        }
+    } days;
 
     ~SmbTransfer() override { release_transport(); }
 
@@ -590,6 +695,7 @@ struct SmbTransfer final : TransferSteps {
             return connection.connect(client, config, run, error, sizeof(error));
 
         if (session) {
+            if (!single && !days.prepare(catalog, remaining)) return Step::Next;
             if (!files.done(1)) {
                 char name[RecordingFiles::NameSize];
                 if (!files.name(entry, name)) {
@@ -613,11 +719,13 @@ struct SmbTransfer final : TransferSteps {
                 copy_text(error, sizeof(error), "state_marker_write");
                 return Step::Failed;
             }
+            days.confirm(entry, true, catalog.generation);
             session = false;
             files = {};
             return Step::Next;
         }
         if (!remaining) {
+            days.months.reset();
             if (roots && files.root()) {
                 receipts.clear();
                 run.sd_phase = "smb_roots";
@@ -636,6 +744,7 @@ struct SmbTransfer final : TransferSteps {
                 return Step::Next;
             }
             if (!single) {
+                if (strcmp(run.sd_phase, "smb_oximetry")) advance_export(run, 0, "oximetry");
                 run.sd_phase = "smb_oximetry";
                 if (uploading) {
                     const auto &f = recordings.selected;
@@ -654,9 +763,16 @@ struct SmbTransfer final : TransferSteps {
             closing = true;
             return Step::Next;
         }
+        if (covered) {
+            days.sealed(catalog.generation, remaining, first, buffer);
+            covered = remaining > first;
+            return Step::Next;
+        }
+        const uint32_t end = remaining;
         if (!single && !verifying &&
             skip_complete_month(remaining, first, request.engine, account, catalog.generation, receipts)) {
-            --remaining;
+            covered = bool(days.months);
+            remaining = covered ? end : first;
             return Step::Next;
         }
         uint32_t ordinal = remaining - 1;
@@ -676,7 +792,10 @@ struct SmbTransfer final : TransferSteps {
             return Step::Next;
         }
         if (!verifying) {
-            if (state_marker_exists(smb_account(config), entry, single ? nullptr : &receipts)) return Step::Next;
+            if (state_marker_exists(smb_account(config), entry, single ? nullptr : &receipts)) {
+                days.confirm(entry, false, catalog.generation);
+                return Step::Next;
+            }
             invalidate_backlog_entry(ordinal, request.engine);
         }
         portENTER_CRITICAL(&profile.state.mux);
@@ -687,6 +806,19 @@ struct SmbTransfer final : TransferSteps {
         session = true;
         ++run.progress_step;
         return Step::Next;
+    }
+
+    void log_partial(uint32_t elapsed, bool interrupted) const override {
+        const auto level = interrupted ? LOG_INFO : LOG_ERROR;
+        const auto &status = profile.state.status;
+        Log::logf(CAT_EXPORT, level, "[SMB] phase=%s elapsed=%lums seen=%u\n",
+                  status.activity.phase, (unsigned long)elapsed, status.files_seen);
+        aircannect::log_smb_field(level, "local", status.activity.file);
+        if (!interrupted && file.phase != SmbFile::Phase::Inspect)
+            aircannect::log_smb_field(level, "remote", file.remote);
+        Log::logf(CAT_EXPORT, level, "[SMB] Partial days=%u uploaded=%u skipped=%u bytes=%llu\n",
+                  days.completed, status.files_uploaded, status.files_skipped,
+                  (unsigned long long)status.bytes_uploaded);
     }
 
     bool finish(bool success) override {
