@@ -459,7 +459,7 @@ struct SleepHqTransfer final : TransferSteps {
             portENTER_CRITICAL(&profile.state.mux);
             status.backlog = {};
             portEXIT_CRITICAL(&profile.state.mux);
-            request_backlog_refresh();
+            request_target_count(request.engine);
             publish_change();
         }
 

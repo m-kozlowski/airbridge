@@ -86,6 +86,14 @@ struct CatalogPass {
 
 using CatalogTargets = std::initializer_list<CatalogTarget *>;
 
+// Requests from inside the worker concern just the selected account.
+// Shared source changes still use request_backlog_refresh().
+inline void request_target_count(Engine id) {
+    const auto &key = destination_keys[size_t(id)];
+    if (key.prefix[0]) ExportRecords::changes_for(id).recount = true;
+    else if (key.catalog) request_backlog_refresh();
+}
+
 void invalidate_backlog_entry(uint32_t index, Engine id);
 Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::Status &catalog,
                           uint32_t files_revision, uint32_t waiting_sessions);

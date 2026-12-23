@@ -865,6 +865,8 @@ UtcIndex::Lookup UtcIndex::next(int fd, Ref head, int64_t start, int64_t end, Cu
         c.root = c.page = head;
         if (!utc_load(fd, head, p)) return Lookup::Error;
     } else if (!same(head,c.root)) return Lookup::Error;
+    else if (c.reload && !utc_load(fd,c.page,p)) return Lookup::Error;
+    c.reload = false;
     auto &t = c.trail;
     for (;;) {
         auto h = p.header();

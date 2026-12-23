@@ -606,7 +606,7 @@ static uint32_t backlog_receipt_writes = 0;
 
 void invalidate_backlog_entry(uint32_t index, Engine id) {
     if (index < backlog_entry_count) backlog_entries[index].set(id, Receipt::Unknown);
-    request_backlog_refresh();
+    request_target_count(id);
 }
 
 Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::Status &catalog,
@@ -842,7 +842,7 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
 // totals and validated month rows survive a voluntary SD handoff.
 static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContext &run) {
     static WorkProgress progress;
-    bool enabled = false, settings_changed = false;
+    bool enabled = false, requested = false;
     for (auto *target : targets) {
         const auto &engine = target->engine;
         const auto settings = engine.settings();
@@ -852,9 +852,10 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             target->total.selection_revision = Config::selection_revision(engine.section);
             target->total.known = settings.enabled;
             const auto i = size_t(engine.id);
-            target->requested = settings.revision != backlog_revisions[i] ||
+            target->requested = (target->changes && target->changes->recount) ||
+                settings.revision != backlog_revisions[i] ||
                 target->total.selection_revision != backlog_selections[i];
-            settings_changed |= target->requested;
+            requested |= target->requested;
         } else if (!target->current()) {
             target->total.known = false;
         }
@@ -878,14 +879,15 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
         request_backlog_refresh();
         return Step::Paused;
     };
-    const bool changed = __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) ||
+    const bool shared_change = __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) ||
         sources != backlog_source_revision || session_files != backlog_session_files_revision ||
         catalog.generation != backlog_catalog_generation ||
-        files_revision != backlog_files_revision || backlog_receipt_writes != ExportRecords::writes;
+        files_revision != backlog_files_revision;
+    const bool changed = shared_change || backlog_receipt_writes != ExportRecords::writes;
     if (pass.active) {
         if (changed || !catalog.ready || pass.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
             return interrupted();
-    } else if (!changed && !settings_changed) return Step::Done;
+    } else if (!changed && !requested) return Step::Done;
     if (commands_waiting() || !catalog.ready ||
         !AirSenseState::device_standby()) return pass.active ? interrupted() : Step::Paused;
     if (!storage.begin()) return Step::Paused;
@@ -906,7 +908,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             auto &total = target->total;
             total.catalog_generation = catalog.generation;
             total.files_revision = files_revision;
-            target->requested |= changed;
+            target->requested |= shared_change;
             total.known = total.known && target->requested && target->configure();
         }
         prepare_backlog(targets, pass, changes, incremental, files_changed, sources, session_files, files_revision);
@@ -932,7 +934,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     }
     if (!pass.row) {
         for (auto *target : targets)
-            if (target->changes) target->changes->months.reset();
+            if (target->changes) *target->changes = {};
     }
 
     SdStorage::Reader observations;
@@ -1553,7 +1555,7 @@ struct Dispatcher {
             else settle_request(request);
             return;
         }
-        if (!selected.network_only) request_backlog_refresh();
+        if (!selected.network_only) request_target_count(engine.id);
         slot.request = selected;
         slot.pending = true;
         if (selected.action != Action::Check) {
@@ -1685,7 +1687,6 @@ struct Dispatcher {
         run.network_only = request.network_only;
         if (run.network_only) storage.end();
         else {
-            discard_inventory();
             if (slot.cursor) check_export_progress(run);
             else note_export_progress(begin_export_progress(request), "admission", "storage_busy");
             if (!storage.begin()) return Grant::Storage;
@@ -1699,7 +1700,12 @@ struct Dispatcher {
             storage.end();
             return Grant::Network;
         }
-        if (!run.network_only) slot.epoch = SdStorage::card_epoch();
+        if (!run.network_only) {
+            // A status poll can yield again without changing a single receipt.
+            // The inventory already checks writes and source revisions on resume.
+            if (!slot.cursor || !slot.cursor->wait_ms) discard_inventory();
+            slot.epoch = SdStorage::card_epoch();
+        }
         if (slot.cursor && run.network_generation != admitted.network_generation)
             slot.cursor->release_transport();
         run.network_generation = admitted.network_generation;

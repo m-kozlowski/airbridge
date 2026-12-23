@@ -219,10 +219,10 @@ class UtcIndex {
 public:
     using Lookup = RecordingIndex::Lookup;
     using Trail = RecordingIndex::Ancestors<7>;
-    struct Cursor { Trail trail; Ref page{}, root{}; unsigned slot = 0; bool ended = false; };
+    struct Cursor { Trail trail; Ref page{}, root{}; unsigned slot = 0; bool ended = false, reload = false; };
     UtcIndex(Page &page, Page &split) : page_(page), split_(split) {}
     bool update(int fd, uint32_t generation, Ref &head, const Interval &value, bool remove);
-    // One scratch page stays with this query. No open file survives a call.
+    // Set reload after releasing the scratch page between calls.
     static Lookup next(int fd, Ref head, int64_t start, int64_t end, Cursor &cursor, Page &page, Interval &out);
 private:
     Page &page_, &split_;

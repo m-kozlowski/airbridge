@@ -17,6 +17,7 @@ using Table = StorageMonths::Table<80, 64, StorageBanks::SessionIo, SdStorage::F
 struct ChangedMonths {
     static constexpr unsigned Count = (2106 - 1970 + 1) * 12;
     std::bitset<Count> months;
+    bool recount = false; // Also includes root files and oximetry outside the session months.
 
     static unsigned index(const char *date) {
         unsigned year = 0;
@@ -27,6 +28,7 @@ struct ChangedMonths {
     }
 
     void mark(unsigned month) {
+        recount = true;
         if (month == Count) months.set();
         else months[month] = true;
     }
@@ -155,6 +157,7 @@ inline bool raw_write(const SdStorage::Session &session, const Address &where,
     // A failed readback can leave a new bank on disk.
     if (!unchanged) {
         ++writes;
+        changes_for(where.destination->id).recount = true;
         if (where.changes) where.changes->mark(where.index);
         else if (!strcmp(where.key, "inflight.bin")) ++inflight_writes;
     }
@@ -328,80 +331,127 @@ bool collect_month(const SdStorage::Session &sd, const char *month, Table::Work 
     return Table::scan_on(sd,month,work,visit,&collect) == State::Ready;
 }
 
+// Bank validation, fallback after a torn write and packing are identical for
+// session and oximetry receipts. No SD lease survives a handoff.
+template<size_t KeyBytes, unsigned MaxPayload, size_t SlotBytes, size_t PathBytes>
+struct PackedMonth {
+    static_assert(SlotBytes <= UINT16_MAX);
+    // Sort only offsets. A short BIN name must not pay for a full live CSV
+    // path, or a normal month of four recordings a day exceeds the slot.
+    using Record = uint16_t;
+
+    std::unique_ptr<Record, decltype(&aircannect::Memory::free)> rows{nullptr, aircannect::Memory::free};
+    char path[PathBytes]{};
+    uint16_t capacity = 0, count = 0, payload = 0;
+    bool overflow = false;
+
+    void reset() { count = payload = 0; overflow = false; }
+
+    uint8_t *tail(uint16_t offset) {
+        return reinterpret_cast<uint8_t *>(rows.get()) + capacity - offset;
+    }
+    const char *name(Record offset) {
+        return reinterpret_cast<const char *>(tail(offset));
+    }
+
+    void reserve(unsigned bank_size) {
+        const auto bytes = std::min(SlotBytes, bank_size * (sizeof(Record) + KeyBytes + 1 + MaxPayload));
+        if (capacity >= bytes) return;
+        rows.reset(); // The previous bank's rows are no longer needed.
+        auto *buffer = aircannect::Memory::alloc_large(bytes, false);
+        rows.reset(static_cast<Record *>(buffer));
+        capacity = rows ? bytes : 0;
+    }
+
+    void add(const Table::Row &row, unsigned bank_size) {
+        if (overflow || row.key[0] == '!' || strchr(row.key, '#')) return; // Proofs and diagnostics.
+        const auto length = strlen(row.key) + 1;
+        if (length > KeyBytes || row.size > MaxPayload) {
+            overflow = true;
+            return;
+        }
+        if (!count) reserve(bank_size);
+        const size_t bytes = length + 1 + row.size;
+        if ((count + 1) * sizeof(Record) + payload + bytes > capacity) {
+            overflow = true;
+            return;
+        }
+
+        payload += bytes;
+        rows.get()[count++] = payload;
+        auto *p = tail(payload);
+        memcpy(p, row.key, length);
+        p[length] = row.size;
+        memcpy(p + length + 1, row.data, row.size);
+    }
+
+    // Close the gap between sorted keys and payloads once per month.
+    // Both allocations must fit in this slot even during the copy.
+    void retain(size_t &available) {
+        const size_t keys = count * sizeof(Record);
+        const size_t used = keys + payload;
+        if (!overflow && used && used <= available && used < capacity && used + capacity <= SlotBytes) {
+            auto *packed = static_cast<uint8_t *>(aircannect::Memory::alloc_large(used, false));
+            if (packed) {
+                memcpy(packed, rows.get(), keys);
+                memcpy(packed + keys, tail(payload), payload);
+                rows.reset(reinterpret_cast<Record *>(packed));
+                capacity = used;
+            }
+        }
+        if (capacity <= available) available -= capacity;
+        else *this = {};
+    }
+
+    bool load(const SdStorage::Session &sd, const char *name, Table::Work &work, bool selected) {
+        if (strlen(name) >= sizeof(path)) return false;
+        path[0] = 0;
+        const Table::Engine::Bank verified[] = {work.engine.banks[0], work.engine.banks[1]};
+        const auto restart = [&] { reset(); };
+        const auto collect = [&](const Table::Row &row) {
+            add(row, work.engine.banks[work.engine.walk_phase & 1].count);
+            return true;
+        };
+        reset();
+        if (!collect_month(sd, name, work, restart, collect, selected ? verified : nullptr) ||
+            !sd.valid()) return false;
+        if (overflow || !count) {
+            rows.reset();
+            capacity = 0;
+        } else {
+            std::sort(rows.get(), rows.get() + count, [this](Record a, Record b) {
+                return strcmp(this->name(a), this->name(b)) < 0;
+            });
+        }
+        strcpy(path, name);
+        return true;
+    }
+
+    State find(const char *key, uint8_t *out, size_t limit, size_t &size) {
+        if (!count) return State::Missing;
+        const auto end = rows.get() + count;
+        const auto *r = std::lower_bound(rows.get(), end, key, [this](Record item, const char *key) {
+            return strcmp(name(item), key) < 0;
+        });
+        if (r == end || strcmp(name(*r), key)) return State::Missing;
+        const auto *data = tail(*r) + strlen(key) + 1;
+        if (*data > limit) return State::Invalid;
+        size = *data;
+        memcpy(out, data+1, size);
+        return State::Ready;
+    }
+};
+
 // Scoped to one account and catalog pass. A SleepHQ marker and its therapy-day
 // journal can straddle a month boundary. Keep both months through that run
 // of sessions, with no open files. Share the 86 KiB row budget across
 // catalog participants. Larger months use the ordinary direct lookup.
 class SessionReceipts {
     static constexpr unsigned MaxPayload = 64;
-    struct Record {
-        char key[21];
-        uint8_t size;
-        uint16_t offset; // From the end of the buffer, independent of key order.
-    };
     static constexpr unsigned Accounts = std::max(2u, unsigned(ExportSync::receipt_columns.count));
     static constexpr size_t SlotBytes = 86 * 1024 / (2 * Accounts);
-    static_assert(SlotBytes <= UINT16_MAX);
-
-    struct Month {
-        std::unique_ptr<Record, decltype(&aircannect::Memory::free)> rows{nullptr, aircannect::Memory::free};
-        char path[64]{};
-        uint16_t capacity = 0, count = 0, payload = 0;
-        bool overflow = false;
-
-        void reset() { count = payload = 0; overflow = false; }
-
-        uint8_t *tail(uint16_t offset) {
-            return reinterpret_cast<uint8_t *>(rows.get()) + capacity - offset;
-        }
-
-        void reserve(unsigned bank_size) {
-            const auto bytes = std::min(SlotBytes, bank_size * (sizeof(Record) + MaxPayload));
-            if (capacity >= bytes) return;
-            rows.reset(); // The previous bank's rows are no longer needed.
-            auto *buffer = aircannect::Memory::alloc_large(bytes, false);
-            rows.reset(static_cast<Record *>(buffer));
-            capacity = rows ? bytes : 0;
-        }
-
-        void add(const Table::Row &row, unsigned bank_size) {
-            if (overflow || row.key[0] == '!' || strchr(row.key, '#')) return; // Proofs and diagnostics.
-            if (strlen(row.key) >= sizeof(Record::key) || row.size > MaxPayload) {
-                overflow = true;
-                return;
-            }
-            if (!count) reserve(bank_size);
-            if ((count + 1) * sizeof(Record) + payload + row.size > capacity) {
-                overflow = true;
-                return;
-            }
-
-            auto &record = *new (rows.get() + count++) Record{};
-            strcpy(record.key, row.key);
-            record.size = row.size;
-            payload += row.size;
-            record.offset = payload;
-            memcpy(tail(payload), row.data, row.size);
-        }
-
-        // Close the gap between sorted keys and payloads once per month.
-        // Both allocations must fit in this slot even during the copy.
-        void retain(size_t &available) {
-            const size_t keys = count * sizeof(Record);
-            const size_t used = keys + payload;
-            if (!overflow && used && used <= available && used < capacity && used + capacity <= SlotBytes) {
-                auto *packed = static_cast<uint8_t *>(aircannect::Memory::alloc_large(used, false));
-                if (packed) {
-                    memcpy(packed, rows.get(), keys);
-                    memcpy(packed + keys, tail(payload), payload);
-                    rows.reset(reinterpret_cast<Record *>(packed));
-                    capacity = used;
-                }
-            }
-            if (capacity <= available) available -= capacity;
-            else *this = {};
-        }
-    } slots[2];
+    using Month = PackedMonth<21, MaxPayload, SlotBytes, 64>;
+    Month slots[2];
     uint8_t latest = 0, previous = 0;
     uint32_t mount = 0, revision = 0, serial = 0;
 
@@ -462,26 +512,7 @@ public:
     Month *load(const SdStorage::Session &sd, const char *path, Table::Work &work, bool selected) {
         if (auto *hit = lookup(path)) return hit;
         auto &slot = slots[latest ^ 1];
-        if (strlen(path) >= sizeof(slot.path)) return nullptr;
-        slot.path[0] = 0;
-        const Table::Engine::Bank verified[] = {work.engine.banks[0], work.engine.banks[1]};
-        const auto reset = [&] { slot.reset(); };
-        const auto add = [&](const Table::Row &row) {
-            slot.add(row, work.engine.banks[work.engine.walk_phase & 1].count);
-            return true;
-        };
-        reset();
-        if (!collect_month(sd, path, work, reset, add, selected ? verified : nullptr) ||
-            !sd.valid() || !current()) return nullptr;
-        if (slot.overflow || !slot.count) {
-            slot.rows.reset();
-            slot.capacity = 0;
-        } else {
-            std::sort(slot.rows.get(), slot.rows.get() + slot.count, [](const Record &a, const Record &b) {
-                return strcmp(a.key, b.key) < 0;
-            });
-        }
-        strcpy(slot.path, path);
+        if (!slot.load(sd, path, work, selected) || !current()) return nullptr;
         return touch(latest ^ 1);
     }
 
@@ -510,22 +541,19 @@ public:
             if (!slot) return State::Failed;
         }
         if (slot->overflow) return read(sd, path, out, capacity, size);
-        if (!slot->count) return State::Missing;
-        const auto end = slot->rows.get() + slot->count;
-        const auto *r = std::lower_bound(slot->rows.get(), end, where.key, [](const Record &item, const char *key) {
-            return strcmp(item.key, key) < 0;
-        });
-        if (r == end || strcmp(r->key, where.key)) return State::Missing;
-        if (r->size > capacity) return State::Invalid;
-        size = r->size;
-        memcpy(out, slot->tail(r->offset), size);
-        return State::Ready;
+        return slot->find(where.key, out, capacity, size);
     }
 };
 
-// One export turn owns this cache. It stages only acknowledgements; remote
-// import identities still use write() and become durable before upload.
+// Only counts can keep a read-only month across turns. Dense months fall
+// through to the same daily batch used to stage acknowledgements.
 class Batch {
+public:
+    struct Month : PackedMonth<sizeof(Table::Row::key), 40, 9 * 1024, 160> {
+        uint32_t serial = 0, mount = 0, revision = 0;
+    };
+
+private:
     struct Receipt {
         char key[48]{};
         uint8_t data[24]{};
@@ -536,6 +564,7 @@ class Batch {
         char month[160]{}, day[9]{};
         typename Table::Engine::Bank banks[2];
         Receipt records[6];
+        ChangedMonths *changes = nullptr;
         uint32_t writes = 0;
         unsigned count = 0;
         bool overflow = false;
@@ -543,6 +572,7 @@ class Batch {
     using Ptr = std::unique_ptr<Slot, decltype(&aircannect::Memory::free)>;
     Ptr slots[2]{{nullptr, aircannect::Memory::free}, {nullptr, aircannect::Memory::free}};
     const SdStorage::Session &sd;
+    Month *month;
     uint32_t revision, mount;
     bool prepared = false;
     unsigned next = 0;
@@ -561,6 +591,7 @@ class Batch {
         if (!prepared) revision=SdStorage::files_revision(SdStorage::FileScope::Export);
         prepared=true;
         slot={}; strcpy(slot.month,where.month); memcpy(slot.day,where.key,8);
+        slot.changes=&changes_for(where.destination->id);
         const auto reset = [&] {
             slot.count=0; slot.overflow=false;
             for (auto &r:slot.records) r={};
@@ -630,6 +661,7 @@ class Batch {
         if (!Table::Traits::path(slot.month,0,w.reader.path) || !sd.ensure_parent(w.reader.path,false)) return false;
         revision=SdStorage::files_revision(SdStorage::FileScope::Export);
         ++ExportRecords::writes;
+        slot.changes->recount = true;
         const bool ok=Table::rewrite_on(sd,slot.month,w,[](const Table::Row &row,void *ctx) {
             const auto &s=*static_cast<Slot *>(ctx);
             for (const auto &r:s.records) if (r.dirty && matches(s,row,r)) return false;
@@ -652,10 +684,26 @@ class Batch {
         return true;
     }
 public:
-    explicit Batch(const SdStorage::Session &session):sd(session),
+    explicit Batch(const SdStorage::Session &session, Month *count = nullptr):sd(session), month(count),
         revision(SdStorage::files_revision(SdStorage::FileScope::Export)),mount(SdStorage::mount_revision()) {}
     State read(const char *legacy,uint8_t *bytes,size_t capacity,size_t &size) {
-        Address where; auto *s=get(legacy,where);
+        Address where;
+        if (month) {
+            if (!valid() || !address(legacy,where)) return State::Failed;
+            const bool fresh = month->path[0] && month->mount == mount && month->revision == revision;
+            if (!fresh || month->serial != writes || strcmp(month->path,where.month)) {
+                StorageMonths::Owned<Table> work;
+                if (!work.value || (!fresh && !prepare(sd,legacy,*work.value))) return State::Failed;
+                revision = SdStorage::files_revision(SdStorage::FileScope::Export);
+                prepared = true;
+                if (!month->load(sd,where.month,*work.value,false) || !valid()) return State::Failed;
+                month->serial = writes;
+                month->mount = mount;
+                month->revision = revision;
+            }
+            if (!month->overflow) return month->find(where.key,bytes,capacity,size);
+        }
+        auto *s=get(legacy,where);
         if (!s) return State::Failed;
         for (const auto &r:s->records) if (!strcmp(r.key,short_key(where.key))) {
             if (!r.present) return State::Missing;
@@ -665,6 +713,7 @@ public:
         return s->overflow ? ExportRecords::read(sd,legacy,bytes,capacity,size) : State::Missing;
     }
     bool write(const char *legacy,const uint8_t *bytes,size_t size,bool present=true) {
+        if (month) return false;
         Address where; auto *s=get(legacy,where);
         if (!s || size>sizeof(Receipt::data) || strlen(short_key(where.key))>=sizeof(Receipt::key)) return false;
         Receipt *target=nullptr;

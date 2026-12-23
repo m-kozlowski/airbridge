@@ -8,8 +8,6 @@
 #include "export_records.h"
 #include "export_progress.h"
 
-#include <optional>
-
 namespace OxiExport {
 using SdStorage::Session;
 using SdStorage::Reader;
@@ -212,8 +210,8 @@ struct Progress {
         checkpoint.count=0;
         checkpoint.policy=policy;
     }
-    bool finish(const Session &sd,const std::string &account,bool count_only, bool pending_changed = false) {
-        if (count_only || !ready || overflow ||
+    bool finish(const Session &sd,const std::string &account,bool already_counted, bool pending_changed = false) {
+        if (already_counted || !ready || overflow ||
             (!full && !count && !pending_changed && checkpoint.generation==generation)) return true;
         View now;
         if (!changes(now) || now.archive!=archive || now.generation!=generation) return false;
@@ -221,79 +219,6 @@ struct Progress {
         checkpoint.archive=archive; checkpoint.generation=generation;
         checkpoint.crc=crc32_ieee(reinterpret_cast<const uint8_t *>(&checkpoint),offsetof(Checkpoint,crc));
         return save(sd,account+"/ox.progress",checkpoint);
-    }
-};
-
-// The count walks dates in source/month order. Only the current month's
-// file receipts are needed. Bank selection and integrity checks belong to Table.
-class SmbMonthReceipts {
-    struct Entry {
-        char name[41];
-        uint16_t size;
-        File::Stamp stamp;
-    };
-    // A suspended count also retains its catalog cursor.
-    static_assert(sizeof(Entry) <= 72);
-    static constexpr size_t MaxEntries = 128;
-    OxiArchive::Items<Entry> entries;
-    std::optional<ExportRecords::Batch> daily;
-    std::string month;
-    uint32_t revision = SdStorage::files_revision(SdStorage::FileScope::Export);
-    uint32_t mount = SdStorage::mount_revision();
-
-public:
-    Read find(const Session &sd, const std::string &source, const std::string &name,
-              const std::string &path, File::Stamp &stamp) {
-        using namespace ExportRecords;
-        Address where;
-        if (!sd.valid() || mount != SdStorage::mount_revision() ||
-            revision != SdStorage::files_revision(SdStorage::FileScope::Export) ||
-            !address(path.c_str(), where)) return Read::Error;
-        if (month != where.month) {
-            entries.clear();
-            daily.reset();
-            StorageMonths::Owned<Table> work;
-            if (!work.value) return Read::Error;
-            if (month.empty()) {
-                if (!prepare(sd,path.c_str(),*work.value)) return Read::Error;
-                revision = SdStorage::files_revision(SdStorage::FileScope::Export);
-            }
-            bool overflow = false;
-            const auto reset = [&] { entries.count = 0; overflow = false; };
-            const auto add = [&](const Table::Row &row) {
-                if (overflow) return true;
-                std::string_view key(row.key);
-                if (key.size() < 15 || key[8] != '/' || key.substr(key.size()-5) != ".done") return true;
-                const auto file = key.substr(9,key.size()-14);
-                // Both recording names encode their directory date, so the basename
-                // uniquely identifies a receipt inside this source/month.
-                if (recording(source,key.substr(0,8),file)==Kind::Other) return true;
-                Entry entry{};
-                file.copy(entry.name,sizeof(entry.name)-1);
-                entry.size = row.size;
-                if (row.size == sizeof(entry.stamp)) memcpy(&entry.stamp,row.data,row.size);
-                if (entries.count == MaxEntries || !entries.push(entry)) {
-                    entries.clear();
-                    overflow = true;
-                }
-                return true;
-            };
-            if (!collect_month(sd,where.month,*work.value,reset,add)) return Read::Error;
-            if (overflow) daily.emplace(sd);
-            if (entries.count > 1)
-                std::sort(entries.p, entries.p + entries.count,
-                    [](const Entry &a, const Entry &b) { return strcmp(a.name,b.name) < 0; });
-            month = where.month;
-        }
-        if (daily) return OxiExport::read(sd,path,stamp,&*daily);
-        if (!entries.count) return Read::Missing;
-        auto *end = entries.p + entries.count;
-        const auto *entry = std::lower_bound(entries.p, end, name.c_str(),
-            [](const Entry &a, const char *key) { return strcmp(a.name, key) < 0; });
-        if (entry == end || name != entry->name) return Read::Missing;
-        if (entry->size != sizeof(stamp)) return Read::Error;
-        stamp = entry->stamp;
-        return Read::Ok;
     }
 };
 
@@ -307,7 +232,7 @@ struct SmbListings {
 // file stamps and receipts on that day, without retaining an SD reader.
 struct SmbCursor {
     struct Work : Progress {
-        SmbMonthReceipts month;
+        ExportRecords::Batch::Month month;
         size_t file = 0;
         bool complete = true, unsent = false;
     };
@@ -339,8 +264,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             progress->release_changes();
         }
     }
-    ExportRecords::Batch receipts(sd);
-    auto &month = progress->month;
+    ExportRecords::Batch receipts(sd, check_only ? &progress->month : nullptr);
     auto walk_day=[&](const Day &day) {
         if (budget && !budget->left) {
             budget->more = true;
@@ -380,7 +304,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             }
             File::Stamp confirmed{};
             const auto path = f.receipt + ".done";
-            const auto receipt = check_only ? month.find(sd,source,name,path,confirmed) : read(sd,path,confirmed,&receipts);
+            const auto receipt = read(sd,path,confirmed,&receipts);
             if (receipt==Read::Error) return false;
             if (receipt==Read::Ok && confirmed==f.stamp) continue;
             unsent = check_only;
