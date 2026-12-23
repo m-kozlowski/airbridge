@@ -280,7 +280,10 @@ struct SleepHqTransfer final : TransferSteps {
         if (scope == SyncScope::Recording) copy_text(date, sizeof(date), request.entry.therapy_day);
     }
 
-    void release_transport() override { sync.release_transport(); }
+    void release_transport() override {
+        receipts.clear();
+        sync.release_transport();
+    }
 
     bool durable_state_pending() const override { return progress.waiting_sd; }
     bool between_operations() const override { return !sync.upload_active(); }

@@ -554,6 +554,7 @@ struct SmbTransfer final : TransferSteps {
     }
 
     void release_transport() override {
+        receipts.clear();
         client.abort_connection();
         heap_caps_free(buffer);
         buffer = nullptr;
@@ -562,7 +563,6 @@ struct SmbTransfer final : TransferSteps {
     }
 
     bool pause() override {
-        receipts.clear();
         file.restart();
         return true;
     }

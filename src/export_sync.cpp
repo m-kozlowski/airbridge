@@ -1530,11 +1530,11 @@ struct Dispatcher {
         check_waiting_exports(state);
     }
 
-    void release() {
+    void release(Grant pending = Grant::None) {
         publish_slots(TaskCoordination::conditions());
-        storage.end();
+        if (pending != Grant::Storage) storage.end();
         TaskCoordination::runtime.end_export();
-        waiting = Grant::None;
+        waiting = pending;
         running = Engine::Count;
     }
 
@@ -1658,7 +1658,7 @@ struct Dispatcher {
         run.network_generation = admitted.network_generation;
         if (slot.cursor) {
             slot.cursor->wait_ms = 0;
-            run.storage_yielded = false;
+            run.awaiting_sd = run.storage_yielded = false;
             run.yield_reason = {};
             run.yield_phase = nullptr;
             run.operation.note_progress(millis());
@@ -1707,7 +1707,12 @@ struct Dispatcher {
         run.reply_ready = false;
         switch (result) {
             case RunResult::Next:
-                if (run.off_card && !run.awaiting_sd) wait_for_work(10);
+                // A local handoff at a safe boundary can reuse the ordinary
+                // admission path. Keep the FIFO ticket until a peer takes over.
+                if (run.awaiting_sd && checkpoint(slot)) {
+                    slot.cursor->release_transport();
+                    release(Grant::Storage);
+                } else if (run.off_card && !run.awaiting_sd) wait_for_work(10);
                 break;
             case RunResult::Yielded: park(slot); break;
             case RunResult::Finished: discard(slot); break;
@@ -1716,7 +1721,7 @@ struct Dispatcher {
 
     const Operation *checkpoint(const TransferSlot &active) const {
         const auto &run = active.context;
-        if (run.off_card || run.awaiting_sd || run.reply_ready) return nullptr;
+        if (run.off_card || run.reply_ready) return nullptr;
         if (!active.cursor && active.request.kind != RequestKind::Maintenance) return nullptr;
         if (active.cursor && !active.cursor->can_yield_to_peer()) return nullptr;
         return engine_adapter(active.request.engine)->operations.find(active.request.action, active.request.kind);
