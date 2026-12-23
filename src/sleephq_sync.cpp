@@ -515,17 +515,19 @@ struct DayFiles {
         return nullptr;
     }
 
-    bool append(const DayFile &file) {
-        if (count == capacity) {
-            const size_t next = capacity ? capacity * 2 : 16;
-            if (next > Limit) return false;
-            void *grown = aircannect::Memory::realloc_large(
-                items, next * sizeof(DayFile), next * sizeof(DayFile) <= 8192);
-            if (!grown) return false;
-            items = static_cast<DayFile *>(grown);
-            capacity = next;
+    bool reserve(uint32_t sessions, char *error, size_t error_size) {
+        if (items) return true;
+        if (sessions > (Limit - RecordingFiles::RootCount) / RecordingFiles::PerSession) {
+            set_error(error, error_size, "request_too_large");
+            return false;
         }
-        items[count++] = file;
+        capacity = RecordingFiles::RootCount + sessions * RecordingFiles::PerSession;
+        const auto bytes = capacity * sizeof(DayFile);
+        items = static_cast<DayFile *>(aircannect::Memory::alloc_large(bytes, bytes <= 8192));
+        if (!items) {
+            set_error(error, error_size, "day_inventory_alloc");
+            return false;
+        }
         return true;
     }
 };
@@ -960,6 +962,29 @@ struct Run::DayWork {
     uint32_t ack_page = 0;
     bool hash_rejected = false;
     bool finished = false, matched = false, destination_pending = false;
+    uint16_t counted_prefix = 0, seen_prefix = 0;
+
+    // Outside a short SD handoff the next owner needs the working set.
+    // Only the journal and remote inventory prove that a file was sent.
+    // These prefixes prevent double counting when replaying the same list.
+    void release_buffers() {
+        if (!snapshot.entries || destination_pending) return;
+        free(snapshot.entries);
+        snapshot.entries = nullptr;
+        previous.clear();
+        if (finished || phase >= Phase::Generation) {
+            snapshot.files.retain_roots();
+            return;
+        }
+        if (phase >= Phase::Existing) {
+            seen_prefix = counted_prefix = 0;
+            while (seen_prefix < snapshot.files.count && snapshot.files.items[seen_prefix].seen)
+                ++seen_prefix;
+            while (counted_prefix < seen_prefix && snapshot.files.items[counted_prefix].counted)
+                ++counted_prefix;
+        }
+        snapshot.files.clear();
+    }
 
     void advance(Phase next) {
         phase = next;
@@ -1031,6 +1056,7 @@ struct Run::DayWork {
 
     bool plan(Progress &progress, char *error, size_t error_size) {
         auto &files = snapshot.files;
+        if (!files.reserve(snapshot.count, error, error_size)) return false;
         RecordingFiles cursor{unsigned(files.count)};
         while (!cursor.done(snapshot.count)) {
             if (!progress.budget.take()) return progress.again();
@@ -1051,11 +1077,7 @@ struct Run::DayWork {
                 file.counted = reuse_details && old->counted;
                 keep_hash |= !strcmp(file.name, hash.name);
             }
-            if (!files.append(file)) {
-                set_error(error, error_size,
-                          files.count == DayFiles::Limit ? "request_too_large" : "day_inventory_alloc");
-                return false;
-            }
+            files.items[files.count++] = file;
             ++cursor.index;
         }
         if (!keep_hash) hash.name[0] = 0;
@@ -1068,18 +1090,20 @@ struct Run::DayWork {
                  bool catalog_pass, char *error, size_t error_size) {
         EdfCatalog::Status published;
         EdfCatalog::get_status(published);
-        if (continuing && !strcmp(day, selected) && published.ready &&
+        const bool same_day = continuing && !strcmp(day, selected);
+        const bool unchanged = same_day && published.ready &&
             catalog_revision == EdfCatalog::revision() &&
-            files_revision == SdStorage::files_revision(SdStorage::FileScope::Export)) {
+            files_revision == SdStorage::files_revision(SdStorage::FileScope::Export);
+        if (unchanged && (snapshot.entries || phase == Phase::WaitTarget || phase >= Phase::Generation)) {
             source = storage;
             return true;
         }
+        if (!unchanged) seen_prefix = counted_prefix = 0;
         DaySnapshot fresh;
         if (!snapshot_day(storage, selected, fresh, catalog_pass ? &days : nullptr, error, error_size)) return false;
         const uint32_t catalog = EdfCatalog::revision();
         const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Export);
         const bool same_files = reuse && files_revision == files;
-        const bool same_day = continuing && !strcmp(day, selected);
         // A second revision during planning cannot promote a partially
         // assembled list to the source of a saved MD5 prefix.
         const bool planning = phase == Phase::Plan;
@@ -1087,7 +1111,10 @@ struct Run::DayWork {
         reuse_details = same_files && same_day && (!planning || reuse_details);
         keep_hash = false;
         snapshot.swap(fresh);
-        if (!planning && (reuse_roots || reuse_details)) previous.swap(fresh.files);
+        if (!planning && (reuse_roots || reuse_details)) {
+            previous.swap(fresh.files);
+            if (!reuse_details) previous.retain_roots();
+        }
         source = storage;
         copy_cstr(day, sizeof(day), selected);
         catalog_revision = catalog;
@@ -1130,6 +1157,10 @@ bool Run::storage_access(bool acquire, bool detail) {
 
 bool Run::visited(uint32_t ordinal) const {
     return day_ && day_->days.visited(ordinal);
+}
+
+void Run::release_buffers() {
+    if (day_ && !client_.upload_active()) day_->release_buffers();
 }
 
 // Commit a newly created destination before reselecting a source or
@@ -1450,7 +1481,12 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     auto &legacy = work.legacy;
     auto &info = work.info;
     using Phase = DayWork::Phase;
+    auto need_entries = [&] {
+        return snapshot.entries ||
+            snapshot_day(storage, day, snapshot, receipts_ ? &work.days : nullptr, error, error_size);
+    };
     auto remember_result = [&](ProcessResult result, const char *reason) {
+        if (result == ProcessResult::Rejected && !need_entries()) return false;
         state.result = result;
         state.fingerprint = result == ProcessResult::Rejected ?
             snapshot.catalog_fingerprint() : work.fingerprint;
@@ -1531,9 +1567,11 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                                      nullptr, nullptr, receipts_);
         }
         if (confirmed) { work.finished = true; return true; }
-        work.uploaded_before = progress.files_uploaded;
-        work.present_before = progress.files_skipped;
-        work.attached_before = progress.files_attached;
+        if (!work.seen_prefix) {
+            work.uploaded_before = progress.files_uploaded;
+            work.present_before = progress.files_skipped;
+            work.attached_before = progress.files_attached;
+        }
         copy_cstr(progress.current_day, sizeof(progress.current_day), day);
         progress.checkpoint_step = 0;
         progress.checkpoint_units = 0;
@@ -1560,7 +1598,15 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         work.file_index = 0;
         files.count = std::remove_if(files.items, files.items + files.count,
             [](const DayFile &file) { return file.missing; }) - files.items;
-        work.fingerprint = manifest_fingerprint(files);
+        const auto fingerprint = manifest_fingerprint(files);
+        if (work.fingerprint == fingerprint) {
+            for (size_t i = 0; i < work.seen_prefix && i < files.count; ++i) {
+                files.items[i].seen = true;
+                files.items[i].counted = i < work.counted_prefix;
+            }
+        }
+        work.seen_prefix = work.counted_prefix = 0;
+        work.fingerprint = fingerprint;
         const bool rejected = state.result == ProcessResult::Rejected;
         work.changed_submission = rejected || (state.phase == 2 && state.fingerprint != work.fingerprint);
         // A known rejection needs a new processing attempt, even if only catalog flags changed.
@@ -1723,7 +1769,9 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     if (work.phase == Phase::WaitTarget) {
         progress.phase = "import_status";
         if (!wait_for_day(nullptr)) return false;
-        work.advance(Phase::Target);
+        // A processing destination can outlive the local file list.
+        // Preserve the poll deadline until it is safe to resume uploads.
+        work.advance(snapshot.entries ? Phase::Target : Phase::Plan);
         return progress.again();
     }
     if (work.phase == Phase::Target) {
@@ -1888,7 +1936,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         work.advance(Phase::Confirm);
         return progress.again();
     }
-    if (!verify_source(source, operation, error, error_size)) return false;
+    if (!verify_source(source, operation, error, error_size) || !need_entries()) return false;
     for (uint32_t &i = work.confirm_index; i < snapshot.count; ++i) {
         if (!progress.budget.take()) return progress.again();
         checkpoint(progress, WorkStage::Confirm, "confirm", i + 1);

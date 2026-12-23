@@ -1633,6 +1633,7 @@ struct Dispatcher {
         release();
         if (!deferred) slot.cursor->release_transport();
         if (deferred || wait) {
+            slot.cursor->release_buffers();
             note_export_progress(*run.progress, run.progress->phase,
                 deferred ? slot.cursor->wait_reason() : wait, true);
         } else {
@@ -1854,6 +1855,7 @@ struct Dispatcher {
                 return &slot;
             }
             choice.pending = true;
+            if (!ready && slot.cursor) slot.cursor->release_buffers();
             if (slot.cursor && slot.cursor->wait_ms) {
                 if (!ready || state.tasks.updating) slot.cursor->release_transport();
                 const uint32_t elapsed = millis() - slot.paused_at;

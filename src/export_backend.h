@@ -72,6 +72,7 @@ struct TransferSteps {
     virtual bool between_operations() const { return false; }
     bool can_yield_to_peer() const { return !durable_state_pending() && between_operations(); }
     virtual bool pause() = 0;
+    virtual void release_buffers() {}
     virtual void release_transport() {}
     virtual void log_partial(uint32_t, bool) const {}
     uint32_t wait_ms = 0;

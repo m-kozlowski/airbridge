@@ -89,6 +89,7 @@ public:
     bool upload_active() const { return client_.upload_active(); }
     // Call only after I/O unwinds, before ending a still-valid yielded lease.
     bool pause_for_yield(const SdStorage::Session &storage);
+    void release_buffers();
     void release_transport() { client_.disconnect(); }
     bool visited(uint32_t ordinal) const;
     bool refresh_pending() const { return refresh_pending_; }
