@@ -19,7 +19,7 @@ struct SleepHqRetry : ExportRetry {
 struct SleepHqState {
     SleepHqStatus status{{true, State::Disabled}, {}};
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-    SleepHqRetry retry{};
+    SleepHqRetry retry{}, suspended_repair{};
 };
 
 struct SleepHqProfile {
@@ -58,6 +58,7 @@ SourceWindow sleephq_recordings();
 ConnectionCheck *check_sleephq(const SleepHqProfile &, RunContext &);
 bool start_sleephq(const SleepHqProfile &, TransferSlot &);
 uint32_t sleephq_retry_delay(const char *, uint8_t);
+void restore_sleephq_repair(const SleepHqProfile &);
 void reset_sleephq_retry(const SleepHqProfile &, uint32_t);
 uint32_t prepare_sleephq_retry(const SleepHqProfile &, Request &);
 uint32_t sleephq_resource_wait(const char *error);

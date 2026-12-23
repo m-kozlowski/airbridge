@@ -187,6 +187,7 @@ struct RetryHooks {
     // return the remaining delay when a local resource is unavailable.
     uint32_t (*prepare)(Request &request) = nullptr;
     uint32_t (*resource_wait)(const char *error) = nullptr;
+    void (*restore)() = nullptr;
 };
 
 enum class PostScope : uint8_t { None, Session, SessionAndStr };
@@ -311,7 +312,7 @@ struct IdleBackfill {
         const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
         if (revision != request.config_revision) *this = {};
         revision = request.config_revision;
-        const bool supplement = request.kind == RequestKind::Supplement;
+        const bool supplement = request.scope() == SyncScope::Supplement;
         if (interrupted) {
             if (post) pending = true;
             if (supplement) retry_supplement = true;
@@ -327,7 +328,10 @@ struct IdleBackfill {
         // A terminal failure ends this pass. A new inventory change can
         // schedule another one without spinning on the same local error.
         if (!supplement) pending = !full || (!success && (!policy.retry || policy.retry_pending()));
-        if (full || supplement) retry_supplement = false;
+        // An unrelated command can replace a protocol retry. The source
+        // still owns its batch until a covering run has finished.
+        if (supplement) retry_supplement = !success && policy.retry_pending();
+        else if (full && success) retry_supplement = false;
         transfer.since_ms = now;
         if (!success && !policy.retry) {
             transfer.delay_ms = policy.retry_delay(error, transfer.attempts);

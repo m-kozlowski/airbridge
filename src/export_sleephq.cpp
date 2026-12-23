@@ -103,18 +103,36 @@ uint32_t sleephq_retry_delay(const char *error, uint8_t attempt) {
     return retryable ? export_retry_delay(attempt) : 0;
 }
 
-void set_sleephq_retry(const SleepHqProfile &profile, uint32_t delay_ms = 0) {
-    auto &retry = profile.state.retry;
+static void publish_sleephq_retry(const SleepHqProfile &profile) {
+    const auto &retry = profile.state.retry;
     auto &status = profile.state.status;
-    retry.pending = delay_ms != 0;
-    retry.due_ms = millis() + delay_ms;
-    const uint32_t retry_at = delay_ms
-        ? static_cast<uint32_t>(time(nullptr)) + delay_ms / 1000 : 0;
+    const int32_t left = int32_t(retry.due_ms - millis());
+    const uint32_t retry_at = retry.pending
+        ? static_cast<uint32_t>(time(nullptr)) + (left > 0 ? left / 1000 : 0) : 0;
     portENTER_CRITICAL(&profile.state.mux);
-    status.retry_pending = delay_ms != 0;
+    status.retry_pending = retry.pending;
     status.retry_at_epoch = retry_at;
     portEXIT_CRITICAL(&profile.state.mux);
     publish_change();
+}
+
+void set_sleephq_retry(const SleepHqProfile &profile, uint32_t delay_ms = 0) {
+    auto &retry = profile.state.retry;
+    retry.pending = delay_ms != 0;
+    retry.due_ms = millis() + delay_ms;
+    publish_sleephq_retry(profile);
+}
+
+void restore_sleephq_repair(const SleepHqProfile &profile) {
+    auto &saved = profile.state.suspended_repair;
+    if (!saved.pending) return;
+    if (saved.config_revision == Config::revision(profile.section) &&
+        saved.mount == SdStorage::mount_revision() &&
+        (!saved.selecting || saved.selection_revision == Config::selection_revision(profile.section))) {
+        profile.state.retry = saved;
+        publish_sleephq_retry(profile);
+    }
+    saved = {};
 }
 
 void reset_sleephq_retry(const SleepHqProfile &profile, uint32_t revision) {
@@ -493,6 +511,12 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     publish_change();
 
     const uint32_t config_revision = run.config_revision;
+    // A repair cannot be inferred from inventory. Only another explicit
+    // repair replaces its range. A newer sync has its own retry interval.
+    if (request.action == Action::Repair && request.kind == RequestKind::Manual)
+        profile.state.suspended_repair = {};
+    if (request.action != Action::Repair && retry.pending && retry.action == Action::Repair)
+        profile.state.suspended_repair = retry;
     if (request.kind == RequestKind::Manual ||
         (request.kind == RequestKind::PostTherapy && retry.pending) ||
         retry.config_revision != config_revision)
@@ -507,7 +531,10 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     const bool single_day = request.scope() == SyncScope::Recording;
     copy_text(retry.therapy_day, sizeof(retry.therapy_day),
               single_day ? request.entry.therapy_day : "");
-    set_sleephq_retry(profile);
+    // If therapy interrupts an active repair retry, keep its original
+    // range due until finish() records an outcome.
+    if (request.kind != RequestKind::Retry || request.action != Action::Repair)
+        set_sleephq_retry(profile);
     char error[96] = {};
     SleepHqSync::Config config = {};
     if (!snapshot_sleephq_config(profile, config, run.config_revision, error, sizeof(error))) {

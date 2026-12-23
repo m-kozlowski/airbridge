@@ -1162,6 +1162,7 @@ static void refresh_retries() {
         if (!retry) continue;
         const auto revision = Config::revision(engine.section);
         const auto &job = retry->job;
+        if (!job.pending && !job.blocked && retry->restore) retry->restore();
         auto &progress = export_progress[size_t(engine.id)];
         if (job.config_revision != revision ||
             (job.mount != coordinator.mount && !engine.network_only(job.action, RequestKind::Retry)) ||
