@@ -340,7 +340,6 @@ class SessionReceipts {
         uint16_t offset; // From the end of the buffer, independent of key order.
     };
     static constexpr unsigned Accounts = std::max(2u, unsigned(ExportSync::receipt_columns.count));
-    static constexpr unsigned Limit = 512 / Accounts;
     static constexpr size_t SlotBytes = 86 * 1024 / (2 * Accounts);
     static_assert(SlotBytes <= UINT16_MAX);
 
@@ -357,8 +356,7 @@ class SessionReceipts {
         }
 
         void reserve(unsigned bank_size) {
-            const auto n = std::min(bank_size, Limit);
-            const auto bytes = std::min(SlotBytes, n * (sizeof(Record) + MaxPayload));
+            const auto bytes = std::min(SlotBytes, bank_size * (sizeof(Record) + MaxPayload));
             if (capacity >= bytes) return;
             rows.reset(); // The previous bank's rows are no longer needed.
             auto *buffer = aircannect::Memory::alloc_large(bytes, false);
@@ -368,7 +366,7 @@ class SessionReceipts {
 
         void add(const Table::Row &row, unsigned bank_size) {
             if (overflow || row.key[0] == '!' || strchr(row.key, '#')) return; // Proofs and diagnostics.
-            if (count == Limit || strlen(row.key) >= sizeof(Record::key) || row.size > MaxPayload) {
+            if (strlen(row.key) >= sizeof(Record::key) || row.size > MaxPayload) {
                 overflow = true;
                 return;
             }
