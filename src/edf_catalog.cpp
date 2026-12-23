@@ -690,31 +690,52 @@ bool find(const char *file_prefix, Entry &entry) {
 }
 
 DayIndex::~DayIndex() {
-    aircannect::Memory::free(order_);
+    aircannect::Memory::free(blocks_);
 }
 
-// Under the catalog mutex. Keep the ordinal order and one flag per
-// original ordinal together, including sessions in other receipt months.
+// Append order normally gives one sorted range. Removing a recording
+// can move the tail into its place, and the clock can move backwards.
+// Mark changes of direction so each range can be searched in place.
+// A retired prefix can leave a whole run of newest-first entries.
 bool DayIndex::prepare() {
     const auto n = status.entries;
     if (count_ == n && revision_ == revision()) return true;
+    const auto bytes = ((n + 31) / 32) * sizeof(Block);
     if (count_ != n) {
-        aircannect::Memory::free(order_);
+        aircannect::Memory::free(blocks_);
         count_ = 0;
-        order_ = static_cast<uint16_t *>(aircannect::Memory::alloc_large(
-            n * (sizeof(uint16_t) + sizeof(uint8_t)), n <= 128));
-        if (!order_) return false;
-        visited_ = reinterpret_cast<uint8_t *>(order_ + n);
+        blocks_ = static_cast<Block *>(aircannect::Memory::alloc_large(bytes, n <= 128));
+        if (!blocks_) return false;
         count_ = n;
     }
-    sort_ordinals(order_, n, 0, 8);
-    memset(visited_, 0, n);
+    memset(blocks_, 0, bytes);
+    first_end_ = n;
+    int direction = 0;
+    for (uint32_t i = 1; i < n; ++i) {
+        const auto *next = entries + size_t(i) * entry_stride;
+        const int cmp = memcmp(next - entry_stride, next, 8);
+        if (!cmp) continue;
+        if (!direction) direction = cmp;
+        if ((direction < 0) == (cmp < 0)) continue;
+        if (first_end_ == n) first_end_ = i;
+        blocks_[(i - 1) / 32].ends |= 1u << ((i - 1) % 32);
+        direction = 0;
+    }
     revision_ = revision();
     return true;
 }
 
+uint32_t DayIndex::run_end(uint32_t first) const {
+    if (!first) return first_end_;
+    uint32_t i = first / 32;
+    auto ends = blocks_[i].ends & (UINT32_MAX << (first % 32));
+    while (!ends && ++i * 32 < count_) ends = blocks_[i].ends;
+    return ends ? i * 32 + __builtin_ctz(ends) + 1 : count_;
+}
+
 bool DayIndex::visited(uint32_t ordinal) const {
-    return ordinal < count_ && revision_ == revision() && visited_[ordinal];
+    return ordinal < count_ && revision_ == revision() &&
+        (blocks_[ordinal / 32].visited & (1u << (ordinal % 32)));
 }
 
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
@@ -727,40 +748,55 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index
     if (!mutex || !day || !valid_digits(day, 8) ||
         xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
 
-    bool success = load_catalog();
-    uint32_t first = 0, capacity = 0;
-    if (success && index && status.entries) {
-        success = index->prepare();
-        if (success) {
-            auto *rows = index->order_;
-            first = std::lower_bound(rows, rows + status.entries, day, [](uint16_t i, const char *key) {
-                return memcmp(entries + size_t(i) * entry_stride, key, 8) < 0;
-            }) - rows;
+    const auto matches = [&](auto accept) {
+        const auto row = [](uint32_t i) { return entries + size_t(i) * entry_stride; };
+        for (uint32_t i = 0; i < status.entries;) {
+            const auto end = index ? index->run_end(i) : status.entries;
+            if (index) {
+                const bool reverse = memcmp(row(i), row(end - 1), 8) > 0;
+                auto high = end;
+                while (i < high) {
+                    const auto mid = i + (high - i) / 2;
+                    const int cmp = memcmp(row(mid), day, 8);
+                    if (reverse ? cmp > 0 : cmp < 0) i = mid + 1;
+                    else high = mid;
+                }
+            }
+            for (; i < end; ++i) {
+                const auto *bytes = row(i);
+                if (memcmp(bytes, day, 8)) {
+                    if (index) break;
+                    continue;
+                }
+                if (!accept(i, bytes)) return false;
+            }
+            i = end;
         }
-    }
-    for (uint32_t i = first; success && i < status.entries; i++) {
-        const uint32_t ordinal = index ? index->order_[i] : i;
-        const auto *bytes = entries + size_t(ordinal) * entry_stride;
-        if (memcmp(bytes, day, 8)) {
-            if (index) break;
-            continue;
-        }
+        return true;
+    };
+
+    uint32_t capacity = 0;
+    bool success = load_catalog() && (!index || !status.entries || index->prepare());
+    if (success) success = matches([&](uint32_t, const uint8_t *bytes) {
         Entry entry;
-        success = decode_entry(bytes, entry_stride, entry);
-        if (!success) break;
+        if (!decode_entry(bytes, entry_stride, entry)) return false;
         if (count == capacity) {
             const uint32_t next = capacity ? capacity * 2 : 4;
             // A typical day needs only a few entries; large days require PSRAM.
             void *grown = aircannect::Memory::realloc_large(
                 out, next * sizeof(Entry), next <= 32);
-            if (!grown) { success = false; break; }
+            if (!grown) return false;
             out = static_cast<Entry *>(grown);
             capacity = next;
         }
         out[count++] = entry;
-    }
-    if (success && index)
-        for (uint32_t i = first; i < first + count; ++i) index->visited_[index->order_[i]] = 1;
+        return true;
+    });
+    // A failed decode or allocation must not mark any session visited.
+    if (success && count && index) matches([&](uint32_t i, const uint8_t *) {
+        index->blocks_[i / 32].visited |= 1u << (i % 32);
+        return true;
+    });
     xSemaphoreGive(mutex);
     if (!success) {
         aircannect::Memory::free(out);

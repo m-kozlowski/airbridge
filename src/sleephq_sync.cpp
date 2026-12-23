@@ -420,8 +420,9 @@ bool pending_receipts(SdStorage::Session &storage, ExportSync::ReceiptAccount ac
 
 Run::Run(const Config &config, StorageAccessCallback access, void *access_context,
          ExportRecords::SessionReceipts *receipts)
-    : config_(config), access_(access), access_context_(access_context), receipts_(receipts) {
-    client_.configure(config_);
+    : account_{config.destination, config_hash(config)}, access_(access), access_context_(access_context),
+      receipts_(receipts) {
+    client_.configure(config);
 }
 
 uint32_t account_hash(const Config &config) { return config_hash(config); }
@@ -433,7 +434,7 @@ bool Run::resume(SdStorage::Session &storage, BackgroundOperationControl &operat
     refresh_pending_ = false;
     if (changes) *changes = {};
     StatePaths paths;
-    if (!build_state_paths(config_, paths)) return false;
+    if (!build_state_paths(account_, paths)) return false;
     Journal legacy = {};
     if (progress.next_step) {
         copy_cstr(legacy.therapy_day, sizeof(legacy.therapy_day), progress.current_day);
@@ -1151,7 +1152,7 @@ bool Run::resume_reply(SdStorage::Session &storage, Progress &progress, char *er
     if (day_ && day_->destination_pending) {
         auto &work = *day_;
         StatePaths paths, base;
-        if (!build_state_paths(config_, base) || !day_paths(base, work.day, paths) ||
+        if (!build_state_paths(account_, base) || !day_paths(base, work.day, paths) ||
             !save_day(storage, paths, work.day, work.state, work.changed_submission ? "" : nullptr)) {
             set_error(error, error_size, "inflight_write");
             return false;
@@ -1422,7 +1423,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     }
     if (!operation_allows(operation, error, error_size)) return false;
     StatePaths paths, legacy_paths;
-    if (!configured(config_) || !build_state_paths(config_, legacy_paths) ||
+    if (!client_.configured() || !build_state_paths(account_, legacy_paths) ||
         !day_paths(legacy_paths, day, paths)) {
         set_error(error, error_size, "invalid_day_or_config");
         return false;
@@ -1495,7 +1496,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         if (loaded == JournalLoad::MalformedDay) {
             // Even REPAIR cannot safely replace a possibly unprocessed import.
-            ExportRecords::changes_for(config_.destination).mark(ExportRecords::ChangedMonths::index(day));
+            ExportRecords::changes_for(account_.destination).mark(ExportRecords::ChangedMonths::index(day));
             set_error(error, error_size, "day_journal_invalid");
             return false;
         }

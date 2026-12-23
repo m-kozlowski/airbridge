@@ -256,7 +256,8 @@ void Cursor::Free::operator()(CatalogWork *work) const {
 }
 
 namespace {
-static_assert(sizeof(CatalogWork) < 17*1024);
+constexpr size_t CountBytes = ExportSync::LocalBudget::InventoryBytes;
+static_assert(sizeof(CatalogWork) + OxiExport::Progress::Days * sizeof(OxiExport::Day) < CountBytes);
 
 bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry::Identity id,
                   std::string_view pref, const char *from, const char *to, bool count_only,
@@ -290,7 +291,8 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         if (stale()) { budget->more = false; return false; }
         // Leave room for the archive writer when retaining a receipt bank
         // or expanding the list of changed dates across a handoff.
-        if (work->month.rows || work->progress.view) work->catalog.release_pages(work->utc);
+        if (work->month.rows || work->progress.view || work->progress.days)
+            work->catalog.release_pages(work->utc);
         resume->archive = id.id;
         resume->version = id.version;
         resume->files = files;
@@ -380,7 +382,8 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     }
     if (!work->selected) key = {};
     work->selected = true;
-    ExportRecords::Batch records(sd, count_only ? &work->month : nullptr);
+    const auto available = CountBytes - sizeof(CatalogWork) - progress.count * sizeof(OxiExport::Day);
+    ExportRecords::Batch records(sd, count_only ? &work->month : nullptr, available);
     Receipts receipts{sd,account,progress,records,{},prefer_bin,downloads,resume ? budget : nullptr};
     auto check = [&](Candidate &item) {
         if (item.reserved && !item.checked && !count_only && !records.finish()) return false;

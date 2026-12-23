@@ -160,7 +160,15 @@ struct Progress {
     bool full = true, ready = false, overflow = false;
 
     ~Progress() { aircannect::Memory::free(view); aircannect::Memory::free(days); }
-    void release_changes() { aircannect::Memory::free(view); view = nullptr; }
+    void release_changes() {
+        aircannect::Memory::free(view);
+        view = nullptr;
+        if (full) {
+            aircannect::Memory::free(days);
+            days = nullptr;
+            count = 0;
+        }
+    }
     void add(const Day &day) {
         for (unsigned i=0; i<count; ++i) if (days[i]==day) return;
         if (count==Days) { full=true; return; }
@@ -264,7 +272,10 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             progress->release_changes();
         }
     }
-    ExportRecords::Batch receipts(sd, check_only ? &progress->month : nullptr);
+    constexpr auto bytes = ExportSync::LocalBudget::InventoryBytes;
+    static_assert(sizeof(SmbCursor::Work) + Progress::Days * sizeof(Day) < bytes);
+    const auto available = bytes - sizeof(SmbCursor::Work) - progress->count * sizeof(Day);
+    ExportRecords::Batch receipts(sd, check_only ? &progress->month : nullptr, available);
     auto walk_day=[&](const Day &day) {
         if (budget && !budget->left) {
             budget->more = true;

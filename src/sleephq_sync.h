@@ -115,7 +115,7 @@ public:
 
 private:
     struct DayWork;
-    const Config config_;
+    const ExportSync::ReceiptAccount account_;
     aircannect::SleepHqClient client_;
     uint32_t team_id_ = 0;
     DayWork *day_ = nullptr;

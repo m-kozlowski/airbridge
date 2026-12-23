@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bitset>
 #include <memory>
+#include <string_view>
 
 // ExportSync owns these records. Existing marker/journal codecs remain with
 // SMB and SleepHQ; this adapter only groups their opaque records by month.
@@ -88,6 +89,15 @@ inline bool address(const char *legacy, Address &out) {
 // Public producers: ExportSync's session/root markers and SleepHqSync's
 // session markers, inflight journal and per-day journal. Keep retirement and
 // import on the same grammar; arbitrary .done names are not owner records.
+inline std::string_view session_key(const char *name, size_t length) {
+    if (length == 20 && strspn(name, "0123456789") == 8 && name[8] == '_' &&
+        strspn(name + 9, "0123456789") == 6 && !strncmp(name + 15, ".done", 5))
+        return {name, 15};
+    if (length == 16 && !strncmp(name, "day_", 4) && strspn(name + 4, "0123456789") == 8 &&
+        !strncmp(name + 12, ".bin", 4)) return {name + 4, 8};
+    return {};
+}
+
 inline bool legacy_name(const char *name, ExportSync::LegacyReceipts format) {
     using ExportSync::LegacyReceipts;
     if (format == LegacyReceipts::None) return false;
@@ -96,16 +106,14 @@ inline bool legacy_name(const char *name, ExportSync::LegacyReceipts format) {
     const bool backup = length > 4 && !strcmp(name + length - 4, ".bak");
     if (format == LegacyReceipts::FileMarkers && backup) return false;
     const size_t base = length - (partial ? 5 : backup ? 4 : 0);
-    if (base == 20 && strspn(name, "0123456789") == 8 && name[8] == '_' &&
-        strspn(name + 9, "0123456789") == 6 && !strncmp(name + 15, ".done", 5)) return true;
+    const auto key = session_key(name, base);
+    if (!key.empty()) return base == 20 || format == LegacyReceipts::ImportJournals;
     if (format == LegacyReceipts::FileMarkers) {
         for (const char *root : {"Identification.tgt.done", "Identification.crc.done", "STR.edf.done"})
             if (base == strlen(root) && !strncmp(name, root, base)) return true;
         return false;
     }
-    return (base == 12 && !strncmp(name, "inflight.bin", base)) ||
-        (base == 16 && !strncmp(name, "day_", 4) && strspn(name + 4, "0123456789") == 8 &&
-         !strncmp(name + 12, ".bin", 4));
+    return base == 12 && !strncmp(name, "inflight.bin", base);
 }
 inline bool checkpoint_path(const char *legacy, char (&out)[160]) {
     Address where;
@@ -333,7 +341,8 @@ bool collect_month(const SdStorage::Session &sd, const char *month, Table::Work 
 
 // Bank validation, fallback after a torn write and packing are identical for
 // session and oximetry receipts. No SD lease survives a handoff.
-template<size_t KeyBytes, unsigned MaxPayload, size_t SlotBytes, size_t PathBytes>
+template<size_t KeyBytes, unsigned MaxPayload, size_t SlotBytes, size_t PathBytes,
+         bool SessionKeys = false>
 struct PackedMonth {
     static_assert(SlotBytes <= UINT16_MAX);
     // Sort only offsets. A short BIN name must not pay for a full live CSV
@@ -354,8 +363,15 @@ struct PackedMonth {
         return reinterpret_cast<const char *>(tail(offset));
     }
 
-    void reserve(unsigned bank_size) {
-        const auto bytes = std::min(SlotBytes, bank_size * (sizeof(Record) + KeyBytes + 1 + MaxPayload));
+    // The marker needs its 15-byte prefix, the journal just its 8-byte
+    // date. Unknown spellings must fall back to a full-key lookup on SD.
+    static std::string_view packed_key(const char *key) {
+        if constexpr (SessionKeys) return session_key(key, strlen(key));
+        return key;
+    }
+
+    void reserve(unsigned bank_size, size_t limit) {
+        const auto bytes = std::min(std::min(SlotBytes, limit), bank_size * (sizeof(Record) + KeyBytes + 1 + MaxPayload));
         if (capacity >= bytes) return;
         rows.reset(); // The previous bank's rows are no longer needed.
         auto *buffer = aircannect::Memory::alloc_large(bytes, false);
@@ -363,14 +379,15 @@ struct PackedMonth {
         capacity = rows ? bytes : 0;
     }
 
-    void add(const Table::Row &row, unsigned bank_size) {
+    void add(const Table::Row &row, unsigned bank_size, size_t limit) {
         if (overflow || row.key[0] == '!' || strchr(row.key, '#')) return; // Proofs and diagnostics.
-        const auto length = strlen(row.key) + 1;
-        if (length > KeyBytes || row.size > MaxPayload) {
+        const auto key = packed_key(row.key);
+        const auto length = key.size() + 1;
+        if (key.empty() || length > KeyBytes || row.size > MaxPayload) {
             overflow = true;
             return;
         }
-        if (!count) reserve(bank_size);
+        if (!count) reserve(bank_size, limit);
         const size_t bytes = length + 1 + row.size;
         if ((count + 1) * sizeof(Record) + payload + bytes > capacity) {
             overflow = true;
@@ -380,7 +397,8 @@ struct PackedMonth {
         payload += bytes;
         rows.get()[count++] = payload;
         auto *p = tail(payload);
-        memcpy(p, row.key, length);
+        memcpy(p, key.data(), key.size());
+        p[key.size()] = 0;
         p[length] = row.size;
         memcpy(p + length + 1, row.data, row.size);
     }
@@ -403,13 +421,14 @@ struct PackedMonth {
         else *this = {};
     }
 
-    bool load(const SdStorage::Session &sd, const char *name, Table::Work &work, bool selected) {
+    bool load(const SdStorage::Session &sd, const char *name, Table::Work &work, bool selected,
+              size_t limit = SlotBytes) {
         if (strlen(name) >= sizeof(path)) return false;
         path[0] = 0;
         const Table::Engine::Bank verified[] = {work.engine.banks[0], work.engine.banks[1]};
         const auto restart = [&] { reset(); };
         const auto collect = [&](const Table::Row &row) {
-            add(row, work.engine.banks[work.engine.walk_phase & 1].count);
+            add(row, work.engine.banks[work.engine.walk_phase & 1].count, limit);
             return true;
         };
         reset();
@@ -430,11 +449,12 @@ struct PackedMonth {
     State find(const char *key, uint8_t *out, size_t limit, size_t &size) {
         if (!count) return State::Missing;
         const auto end = rows.get() + count;
-        const auto *r = std::lower_bound(rows.get(), end, key, [this](Record item, const char *key) {
-            return strcmp(name(item), key) < 0;
+        const auto wanted = packed_key(key);
+        const auto *r = std::lower_bound(rows.get(), end, wanted, [this](Record item, std::string_view key) {
+            return name(item) < key;
         });
-        if (r == end || strcmp(name(*r), key)) return State::Missing;
-        const auto *data = tail(*r) + strlen(key) + 1;
+        if (r == end || name(*r) != wanted) return State::Missing;
+        const auto *data = tail(*r) + wanted.size() + 1;
         if (*data > limit) return State::Invalid;
         size = *data;
         memcpy(out, data+1, size);
@@ -450,7 +470,7 @@ class SessionReceipts {
     static constexpr unsigned MaxPayload = 64;
     static constexpr unsigned Accounts = std::max(2u, unsigned(ExportSync::receipt_columns.count));
     static constexpr size_t SlotBytes = 86 * 1024 / (2 * Accounts);
-    using Month = PackedMonth<21, MaxPayload, SlotBytes, 64>;
+    using Month = PackedMonth<16, MaxPayload, SlotBytes, 64, true>;
     Month slots[2];
     uint8_t latest = 0, previous = 0;
     uint32_t mount = 0, revision = 0, serial = 0;
@@ -573,6 +593,7 @@ private:
     Ptr slots[2]{{nullptr, aircannect::Memory::free}, {nullptr, aircannect::Memory::free}};
     const SdStorage::Session &sd;
     Month *month;
+    const size_t limit;
     uint32_t revision, mount;
     bool prepared = false;
     unsigned next = 0;
@@ -684,7 +705,8 @@ private:
         return true;
     }
 public:
-    explicit Batch(const SdStorage::Session &session, Month *count = nullptr):sd(session), month(count),
+    explicit Batch(const SdStorage::Session &session, Month *count = nullptr, size_t limit = SIZE_MAX)
+        : sd(session), month(count), limit(limit),
         revision(SdStorage::files_revision(SdStorage::FileScope::Export)),mount(SdStorage::mount_revision()) {}
     State read(const char *legacy,uint8_t *bytes,size_t capacity,size_t &size) {
         Address where;
@@ -696,7 +718,7 @@ public:
                 if (!work.value || (!fresh && !prepare(sd,legacy,*work.value))) return State::Failed;
                 revision = SdStorage::files_revision(SdStorage::FileScope::Export);
                 prepared = true;
-                if (!month->load(sd,where.month,*work.value,false) || !valid()) return State::Failed;
+                if (!month->load(sd,where.month,*work.value,false,limit) || !valid()) return State::Failed;
                 month->serial = writes;
                 month->mount = mount;
                 month->revision = revision;

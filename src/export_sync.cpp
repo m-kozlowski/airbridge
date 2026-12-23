@@ -947,8 +947,8 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     run.shared_catalog = true;
     const auto more_rows = [&] {
         // During the handoff the archive writer can run alongside parked
-        // uploads. Keep at most 14 KiB of verified month rows in total.
-        size_t available = 14 * 1024;
+        // uploads. Share the same allowance across the catalog targets.
+        size_t available = LocalBudget::InventoryBytes;
         for (bool recent : {true, false})
             for (auto *target : targets) target->retain_month(recent, available);
         return more();

@@ -5,9 +5,25 @@
 #include "sleephq_sync.h"
 #include "sleephq_oximetry.h"
 
+#include <array>
 #include <variant>
 
 namespace ExportSync::Worker {
+
+// A four-digit year, month and day fit in 22 bits. Use the same calendar
+// key for grouping pending uploads and tracking rejected dates.
+struct TherapyDate {
+    uint32_t month, day;
+
+    explicit TherapyDate(const char *text) {
+        const uint32_t date = strtoul(text, nullptr, 10);
+        const auto m = date / 100 % 100;
+        month = date / 10000 * 12 + m - 1;
+        day = m && m <= 12 ? date % 100 : 0;
+    }
+
+    bool valid() const { return day && day <= 31; }
+};
 
 struct SleepHqRetry : ExportRetry {
     static constexpr uint32_t HeapCheckMs = 10000;
@@ -59,11 +75,9 @@ struct WarningDates {
     void add(const char *day) {
         if (!count) memcpy(first, day, sizeof(first));
         ++count;
-        const uint32_t date = strtoul(day, nullptr, 10);
-        const auto m = date / 100 % 100, d = date % 100;
-        const auto key = date / 10000 * 12 + m - 1;
-        if (m && m <= 12 && d && d <= 31 && key <= UINT16_MAX)
-            append({uint16_t(key), 1u << (d - 1)});
+        const TherapyDate date(day);
+        if (date.valid() && date.month <= UINT16_MAX)
+            append({uint16_t(date.month), 1u << (date.day - 1)});
         else incomplete = true;
     }
 
@@ -130,7 +144,8 @@ struct SleepHqInventory : MonthlyTarget {
     std::variant<Rows, SleepHqOximetry::Cursor> work;
     char source[sizeof(SleepHqSync::Config::oximetry_source)]{};
     bool prefer_bin = false;
-    std::unique_ptr<uint32_t, decltype(&aircannect::Memory::free)> dates{nullptr, aircannect::Memory::free};
+    using DateKey = std::array<uint8_t, 3>;
+    std::unique_ptr<DateKey, decltype(&aircannect::Memory::free)> dates{nullptr, aircannect::Memory::free};
     uint32_t date_index = 0, collected = 0, distinct = 0;
     uint32_t deadline_epoch = 0;
     uint32_t next_supplement() const override { return deadline_epoch; }

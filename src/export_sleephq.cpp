@@ -232,7 +232,7 @@ static bool selected_oximetry(const std::string &account, const char *preference
     return ok;
 }
 
-static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sync,
+static bool shq_oximetry(uint32_t account, const char *source, bool prefer_bin, SleepHqSync::Run &sync,
                          const Request &request, RunContext &run, SleepHqSync::Progress &progress,
                          char *error, size_t error_size, SleepHqOximetry::Cursor &cursor, WarningDates &failed) {
     using SleepHqOximetry::VisitResult;
@@ -244,8 +244,8 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
         if (first && !cursor.restored) failed = {};
         first = false;
     };
-    const auto ok = selected_oximetry(ox_account(request.engine, SleepHqSync::account_hash(config)),
-        config.oximetry_source, request.from_day, request.to_day, config.prefer_bin, false, [&](const OxiExport::File &f) {
+    const auto ok = selected_oximetry(ox_account(request.engine, account),
+        source, request.from_day, request.to_day, prefer_bin, false, [&](const OxiExport::File &f) {
             begin_walk();
             if (progress.issued || run.storage_yielded) {
                 progress.next_step = true;
@@ -287,13 +287,14 @@ struct SleepHqTransfer final : TransferSteps {
     const uint32_t files_revision;
     ExportRecords::SessionReceipts receipts;
     uint32_t first = catalog.entries, waiting_sessions = 0;
-    SleepHqSync::Config config;
+    const uint32_t account;
+    char source[sizeof(SleepHqSync::Config::oximetry_source)]{};
+    bool prefer_bin = false;
     SleepHqSync::Progress progress{};
     SleepHqOximetry::Cursor ox_cursor{};
     uint32_t confirmed_days = 0;
     const SyncScope scope = request.scope();
     SleepHqSync::Run sync;
-    const uint32_t account = SleepHqSync::account_hash(config);
     uint32_t remaining = catalog.entries;
     uint32_t selected_days = 0;
     WarningDates failed, invalid, oximetry;
@@ -307,8 +308,8 @@ struct SleepHqTransfer final : TransferSteps {
     SleepHqTransfer(const SleepHqProfile &owner, TransferSlot &slot, const EdfCatalog::Status &index, uint32_t revision,
                     const SleepHqSync::Config &settings)
         : profile(owner), request(slot.request), run(slot.context), catalog(index), files_revision(revision),
-          config(settings),
-          sync(config, export_storage_access, &run, scope == SyncScope::Recording ? nullptr : &receipts) {
+          account(SleepHqSync::account_hash(settings)),
+          sync(settings, export_storage_access, &run, scope == SyncScope::Recording ? nullptr : &receipts) {
         run.transfer_progress = &progress;
         if (scope == SyncScope::Recording) copy_text(date, sizeof(date), request.entry.therapy_day);
     }
@@ -371,14 +372,18 @@ struct SleepHqTransfer final : TransferSteps {
             if (ox) {
                 if (!run.selecting) {
                     const auto revision = Config::selection_revision(run.section);
+                    SleepHqSync::Config config{};
                     if (!snapshot_sleephq_config(profile, config, run.config_revision, error, sizeof(error)))
                         return Step::Failed;
+                    copy_text(source, sizeof(source), config.oximetry_source);
+                    prefer_bin = config.prefer_bin;
                     run.selecting = profile.state.retry.selecting = true;
                     run.selection_revision = profile.state.retry.selection_revision = revision;
                     if (run.selection_changed()) return Step::Failed;
                 }
                 receipts.clear();
-                ok = shq_oximetry(config, sync, request, run, progress, error, sizeof(error), ox_cursor, oximetry);
+                ok = shq_oximetry(account, source, prefer_bin, sync, request, run, progress, error, sizeof(error),
+                                  ox_cursor, oximetry);
             } else if (phase == Phase::Resume) {
                 ok = sync.resume(storage, run.operation, progress,
                     publish_sleephq_progress, &run, error, sizeof(error), &changes);
@@ -434,8 +439,8 @@ struct SleepHqTransfer final : TransferSteps {
         if (request.action != Action::Repair) {
             SleepHqSync::PendingFiles files;
             bool incomplete;
-            if (!SleepHqSync::pending_files(storage, config, entry, files, incomplete,
-                                            error, sizeof(error), &receipts)) return Step::Failed;
+            if (!SleepHqSync::pending_receipts(storage, {request.engine, account}, entry, files, incomplete,
+                                               error, sizeof(error), &receipts)) return Step::Failed;
             if (!incomplete) return Step::Next;
         }
         ++selected_days;
@@ -641,8 +646,8 @@ void SleepHqInventory::release() {
 bool SleepHqInventory::count_root_dates(LocalBudget &budget) {
     if (uploads < 2) return true;
     if (!dates) {
-        dates.reset(static_cast<uint32_t *>(aircannect::Memory::alloc_large(
-            uploads * sizeof(uint32_t), uploads <= 128)));
+        dates.reset(static_cast<DateKey *>(aircannect::Memory::alloc_large(
+            uploads * sizeof(DateKey), uploads <= 128)));
         if (!dates) {
             fail("backlog_alloc");
             return false;
@@ -655,8 +660,10 @@ bool SleepHqInventory::count_root_dates(LocalBudget &budget) {
     if (date_index < end && !EdfCatalog::visit_loaded(total.catalog_generation, [&](uint32_t i, const EdfCatalog::Entry &entry) {
             const auto receipt = at(i);
             if (receipt != Receipt::Recording && receipt != Receipt::Roots) return true;
-            if (collected == uploads) return false;
-            first[collected++] = strtoul(entry.therapy_day, nullptr, 10);
+            const TherapyDate date(entry.therapy_day);
+            if (!date.valid() || collected == uploads) return false;
+            const auto key = date.month * 32 + date.day;
+            first[collected++] = {uint8_t(key >> 16), uint8_t(key >> 8), uint8_t(key)};
             std::push_heap(first, first + collected);
             return true;
         }, date_index, end)) {
