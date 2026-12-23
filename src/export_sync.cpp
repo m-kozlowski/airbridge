@@ -454,9 +454,9 @@ struct SupplementQueue {
 
     bool unseen(const EngineAdapter &engine, Step inventory) const {
         const auto i = size_t(engine.id);
-        if (selection[i] != Config::selection_revision(engine.section) ||
+        if (engine.schedule.supplement && (selection[i] != Config::selection_revision(engine.section) ||
             (deadline[i] && time(nullptr) >= deadline[i]) ||
-            observed[i] != engine.schedule.supplement()) return true;
+            observed[i] != engine.schedule.supplement())) return true;
         // A paused or failed count can leave an old snapshot. Only a
         // change to the batch itself should interrupt a peer again.
         return inventory == Step::Done && engine.inventory_current &&
@@ -491,8 +491,9 @@ static bool occupied(const EngineAdapter &engine, bool manual = false) {
     if (!manual) {
         // Check in handoff order. A night can arrive after the worker
         // checked the FIFO, while the last network error is still visible.
-        if (engine.receives_recordings() && TaskCoordination::runtime.activity().night_handoff &&
-            engine.settings().scheduled()) return true;
+        // RecordingBatch already selected automatic targets. OTA also
+        // calls busy() under its lock, so never take Config::Guard here.
+        if (engine.receives_recordings() && TaskCoordination::runtime.activity().night_handoff) return true;
         if (queues_ready && uxQueueMessagesWaiting(request_queues[size_t(engine.id)])) return true;
     }
     portENTER_CRITICAL(engine.published.mux);
@@ -1809,9 +1810,9 @@ struct Dispatcher {
             const auto i = size_t(engine.id);
             if (!engine.inventory_current || transfers[i].pending) continue;
             const auto *rule = engine.operations.find(Action::Sync, RequestKind::IdleBackfill);
-            if (!choice.accepts(rule) || engine.inventory_current(published_backlog(engine))) continue;
-            const auto settings = engine.settings();
             const auto &work = coordinator.backfill[i];
+            if (!choice.accepts(rule) || !supplements.unseen(engine, work.inventory)) continue;
+            const auto settings = engine.settings();
             if (settings.scheduled() && work.ready(settings.revision) &&
                 work.allows(engine.schedule, rule->reason, settings.revision) &&
                 work.transfer.due(millis(), wait_ms) &&
