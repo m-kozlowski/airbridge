@@ -117,13 +117,12 @@ struct Conditions {
     Activity tasks{};
     uint32_t online_ms = UINT32_MAX, network_generation = 0, generation = 0;
 
-    bool network_ready() const { return standby && online && !tasks.foreground(false); }
     bool can_sync(bool network_only = false) const {
-        return network_ready() && (network_only || (local && mounted));
+        return !blocked(true, network_only);
     }
 
     const char *blocked(bool configured, bool network_only = false) const {
-        if (!local) return "usb_storage_active";
+        if (!network_only && !local) return "usb_storage_active";
         if (!network_only && !mounted) return "sd_unavailable";
         if (!configured) return "not_configured";
         if (!standby) return "not_idle";
@@ -131,14 +130,14 @@ struct Conditions {
         return online ? nullptr : "offline";
     }
 
-    const char *wait(const char *operation = nullptr, bool backoff = false) const {
+    const char *wait(bool network_only, const char *operation = nullptr, bool backoff = false) const {
         if (!standby) return "standby";
-        if (!local) return "usb";
+        if (!network_only && !local) return "usb";
         if (tasks.foreground(false)) return "foreground";
         if (operation) return operation;
         if (!online) return "network";
         if (backoff) return "retry_backoff";
-        return readers ? "sd_reader_wait" : nullptr;
+        return !network_only && readers ? "sd_reader_wait" : nullptr;
     }
 };
 

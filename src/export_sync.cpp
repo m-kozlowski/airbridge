@@ -111,6 +111,7 @@ static ExportProgress &begin_export_progress(const Request &request) {
         memcpy(progress.to_day, request.to_day, sizeof(progress.to_day));
         progress.watch.check(millis(), true);
     }
+    progress.network_only = request.network_only;
     return progress;
 }
 
@@ -126,13 +127,13 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
 }
 
 static void check_waiting_exports(const TaskCoordination::Conditions &conditions) {
-    const char *wait = conditions.wait();
     for (auto &progress : export_progress) {
         if (!progress.active || !progress.queued) continue;
         if (progress.config_revision != Config::revision(engine_adapter(progress.engine)->section)) {
             progress.active = false;
             continue;
         }
+        const char *wait = conditions.wait(progress.network_only);
         note_export_progress(progress, "admission", wait ? wait : "export_queue", wait != nullptr);
     }
 }
@@ -144,16 +145,15 @@ void check_export_progress(RunContext &run, const char *wait_reason,
     if (!run.progress) return;
     // The SD owner knows whether this particular operation is waiting on
     // a reader. A loss of Wi-Fi cannot explain a stalled local operation.
-    if (run.network_only) conditions.readers = false;
     if (io_event) conditions.readers = *io_event == SdStorage::IoEvent::WaitingForReader;
     if (io_event && *io_event == SdStorage::IoEvent::Waiting) conditions.online = true;
-    const auto *reason = conditions.wait(wait_reason);
+    const auto *reason = conditions.wait(run.network_only, wait_reason);
     aircannect::JobProgressPoint point;
     const auto *source = run.transfer_progress;
     if (source) point = {run.progress_step + source->checkpoint_step, source->checkpoint_units};
     note_export_progress(*run.progress, source && source->phase ? source->phase : run.progress->phase,
         reason ? reason : run.storage_yielded ? "storage_busy" : "working",
-        conditions.wait() != nullptr, source ? &point : nullptr,
+        conditions.wait(run.network_only) != nullptr, source ? &point : nullptr,
         source ? source->file : nullptr);
 }
 
@@ -1179,8 +1179,9 @@ static void refresh_retries() {
         const auto &job = retry->job;
         if (!job.pending && !job.blocked && retry->restore) retry->restore();
         auto &progress = export_progress[size_t(engine.id)];
+        const bool network_only = engine.network_only(job.action, RequestKind::Retry);
         if (job.config_revision != revision ||
-            (job.mount != coordinator.mount && !engine.network_only(job.action, RequestKind::Retry)) ||
+            (job.mount != coordinator.mount && !network_only) ||
             (job.selecting && job.selection_revision != Config::selection_revision(engine.section))) {
             progress.active = false;
             const bool failed = job.pending || job.blocked;
@@ -1191,7 +1192,7 @@ static void refresh_retries() {
         }
         if (!progress.active || !job.pending) continue;
         const bool backoff = int32_t(job.due_ms - millis()) > 0;
-        const char *wait = TaskCoordination::conditions().wait(nullptr, backoff);
+        const char *wait = TaskCoordination::conditions().wait(network_only, nullptr, backoff);
         note_export_progress(progress, progress.phase, wait ? wait : "queued", wait != nullptr);
     }
 }
@@ -1668,7 +1669,7 @@ struct Dispatcher {
         }
         if (request.action == Action::Check) {
             storage.end();
-            if (!grant(TaskCoordination::conditions().network_ready())) return Grant::Network;
+            if (!grant(TaskCoordination::conditions().can_sync(request.network_only))) return Grant::Network;
             advance();
             return Grant::None;
         }
@@ -1737,7 +1738,8 @@ struct Dispatcher {
             const auto state = TaskCoordination::conditions();
             if (run.network_generation != state.network_generation) return park(slot, "network");
             if (!coordinator.can_start(slot.request, state, millis())) {
-                const auto *reason = state.wait(state.tasks.reports.foreground_pending ? "foreground" : nullptr);
+                const auto *reason = state.wait(run.network_only,
+                    state.tasks.reports.foreground_pending ? "foreground" : nullptr);
                 return park(slot, reason ? reason : "queued");
             }
         }
@@ -1936,7 +1938,7 @@ struct Dispatcher {
             // A cooperative SD wait may have consumed the reconnect signal.
             const Selection idle;
             bool settling = false;
-            if (pending && (!state.online || !state.standby) && idle.state.network_ready()) return;
+            if (pending && (!state.online || !state.standby) && idle.state.can_sync(true)) return;
             if (take_supplement(request, wait_ms, plan, idle))
                 return submit(request);
             if (take_idle_backfill(request, wait_ms, plan, idle.state, &settling))

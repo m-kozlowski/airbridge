@@ -350,8 +350,9 @@ REPAIR also skips dates with damaged import progress.
 Read `activity.phase`, `activity.wait` and `activity.file` for progress,
 `last_run` and `sync_blocked` for sync status, and `check_state` and
 `check_error` for the outcome of a destination check. A nonempty
-`check_blocked` gives the reason a check cannot start. A missing SD card
-blocks file transfers but still allows connection checks.
+`check_blocked` gives the reason a check cannot start. SMB and SleepHQ
+connection checks work when the SD card is absent or in use by USB.
+File transfers require local access to the card.
 
 Use `POST /api/export/smb` or `POST /api/export/sleephq` with no body.
 `action=sync` (the default) starts a sync and `action=check` checks the

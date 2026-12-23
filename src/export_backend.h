@@ -29,6 +29,7 @@ struct ExportProgress {
     const char *reason = "queued";
     bool active = false;
     bool queued = false;
+    bool network_only = false;
 };
 
 struct RunContext {
