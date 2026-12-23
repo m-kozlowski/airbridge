@@ -630,7 +630,7 @@ void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
     if (!cursor.local && !count_root_dates(run.budget)) return;
     if (uploads && identification_crc < 0) {
         SdStorage::Reader root;
-        identification_crc = root.open(storage, "/Identification.crc");
+        identification_crc = root.open(storage, RecordingFiles::Roots[RecordingFiles::IdentificationCrc]);
         if (!identification_crc && !root.missing()) {
             fail("local_open:/Identification.crc");
             return;
@@ -646,7 +646,7 @@ void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
         if (!run.budget.more) fail("oximetry_inventory");
         return;
     }
-    total.files += uploads * (2 + identification_crc) + oximetry_files;
+    total.files += uploads * RecordingFiles::root_count(identification_crc > 0) + oximetry_files;
 }
 
 }  // namespace ExportSync::Worker

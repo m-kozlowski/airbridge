@@ -23,9 +23,6 @@ constexpr size_t UPLOAD_BUFFER_FALLBACK = 4 * 1024;
 
 constexpr uint32_t DNS_TIMEOUT_MS = 15000;
 
-static const char *const SESSION_SUFFIXES[] = {"BRP", "PLD", "SAD", "EVE", "CSL"};
-static const char *const ROOT_FILES[] = {"/Identification.tgt", "/Identification.crc", "/STR.edf"};
-
 // Waiting keeps the client's outstanding command and its buffer, but
 // never the SD grant. The dispatcher owns the wait between client steps.
 template<class Issue>
@@ -514,7 +511,6 @@ struct SmbRecordings {
 
 struct SmbTransfer final : TransferSteps {
     const SmbProfile &profile;
-    static constexpr unsigned SessionFiles = 2 * (sizeof(SESSION_SUFFIXES) / sizeof(*SESSION_SUFFIXES));
 
     const Request &request;
     RunContext &run;
@@ -544,13 +540,13 @@ struct SmbTransfer final : TransferSteps {
     EdfCatalog::Entry entry{};
     RootFileState root;
     char path[128]{};
-    unsigned index = 0;
+    RecordingFiles files;
     bool session = false, uploading = false, closing = false;
 
     ~SmbTransfer() override { release_transport(); }
 
     bool durable_state_pending() const override {
-        return (session && index == SessionFiles) || (!uploading && !recordings.selected.local.empty());
+        return (session && files.done(1)) || (!uploading && !recordings.selected.local.empty());
     }
 
     bool between_operations() const override {
@@ -590,14 +586,17 @@ struct SmbTransfer final : TransferSteps {
             return connection.connect(client, config, run, error, sizeof(error));
 
         if (session) {
-            if (index < SessionFiles) {
-                const bool crc = index % 2;
-                snprintf(path, sizeof(path), "/DATALOG/%s/%s_%s.%s", entry.therapy_day,
-                         entry.file_prefix, SESSION_SUFFIXES[index / 2], crc ? "crc" : "edf");
+            if (!files.done(1)) {
+                char name[RecordingFiles::NameSize];
+                if (!files.name(entry, name)) {
+                    copy_text(error, sizeof(error), "invalid_filename");
+                    return Step::Failed;
+                }
+                RecordingFiles::path(entry.therapy_day, false, name, path, sizeof(path));
                 const auto result = file.step(profile, client, path, nullptr, buffer, buffer_size, run,
-                                              error, sizeof(error), nullptr, nullptr, crc);
+                                              error, sizeof(error), nullptr, nullptr, files.optional_crc());
                 if (result != Step::Done) return result;
-                ++index;
+                ++files.index;
                 ++run.progress_step;
                 file = {};
                 return Step::Next;
@@ -611,15 +610,15 @@ struct SmbTransfer final : TransferSteps {
                 return Step::Failed;
             }
             session = false;
-            index = 0;
+            files = {};
             return Step::Next;
         }
         if (!remaining) {
-            if (roots && index < sizeof(ROOT_FILES) / sizeof(*ROOT_FILES)) {
+            if (roots && files.root()) {
                 receipts.clear();
                 run.sd_phase = "smb_roots";
-                run.progress_step = (uint64_t(catalog.entries + 1) << 32) + index;
-                const auto *name = ROOT_FILES[index];
+                run.progress_step = (uint64_t(catalog.entries + 1) << 32) + files.index;
+                const auto *name = files.root_path();
                 if (file.phase == SmbFile::Phase::Inspect &&
                     !read_root_state(smb_account(config), name, buffer, buffer_size, root, error, sizeof(error), run))
                     return run.budget.more ? Step::Next : Step::Failed;
@@ -628,7 +627,7 @@ struct SmbTransfer final : TransferSteps {
                                                   error, sizeof(error), &config);
                     if (result != Step::Done) return result;
                 }
-                ++index;
+                ++files.index;
                 file = {};
                 return Step::Next;
             }
@@ -680,6 +679,7 @@ struct SmbTransfer final : TransferSteps {
         copy_text(profile.state.status.current_day, sizeof(profile.state.status.current_day), entry.therapy_day);
         portEXIT_CRITICAL(&profile.state.mux);
         publish_change();
+        files = RecordingFiles::details();
         session = true;
         ++run.progress_step;
         return Step::Next;
@@ -851,15 +851,15 @@ bool SmbInventory::roots(RunContext &run, int &identification_crc) {
         fail("backlog_alloc");
         return false;
     }
-    for (; root_index < sizeof(ROOT_FILES) / sizeof(*ROOT_FILES); ++root_index) {
-        const auto *path = ROOT_FILES[root_index];
+    for (; files.root(); ++files.index) {
+        const auto *path = files.root_path();
         if (!read_root_state({engine.id, account}, path, buffer, SdStorage::READ_CHUNK_BYTES,
                              root, total.error, sizeof(total.error), run)) {
             if (run.storage_yielded) run.budget.more = true;
             if (!run.budget.more) total.known = false;
             break;
         }
-        if (!strcmp(path, "/Identification.crc")) identification_crc = root.exists;
+        if (files.optional_crc()) identification_crc = root.exists;
         if (root.exists && !root.confirmed) ++pending;
     }
     aircannect::Memory::free(buffer);

@@ -13,6 +13,7 @@
 #include <algorithm>
 
 #include "crc.h"
+#include "export_files.h"
 #include "export_records.h"
 #include "hex_util.h"
 #include "debug_log.h"
@@ -24,6 +25,7 @@
 namespace SleepHqSync {
 namespace {
 
+using ExportSync::RecordingFiles;
 using aircannect::BackgroundOperationControl;
 using aircannect::BackgroundOperationStop;
 using aircannect::SleepHqClient;
@@ -40,6 +42,7 @@ constexpr size_t JOURNAL_CRC_OFFSET = JOURNAL_SIZE - 4;
 constexpr size_t DAY_JOURNAL_SIZE = 64;
 constexpr size_t MARKER_SIZE = 20;
 constexpr size_t FILE_COUNT = 13;
+static_assert(RecordingFiles::RootCount + RecordingFiles::PerSession == FILE_COUNT);
 constexpr uint8_t PHASE_UPLOADING = 1;
 constexpr uint8_t PHASE_PROCESSING = 2;
 constexpr uint32_t IMPORT_POLL_INTERVAL_MS = 5000;
@@ -81,13 +84,6 @@ enum class JournalLoad : uint8_t {
 struct StatePaths {
     char directory[48];
     char journal[80];
-};
-
-struct FileSpec {
-    char local_path[128];
-    char remote_path[64];
-    char name[80];
-    bool optional_crc;
 };
 
 struct FileReader {
@@ -313,55 +309,6 @@ static bool write_marker(SdStorage::Session &access, const StatePaths &paths,
     return ExportRecords::write(access, path, data, sizeof(data));
 }
 
-static bool build_file_spec(size_t index, const Journal &journal,
-                            FileSpec &file) {
-    memset(&file, 0, sizeof(file));
-    if (index == 0) {
-        copy_cstr(file.local_path, sizeof(file.local_path),
-                  "/Identification.tgt");
-        copy_cstr(file.name, sizeof(file.name), "Identification.tgt");
-        copy_cstr(file.remote_path, sizeof(file.remote_path), "./");
-        return true;
-    }
-    if (index == 1) {
-        copy_cstr(file.local_path, sizeof(file.local_path),
-                  "/Identification.crc");
-        copy_cstr(file.name, sizeof(file.name), "Identification.crc");
-        copy_cstr(file.remote_path, sizeof(file.remote_path), "./");
-        file.optional_crc = true;
-        return true;
-    }
-    if (index == 2) {
-        copy_cstr(file.local_path, sizeof(file.local_path), "/STR.edf");
-        copy_cstr(file.name, sizeof(file.name), "STR.edf");
-        copy_cstr(file.remote_path, sizeof(file.remote_path), "./");
-        return true;
-    }
-    if (index >= FILE_COUNT) return false;
-
-    static const char *const suffixes[] = {
-        "BRP", "PLD", "SAD", "EVE", "CSL",
-    };
-    const size_t session_index = index - 3;
-    const char *suffix = suffixes[session_index / 2];
-    const char *extension = (session_index & 1u) ? "crc" : "edf";
-    const int path_length = snprintf(
-        file.local_path, sizeof(file.local_path), "/DATALOG/%s/%s_%s.%s",
-        journal.therapy_day, journal.file_prefix, suffix, extension);
-    const int name_length = snprintf(file.name, sizeof(file.name), "%s_%s.%s",
-                                     journal.file_prefix, suffix, extension);
-    const int remote_length = snprintf(
-        file.remote_path, sizeof(file.remote_path), "./DATALOG/%s/",
-        journal.therapy_day);
-    file.optional_crc = session_index & 1u;
-    return path_length > 0 &&
-           static_cast<size_t>(path_length) < sizeof(file.local_path) &&
-           name_length > 0 &&
-           static_cast<size_t>(name_length) < sizeof(file.name) &&
-           remote_length > 0 &&
-           static_cast<size_t>(remote_length) < sizeof(file.remote_path);
-}
-
 static bool status_needs_process(const char *status) {
     return !status || !status[0] || strcasecmp(status, "created") == 0 ||
            strcasecmp(status, "new") == 0 ||
@@ -514,11 +461,11 @@ using aircannect::SleepHqRemoteFile;
 enum class FileMatch : uint8_t { Missing, NameOnly, SameSize, Exact };
 
 struct DayFile {
-    char name[80] = {};
+    char name[RecordingFiles::NameSize] = {};
     char hash[33] = {};
     uint64_t size = 0;
     uint32_t source_epoch = 0;
-    uint8_t root_bit = 0; // Bit in the day journal, by root index in build_file_spec.
+    uint8_t root_bit = 0;
     bool optional_crc = false, missing = false;
     bool present = false;
     bool available = false;
@@ -531,7 +478,19 @@ struct DayFiles {
     static constexpr size_t Limit = 4096;
     DayFile *items = nullptr;
     size_t count = 0, capacity = 0;
-    ~DayFiles() { free(items); }
+    ~DayFiles() { clear(); }
+
+    void clear() {
+        free(items);
+        items = nullptr;
+        count = capacity = 0;
+    }
+
+    void swap(DayFiles &other) {
+        std::swap(items, other.items);
+        std::swap(count, other.count);
+        std::swap(capacity, other.capacity);
+    }
 
     // Once processing starts only the root hashes (next day) and their
     // presence mask (rejection) are still needed. Confirmation uses entries.
@@ -542,9 +501,7 @@ struct DayFiles {
             [](const DayFile &file) { return !file.root_bit; }) - items;
         if (count == capacity) return;
         if (!count) {
-            free(items);
-            items = nullptr;
-            capacity = 0;
+            clear();
         } else if (auto *smaller = aircannect::Memory::realloc_large(items, count * sizeof(DayFile))) {
             items = static_cast<DayFile *>(smaller);
             capacity = count;
@@ -599,9 +556,7 @@ struct DaySnapshot {
     void swap(DaySnapshot &other) {
         std::swap(entries, other.entries);
         std::swap(count, other.count);
-        std::swap(files.items, other.files.items);
-        std::swap(files.count, other.files.count);
-        std::swap(files.capacity, other.files.capacity);
+        files.swap(other.files);
     }
 };
 
@@ -678,12 +633,11 @@ static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
 }
 
 static void file_path(const char *day, const DayFile &file, char *out, size_t size) {
-    if (file.root_bit) snprintf(out, size, "/%s", file.name);
-    else snprintf(out, size, "/DATALOG/%s/%s", day, file.name);
+    RecordingFiles::path(day, file.root_bit, file.name, out, size);
 }
 
 struct HashCursor {
-    char name[80] = {};
+    char name[RecordingFiles::NameSize] = {};
     uint64_t offset = 0, size = 0;
     md5_context_t md5;
 };
@@ -773,24 +727,6 @@ static bool snapshot_day(SdStorage::Session &storage, const char *day,
         if (!entry.recording_ready()) {
             set_error(error, error_size, "day_not_ready");
             return false;
-        }
-        Journal legacy = {};
-        copy_cstr(legacy.therapy_day, sizeof(legacy.therapy_day), day);
-        copy_cstr(legacy.file_prefix, sizeof(legacy.file_prefix), entry.file_prefix);
-        legacy.flags = entry.flags;
-        for (size_t index = i ? 3 : 0; index < FILE_COUNT; ++index) {
-            FileSpec spec;
-            if (!build_file_spec(index, legacy, spec)) return false;
-            DayFile file;
-            copy_cstr(file.name, sizeof(file.name), spec.name);
-            file.root_bit = index < 3 ? uint8_t(1u << index) : 0;
-            file.optional_crc = spec.optional_crc;
-            file.source_epoch = entry.finalized_epoch;
-            if (!snapshot.files.append(file)) {
-                set_error(error, error_size,
-                          snapshot.files.count == DayFiles::Limit ? "request_too_large" : "day_inventory_alloc");
-                return false;
-            }
         }
     }
     return true;
@@ -989,10 +925,12 @@ static bool verify_source(const SdStorage::Session &storage,
 
 struct Run::DayWork {
     enum class Phase : uint8_t {
-        Start, Hash, Existing, Probe, Destination, WaitTarget, Target, Files,
+        Plan, Start, Hash, Existing, Probe, Destination, WaitTarget, Target, Files,
         Verify, Generation, Process, RecoverProcess, WaitProcess, Confirm, Done,
     };
     DaySnapshot snapshot;
+    DayFiles previous;
+    bool reuse_roots = false, reuse_details = false, keep_hash = false;
     EdfCatalog::DayIndex days;
     SdStorage::Session source;
     HashCursor hash;
@@ -1083,6 +1021,41 @@ struct Run::DayWork {
         return (matched && !progress.waiting_sd) || progress.again();
     }
 
+    bool plan(Progress &progress, char *error, size_t error_size) {
+        auto &files = snapshot.files;
+        RecordingFiles cursor{unsigned(files.count)};
+        while (!cursor.done(snapshot.count)) {
+            if (!progress.budget.take()) return progress.again();
+            const auto &entry = snapshot.entries[cursor.session_index()];
+            DayFile file;
+            if (!cursor.name(entry, file.name)) {
+                set_error(error, error_size, "invalid_filename");
+                return false;
+            }
+            file.root_bit = cursor.root_bit();
+            file.optional_crc = cursor.optional_crc();
+            file.source_epoch = entry.finalized_epoch;
+            const auto *old = (file.root_bit ? reuse_roots : reuse_details) ? previous.find(file.name) : nullptr;
+            if (old && (file.root_bit || old->source_epoch == file.source_epoch)) {
+                copy_cstr(file.hash, sizeof(file.hash), old->hash);
+                file.size = old->size;
+                file.seen = reuse_details && old->seen;
+                file.counted = reuse_details && old->counted;
+                keep_hash |= !strcmp(file.name, hash.name);
+            }
+            if (!files.append(file)) {
+                set_error(error, error_size,
+                          files.count == DayFiles::Limit ? "request_too_large" : "day_inventory_alloc");
+                return false;
+            }
+            ++cursor.index;
+        }
+        if (!keep_hash) hash.name[0] = 0;
+        previous.clear();
+        advance(Phase::Start);
+        return true;
+    }
+
     bool refresh(SdStorage::Session &storage, const char *selected, bool reuse, bool continuing,
                  bool catalog_pass, char *error, size_t error_size) {
         EdfCatalog::Status published;
@@ -1097,29 +1070,21 @@ struct Run::DayWork {
         if (!snapshot_day(storage, selected, fresh, catalog_pass ? &days : nullptr, error, error_size)) return false;
         const uint32_t catalog = EdfCatalog::revision();
         const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Export);
-        const bool same_day = !strcmp(day, selected);
-        const bool external_change = files_revision != files;
-        const bool roots_changed = external_change || catalog_revision != catalog;
-        bool keep_hash = false;
-        for (size_t i = 0; i < fresh.files.count; ++i) {
-            auto &file = fresh.files.items[i];
-            const auto *old = snapshot.files.find(file.name);
-            if (!reuse || !old || external_change ||
-                (file.root_bit ? roots_changed : !same_day || old->source_epoch != file.source_epoch))
-                continue;
-            copy_cstr(file.hash, sizeof(file.hash), old->hash);
-            file.size = old->size;
-            file.seen = continuing && same_day && old->seen;
-            file.counted = continuing && same_day && old->counted;
-            keep_hash |= !strcmp(file.name, hash.name);
-        }
-        if (!keep_hash) hash.name[0] = 0;
+        const bool same_files = reuse && files_revision == files;
+        const bool same_day = continuing && !strcmp(day, selected);
+        // A second revision during planning cannot promote a partially
+        // assembled list to the source of a saved MD5 prefix.
+        const bool planning = phase == Phase::Plan;
+        reuse_roots = same_files && catalog_revision == catalog && (!planning || reuse_roots);
+        reuse_details = same_files && same_day && (!planning || reuse_details);
+        keep_hash = false;
         snapshot.swap(fresh);
+        if (!planning && (reuse_roots || reuse_details)) previous.swap(fresh.files);
         source = storage;
         copy_cstr(day, sizeof(day), selected);
         catalog_revision = catalog;
         files_revision = files;
-        advance(Phase::Start);
+        advance(Phase::Plan);
         state = {};
         legacy = {};
         info = {};
@@ -1507,6 +1472,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             return remember_result(ProcessResult::TimedOut, "import_process_timeout");
         return false;
     };
+    if (work.phase == Phase::Plan && !work.plan(progress, error, error_size)) return false;
     if (work.phase == Phase::Start) {
         const auto loaded = load_day(storage, paths, day, state, receipts_);
         const auto old = load_journal(storage, legacy_paths, legacy, receipts_);
@@ -1529,7 +1495,6 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             state.fingerprint == snapshot.catalog_fingerprint()) {
             uint8_t roots = 0;
             if (!storage.run([&](fs::FS &) {
-                // snapshot_day puts the shared roots before the first session.
                 for (size_t i = 0; i < snapshot.files.count && snapshot.files.items[i].root_bit; ++i) {
                     const auto &file = snapshot.files.items[i];
                     char path[128];

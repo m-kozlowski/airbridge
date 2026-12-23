@@ -50,7 +50,8 @@ struct SmbInventory : MonthlyTarget {
     using Rows = ExportRecords::SessionReceipts;
     std::variant<Rows, RootFileState, OxiExport::SmbListings> work;
     OxiExport::SmbCursor cursor;
-    unsigned root_index = 0, pending = 0;
+    RecordingFiles files;
+    unsigned pending = 0;
     explicit SmbInventory(const SmbProfile &owner) : MonthlyTarget(owner.id), profile(owner) {}
 
     Rows &monthly_rows() override { return std::get<Rows>(work); }

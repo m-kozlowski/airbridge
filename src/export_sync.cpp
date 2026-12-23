@@ -561,7 +561,7 @@ struct BacklogEntry {
     static constexpr unsigned PerWord = 4;
     static constexpr unsigned Words = receipt_columns.count ? (receipt_columns.count + PerWord - 1) / PerWord : 1;
     static constexpr unsigned FileMask = 15, ReceiptMask = 7;
-    static_assert(EdfCatalog::SESSION_FILE_COUNT * 2 <= FileMask);
+    static_assert(RecordingFiles::PerSession <= FileMask);
     static_assert(unsigned(Receipt::Unknown) == 0 && unsigned(Receipt::Recording) <= ReceiptMask);
 
     uint16_t words[Words];
@@ -821,7 +821,7 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
             observed = true;
             uint8_t sidecars = 0;
             if (EdfCatalog::Sources::sidecar_count(storage, index, entry, observations, sidecars))
-                row.set_files(EdfCatalog::SESSION_FILE_COUNT + sidecars);
+                row.set_files(RecordingFiles::session_count(sidecars));
         }
         // Keep confirmed receipts while the recorder finishes its audit.
         if (!row.files()) target->fail(EdfCatalog::Sources::ready() ? "source_inventory_read" : nullptr);

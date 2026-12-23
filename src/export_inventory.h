@@ -4,6 +4,7 @@
 #include <string>
 
 #include "export_backend.h"
+#include "export_files.h"
 #include "export_month.h"
 
 namespace ExportSync::Worker {
