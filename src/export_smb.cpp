@@ -527,9 +527,9 @@ struct SmbTransfer final : TransferSteps {
     StorageSmbClient client;
     size_t buffer_size = 0;
     uint8_t *buffer = nullptr;
-    const bool single = request.kind == RequestKind::PostTherapy;
+    const bool single = request.scope() == SyncScope::Recording;
     const bool verifying = request.action == Action::Reconcile;
-    bool roots = request.kind != RequestKind::Oximetry;
+    bool roots = request.scope() != SyncScope::Supplement;
     uint32_t remaining = !roots ? 0 : single ? unsigned(request.entry.file_prefix[0] != 0) : catalog.entries;
     const uint32_t account = endpoint_hash(config);
 
@@ -710,8 +710,7 @@ struct SmbTransfer final : TransferSteps {
                 return false;
             }
         }
-        const Backlog completed = verifying || request.kind == RequestKind::Oximetry ||
-            request.kind == RequestKind::PostTherapy ? Backlog{} :
+        const Backlog completed = verifying || request.scope() != SyncScope::Full ? Backlog{} :
             completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
         portENTER_CRITICAL(&profile.state.mux);
         if (!verifying || status.files_uploaded) status.last_sync_epoch = epoch;
@@ -722,7 +721,7 @@ struct SmbTransfer final : TransferSteps {
         __atomic_store_n(&status.state, State::Idle, __ATOMIC_RELEASE);
         status.last_error[0] = 0;
         portEXIT_CRITICAL(&profile.state.mux);
-        if (!verifying && request.kind != RequestKind::Oximetry) {
+        if (!verifying && request.scope() != SyncScope::Supplement) {
             profile.state.roots_pending = 0;
             profile.state.roots_cached = completed.known;
             profile.state.roots_endpoint = endpoint_hash(config);

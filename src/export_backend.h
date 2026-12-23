@@ -96,7 +96,7 @@ struct TransferSlot {
     std::unique_ptr<TransferSteps> cursor;
     uint32_t started = 0, preparation = 0, paused_at = 0;
     uint64_t epoch = 0;
-    bool pending = false, supplement = false;
+    bool pending = false;
 };
 
 // Bind all publication fields and their lock as one unit. An adapter

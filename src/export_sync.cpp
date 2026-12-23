@@ -1017,12 +1017,12 @@ static void publish_run_outcome(const EngineAdapter &engine, const T &result, bo
 }
 
 static void record_backfill_outcome(const Request &request, bool success, bool interrupted,
-                                    bool supplement, const char *error) {
+                                    const char *error) {
     auto &work = coordinator.backfill[size_t(request.engine)];
     const auto &engine = *engine_adapter(request.engine);
     const auto settings = engine.settings();
     if (!settings.automatic || !settings.enabled || settings.revision != request.config_revision) return;
-    work.completed(engine.schedule, request, success, interrupted, supplement, error, millis());
+    work.completed(engine.schedule, request, success, interrupted, error, millis());
     if (!success && !interrupted && !work.transfer.blocked && (work.pending || work.retry_oximetry) && work.transfer.delay_ms)
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Backfill deferred %lus: %s\n",
                   engine_name(engine.id), (unsigned long)(work.transfer.delay_ms / 1000), error);
@@ -1080,7 +1080,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     portENTER_CRITICAL(engine.published.mux);
     result = status;
     portEXIT_CRITICAL(engine.published.mux);
-    record_backfill_outcome(request, success, run_interrupted(context), slot.supplement, result.last_error);
+    record_backfill_outcome(request, success, run_interrupted(context), result.last_error);
     const bool retry_pending = retry && retry->job.pending;
     if (!success && !run_interrupted(context) && result.state == State::Error &&
         !(retry_pending && retry->job.deferred))
@@ -1548,7 +1548,7 @@ struct Dispatcher {
                 slot.cursor->release_transport();
                 slot.cursor.reset();
                 adapter.set_state(State::Idle);
-                record_backfill_outcome(request, false, true, slot.supplement, "");
+                record_backfill_outcome(request, false, true, "");
             }
             if (!adapter.schedule.retry_pending()) export_progress[size_t(request.engine)].active = false;
             settle_request(request);

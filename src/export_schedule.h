@@ -62,6 +62,8 @@ struct Operations {
 // Next commits a cursor advance. Paused repeats only the unfinished step.
 enum class Step : uint8_t { Next, Paused, Done, Failed };
 
+enum class SyncScope : uint8_t { Full, Recording, Range, Supplement };
+
 struct Request {
     uint32_t mount;
     RequestKind kind;
@@ -75,6 +77,16 @@ struct Request {
     char from_day[9];
     char to_day[9];
     bool network_only;
+    bool retry_supplement;
+
+    SyncScope scope() const {
+        if (kind == RequestKind::Oximetry || (kind == RequestKind::Retry && retry_supplement))
+            return SyncScope::Supplement;
+        if (from_day[0] || to_day[0]) return SyncScope::Range;
+        if (kind == RequestKind::PostTherapy || entry.therapy_day[0] || entry.file_prefix[0])
+            return SyncScope::Recording;
+        return SyncScope::Full;
+    }
 };
 
 // Compare both admitted and newly due operations before consuming any
@@ -242,7 +254,7 @@ struct IdleBackfill {
     }
 
     void completed(const Schedule &policy, const Request &request, bool success,
-                   bool interrupted, bool supplement, const char *error, uint32_t now) {
+                   bool interrupted, const char *error, uint32_t now) {
         const bool maintenance = request.kind == RequestKind::Maintenance;
         if (maintenance && !policy.verification) {
             if (!interrupted && revision == request.config_revision) {
@@ -252,8 +264,7 @@ struct IdleBackfill {
             return;
         }
         if (!maintenance && request.action == Action::Reconcile) return;
-        const bool full = !maintenance && request.action == Action::Sync && request.kind != RequestKind::PostTherapy &&
-            request.kind != RequestKind::Oximetry && !request.entry.therapy_day[0] && !supplement;
+        const bool full = !maintenance && request.action == Action::Sync && request.scope() == SyncScope::Full;
         const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
         if (revision != request.config_revision) *this = {};
         revision = request.config_revision;

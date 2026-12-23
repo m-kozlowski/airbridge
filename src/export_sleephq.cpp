@@ -140,6 +140,7 @@ uint32_t prepare_sleephq_retry(const SleepHqProfile &profile, Request &request) 
         set_sleephq_retry(profile, SleepHqRetry::HeapCheckMs);
         return SleepHqRetry::HeapCheckMs;
     }
+    request.retry_supplement = job.supplement;
     copy_text(request.entry.therapy_day, sizeof(request.entry.therapy_day), job.therapy_day);
     copy_text(request.from_day, sizeof(request.from_day), job.from_day);
     copy_text(request.to_day, sizeof(request.to_day), job.to_day);
@@ -258,9 +259,7 @@ struct SleepHqTransfer final : TransferSteps {
     SleepHqSync::Progress progress{};
     SleepHqOximetry::Cursor ox_cursor{};
     SleepHqSync::BacklogChanges changes{};
-    const bool single_day;
-    const bool supplement = profile.state.retry.supplement;
-    const bool full_catalog = !supplement && !single_day && !request.from_day[0];
+    const SyncScope scope = request.scope();
     SleepHqSync::Run sync;
     const uint32_t account = SleepHqSync::account_hash(config);
     uint32_t remaining = catalog.entries;
@@ -269,16 +268,16 @@ struct SleepHqTransfer final : TransferSteps {
     char error[96]{};
     bool processing_pending = false, backlog_changed = false;
     enum class Phase { Resume, Catalog, Day, Oximetry };
-    Phase phase = single_day ? Phase::Day : supplement ? Phase::Oximetry :
+    Phase phase = scope == SyncScope::Recording ? Phase::Day : scope == SyncScope::Supplement ? Phase::Oximetry :
         request.action == Action::Repair ? Phase::Catalog : Phase::Resume;
 
     SleepHqTransfer(const SleepHqProfile &owner, TransferSlot &slot, const EdfCatalog::Status &index, uint32_t revision,
-                    const SleepHqSync::Config &settings, bool one_day)
+                    const SleepHqSync::Config &settings)
         : profile(owner), request(slot.request), run(slot.context), catalog(index), files_revision(revision),
-          config(settings), single_day(one_day),
-          sync(config, export_storage_access, &run, single_day ? nullptr : &receipts) {
+          config(settings),
+          sync(config, export_storage_access, &run, scope == SyncScope::Recording ? nullptr : &receipts) {
         run.transfer_progress = &progress;
-        if (single_day) copy_text(date, sizeof(date), request.entry.therapy_day);
+        if (scope == SyncScope::Recording) copy_text(date, sizeof(date), request.entry.therapy_day);
     }
 
     void release_transport() override { sync.release_transport(); }
@@ -293,13 +292,13 @@ struct SleepHqTransfer final : TransferSteps {
     }
 
     bool includes(const char *day) const {
-        if (single_day) return !strcmp(day, request.entry.therapy_day);
-        return full_catalog || (strcmp(day, request.from_day) >= 0 && strcmp(day, request.to_day) <= 0);
+        if (scope == SyncScope::Recording) return !strcmp(day, request.entry.therapy_day);
+        return scope == SyncScope::Full || (strcmp(day, request.from_day) >= 0 && strcmp(day, request.to_day) <= 0);
     }
 
     bool continue_after_date(bool ok) {
         if (ok) return true;
-        if (single_day && !strcmp(error, "day_not_found")) {
+        if (scope == SyncScope::Recording && !strcmp(error, "day_not_found")) {
             error[0] = 0;
             return true;
         }
@@ -366,7 +365,7 @@ struct SleepHqTransfer final : TransferSteps {
             if (ox) return ok ? Step::Done : Step::Failed;
             if (!continue_after_date(ok)) return Step::Failed;
             phase = Phase::Catalog;
-            return single_day ? Step::Done : Step::Next;
+            return scope == SyncScope::Recording ? Step::Done : Step::Next;
         }
         if (request.action != Action::Repair && skip_complete_month(remaining, first, request.engine,
                 account, catalog.generation, receipts)) {
@@ -428,23 +427,23 @@ struct SleepHqTransfer final : TransferSteps {
         }
 
         // A range repair proves only its selected days, never the global queue.
-        const Backlog completed = pending_dates || !full_catalog ? Backlog{} :
+        const Backlog completed = pending_dates || scope != SyncScope::Full ? Backlog{} :
             completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
         const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
         portENTER_CRITICAL(&profile.state.mux);
         status.last_sync_epoch = epoch;
         status.current_day[0] = 0;
-        if (!request.from_day[0] && !pending_dates) status.backlog = completed;
-        if (!single_day && (!request.from_day[0] || progress.failed_oximetry_files ||
+        if (scope != SyncScope::Range && !pending_dates) status.backlog = completed;
+        if (scope != SyncScope::Recording && (scope != SyncScope::Range || progress.failed_oximetry_files ||
             (status.failed_oximetry_files == 1 && includes(status.first_failed_oximetry_day)))) {
             status.failed_oximetry_files = progress.failed_oximetry_files;
             copy_text(status.first_failed_oximetry_day, sizeof(status.first_failed_oximetry_day),
                       progress.first_failed_oximetry_day);
         }
-        if (!supplement) {
+        if (scope != SyncScope::Supplement) {
             // A successful partial run can clear a warning only if it covered the sole affected date.
             const auto update_dates = [&](uint32_t &count, char (&first_day)[9], uint32_t found, const char *day) {
-                if (found || full_catalog || (count == 1 && includes(first_day))) {
+                if (found || scope == SyncScope::Full || (count == 1 && includes(first_day))) {
                     count = found;
                     copy_text(first_day, sizeof(first_day), day);
                 }
@@ -486,13 +485,10 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     retry.deferred = false;
     retry.selecting = false;
     retry.action = request.action;
-    retry.supplement = request.kind == RequestKind::Oximetry ||
-        (request.kind == RequestKind::Retry && retry.supplement);
-    slot.supplement = retry.supplement;
+    retry.supplement = request.scope() == SyncScope::Supplement;
     copy_text(retry.from_day, sizeof(retry.from_day), request.from_day);
     copy_text(retry.to_day, sizeof(retry.to_day), request.to_day);
-    const bool single_day = request.kind == RequestKind::PostTherapy ||
-        (request.kind == RequestKind::Retry && request.entry.therapy_day[0]);
+    const bool single_day = request.scope() == SyncScope::Recording;
     copy_text(retry.therapy_day, sizeof(retry.therapy_day),
               single_day ? request.entry.therapy_day : "");
     set_sleephq_retry(profile);
@@ -526,7 +522,7 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     run.operation.should_abort = run_aborted;
     run.operation.ctx = &run;
 
-    slot.cursor.reset(new (std::nothrow) SleepHqTransfer(profile, slot, catalog, files_revision, config, single_day));
+    slot.cursor.reset(new (std::nothrow) SleepHqTransfer(profile, slot, catalog, files_revision, config));
     if (slot.cursor) return true;
     sleephq_failed(profile, "allocation_failed");
     return false;
