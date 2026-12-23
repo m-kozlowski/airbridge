@@ -198,6 +198,7 @@ struct SleepHqRetry {
     uint32_t config_revision;
     uint32_t due_ms;
     uint8_t attempt;
+    const char *delay_source;
     bool waiting_for_heap;
     bool pending;
     bool blocked;
@@ -1374,8 +1375,12 @@ static uint32_t export_retry_delay(uint8_t attempt) {
     return delays[attempt < 3 ? attempt : 2];
 }
 
-static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt, uint32_t retry_after_ms) {
-    if (retry_after_ms && !strcmp(error, "http_429")) return retry_after_ms;
+static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt, uint32_t retry_after_ms,
+                                    const char **source = nullptr) {
+    if (retry_after_ms && !strcmp(error, "http_429")) {
+        if (source) *source = "Retry-After";
+        return retry_after_ms;
+    }
     bool retryable = false;
     if (strncmp(error, "http_", 5) == 0) {
         unsigned code = 0;
@@ -1397,6 +1402,7 @@ static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt, uint32_t
         for (const char *value : transient)
             if (strcmp(error, value) == 0) { retryable = true; break; }
     }
+    if (source) *source = retryable ? "backoff" : "none";
     return retryable ? export_retry_delay(attempt) : 0;
 }
 
@@ -1431,8 +1437,9 @@ static void reset_sleephq_retry(uint32_t revision) {
 static void sleephq_failed(const char *error, const SleepHqSync::Progress &progress = {},
                            const char *request = "", uint32_t retry_after_ms = 0) {
     sleephq_retry.waiting_for_heap = !strcmp(error, "tls_heap_guard");
-    const uint32_t delay_ms = sleephq_retry.waiting_for_heap
-        ? SleepHqRetry::HeapCheckMs : sleephq_retry_delay(error, sleephq_retry.attempt, retry_after_ms);
+    sleephq_retry.delay_source = "tls_heap";
+    const uint32_t delay_ms = sleephq_retry.waiting_for_heap ? SleepHqRetry::HeapCheckMs :
+        sleephq_retry_delay(error, sleephq_retry.attempt, retry_after_ms, &sleephq_retry.delay_source);
     if (delay_ms && !sleephq_retry.waiting_for_heap && sleephq_retry.attempt < UINT8_MAX)
         ++sleephq_retry.attempt;
     sleephq_retry.blocked = !delay_ms;
@@ -1442,12 +1449,16 @@ static void sleephq_failed(const char *error, const SleepHqSync::Progress &progr
                              delay_ms ? "retry_backoff" : "failed", delay_ms != 0);
     set_sleephq_state(State::Error, error);
     set_sleephq_retry(delay_ms);
-    Log::logf(CAT_EXPORT, delay_ms ? LOG_WARN : LOG_ERROR,
-              "[SLEEPHQ] Sync %s: %s phase=%s import=%lu retry=%lus request=%s file=%s\n",
-              sleephq_retry.waiting_for_heap ? "deferred" : "failed", error,
+    const auto level = delay_ms ? LOG_WARN : LOG_ERROR;
+    Log::logf(CAT_EXPORT, level, "[SLEEPHQ] Sync %s: %s\n",
+              sleephq_retry.waiting_for_heap ? "deferred" : "failed", error);
+    Log::logf(CAT_EXPORT, level, "[SLEEPHQ] day=%s phase=%s import=%lu retry=%lus source=%s attempt=%u\n",
+              progress.current_day[0] ? progress.current_day : "-",
               progress.phase ? progress.phase : "admission",
               (unsigned long)progress.import_id, (unsigned long)(delay_ms / 1000),
-              request[0] ? request : "-", progress.file[0] ? progress.file : "-");
+              sleephq_retry.delay_source, unsigned(sleephq_retry.attempt));
+    if (*request) Log::logf(CAT_EXPORT, level, "[SLEEPHQ] request=%s\n", request);
+    if (progress.file[0]) Log::logf(CAT_EXPORT, level, "[SLEEPHQ] file=%s\n", progress.file);
 }
 
 static time_t ox_deadline = 0;
@@ -1589,10 +1600,13 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     };
     char first_failed_day[9]{}, first_invalid_day[9]{};
     bool processing_pending = false;
-    uint32_t failed_days = 0, invalid_journals = 0;
+    uint32_t confirmed_days = 0, failed_days = 0, invalid_journals = 0;
     auto continue_after_date = [&](bool ok) {
         if (ok) {
-            if (changes.day_confirmed) sleephq_retry.attempt = 0;
+            if (changes.day_confirmed) {
+                ++confirmed_days;
+                sleephq_retry.attempt = 0;
+            }
             return true;
         }
         if (single_day && !strcmp(error, "day_not_found")) {
@@ -1691,6 +1705,10 @@ static bool run_sleephq(const Request &request, RunContext &run) {
         if (run_interrupted(run)) set_sleephq_state(State::Idle);
         else sleephq_failed(error[0] ? error : "sleephq_sync_failed",
                             progress, sync.last_request(), sync.retry_after_ms());
+        Log::logf(CAT_EXPORT, run.storage_yielded ? LOG_DEBUG : LOG_INFO,
+                  "[SLEEPHQ] Partial days=%u uploaded=%u attached=%u present=%u bytes=%llu\n",
+                  confirmed_days, progress.files_uploaded, progress.files_attached,
+                  progress.files_skipped, (unsigned long long)progress.bytes_uploaded);
         run.sleephq_progress = nullptr;
         return false;
     }
@@ -2332,12 +2350,16 @@ static RunResult run_logged(const Request &request,
         return RunResult::Finished;
     }
     const uint32_t started = millis();
-    Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync started reason=%s wait=%lums\n", name,
+    char retry[48] = {};
+    if (request.kind == RequestKind::Retry && request.engine == Engine::SleepHq && sleephq_retry.delay_source)
+        snprintf(retry, sizeof(retry), " attempt=%u source=%s",
+                 unsigned(sleephq_retry.attempt), sleephq_retry.delay_source);
+    Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync started reason=%s%s wait=%lums\n", name,
               request.action == Action::Repair ? "repair" : request.kind == RequestKind::Retry ? "retry" :
               request.kind == RequestKind::PostTherapy ? "post_therapy" :
               request.kind == RequestKind::Oximetry ? "oximetry" :
               request.kind == RequestKind::IdleBackfill ? "idle_backfill" : "manual",
-              (unsigned long)(started - request.queued_ms));
+              retry, (unsigned long)(started - request.queued_ms));
     RunContext context = {};
     context.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
     context.generation = request.generation;
@@ -2386,15 +2408,16 @@ static RunResult run_logged(const Request &request,
     } else if (result.state == State::Disabled) {
         Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync skipped: disabled\n", name);
     } else {
-        char reused[64];
-        if constexpr (std::is_same<T, SleepHqStatus>::value)
-            snprintf(reused, sizeof(reused), "attached=%u present=%u", result.files_attached, result.files_skipped);
-        else
-            snprintf(reused, sizeof(reused), "skipped=%u", result.files_skipped);
-        Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[%s] Sync complete uploaded=%u %s bytes=%llu elapsed=%ums\n",
-                  name, result.files_uploaded, reused,
-                  (unsigned long long)result.bytes_uploaded, (unsigned)(millis() - started));
+        const unsigned elapsed = millis() - started;
+        if constexpr (std::is_same<T, SleepHqStatus>::value) {
+            Log::logf(CAT_EXPORT, LOG_INFO,
+                      "[%s] Sync complete uploaded=%u attached=%u present=%u bytes=%llu ms=%u\n",
+                      name, result.files_uploaded, result.files_attached, result.files_skipped,
+                      (unsigned long long)result.bytes_uploaded, elapsed);
+        } else {
+            Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync complete uploaded=%u skipped=%u bytes=%llu elapsed=%ums\n",
+                      name, result.files_uploaded, result.files_skipped, (unsigned long long)result.bytes_uploaded, elapsed);
+        }
     }
     Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Worker stack minimum free=%u/%u bytes\n",
               name, (unsigned)uxTaskGetStackHighWaterMark(nullptr),
