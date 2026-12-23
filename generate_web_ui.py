@@ -120,7 +120,7 @@ def fill_config_sections(html, source, catalogs=None, themes=None):
         if not row.strip() or row.strip() in ('#if AB_WIREGUARD_ENABLED', '#endif'):
             continue
         match = re.fullmatch(
-            r'\s*KV_(\w+)\("([^"]+)", "[^"]+", [\w.]+, '
+            r'\s*KV_(?:OXI_)?(\w+)\("([^"]+)", "[^"]+", [\w.]+, '
             r'(?:"(?:\\.|[^"\\])*"|[^,]+), (\w+)(.*?)\),\s*', row)
         if not match:
             raise ValueError(f'unsupported config field: {row}')

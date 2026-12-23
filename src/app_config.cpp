@@ -21,7 +21,8 @@
 static Preferences prefs;
 static AirBridgeConfig cfg;
 static uint32_t config_revision = 0;
-static uint32_t section_revisions[static_cast<size_t>(Config::Section::Vpn) + 1] = {};
+static uint32_t section_revisions[static_cast<size_t>(Config::Section::Count)] = {};
+static uint32_t selection_revisions[static_cast<size_t>(Config::Section::Count)] = {};
 static_assert(sizeof(section_revisions) / sizeof(*section_revisions) <= 32, "Config wake mask is too small");
 static bool onboarding_done = false;
 static bool onboarding_stored = false;
@@ -64,6 +65,7 @@ struct KVEntry {
     } initial;
     bool sensitive;
     Config::Section section;
+    bool selection = false;
 };
 
 #define KV_STR(k, n, f, d, s) {k, n, KVEntry::STR, &cfg.f, {d}, false, Config::Section::s}
@@ -75,6 +77,8 @@ struct KVEntry {
 #define KV_LANGUAGE(k, n, f, d, s) KV_STR(k, n, f, d, s)
 #define KV_THEME(k, n, f, d, s) KV_STR(k, n, f, d, s)
 #define KV_BOOL(k, n, f, d, s, ...) {k, n, KVEntry::BOOL, &cfg.f, {uint32_t(d)}, false, Config::Section::s}
+#define KV_OXI_STR(k, n, f, d, s) {k, n, KVEntry::STR, &cfg.f, {d}, false, Config::Section::s, true}
+#define KV_OXI_BOOL(k, n, f, d, s, ...) {k, n, KVEntry::BOOL, &cfg.f, {uint32_t(d)}, false, Config::Section::s, true}
 #define KV_WG_MODE(k, n, f, d, s, ...) {k, n, KVEntry::WG_MODE, &cfg.f, {uint32_t(d)}, false, Config::Section::s}
 
 static const KVEntry kv_table[] = {
@@ -117,8 +121,8 @@ static const KVEntry kv_table[] = {
     KV_SECRET("sleephq_client_secret", "shq_secret", sleephq_client_secret, "", SleepHq),
     KV_STR("sleephq_team_id", "shq_team", sleephq_team_id, "", SleepHq),
     KV_STR("sleephq_device_id", "shq_device", sleephq_device_id, "", SleepHq),
-    KV_BOOL("sleephq_prefer_bin", "shq_bin", sleephq_prefer_bin, false, SleepHq, "0=CSV", "1=BIN"),
-    KV_STR("sleephq_oximetry_source", "shq_oxi", sleephq_oximetry_source, "", SleepHq),
+    KV_OXI_BOOL("sleephq_prefer_bin", "shq_bin", sleephq_prefer_bin, false, SleepHq, "0=CSV", "1=BIN"),
+    KV_OXI_STR("sleephq_oximetry_source", "shq_oxi", sleephq_oximetry_source, "", SleepHq),
 #if AB_WIREGUARD_ENABLED
     KV_WG_MODE("wg_mode", "wg_mode", wireguard.mode, 0, Vpn, "off=Off", "away=Away from home Wi-Fi", "always=Always"),
     KV_STR("wg_home", "wg_home", wireguard.home_ssids, "", Vpn),
@@ -494,6 +498,10 @@ uint32_t Config::revision(Section section) {
         &section_revisions[static_cast<size_t>(section)], __ATOMIC_ACQUIRE);
 }
 
+uint32_t Config::selection_revision(Section section) {
+    return __atomic_load_n(&selection_revisions[static_cast<size_t>(section)], __ATOMIC_ACQUIRE);
+}
+
 void Config::reset_defaults() {
     Guard guard;
     prefs.clear();
@@ -573,11 +581,7 @@ bool Config::set_value(const char *key, const char *value) {
             if (strcmp(value, tag) == 0) supported = true;
         if (!supported) return false;
     }
-    if (!strcasecmp(key, "sleephq_oximetry_source") && *value) {
-        std::string_view id(value);
-        if (id.substr(0, 5) == "ring:") id.remove_prefix(5);
-        if (!O2Ring::valid_source(id)) return false;
-    } else if (strcasecmp(key, "auth_whitelist") == 0) {
+    if (strcasecmp(key, "auth_whitelist") == 0) {
         if (!aircannect::valid_auth_whitelist(value)) return false;
     } else if (strcasecmp(key, "syslog_host") == 0 && *value) {
         in_addr address;
@@ -596,6 +600,11 @@ bool Config::set_value(const char *key, const char *value) {
             bool changed = false;
             switch (entry.type) {
             case KVEntry::STR:
+                if (entry.selection && *value) {
+                    std::string_view id(value);
+                    if (id.substr(0, 5) == "ring:") id.remove_prefix(5);
+                    if (!O2Ring::valid_source(id)) return false;
+                }
                 changed = *(String*)entry.ptr != value;
                 *(String*)entry.ptr = value;
                 break;
@@ -623,11 +632,9 @@ bool Config::set_value(const char *key, const char *value) {
 #endif
             }
             if (changed) {
-                // Keep both fields in the public SleepHQ section. Only
-                // the supplemental file selection depends on them.
-                const Section scope = entry.ptr == &cfg.sleephq_prefer_bin ||
-                    entry.ptr == &cfg.sleephq_oximetry_source ? Section::SleepHqOximetry : entry.section;
-                __atomic_add_fetch(&section_revisions[static_cast<size_t>(scope)], 1, __ATOMIC_RELEASE);
+                // Changing the selected recordings preserves the connection and CPAP receipts.
+                auto &revisions = entry.selection ? selection_revisions : section_revisions;
+                __atomic_add_fetch(&revisions[static_cast<size_t>(entry.section)], 1, __ATOMIC_RELEASE);
                 TaskCoordination::settings_changed(entry.section);
             }
             return true;

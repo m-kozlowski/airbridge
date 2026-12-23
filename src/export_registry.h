@@ -129,7 +129,8 @@ constexpr bool valid_registry() {
     for (size_t i = 0; i < size_t(Engine::Count); ++i) {
         if (size_t(engines[i].id) != i || !engines[i].valid()) return false;
         for (size_t j = 0; j < i; ++j)
-            if (&engines[i].published.value == &engines[j].published.value) return false;
+            if (&engines[i].published.value == &engines[j].published.value ||
+                engines[i].section == engines[j].section) return false;
     }
     return true;
 }
