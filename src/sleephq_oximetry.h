@@ -23,7 +23,7 @@ struct Cursor {
     uint64_t archive = 0;
     uint32_t version = 0, files = 0, generation = 0;
     unsigned date_index = 0;
-    bool complete = true, full = false, overflow = false, restored = false;
+    bool complete = true, full = false, restored = false;
 };
 using Visit = std::function<VisitResult(const OxiExport::File &)>;
 using Downloads = std::function<bool(const char *)>;

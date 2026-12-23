@@ -111,8 +111,9 @@ public:
     void release_pages(V6::UtcIndex::Cursor &cursor);
     // Resume with the last returned original. Order matches the export
     // receipts: source ascending, folder date descending, filename ascending.
+    // Stop before crossing a source that still has older dates to visit.
     Lookup after(const SdStorage::Session &sd, V6::RecordingRow &key, ReportOximetry::Original &out,
-                 uint32_t first = 0, uint32_t last = UINT32_MAX);
+                 uint32_t first = 0, uint32_t last = UINT32_MAX, const char *through_source = nullptr);
     Lookup in_day(const SdStorage::Session &sd, const OxiExport::Day &day,
                   V6::RecordingRow &key, ReportOximetry::Original &out);
     Lookup overlap(const SdStorage::Session &sd, V6::UtcIndex::Cursor &cursor, int64_t from, int64_t to,

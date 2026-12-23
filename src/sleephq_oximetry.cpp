@@ -144,9 +144,9 @@ struct Receipts {
         const auto receipt = OxiExport::read(sd, account + "/ox/" + path + ".done", saved, &records);
         if (receipt == OxiExport::Read::Error) return nullptr;
         auto &d = cache[slot++ % 4];
-        bool force=progress.full;
         OxiExport::Day candidate{}; strcpy(candidate.source,o.source);
         candidate.date=strtoul(std::string(day(o)).c_str(),nullptr,10);
+        bool force=progress.full || progress.in_range(candidate.date);
         for (unsigned i=0; i<progress.count; ++i) force |= progress.days[i]==candidate;
         d = {Folder(o), rev, !force && rev && receipt == OxiExport::Read::Ok && saved == rev};
         return &d;
@@ -321,14 +321,17 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         // Neither restrict it to the saved dates nor replace their checkpoint.
         if (*from) progress.checkpoint.policy = policy_key;
         else progress.begin(sd,account,policy_key);
-        if (!progress.full && !progress.count) return !stop();
+        if (!progress.full && !progress.count && !progress.pending_from) return !stop();
         // A newly resolved source can select older recordings, too.
         if (pref != "auto" && !*progress.checkpoint.device) progress.full = true;
         if (!catalog.open(sd,id)) return false;
-        // Decide before the first local yield replaces the cursor's identity.
+        // A count during a network wait can replace the pending dates
+        // even for the same archive. The saved ordinal belongs to the
+        // original checkpoint, whose CRC stays intact until finish().
         work->restore = resume && resume->archive == id.id && resume->version == id.version &&
             resume->files == files && resume->generation == progress.generation &&
-            resume->checkpoint && resume->checkpoint->policy == policy_key;
+            resume->checkpoint && resume->checkpoint->policy == policy_key &&
+            (progress.full || resume->checkpoint->crc == progress.checkpoint.crc);
     }
     if (progress.view) {
         if (!progress.full) {
@@ -349,10 +352,12 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                 }
                 work->utc = {};
             }
-            std::sort(progress.days,progress.days+progress.count,[](const auto &a,const auto &b) {
-                const auto order=strcmp(a.source,b.source);
-                return order ? order<0 : a.date>b.date;
-            });
+            if (progress.count > 1) {
+                std::sort(progress.days,progress.days+progress.count,[](const auto &a,const auto &b) {
+                    const auto order=strcmp(a.source,b.source);
+                    return order ? order<0 : a.date>b.date;
+                });
+            }
         }
         progress.release_changes();
     }
@@ -406,7 +411,6 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     if (restoring) {
         key = resume->before;
         progress.checkpoint = *resume->checkpoint;
-        progress.overflow = resume->overflow;
         date_index = resume->date_index;
         complete = resume->complete;
     }
@@ -425,13 +429,16 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                 work->before = key;
                 work->before_index = date_index;
                 auto got = Lookup::Missing;
+                // Keep the full walk's overlap precedence. For each source,
+                // visit the recent range before its older individual dates.
+                const auto *older = date_index < progress.count ? &progress.days[date_index] : nullptr;
                 if (progress.full) got = catalog.after(sd,key,c,first,last);
-                else if (date_index < progress.count) {
-                    const auto &d = progress.days[date_index];
-                    got = catalog.in_day(sd,d,key,c);
+                else if (progress.pending_from)
+                    got = catalog.after(sd,key,c,progress.pending_from,UINT32_MAX,older ? older->source : nullptr);
+                if (got == Lookup::Missing && older) {
+                    got = catalog.in_day(sd,*older,key,c);
                     if (got == Lookup::Missing) {
                         ++date_index;
-                        key = {};
                         continue;
                     }
                 }
@@ -470,7 +477,6 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                     resume->date_index = work->before_index;
                     resume->complete = complete;
                     *resume->checkpoint = progress.checkpoint;
-                    resume->overflow = progress.overflow;
                     resume->full = progress.full;
                     resume->generation = progress.generation;
                     resume->archive = id.id;

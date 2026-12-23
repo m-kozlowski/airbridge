@@ -143,7 +143,7 @@ inline bool inspect(const Session &sd, const std::string &source, const std::str
 // or damaging this checkpoint costs a full inventory, never a lost upload.
 struct Progress {
     static constexpr unsigned Pending = 16, Days = 32;
-    static constexpr uint32_t SmbPolicy = 1; // An overflow entry includes all sources from its date onward.
+    static constexpr uint32_t SmbPolicy = 1;
     struct Checkpoint {
         uint32_t magic = 0, policy = 0;
         uint64_t archive = 0;
@@ -157,7 +157,8 @@ struct Progress {
     uint64_t archive = 0;
     uint32_t generation = 0;
     unsigned count = 0;
-    bool full = true, ready = false, overflow = false;
+    uint32_t pending_from = 0;
+    bool full = true, ready = false;
 
     ~Progress() { aircannect::Memory::free(view); aircannect::Memory::free(days); }
     void release_changes() {
@@ -166,30 +167,30 @@ struct Progress {
         if (full) {
             aircannect::Memory::free(days);
             days = nullptr;
-            count = 0;
+            count = pending_from = 0;
         }
     }
+    bool in_range(uint32_t date) const { return pending_from && date >= pending_from; }
     void add(const Day &day) {
+        if (in_range(day.date)) return;
         for (unsigned i=0; i<count; ++i) if (days[i]==day) return;
         if (count==Days) { full=true; return; }
         auto *next = static_cast<Day *>(aircannect::Memory::realloc_large(days, (count+1)*sizeof(Day)));
         if (!next) { full=true; return; }
         days=next; days[count++]=day;
     }
-    void pending(const Day &day) {
-        for (unsigned i=0; i<checkpoint.count; ++i) if (checkpoint.pending[i]==day) return;
-        if (checkpoint.count==Pending) { overflow=true; return; }
-        checkpoint.pending[checkpoint.count++]=day;
+    void pending(Day day) {
+        // Keep the oldest exceptions exact regardless of traversal order.
+        // A full list folds the two newest dates into one all-source range.
+        for (unsigned i=0; i<checkpoint.count; ++i) {
+            auto &saved = checkpoint.pending[i];
+            if (saved==day) return;
+            if (day.date < saved.date) std::swap(day, saved);
+        }
+        if (checkpoint.count==Pending) checkpoint.pending[Pending-1].source[0] = 0;
+        else checkpoint.pending[checkpoint.count++] = day;
     }
-    void pending_smb(const Day &day) {
-        // Keep isolated dates exact, including an old BIN still missing its CSV.
-        // On overflow the last slot covers every source from its date onward.
-        if (checkpoint.count < Pending) { pending(day); return; }
-        auto &tail = checkpoint.pending[Pending-1];
-        tail.source[0] = 0;
-        tail.date = std::min(tail.date,day.date);
-    }
-    void begin(const Session &sd,const std::string &account,uint32_t policy,uint32_t *pending_from = nullptr) {
+    void begin(const Session &sd,const std::string &account,uint32_t policy) {
         release_changes();
         view=static_cast<View *>(aircannect::Memory::alloc_large(sizeof(View)));
         if (view) new(view) View{};
@@ -202,11 +203,13 @@ struct Progress {
         full=!ready || !valid || checkpoint.archive!=archive ||
             checkpoint.generation<view->changes.floor || checkpoint.generation>generation;
         if (!full) {
+            const auto &last = checkpoint.pending[Pending-1];
+            pending_from = checkpoint.count==Pending && !last.source[0] ? last.date : 0;
             for (unsigned i=0; i<checkpoint.count; ++i) {
                 const auto &d=checkpoint.pending[i];
                 if (d.date<10000000 || d.date>99999999) { full=true; break; }
-                if (pending_from && !d.source[0] && i==Pending-1) *pending_from=d.date;
-                else if (memchr(d.source,0,sizeof(d.source)) && O2Ring::valid_source(d.source)) add(d);
+                if (pending_from && i==Pending-1) break;
+                if (memchr(d.source,0,sizeof(d.source)) && O2Ring::valid_source(d.source)) add(d);
                 else { full=true; break; }
             }
             for (unsigned i=0; i<view->changes.count; ++i) {
@@ -214,13 +217,13 @@ struct Progress {
                 if (e.generation>checkpoint.generation) add(e.day);
             }
         }
-        if (full) { count=0; checkpoint.device[0]=0; if (pending_from) *pending_from=0; }
+        if (full) { count=pending_from=0; checkpoint.device[0]=0; }
         checkpoint.count=0;
         checkpoint.policy=policy;
     }
-    bool finish(const Session &sd,const std::string &account,bool already_counted, bool pending_changed = false) {
-        if (already_counted || !ready || overflow ||
-            (!full && !count && !pending_changed && checkpoint.generation==generation)) return true;
+    bool finish(const Session &sd,const std::string &account,bool already_counted) {
+        if (already_counted || !ready ||
+            (!full && !count && !pending_from && checkpoint.generation==generation)) return true;
         View now;
         if (!changes(now) || now.archive!=archive || now.generation!=generation) return false;
         checkpoint.magic=0x3158504f;
@@ -248,7 +251,7 @@ struct SmbCursor {
         void operator()(Work *p) const { p->~Work(); aircannect::Memory::free(p); }
     };
     std::unique_ptr<Work,Free> progress;
-    uint32_t pending_from = 0, date = 0;
+    uint32_t date = 0;
     unsigned index = 0;
     size_t source = 0;
 };
@@ -261,14 +264,13 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
     SmbCursor local;
     auto &cursor = resume ? *resume : local;
     auto &progress = cursor.progress;
-    auto &pending_from = cursor.pending_from;
     if (!progress) {
         using Work = SmbCursor::Work;
         auto *mem=aircannect::Memory::alloc_large(sizeof(Work),sizeof(Work)<=4096);
         if (!mem) return false;
         progress.reset(new(mem) Work{});
         if (!verify_remote) {
-            progress->begin(sd,account,Progress::SmbPolicy,&pending_from);
+            progress->begin(sd,account,Progress::SmbPolicy);
             progress->release_changes();
         }
     }
@@ -322,7 +324,7 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             if (!visit(f)) return false;
             if (!check_only && (!save(sd,path,f.stamp,&receipts) || !receipts.finish())) return false;
         }
-        if (!complete || unsent) progress->pending_smb(day);
+        if (!complete || unsent) progress->pending(day);
         if (saved) saved->files.count = 0;
         progress->file = 0;
         complete = true;
@@ -335,12 +337,10 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
                 const int order=strcmp(a.source,b.source);
                 return order ? order<0 : a.date<b.date;
             });
-        for (auto &i=cursor.index; i<progress->count; ++i) {
-            const auto &day=progress->days[i];
-            if (pending_from && day.date >= pending_from) continue;
-            if (!walk_day(day)) return false;
-        }
+        for (auto &i=cursor.index; i<progress->count; ++i)
+            if (!walk_day(progress->days[i])) return false;
     }
+    const auto pending_from = progress->pending_from;
     if (progress->full || pending_from) {
         Items<Name> sources;
         if (!list_names(sources, saved ? &saved->sources : nullptr, [&] {
@@ -361,6 +361,6 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
     }
     if (verify_remote) return !stop();
     const bool already_counted = check_only && !progress->full && progress->checkpoint.generation==progress->generation;
-    return !stop() && progress->finish(sd,account,already_counted,pending_from!=0);
+    return !stop() && progress->finish(sd,account,already_counted);
 }
 }

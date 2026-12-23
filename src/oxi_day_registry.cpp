@@ -646,8 +646,10 @@ bool ExportCatalog::resolve(fs::FS &fs, const V6::Interval &v, Original &out) {
 }
 
 ExportCatalog::Lookup ExportCatalog::after(const Session &sd, V6::RecordingRow &key, Original &out,
-                                         uint32_t first, uint32_t last) {
+                                          uint32_t first, uint32_t last, const char *through_source) {
     if (!paths_.generation) return Lookup::Missing;
+    if (through_source && key.folder_date < first && !strcmp(key.source, through_source))
+        return Lookup::Missing;
     if (!ensure_pages()) return Lookup::Error;
     Lookup result = Lookup::Error;
     const bool ok = sd.run([&](fs::FS &fs) {
@@ -658,7 +660,7 @@ ExportCatalog::Lookup ExportCatalog::after(const Session &sd, V6::RecordingRow &
                 return result == Lookup::Found;
             };
             bool found = false;
-            if (*key.source) {
+            if (*key.source && key.folder_date >= first) {
                 if (seek(false) && !strcmp(row.source,key.source) && row.folder_date == key.folder_date) found = true;
                 if (result == Lookup::Error) return false;
                 if (!found && key.folder_date > first) {
@@ -672,6 +674,10 @@ ExportCatalog::Lookup ExportCatalog::after(const Session &sd, V6::RecordingRow &
             while (!found) {
                 row.folder_date = UINT32_MAX;
                 if (!seek(false)) return result == Lookup::Missing;
+                if (through_source && strcmp(row.source, through_source) > 0) {
+                    result = Lookup::Missing;
+                    return true;
+                }
                 const auto next_source = row;
                 row.folder_date = last == UINT32_MAX ? last : last+1;
                 row.filename[0] = 0;
