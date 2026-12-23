@@ -449,12 +449,15 @@ struct SupplementQueue {
     uint32_t pending[Count]{}, generation[Count]{}, selection[Count]{}, deadline[Count]{};
     bool sent[Count]{};
 
-    bool unseen(const EngineAdapter &engine) const {
+    bool unseen(const EngineAdapter &engine, Step inventory) const {
         const auto i = size_t(engine.id);
-        return selection[i] != Config::selection_revision(engine.section) ||
+        if (selection[i] != Config::selection_revision(engine.section) ||
             (deadline[i] && time(nullptr) >= deadline[i]) ||
-            observed[i] != engine.schedule.supplement() ||
-            (engine.inventory_current && !engine.inventory_current(published_backlog(engine)));
+            observed[i] != engine.schedule.supplement()) return true;
+        // A paused or failed count can leave an old snapshot. Only a
+        // change to the batch itself should interrupt a peer again.
+        return inventory == Step::Done && engine.inventory_current &&
+            !engine.inventory_current(published_backlog(engine));
     }
 
     bool changed(InventoryPlan plan = InventoryPlan()) {
@@ -522,7 +525,7 @@ static bool take_supplement(Request &request, uint32_t &wait_ms, InventoryPlan p
         const auto config = settings.revision;
         if (!settings.scheduled() || !work.allows(engine.schedule, RequestKind::Supplement, config)) continue;
         if (!work.ready(config) || !work.transfer.due(millis(), wait_ms)) continue;
-        if (work.recount || (work.inventory == Step::Done && supplements.unseen(engine))) {
+        if (work.recount || supplements.unseen(engine, work.inventory)) {
             if (recount) {
                 work.recount = true;
                 *recount = true;
