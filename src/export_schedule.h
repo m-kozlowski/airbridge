@@ -30,6 +30,32 @@ struct Operation {
     uint32_t interval_ms = 0;
     bool network_only = action == Action::Check;
 
+    // Only the startup schedule retries a connection check. A Retry
+    // request restores a transfer, never a check or maintenance run.
+    constexpr bool valid() const {
+        const bool maintenance = reason == RequestKind::Maintenance;
+        if (maintenance != (interval_ms != 0) || maintenance != (priority == Priority::Maintenance)) return false;
+        if (accepts_range && (action == Action::Check || action == Action::Reconcile ||
+                              (reason != RequestKind::Manual && reason != RequestKind::Retry))) return false;
+        switch (reason) {
+            case RequestKind::Startup:
+                return action == Action::Check && network_only;
+            case RequestKind::Manual:
+                return action == Action::Sync || action == Action::Repair || action == Action::Reconcile ||
+                       (action == Action::Check && network_only);
+            case RequestKind::Retry:
+                return action == Action::Sync || action == Action::Repair;
+            case RequestKind::Maintenance:
+                return preemptible && (action == Action::Sync || action == Action::Reconcile);
+            case RequestKind::PostTherapy:
+            case RequestKind::Oximetry:
+                return action == Action::Sync && !network_only;
+            case RequestKind::IdleBackfill:
+                return action == Action::Sync;
+        }
+        return false;
+    }
+
     // Both operations must allow sharing to alternate at equal priority.
     // The active protocol can still veto a switch until its next checkpoint.
     constexpr bool yields_to(const Operation &incoming) const {

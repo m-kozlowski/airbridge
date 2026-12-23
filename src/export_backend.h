@@ -172,35 +172,38 @@ struct EngineAdapter {
     }
 
     constexpr bool valid() const {
-        const auto check = supports(Action::Check) || supports(Action::Check, RequestKind::Startup);
-        bool transfer = false;
-        bool delay = supports(Action::Check, RequestKind::Startup);
+        if (!operations.count || !operations.rules) return false;
         if (!card_inventory && (!inventory_current || schedule.verification)) return false;
-        if (check != bool(check_connection) ||
-            supports(Action::Sync, RequestKind::PostTherapy) != (schedule.post != PostScope::None) ||
+        if (schedule.verification && !operations.maintenance()) return false;
+        if (supports(Action::Sync, RequestKind::PostTherapy) != (schedule.post != PostScope::None) ||
             supports(Action::Sync, RequestKind::Oximetry) != (schedule.oximetry != OximetryScope::None))
             return false;
+        bool check = false, transfer = false, retry = false;
+        bool delay = supports(Action::Check, RequestKind::Startup);
         for (size_t i = 0; i < operations.count; ++i) {
             const auto &rule = operations.rules[i];
+            if (!rule.valid() || operations.find(rule.action, rule.reason) != &rule) return false;
+            if (!card_inventory && !rule.network_only) return false;
+            if (rule.reason == RequestKind::Maintenance && operations.maintenance() != &rule) return false;
+            if (rule.reason == RequestKind::Retry) {
+                if (!schedule.retry || (rule.accepts_range && !schedule.retry->prepare)) return false;
+                bool origin = false;
+                for (size_t j = 0; j < operations.count; ++j) {
+                    const auto &prior = operations.rules[j];
+                    if (prior.action == rule.action && prior.network_only == rule.network_only &&
+                        prior.reason != RequestKind::Retry && prior.reason != RequestKind::Maintenance &&
+                        prior.accepts_range == rule.accepts_range) origin = true;
+                }
+                if (!origin) return false;
+                retry = true;
+            }
+            check |= rule.action == Action::Check;
             transfer |= rule.action != Action::Check;
             delay |= rule.action == Action::Sync && !schedule.retry;
-            if (!card_inventory && !rule.network_only) return false;
-            if (operations.find(rule.action, rule.reason) != &rule) return false;
-            if (rule.reason == RequestKind::Retry && !schedule.retry) return false;
-            const bool maintenance = rule.reason == RequestKind::Maintenance;
-            if (maintenance != (rule.interval_ms != 0) || maintenance != (rule.priority == Priority::Maintenance))
-                return false;
-            if (maintenance && (operations.maintenance() != &rule || !rule.preemptible || rule.accepts_range ||
-                                rule.action == Action::Check || rule.action == Action::Repair))
-                return false;
-            if (rule.action == Action::Reconcile &&
-                (rule.accepts_range || (!maintenance && rule.reason != RequestKind::Manual))) return false;
-            if (rule.action == Action::Check && (rule.accepts_range || !rule.network_only)) return false;
-            if (rule.network_only && (rule.reason == RequestKind::PostTherapy ||
-                                      rule.reason == RequestKind::Oximetry)) return false;
         }
-        return enabled && automatic && configured && (!transfer || run) &&
-            (!delay || schedule.retry_delay) && (!schedule.retry || schedule.retry->reset);
+        return enabled && automatic && configured && check == bool(check_connection) &&
+            (!transfer || run) && (!delay || schedule.retry_delay) &&
+            retry == bool(schedule.retry) && (!retry || schedule.retry->reset);
     }
 };
 
