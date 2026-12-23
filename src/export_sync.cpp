@@ -1494,6 +1494,8 @@ struct Dispatcher {
         bool post = false, manual = false;
         for (const auto &slot : transfers) {
             if (!slot.pending || !state.can_sync(slot.request.network_only)) continue;
+            if (engine_adapter(slot.request.engine)->schedule.server_wait(slot.request.config_revision, millis()))
+                continue;
             post |= slot.request.kind == RequestKind::PostTherapy;
             // A parked protocol (e.g. SleepHQ waiting for processing)
             // yields the network. Only reserve through the first grant.
@@ -1785,6 +1787,11 @@ struct Dispatcher {
             if (active && (request.engine == running || !current(slot) ||
                 !choice.eligible(engine_adapter(request.engine)->operations.find(request.action, request.kind))))
                 continue;
+            const auto delay = engine_adapter(request.engine)->schedule.server_wait(request.config_revision, millis());
+            if (delay) {
+                wait_ms = std::min(wait_ms, delay);
+                continue;
+            }
             bool ready = coordinator.can_start(request, state, millis(), &wait_ms);
             if (request.action == Action::Check && request.kind == RequestKind::Manual)
                 ready = !state.tasks.foreground(false);

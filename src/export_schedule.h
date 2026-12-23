@@ -177,6 +177,19 @@ struct ExportRetry {
     uint32_t selection_revision;
 };
 
+// A server limit applies to every operation on this profile, including
+// checks. It survives replacing the retry or remounting the card.
+struct ServerDelay {
+    uint32_t revision = 0, since_ms = 0, delay_ms = 0;
+
+    uint32_t remaining(uint32_t config, uint32_t now) {
+        if (revision != config) return 0;
+        const uint32_t elapsed = now - since_ms;
+        if (elapsed >= delay_ms) delay_ms = 0;
+        return delay_ms ? delay_ms - elapsed : 0;
+    }
+};
+
 // A backend can retain a failed operation (including a repair range).
 // Backends without this capability only schedule a fresh backlog pass.
 struct RetryHooks {
@@ -187,6 +200,7 @@ struct RetryHooks {
     uint32_t (*prepare)(Request &request) = nullptr;
     uint32_t (*resource_wait)(const char *error) = nullptr;
     void (*restore)() = nullptr;
+    ServerDelay *server = nullptr;
 };
 
 enum class PostScope : uint8_t { None, Session, SessionAndStr, Therapy };
@@ -221,6 +235,9 @@ struct Schedule {
     const MaintenanceStamp *verification = nullptr;
 
     bool retry_pending() const { return retry && retry->job.pending; }
+    uint32_t server_wait(uint32_t config, uint32_t now) const {
+        return retry && retry->server ? retry->server->remaining(config, now) : 0;
+    }
 };
 
 struct RetryDelay {
@@ -291,7 +308,8 @@ struct IdleBackfill {
         const auto *retry = policy.retry;
         const auto wait = retry && retry->resource_wait ? retry->resource_wait(error) : 0;
         check.since_ms = now;
-        check.delay_ms = wait ? wait : policy.retry_delay(error, check.attempts);
+        check.delay_ms = policy.server_wait(revision, now);
+        if (!check.delay_ms) check.delay_ms = wait ? wait : policy.retry_delay(error, check.attempts);
         check.blocked = !check.delay_ms;
         if (!wait && !check.blocked && check.attempts < 2) ++check.attempts;
     }

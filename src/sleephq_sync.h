@@ -50,7 +50,7 @@ using ProgressCallback = void (*)(void *context, const Progress &progress);
 using StorageAccessCallback = bool (*)(void *context, bool acquire);
 
 struct BacklogChanges {
-    bool entry;
+    bool day_confirmed;
     bool other_entries;
 };
 
@@ -105,6 +105,7 @@ public:
                       void *callback_context, char *error, size_t error_size,
                       BacklogChanges *changes = nullptr);
     const char *last_request() const { return client_.last_request(); }
+    uint32_t retry_after_ms() const { return client_.retry_after_ms(); }
     bool oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &journal, bool &found,
                            aircannect::BackgroundOperationControl &operation, Progress &progress,
                            char *error, size_t error_size);

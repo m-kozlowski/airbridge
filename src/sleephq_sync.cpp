@@ -1899,6 +1899,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         set_error(error, error_size, "inflight_remove");
         return false;
     }
+    if (changes) changes->day_confirmed = true;
     Log::logf(CAT_EXPORT, LOG_INFO,
               "[SLEEPHQ] Day %s synchronized sessions=%lu import=%lu uploaded=%u attached=%u present=%u\n",
               day, (unsigned long)snapshot.count, (unsigned long)state.import_id,

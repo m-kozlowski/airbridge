@@ -91,7 +91,7 @@ inline constexpr RetryHooks sleephq_hooks{
     profile.state.retry,
     [](uint32_t revision) { reset_sleephq_retry(profile, revision); },
     [](Request &request) { return prepare_sleephq_retry(profile, request); },
-    sleephq_resource_wait, [] { restore_sleephq_repair(profile); }};
+    sleephq_resource_wait, [] { restore_sleephq_repair(profile); }, &profile.state.server};
 
 template<const SleepHqProfile &profile>
 constexpr auto sleephq_destination() {

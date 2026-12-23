@@ -20,6 +20,7 @@ struct SleepHqState {
     SleepHqStatus status{{true, State::Disabled}, {}};
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     SleepHqRetry retry{}, suspended_repair{};
+    ServerDelay server;
 };
 
 struct SleepHqProfile {

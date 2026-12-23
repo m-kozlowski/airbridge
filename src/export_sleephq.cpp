@@ -177,7 +177,8 @@ static void sleephq_failed(const SleepHqProfile &profile, const char *error, con
     auto &retry = profile.state.retry;
     const auto wait = sleephq_resource_wait(error);
     retry.deferred = wait != 0;
-    const uint32_t delay_ms = wait ? wait : sleephq_retry_delay(error, retry.attempt);
+    const auto server = profile.state.server.remaining(retry.config_revision, millis());
+    const uint32_t delay_ms = server ? server : wait ? wait : sleephq_retry_delay(error, retry.attempt);
     if (delay_ms && !retry.deferred && retry.attempt < UINT8_MAX)
         ++retry.attempt;
     // A terminal result for one command or file says nothing about the
@@ -384,6 +385,11 @@ struct SleepHqTransfer final : TransferSteps {
                 ok = sync.sync_day(storage, date, request.action == Action::Repair,
                     run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes);
             }
+            if (!ok) {
+                if (auto delay = sync.retry_after_ms())
+                    profile.state.server = {run.config_revision, millis(), delay};
+            }
+            if (changes.day_confirmed) profile.state.retry.attempt = 0;
             backlog_changed |= changes.other_entries;
             if (progress.next_step) return Step::Next;
             if (progress.poll_delay_ms) {
@@ -586,7 +592,11 @@ struct SleepHqCheck final : ConnectionCheck {
         if (!account.initialized && !snapshot_sleephq_config(profile, config, run.config_revision, error, sizeof(error), false))
             return Step::Failed;
         bool done;
-        if (!account.step(config, run.operation, error, sizeof(error), done)) return Step::Failed;
+        if (!account.step(config, run.operation, error, sizeof(error), done)) {
+            if (auto delay = account.client.retry_after_ms())
+                profile.state.server = {run.config_revision, millis(), delay};
+            return Step::Failed;
+        }
         return done ? Step::Done : Step::Next;
     }
 };
