@@ -180,7 +180,10 @@ static uint32_t synced_str_generation = 0;
 static uint32_t synced_files_revision = 0;
 static uint16_t synced_saved_day = 0;
 static bool have_synced_generation = false;
-static bool summary_export_pending = false;
+// Only the recorder reads the entry. A routine STR update does not
+// reserve priority over history while the recorder checks other dates.
+enum class SummaryExport : uint8_t { None, Closed, Updated };
+static std::atomic<SummaryExport> summary_export{SummaryExport::None};
 static EdfCatalog::Entry summary_export_entry = {};
 static char pending_cursor[16] = {};
 static StreamSchema stream_schemas[STREAM_COUNT];
@@ -3818,7 +3821,7 @@ static void close_segment(uint32_t captured_ms) {
     EdfCatalog::publish_session(published);
     if (complete) {
         summary_export_entry = catalog_entry;
-        summary_export_pending = true;
+        summary_export = SummaryExport::Closed;
         EdfReport::session_closed(session_native_day);
     } else storage_ready = false;
     const bool gaps = finished.raw_dropped || finished.decode_errors || finished.sequence_gaps;
@@ -3887,6 +3890,7 @@ static void stop_session(const ControlEvent &event) {
     // Keep clock synchronization out of the gap before the first STR check.
     status.post_processing = true;
     portEXIT_CRITICAL(&status_mux);
+    ExportSync::wake();
     OxiLive::end_segment(event.captured_ms);
     if (recording_storage_owned) {
         SdStorage::record([] { SdStorage::refresh_usage(); return true; });
@@ -4186,9 +4190,9 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         if (success && summary_ready && !required && !catalog_changed && !file_changed)
             str_collected.generation_checked = true;
         if (success && summary_ready && (catalog_changed || file_changed) &&
-            (!summary_export_pending || !summary_export_entry.file_prefix[0])) {
+            (summary_export == SummaryExport::None || !summary_export_entry.file_prefix[0])) {
             summary_export_entry = latest;
-            summary_export_pending = true;
+            summary_export = SummaryExport::Updated;
         }
         aircannect::Memory::free(entries);
         str_collected.str_revision = SdStorage::files_revision(SdStorage::FileScope::Str);
@@ -4264,12 +4268,13 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
             } else if (!success) trace.result = "journal_failed";
 
         }
-        if (success && pending_resolved && count && (!summary_export_pending || !summary_export_entry.file_prefix[0])) {
+        if (success && pending_resolved && count &&
+            (summary_export == SummaryExport::None || !summary_export_entry.file_prefix[0])) {
             uint32_t latest = 0;
             for (uint32_t i = 1; i < count; ++i)
                 if (strcmp(entries[i].file_prefix, entries[latest].file_prefix) > 0) latest = i;
             summary_export_entry = entries[latest];
-            summary_export_pending = true;
+            summary_export = SummaryExport::Updated;
         }
         aircannect::Memory::free(entries);
         SdStorage::release();
@@ -4311,10 +4316,15 @@ static bool scan_pending(EdfPending::Record *selected = nullptr) {
     return complete;
 }
 
-static void request_summary_export() {
-    if (!status.pending_str && summary_export_pending &&
-        ExportSync::request_post_therapy(summary_export_entry))
-        summary_export_pending = false;
+static void request_summary_export(bool str_failed = false) {
+    const auto pending = summary_export.load();
+    if (str_failed) {
+        if (pending != SummaryExport::Closed) return;
+    } else if (pending == SummaryExport::None || status.pending_str) return;
+    if (ExportSync::request_post_therapy(summary_export_entry)) {
+        summary_export = SummaryExport::None;
+        ExportSync::wake();
+    }
 }
 
 struct RoutineStrPass {
@@ -4401,6 +4411,8 @@ static PendingResult sync_pending() {
         return had_cursor || !pending_scan_error ? PendingResult::More : PendingResult::Failed;
     }
     // Journals above can supply STR to the fresh report. Older days cannot.
+    // Export joins the same preparation job before it starts either transfer.
+    if (summary_export == SummaryExport::Closed) request_summary_export();
     if (EdfReport::closed_session_pending()) {
         SdStorage::cancel_acquire();
         return PendingResult::Deferred;
@@ -4546,6 +4558,9 @@ static void process_pending() {
         EdfReport::str_attempt_finished(0);
         // A bad file/transfer must not repeatedly preempt every SD consumer.
         SdStorage::cancel_acquire();
+        // The exporters recheck recording readiness. Leave the failed
+        // STR intent on the card for a later attempt.
+        request_summary_export(true);
         if (str_collected.day && (str_collected.day != previous_day ||
             str_collected.cursor.signal > previous_signal || (str_collected.ready && !previous_ready)))
             pending_retry_delay_ms = 0;
@@ -4987,6 +5002,13 @@ void end_clock_write() {
     portEXIT_CRITICAL(&status_mux);
 }
 
+bool session_export_pending() {
+    portENTER_CRITICAL(&status_mux);
+    const bool active = status.active;
+    portEXIT_CRITICAL(&status_mux);
+    return active || summary_export == SummaryExport::Closed;
+}
+
 void get_status(Status &out) {
     portENTER_CRITICAL(&status_mux);
     out = status;
@@ -5001,6 +5023,7 @@ namespace EdfRecorder {
 
 void init() {}
 void tick_metadata() {}
+bool session_export_pending() { return false; }
 void therapy_started() {}
 void request_stop() {}
 bool begin_clock_write(const char **reason) {

@@ -24,6 +24,7 @@
 #include "app_config.h"
 #include "background_operation_control.h"
 #include "crc.h"
+#include "edf_recorder.h"
 #include "edf_source_observations.h"
 #include "export_cleanup.h"
 #include "export_month.h"
@@ -382,16 +383,18 @@ static bool generation_aborted(uint32_t generation) {
            AirSenseState::rop() == 1;
 }
 
+static bool automatic_export_enabled() {
+    for (size_t i = 0; i < size_t(Engine::Count); ++i) {
+        const auto &engine = engines[i];
+        if (Config::get().*engine.enabled && Config::get().*engine.automatic) return true;
+    }
+    return false;
+}
+
 static bool request_aborted(const Request &request) {
     if (generation_aborted(request.generation)) return true;
-    if (request.kind == RequestKind::PostTherapy && request.engine == Engine::Count) {
-        for (size_t i = 0; i < size_t(Engine::Count); ++i) {
-            const auto &engine = engines[i];
-            if (Config::get().*engine.enabled && Config::get().*engine.automatic)
-                return false;
-        }
-        return true;
-    }
+    if (request.kind == RequestKind::PostTherapy && request.engine == Engine::Count)
+        return !automatic_export_enabled();
     const auto *engine = engine_adapter(request.engine);
     return !engine || Config::revision(engine->section) != request.config_revision;
 }
@@ -2683,12 +2686,16 @@ static void export_task(void *) {
         Request request;
         uint32_t wait_ms = UINT32_MAX;
         const uint32_t checked = millis();
+        // Read before dequeue: the recorder clears its flag only after
+        // queuing the night. A concurrent handoff leaves a wake pending.
+        const bool wait_for_night = EdfRecorder::session_export_pending() && automatic_export_enabled();
         if (xQueueReceive(request_queue, &request, 0) != pdTRUE &&
-            !take_startup_check(request, wait_ms) && !take_sleephq_retry(request)) {
+            (wait_for_night || (!take_startup_check(request, wait_ms) && !take_sleephq_retry(request)))) {
             const bool deferred = defer_startup_inventory(wait_ms);
             const bool can_retire = !deferred && refresh_backlog();
             if (uxQueueMessagesWaiting(request_queue)) continue;
-            if (deferred || (!take_oximetry_request(request) && !take_idle_backfill(request, wait_ms))) {
+            if (wait_for_night || deferred ||
+                (!take_oximetry_request(request) && !take_idle_backfill(request, wait_ms))) {
                 if (can_retire && retire_legacy_receipts()) continue;
                 if (sleephq_retry.pending && int32_t(sleephq_retry.due_ms - checked) > 0)
                     wait_ms = std::min(wait_ms, sleephq_retry.due_ms - checked);
