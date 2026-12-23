@@ -22,15 +22,15 @@ constexpr Operation manual_check{Action::Check, RequestKind::Manual, Priority::I
 constexpr Operation startup_check{Action::Check, RequestKind::Startup, Priority::Normal};
 constexpr Operation automatic_sync{Action::Sync, RequestKind::PostTherapy, Priority::Urgent};
 constexpr Operation catch_up{Action::Sync, RequestKind::IdleBackfill, Priority::Idle, false, true};
-constexpr Operation sync_oximetry{Action::Sync, RequestKind::Oximetry, Priority::Normal, false, true};
+constexpr Operation sync_supplement{Action::Sync, RequestKind::Supplement, Priority::Normal, false, true};
 constexpr Operation retry_sync{Action::Sync, RequestKind::Retry, Priority::Urgent, false, true};
 
 constexpr Operation smb_operations[] = {
-    manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_oximetry,
+    manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_supplement,
     {Action::Reconcile, RequestKind::Maintenance, Priority::Maintenance, false, true, true, 86400000UL},
 };
 constexpr Operation sleephq_operations[] = {
-    manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_oximetry, retry_sync,
+    manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_supplement, retry_sync,
     {Action::Repair, RequestKind::Manual, Priority::Interactive, true},
     {Action::Repair, RequestKind::Retry, Priority::Urgent, true, true},
 };
@@ -82,7 +82,7 @@ constexpr auto smb_destination() {
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return start_smb(profile, s); }, profile.state.status);
         },
-        {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, OximetryScope::All,
+        {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, smb_recordings,
          true, &profile.state.verification}}};
 }
 
@@ -104,7 +104,7 @@ constexpr auto sleephq_destination() {
             return run_logged(slot, [](TransferSlot &s) { return start_sleephq(profile, s); },
                               profile.state.status, false);
         },
-        {PostScope::Session, sleephq_retry_delay, nullptr, &sleephq_hooks<profile>, OximetryScope::Selected}}};
+        {PostScope::Session, sleephq_retry_delay, nullptr, &sleephq_hooks<profile>, sleephq_recordings}}};
 }
 
 inline SmbState smb_state{};

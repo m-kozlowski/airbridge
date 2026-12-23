@@ -69,6 +69,7 @@ struct SmbInventory : MonthlyTarget {
     void finish(RunContext &run, int &identification_crc) override;
 };
 
+SourceWindow smb_recordings();
 ConnectionCheck *check_smb(const SmbProfile &, RunContext &);
 bool start_smb(const SmbProfile &, TransferSlot &);
 uint32_t smb_retry_delay(const char *, uint8_t);

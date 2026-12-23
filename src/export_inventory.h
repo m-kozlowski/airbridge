@@ -19,7 +19,7 @@ enum class Receipt : uint8_t { Unknown, Waiting, Complete, Confirming, Roots, Re
 struct CatalogTarget {
     const EngineAdapter &engine;
     Backlog total{};
-    uint32_t oximetry_files = 0, uploads = 0;
+    uint32_t supplement_files = 0, uploads = 0;
     ExportRecords::ChangedMonths *const changes;
     const bool journal_dates;
     bool invalidate = false, requested = false;
@@ -34,7 +34,7 @@ struct CatalogTarget {
     virtual void invalidate_files() {}
     virtual void retain_month(bool, size_t &) {}
     virtual void release() {}
-    virtual uint32_t next_oximetry() const { return 0; }
+    virtual uint32_t next_supplement() const { return 0; }
 
     bool current() const {
         return total.config_revision == Config::revision(engine.section) &&

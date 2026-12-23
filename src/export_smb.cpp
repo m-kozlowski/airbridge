@@ -14,6 +14,10 @@
 
 namespace ExportSync::Worker {
 
+SourceWindow smb_recordings() {
+    return {SdStorage::files_revision(SdStorage::FileScope::OximetryExport)};
+}
+
 using aircannect::StorageSmbClient;
 using aircannect::StorageSmbOperationResult;
 using aircannect::StorageSmbRemoteStat;
@@ -880,12 +884,12 @@ void SmbInventory::finish(RunContext &run, int &identification_crc) {
     run.sd_phase = "smb_oximetry";
     auto &listings = std::get<OxiExport::SmbListings>(work);
     if (!walk_smb_recordings(engine.id, account, true, [](const OxiExport::File &) { return true; },
-                             run, total.error, sizeof(total.error), oximetry_files, &cursor, &listings)) {
+                             run, total.error, sizeof(total.error), supplement_files, &cursor, &listings)) {
         if (!run.budget.more && !run.storage_yielded) fail("oximetry_inventory");
         return;
     }
     cursor = {};
-    total.files += profile.state.roots_pending + oximetry_files;
+    total.files += profile.state.roots_pending + supplement_files;
 }
 
 }  // namespace ExportSync::Worker

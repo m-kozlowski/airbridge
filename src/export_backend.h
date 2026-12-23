@@ -176,7 +176,7 @@ struct EngineAdapter {
         if (!card_inventory && (!inventory_current || schedule.verification)) return false;
         if (schedule.verification && !operations.maintenance()) return false;
         if (supports(Action::Sync, RequestKind::PostTherapy) != (schedule.post != PostScope::None) ||
-            supports(Action::Sync, RequestKind::Oximetry) != (schedule.oximetry != OximetryScope::None))
+            supports(Action::Sync, RequestKind::Supplement) != bool(schedule.supplement))
             return false;
         bool check = false, transfer = false, retry = false;
         bool delay = supports(Action::Check, RequestKind::Startup);
@@ -227,9 +227,11 @@ void advance_export(RunContext &run, uint64_t units, const char *phase,
                      const char *file = nullptr);
 void publish_change();
 // Wake the worker with TaskCoordination::changed() on source changes.
-// Advance files_revision for each new batch, even at unchanged counts.
+// Advance files_revision for new primary inputs, even at unchanged counts.
+// Include supplement_files in total.files. Only a new source window or
+// a due deadline rearms those files after a successful transfer.
 void publish_inventory(const EngineAdapter &engine, Backlog &total,
-                       uint32_t oximetry_files = 0, uint32_t deadline = 0);
+                       uint32_t supplement_files = 0, uint32_t deadline = 0);
 void copy_text(char *dst, size_t capacity, const char *src);
 // The caller holds Config::Guard until all fields have been copied.
 template<class Profile, class Target>

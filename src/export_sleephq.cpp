@@ -11,10 +11,16 @@
 #include "memory_manager.h"
 #include "oxi_export.h"
 #include "oxi_ble.h"
+#include "report_oximetry.h"
 #include "sleephq_oximetry.h"
 #include "tls_memory.h"
 
 namespace ExportSync::Worker {
+
+SourceWindow sleephq_recordings() {
+    return {SdStorage::files_revision(SdStorage::FileScope::OximetryExport),
+            ReportOximetry::export_identity().version, OxiBle::recordings_revision()};
+}
 
 constexpr uint32_t SLEEPHQ_IDLE_TIMEOUT_MS = 5 * 60 * 1000UL;
 
@@ -141,6 +147,7 @@ uint32_t prepare_sleephq_retry(const SleepHqProfile &profile, Request &request) 
         return SleepHqRetry::HeapCheckMs;
     }
     request.retry_supplement = job.supplement;
+    request.window = job.window;
     copy_text(request.entry.therapy_day, sizeof(request.entry.therapy_day), job.therapy_day);
     copy_text(request.from_day, sizeof(request.from_day), job.from_day);
     copy_text(request.to_day, sizeof(request.to_day), job.to_day);
@@ -489,6 +496,7 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     retry.selecting = false;
     retry.action = request.action;
     retry.supplement = request.scope() == SyncScope::Supplement;
+    retry.window = request.window;
     copy_text(retry.from_day, sizeof(retry.from_day), request.from_day);
     copy_text(retry.to_day, sizeof(retry.to_day), request.to_day);
     const bool single_day = request.scope() == SyncScope::Recording;
@@ -641,7 +649,7 @@ void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
     }
     run.sd_phase = "sleephq_oximetry";
     auto pending = [&](const OxiExport::File &) {
-        ++oximetry_files;
+        ++supplement_files;
         return SleepHqOximetry::VisitResult::Confirmed;
     };
     if (!selected_oximetry(ox_account(profile.id, account), source, "", "",
@@ -649,7 +657,7 @@ void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
         if (!run.budget.more) fail("oximetry_inventory");
         return;
     }
-    total.files += uploads * RecordingFiles::root_count(identification_crc > 0) + oximetry_files;
+    total.files += uploads * RecordingFiles::root_count(identification_crc > 0) + supplement_files;
 }
 
 }  // namespace ExportSync::Worker

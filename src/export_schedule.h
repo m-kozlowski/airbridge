@@ -12,7 +12,7 @@ enum class RequestKind : uint8_t {
     Manual,
     Startup,
     IdleBackfill,
-    Oximetry,
+    Supplement,
     Retry,
     Maintenance,
 };
@@ -48,8 +48,8 @@ struct Operation {
             case RequestKind::Maintenance:
                 return preemptible && (action == Action::Sync || action == Action::Reconcile);
             case RequestKind::PostTherapy:
-            case RequestKind::Oximetry:
                 return action == Action::Sync && !network_only;
+            case RequestKind::Supplement:
             case RequestKind::IdleBackfill:
                 return action == Action::Sync;
         }
@@ -90,6 +90,10 @@ enum class Step : uint8_t { Next, Paused, Done, Failed };
 
 enum class SyncScope : uint8_t { Full, Recording, Range, Supplement };
 
+// Source-defined selection. The worker compares snapshots for equality
+// and hands the original one to the transfer, even if more files arrive.
+using SourceWindow = std::array<uint32_t, 3>;
+
 struct Request {
     uint32_t mount;
     RequestKind kind;
@@ -104,9 +108,10 @@ struct Request {
     char to_day[9];
     bool network_only;
     bool retry_supplement;
+    SourceWindow window;
 
     SyncScope scope() const {
-        if (kind == RequestKind::Oximetry || (kind == RequestKind::Retry && retry_supplement))
+        if (kind == RequestKind::Supplement || (kind == RequestKind::Retry && retry_supplement))
             return SyncScope::Supplement;
         if (from_day[0] || to_day[0]) return SyncScope::Range;
         if (kind == RequestKind::PostTherapy || entry.therapy_day[0] || entry.file_prefix[0])
@@ -185,7 +190,6 @@ struct RetryHooks {
 };
 
 enum class PostScope : uint8_t { None, Session, SessionAndStr };
-enum class OximetryScope : uint8_t { None, All, Selected };
 
 // Loaded by the destination under its inventory's SD grant. A missing
 // receipt is due immediately. Disabled or unreadable schedules stay idle.
@@ -212,7 +216,7 @@ struct Schedule {
     uint32_t (*retry_delay)(const char *error, uint8_t attempt);
     const char *access_denied = nullptr;
     const RetryHooks *retry = nullptr;
-    OximetryScope oximetry = OximetryScope::None;
+    SourceWindow (*supplement)() = nullptr;
     bool sync_confirms_readiness = false;
     const MaintenanceStamp *verification = nullptr;
 
@@ -248,7 +252,7 @@ struct IdleBackfill {
     uint32_t maintenance_since = 0;
     bool maintenance_idle = false;
     bool pending = false;
-    bool retry_oximetry = false;
+    bool retry_supplement = false;
     bool maintained = false;
     bool inventory_paused = false;
     bool counted = false;
@@ -307,25 +311,25 @@ struct IdleBackfill {
         const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
         if (revision != request.config_revision) *this = {};
         revision = request.config_revision;
-        const bool ox = request.kind == RequestKind::Oximetry;
+        const bool supplement = request.kind == RequestKind::Supplement;
         if (interrupted) {
             if (post) pending = true;
-            if (ox) retry_oximetry = true;
+            if (supplement) retry_supplement = true;
             return;
         }
         if (!success && policy.access_denied && !strcmp(error, policy.access_denied)) {
             pending = transfer.blocked = true;
             return;
         }
-        if (!full && !post && !ox) return;
+        if (!full && !post && !supplement) return;
         if (success && full && policy.sync_confirms_readiness) check = {};
         transfer.blocked = false;
-        if (!ox) pending = !full || !success;
-        if (full || ox) retry_oximetry = false;
+        if (!supplement) pending = !full || !success;
+        if (full || supplement) retry_supplement = false;
         transfer.since_ms = now;
         if (!success && !policy.retry) {
             transfer.delay_ms = policy.retry_delay(error, transfer.attempts);
-            if (ox) retry_oximetry = transfer.delay_ms != 0;
+            if (supplement) retry_supplement = transfer.delay_ms != 0;
             else pending = transfer.delay_ms != 0;
             if (transfer.delay_ms && transfer.attempts < 2) ++transfer.attempts;
         } else {

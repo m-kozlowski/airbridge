@@ -12,6 +12,7 @@ struct SleepHqRetry : ExportRetry {
     static constexpr uint32_t HeapCheckMs = 10000;
     uint8_t attempt;
     bool supplement;
+    SourceWindow window;
     char therapy_day[9], from_day[9], to_day[9];
 };
 
@@ -39,7 +40,7 @@ struct SleepHqInventory : MonthlyTarget {
     std::unique_ptr<uint32_t, decltype(&aircannect::Memory::free)> dates{nullptr, aircannect::Memory::free};
     uint32_t date_index = 0, collected = 0, distinct = 0;
     uint32_t deadline_epoch = 0;
-    uint32_t next_oximetry() const override { return deadline_epoch; }
+    uint32_t next_supplement() const override { return deadline_epoch; }
 
     explicit SleepHqInventory(const SleepHqProfile &owner) : MonthlyTarget(owner.id), profile(owner) {}
 
@@ -53,6 +54,7 @@ struct SleepHqInventory : MonthlyTarget {
     void finish(RunContext &run, int &identification_crc) override;
 };
 
+SourceWindow sleephq_recordings();
 ConnectionCheck *check_sleephq(const SleepHqProfile &, RunContext &);
 bool start_sleephq(const SleepHqProfile &, TransferSlot &);
 uint32_t sleephq_retry_delay(const char *, uint8_t);
