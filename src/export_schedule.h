@@ -324,7 +324,9 @@ struct IdleBackfill {
         if (!full && !post && !supplement) return;
         if (success && full && policy.sync_confirms_readiness) check = {};
         transfer.blocked = false;
-        if (!supplement) pending = !full || !success;
+        // A terminal failure ends this pass. A new inventory change can
+        // schedule another one without spinning on the same local error.
+        if (!supplement) pending = !full || (!success && (!policy.retry || policy.retry_pending()));
         if (full || supplement) retry_supplement = false;
         transfer.since_ms = now;
         if (!success && !policy.retry) {

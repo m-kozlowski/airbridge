@@ -162,7 +162,12 @@ static void sleephq_failed(const SleepHqProfile &profile, const char *error, con
     const uint32_t delay_ms = wait ? wait : sleephq_retry_delay(error, retry.attempt);
     if (delay_ms && !retry.deferred && retry.attempt < UINT8_MAX)
         ++retry.attempt;
-    retry.blocked = !delay_ms;
+    // A terminal result for one command or file says nothing about the
+    // next recording. Only explicit account failures apply across scopes.
+    retry.blocked = !strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
+        !strcmp(error, "configuration_too_long") || !strcmp(error, "invalid_team_or_device_id") ||
+        !strcmp(error, "device_not_in_team") || !strcmp(error, "http_401") || !strcmp(error, "http_403") ||
+        (!strcmp(error, "http_400") && !strcmp(request, "POST /oauth/token"));
     auto &diagnostics = export_progress[size_t(profile.id)];
     if (diagnostics.active)
         note_export_progress(diagnostics, progress.phase ? progress.phase : "admission",
