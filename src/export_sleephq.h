@@ -1,6 +1,7 @@
 #pragma once
 
 #include "export_inventory.h"
+#include "memory_manager.h"
 #include "sleephq_sync.h"
 #include "sleephq_oximetry.h"
 
@@ -17,11 +18,94 @@ struct SleepHqRetry : ExportRetry {
     char therapy_day[9], from_day[9], to_day[9];
 };
 
+// A range repair replaces just those dates. Keep one bit per affected
+// date and another month mask for each extra rejected file on a date.
+struct WarningDates {
+    struct Month { uint32_t key, mask; };
+    std::unique_ptr<Month[], void (*)(void *)> rows{nullptr, nullptr};
+    uint32_t count = 0;
+    char first[9]{};
+    uint8_t used = 0;
+    bool incomplete = false;
+
+    void append(Month next) {
+        if (incomplete) return;
+        for (unsigned i = used; i; --i) {
+            auto &row = rows[i - 1];
+            if (row.key == next.key && !(row.mask & next.mask)) {
+                row.mask |= next.mask;
+                return;
+            }
+        }
+        // 1 KiB per category, allocated only on a warning.
+        if (used % 8 == 0) {
+            auto *p = used == 128 ? nullptr :
+                aircannect::Memory::realloc_large(rows.get(), (used + 8) * sizeof(Month), false);
+            if (!p) {
+                incomplete = true;
+                return;
+            }
+            rows.release();
+            rows = {static_cast<Month *>(p), aircannect::Memory::free};
+        }
+        rows[used++] = next;
+    }
+
+    void add(const char *day) {
+        if (!count) memcpy(first, day, sizeof(first));
+        ++count;
+        const uint32_t date = strtoul(day, nullptr, 10);
+        const auto d = date % 100;
+        if (d && d <= 31) append({date / 100, 1u << (d - 1)});
+        else incomplete = true;
+    }
+
+    void replace(WarningDates &pass, const Request &request) {
+        const auto scope = request.scope();
+        if (count && (scope == SyncScope::Range || scope == SyncScope::Recording)) {
+            const char *one = scope == SyncScope::Recording ? request.entry.therapy_day : nullptr;
+            const auto from = strtoul(one ? one : request.from_day, nullptr, 10);
+            const auto to = strtoul(one ? one : request.to_day, nullptr, 10);
+            // Without all dates, keep the last proven total until a full
+            // pass. A single warning is always known, even without PSRAM.
+            if (incomplete && count > 1) return;
+            const auto day = strtoul(first, nullptr, 10);
+            if (day < from || day > to) memcpy(pass.first, first, sizeof(first));
+            if (incomplete) {
+                if (day < from || day > to) pass.add(first);
+            }
+            for (unsigned i = 0; !incomplete && i < used; ++i) {
+                auto row = rows[i];
+                const uint32_t base = row.key * 100;
+                if (to > base && from <= base + 31) {
+                    const auto low = from > base ? from - base - 1 : 0;
+                    const auto high = to > base + 31 ? 31 : to - base;
+                    row.mask &= ~((1u << high) - (1u << low));
+                }
+                if (!row.mask) continue;
+                if (!pass.first[0]) {
+                    const auto d = base + 32 - __builtin_clz(row.mask);
+                    snprintf(pass.first, sizeof(first), "%08lu", (unsigned long)d % 100000000);
+                }
+                pass.count += __builtin_popcount(row.mask);
+                pass.append(row);
+            }
+        }
+        *this = std::move(pass);
+    }
+
+    void publish(uint32_t &total, char (&date)[9]) const {
+        total = count;
+        memcpy(date, first, sizeof(date));
+    }
+};
+
 struct SleepHqState {
     SleepHqStatus status{{true, State::Disabled}, {}};
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     SleepHqRetry retry{}, suspended_repair{};
     ServerDelay server;
+    WarningDates failed, invalid, oximetry;
 };
 
 struct SleepHqProfile {

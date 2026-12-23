@@ -38,6 +38,11 @@ struct Backlog {
     uint32_t files_revision;
     char error[48];
     uint32_t selection_revision;
+
+    // Session markers can be durable before the final day confirmation.
+    bool outstanding(uint32_t supplements = 0) const {
+        return sessions || files > supplements;
+    }
 };
 
 struct Activity {

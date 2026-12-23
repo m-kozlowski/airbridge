@@ -699,7 +699,7 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
         const auto settings = engine.settings();
         auto &work = coordinator.backfill[i];
         if (settings.scheduled() && settings.revision == total.config_revision && work.revision == settings.revision) {
-            const bool outstanding = total.files > supplement_files;
+            const bool outstanding = total.outstanding(supplement_files);
             if (engine.inventory_current) {
                 if (engine.inventory_current(total)) work.observe(0, total.files_revision, 0, outstanding);
             } else {
@@ -1432,7 +1432,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
             }
             continue;
         }
-        if (!counts.files) {
+        if (!counts.outstanding()) {
             work.pending = false;
             continue;
         }

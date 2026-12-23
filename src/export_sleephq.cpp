@@ -139,6 +139,9 @@ void reset_sleephq_retry(const SleepHqProfile &profile, uint32_t revision) {
     auto &retry = profile.state.retry;
     auto &status = profile.state.status;
     if (retry.config_revision != revision || retry.mount != SdStorage::mount_revision()) {
+        profile.state.failed = {};
+        profile.state.invalid = {};
+        profile.state.oximetry = {};
         portENTER_CRITICAL(&profile.state.mux);
         status.failed_days = 0;
         status.first_failed_day[0] = 0;
@@ -231,17 +234,14 @@ static bool selected_oximetry(const std::string &account, const char *preference
 
 static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sync,
                          const Request &request, RunContext &run, SleepHqSync::Progress &progress,
-                         char *error, size_t error_size, SleepHqOximetry::Cursor &cursor) {
+                         char *error, size_t error_size, SleepHqOximetry::Cursor &cursor, WarningDates &failed) {
     using SleepHqOximetry::VisitResult;
     // If the archive changed, the walk starts over. Count earlier
     // rejections again only on that fresh pass.
     bool first = true;
     progress.next_step = false;
     const auto begin_walk = [&] {
-        if (first && !cursor.restored) {
-            progress.failed_oximetry_files = 0;
-            progress.first_failed_oximetry_day[0] = 0;
-        }
+        if (first && !cursor.restored) failed = {};
         first = false;
     };
     const auto ok = selected_oximetry(ox_account(request.engine, SleepHqSync::account_hash(config)),
@@ -259,9 +259,7 @@ static bool shq_oximetry(const SleepHqSync::Config &config, SleepHqSync::Run &sy
                 return VisitResult::Confirmed;
             if (progress.poll_delay_ms || progress.next_step) return VisitResult::Deferred;
             if (strcmp(error, "import_failed")) return VisitResult::Error;
-            if (!progress.failed_oximetry_files)
-                copy_text(progress.first_failed_oximetry_day, sizeof(progress.first_failed_oximetry_day), progress.current_day);
-            ++progress.failed_oximetry_files;
+            failed.add(progress.current_day);
             Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Oximetry pending: %s import=%lu\n",
                       f.relative.c_str(), (unsigned long)progress.import_id);
             error[0] = 0;
@@ -297,8 +295,9 @@ struct SleepHqTransfer final : TransferSteps {
     SleepHqSync::Run sync;
     const uint32_t account = SleepHqSync::account_hash(config);
     uint32_t remaining = catalog.entries;
-    uint32_t selected_days = 0, failed_days = 0, invalid_journals = 0;
-    char date[9]{}, first_failed_day[9]{}, first_invalid_day[9]{};
+    uint32_t selected_days = 0;
+    WarningDates failed, invalid, oximetry;
+    char date[9]{};
     char error[96]{};
     bool processing_pending = false, backlog_changed = false;
     enum class Phase { Resume, Catalog, Day, Oximetry };
@@ -345,11 +344,9 @@ struct SleepHqTransfer final : TransferSteps {
             return true;
         }
         if (!strcmp(error, "day_journal_invalid")) {
-            ++invalid_journals;
-            if (!first_invalid_day[0]) copy_text(first_invalid_day, sizeof(first_invalid_day), progress.current_day);
+            invalid.add(progress.current_day);
         } else if (!strcmp(error, "import_failed")) {
-            ++failed_days;
-            if (!first_failed_day[0]) copy_text(first_failed_day, sizeof(first_failed_day), progress.current_day);
+            failed.add(progress.current_day);
         } else return false;
         Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Day %s pending: %s\n", progress.current_day, error);
         error[0] = 0;
@@ -381,7 +378,7 @@ struct SleepHqTransfer final : TransferSteps {
                     if (run.selection_changed()) return Step::Failed;
                 }
                 receipts.clear();
-                ok = shq_oximetry(config, sync, request, run, progress, error, sizeof(error), ox_cursor);
+                ok = shq_oximetry(config, sync, request, run, progress, error, sizeof(error), ox_cursor, oximetry);
             } else if (phase == Phase::Resume) {
                 ok = sync.resume(storage, run.operation, progress,
                     publish_sleephq_progress, &run, error, sizeof(error), &changes);
@@ -457,7 +454,7 @@ struct SleepHqTransfer final : TransferSteps {
     bool finish(bool success) override {
         auto &status = profile.state.status;
         const auto &engine = *engine_adapter(request.engine);
-        const bool pending_dates = failed_days || invalid_journals || processing_pending || progress.failed_oximetry_files;
+        const bool pending_dates = failed.count || invalid.count || processing_pending || oximetry.count;
         if (backlog_changed || pending_dates) {
             portENTER_CRITICAL(&profile.state.mux);
             status.backlog = {};
@@ -482,28 +479,20 @@ struct SleepHqTransfer final : TransferSteps {
         // A range repair proves only its selected days, never the global queue.
         const Backlog completed = pending_dates || scope != SyncScope::Full ? Backlog{} :
             completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
+        auto &account_state = profile.state;
+        if (scope != SyncScope::Recording) account_state.oximetry.replace(oximetry, request);
+        if (scope != SyncScope::Supplement) {
+            account_state.failed.replace(failed, request);
+            account_state.invalid.replace(invalid, request);
+        }
         const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
         portENTER_CRITICAL(&profile.state.mux);
         status.last_sync_epoch = epoch;
         status.current_day[0] = 0;
         if (scope != SyncScope::Range && !pending_dates) status.backlog = completed;
-        if (scope != SyncScope::Recording && (scope != SyncScope::Range || progress.failed_oximetry_files ||
-            (status.failed_oximetry_files == 1 && includes(status.first_failed_oximetry_day)))) {
-            status.failed_oximetry_files = progress.failed_oximetry_files;
-            copy_text(status.first_failed_oximetry_day, sizeof(status.first_failed_oximetry_day),
-                      progress.first_failed_oximetry_day);
-        }
-        if (scope != SyncScope::Supplement) {
-            // A successful partial run can clear a warning only if it covered the sole affected date.
-            const auto update_dates = [&](uint32_t &count, char (&first_day)[9], uint32_t found, const char *day) {
-                if (found || scope == SyncScope::Full || (count == 1 && includes(first_day))) {
-                    count = found;
-                    copy_text(first_day, sizeof(first_day), day);
-                }
-            };
-            update_dates(status.failed_days, status.first_failed_day, failed_days, first_failed_day);
-            update_dates(status.invalid_journals, status.first_invalid_day, invalid_journals, first_invalid_day);
-        }
+        account_state.oximetry.publish(status.failed_oximetry_files, status.first_failed_oximetry_day);
+        account_state.failed.publish(status.failed_days, status.first_failed_day);
+        account_state.invalid.publish(status.invalid_journals, status.first_invalid_day);
         status.last_error[0] = 0;
         capture_run_outcome(status.last_run, status, true, epoch);
         __atomic_store_n(&status.state, State::Idle, __ATOMIC_RELEASE);

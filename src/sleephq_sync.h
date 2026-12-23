@@ -27,8 +27,6 @@ struct Progress : ExportSync::TransferProgress {
     uint64_t bytes_uploaded;
     uint32_t import_id;
     char current_day[9];
-    uint32_t failed_oximetry_files = 0;
-    char first_failed_oximetry_day[9]{};
     char import_status[aircannect::AC_SLEEPHQ_STATUS_MAX];
     class Run *transfer = nullptr;
     // On false, next_step continues this Run immediately, poll_delay_ms
