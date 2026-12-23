@@ -1978,6 +1978,7 @@ void init() {
 
 void therapy_started() {
     const uint32_t generation = __atomic_add_fetch(&abort_generation, 1, __ATOMIC_ACQ_REL);
+    TaskCoordination::runtime.night_handoff(false);
     // Account for each discarded post, including an STR-only request.
     Request dropped;
     if (queues_ready) for (auto queue : request_queues) {
@@ -2002,25 +2003,30 @@ void therapy_started() {
     publish_change();
 }
 
+bool PostTargets::select(const EdfCatalog::Entry &entry, uint32_t source_generation) {
+    Config::Guard guard;
+    const auto current = SdStorage::mount_revision();
+    if (mount && mount != current) return false;
+    mount = current;
+    generation = source_generation;
+    queued_ms = entry.file_prefix[0] ? EdfReport::preparation_started(entry.therapy_day, millis()) : millis();
+    bool any = false;
+    for (const auto &engine : engines) {
+        const size_t i = size_t(engine.id);
+        pending[i] = engine.accepts_post(entry);
+        revision[i] = Config::revision(engine.section);
+        any |= pending[i];
+    }
+    selected = true;
+    return any;
+}
+
 bool request_post_therapy(const EdfCatalog::Entry &entry, PostTargets &targets) {
     if (AirSenseState::rop() == 1) return false;
-    // Without a worker only a later boot can pick up these files.
     if (!queues_ready) return true;
+    if (!targets.selected && !targets.select(entry, __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)))
+        return true;
     Config::Guard guard;
-    if (!targets.selected) {
-        const auto mount = SdStorage::mount_revision();
-        if (targets.mount && targets.mount != mount) return true;
-        targets.mount = mount;
-        targets.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-        targets.queued_ms = entry.file_prefix[0] ? EdfReport::preparation_started(entry.therapy_day, millis()) : millis();
-        for (const auto &engine : engines) {
-            const size_t i = size_t(engine.id);
-            targets.pending[i] = engine.accepts_post(entry);
-            targets.revision[i] = Config::revision(engine.section);
-        }
-        targets.selected = true;
-    }
-
     Request request = {};
     request.mount = targets.mount;
     request.generation = targets.generation;
@@ -2065,6 +2071,110 @@ bool request_post_therapy(const EdfCatalog::Entry &entry, PostTargets &targets) 
     }
     return complete;
 }
+
+// The recorder thread publishes segments and STR results in order. Other
+// threads cancel the entire batch by advancing abort_generation. Only
+// completed STR passes may offer a standalone change to the queues.
+struct RecordingBatch {
+    struct Segment {
+        EdfCatalog::Entry entry;
+        PostTargets targets;
+    };
+    Segment first{};
+    Segment *extra = nullptr;
+    size_t count = 0;
+    uint32_t generation = 0, mount = 0;
+    bool closed = false, summary = false;
+
+    void clear() {
+        aircannect::Memory::free(extra);
+        *this = {};
+        TaskCoordination::runtime.night_handoff(false);
+    }
+
+    bool current() const {
+        return generation == __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE) &&
+            mount == SdStorage::mount_revision();
+    }
+
+    void begin() {
+        // ZLE can start another segment within one ROP therapy.
+        if (closed && current()) return;
+        clear();
+        generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
+        mount = SdStorage::mount_revision();
+    }
+
+    void close(const EdfCatalog::Entry &entry) {
+        closed = true;
+        if (!queues_ready || !current()) return;
+        PostTargets targets{mount};
+        if (!targets.select(entry, generation)) return;
+        // A session crossing noon has a separate prefix for each day.
+        // Keep the normal single segment allocation-free.
+        if (count) {
+            void *memory = aircannect::Memory::realloc_large(extra, count * sizeof(Segment), false);
+            if (!memory) {
+                request_backlog_refresh();
+                Log::logf(CAT_EXPORT, LOG_WARN, "Export %s deferred to history\n", entry.file_prefix);
+                return;
+            }
+            extra = static_cast<Segment *>(memory);
+        }
+        (count ? extra[count - 1] : first) = {entry, targets};
+        ++count;
+        TaskCoordination::runtime.night_handoff(true);
+        if (!current()) clear();
+    }
+
+    void changed(const EdfCatalog::Entry &entry) {
+        // Called during an SD grant. Coalesce routine STR changes without
+        // consulting configuration or replacing a just-closed recording.
+        if (closed || (summary && (first.targets.selected || first.entry.file_prefix[0]))) return;
+        generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
+        mount = SdStorage::mount_revision();
+        first = {entry, {mount}};
+        summary = true;
+    }
+
+    void settled() {
+        if (summary && !first.targets.selected && !first.targets.select(first.entry, generation))
+            clear();
+    }
+
+    void finish(bool have_storage, bool collecting) {
+        if (!closed && !summary) return;
+        if (!have_storage || !SdStorage::local_access_allowed() || !SdStorage::mounted() ||
+            !current() || !queues_ready) return clear();
+        if (summary) {
+            if (collecting || !first.targets.selected) return;
+            if (request_post_therapy(first.entry, first.targets)) clear();
+            return;
+        }
+        bool complete = true;
+        for (size_t i = 0; i < count; ++i) {
+            auto &segment = i ? extra[i - 1] : first;
+            if (collecting) {
+                for (const auto &engine : engines) {
+                    const auto id = size_t(engine.id);
+                    if (segment.targets.pending[id] &&
+                        segment.targets.revision[id] == Config::revision(engine.section)) return;
+                }
+            } else if (!request_post_therapy(segment.entry, segment.targets)) complete = false;
+        }
+        // While collecting keep the batch identity so an STR notification
+        // cannot retarget the same recording after all accounts changed.
+        if (collecting) TaskCoordination::runtime.night_handoff(false);
+        else if (complete) clear();
+    }
+};
+static RecordingBatch recording_batch;
+
+void recording_started() { recording_batch.begin(); }
+void recording_closed(const EdfCatalog::Entry &entry) { recording_batch.close(entry); }
+void str_changed(const EdfCatalog::Entry &entry) { recording_batch.changed(entry); }
+void str_settled() { recording_batch.settled(); }
+void recording_progress(bool have_storage, bool collecting) { recording_batch.finish(have_storage, collecting); }
 
 static const char *enqueue_request(Engine id, Action action,
                                    const char *from, const char *to) {
@@ -2322,6 +2432,11 @@ uint32_t revision() { return 0; }
 PublicationStamp publication_stamp() { return {}; }
 bool busy() { return false; }
 void therapy_started() {}
+void recording_started() {}
+void recording_closed(const EdfCatalog::Entry &) {}
+void str_changed(const EdfCatalog::Entry &) {}
+void str_settled() {}
+void recording_progress(bool, bool) {}
 bool request_post_therapy(const EdfCatalog::Entry &, PostTargets &) { return false; }
 bool request_manual(Engine, Action, const char *, const char *, const char **error) {
     if (error) *error = "unsupported";

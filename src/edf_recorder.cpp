@@ -181,9 +181,6 @@ static uint32_t synced_str_generation = 0;
 static uint32_t synced_files_revision = 0;
 static uint16_t synced_saved_day = 0;
 static bool have_synced_generation = false;
-static bool summary_export_pending = false;
-static EdfCatalog::Entry summary_export_entry = {};
-static ExportSync::PostTargets summary_targets{};
 static char pending_cursor[16] = {};
 static StreamSchema stream_schemas[STREAM_COUNT];
 static LiveStream::internal_handle_t stream_leases[STREAM_COUNT];
@@ -3776,6 +3773,7 @@ static void start_session(const ControlEvent &event) {
     portEXIT_CRITICAL(&status_mux);
 
     TaskCoordination::runtime.recording(true);
+    ExportSync::recording_started();
     capture_active = true;
     OxiLive::start_segment(session_clock.captured_ms, session_clock.native_start, session_esp_start);
     EdfCatalog::publish_session(session_metadata());
@@ -3831,11 +3829,8 @@ static void close_segment(uint32_t captured_ms) {
     if (!complete) published.end_seconds = 0;
     EdfCatalog::publish_session(published);
     if (complete) {
-        summary_export_entry = catalog_entry;
-        summary_targets = {SdStorage::mount_revision()};
-        summary_export_pending = true;
-        TaskCoordination::runtime.night_handoff(true);
         EdfReport::session_closed(session_native_day);
+        ExportSync::recording_closed(catalog_entry);
     } else storage_ready = false;
     const bool gaps = finished.raw_dropped || finished.decode_errors || finished.sequence_gaps;
     Log::logf(CAT_EDF, !complete ? LOG_ERROR : gaps ? LOG_WARN : LOG_INFO,
@@ -4201,12 +4196,8 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         }
         if (success && summary_ready && !required && !catalog_changed && !file_changed)
             str_collected.generation_checked = true;
-        if (success && summary_ready && (catalog_changed || file_changed) &&
-            (!summary_export_pending || !summary_export_entry.file_prefix[0])) {
-            summary_export_entry = latest;
-            summary_targets = {};
-            summary_export_pending = true;
-        }
+        if (success && summary_ready && (catalog_changed || file_changed))
+            ExportSync::str_changed(latest);
         aircannect::Memory::free(entries);
         str_collected.str_revision = SdStorage::files_revision(SdStorage::FileScope::Str);
         EdfCatalog::Status catalog;
@@ -4281,13 +4272,11 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
             } else if (!success) trace.result = "journal_failed";
 
         }
-        if (success && pending_resolved && count && (!summary_export_pending || !summary_export_entry.file_prefix[0])) {
+        if (success && pending_resolved && count) {
             uint32_t latest = 0;
             for (uint32_t i = 1; i < count; ++i)
                 if (strcmp(entries[i].file_prefix, entries[latest].file_prefix) > 0) latest = i;
-            summary_export_entry = entries[latest];
-            summary_targets = {};
-            summary_export_pending = true;
+            ExportSync::str_changed(entries[latest]);
         }
         aircannect::Memory::free(entries);
         SdStorage::release();
@@ -4329,30 +4318,17 @@ static bool scan_pending(EdfPending::Record *selected = nullptr) {
     return complete;
 }
 
-static void request_summary_export(bool str_failed = false) {
-    if ((!status.pending_str || str_failed) && summary_export_pending &&
-        ExportSync::request_post_therapy(summary_export_entry, summary_targets))
-        summary_export_pending = false;
-}
-
 static void finish_recording(bool have_storage) {
     if (status.active) return;
     auto &runtime = TaskCoordination::runtime;
     const auto tasks = runtime.activity();
-    // stop_session resets the delay. Only a failed STR attempt sets it.
-    // Yielding the card or detecting a ZEN change continues the attempt.
-    const bool collecting = tasks.night_handoff && status.pending_str && !pending_retry_delay_ms;
-    if (tasks.recording && (!have_storage || !collecting || !AirSenseState::device_standby()))
+    // Only a failed STR attempt sets a retry delay. A yield or ZEN change
+    // continues collection. Release the recorder after reserving the queues.
+    const bool collecting = status.pending_str && !pending_retry_delay_ms;
+    ExportSync::recording_progress(have_storage, collecting);
+    if (tasks.recording && (!have_storage || !collecting || !tasks.night_handoff ||
+                            !AirSenseState::device_standby()))
         runtime.recording(false);
-    if (!tasks.night_handoff) return;
-
-    // A remount starts a new inventory. Never send the old prefix
-    // against the new card. A busy FIFO only delays its own destination.
-    if (!have_storage || !SdStorage::local_access_allowed() || !SdStorage::mounted())
-        summary_export_pending = false;
-    else
-        request_summary_export(pending_retry_delay_ms != 0);
-    if (!summary_export_pending) runtime.night_handoff(false);
 }
 
 struct RoutineStrPass {
@@ -4468,7 +4444,6 @@ static PendingResult sync_pending() {
     const bool same_device = have_synced_generation && device == synced_device_generation &&
         synced_files_revision == SdStorage::files_revision(SdStorage::FileScope::Recording);
     if (!routine_str.active && !routine_str.selected && same_device && generation == synced_str_generation) {
-        request_summary_export();
         return PendingResult::Idle;
     }
     if (!routine_str.active) {
@@ -4540,7 +4515,6 @@ static PendingResult sync_pending() {
         routine_str.log_summary();
         routine_str = {};
         clear_str_collection();
-        request_summary_export();
         return PendingResult::Idle;
     }
     if (after != generation || final_day != saved_day)
@@ -4578,6 +4552,7 @@ static void process_pending() {
     if (post_processing_cancelled() || post_processing_yielded) result = PendingResult::Deferred;
     SdStorage::finish_maintenance();
     routine_processing = false;
+    if (result == PendingResult::Idle) ExportSync::str_settled();
     if (result == PendingResult::Failed) {
         // A yield or ZEN change continues the attempt. Only an actual
         // failure releases the night while the journal backs off.
