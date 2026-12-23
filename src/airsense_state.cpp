@@ -94,6 +94,7 @@ static void accept_rop(const char *text, Arbiter::VarResult result,
             Arbiter::set_state(SYS_IDLE);
             Log::logf(CAT_HEALTH, LOG_INFO, "Therapy ended\n");
             EdfRecorder::request_stop();
+            ExportSync::therapy_ended();
             Air10Clock::request_post_therapy_sync();
             mhr_requested = true;
         }

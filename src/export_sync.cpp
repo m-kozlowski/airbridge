@@ -485,7 +485,7 @@ static bool occupied(const EngineAdapter &engine, bool manual = false) {
     if (!manual) {
         // Check in handoff order. A night can arrive after the worker
         // checked the FIFO, while the last network error is still visible.
-        if (engine.schedule.post != PostScope::None && TaskCoordination::runtime.activity().night_handoff &&
+        if (engine.receives_recordings() && TaskCoordination::runtime.activity().night_handoff &&
             engine.settings().scheduled()) return true;
         if (queues_ready && uxQueueMessagesWaiting(request_queues[size_t(engine.id)])) return true;
     }
@@ -2003,13 +2003,22 @@ void therapy_started() {
     publish_change();
 }
 
-bool PostTargets::select(const EdfCatalog::Entry &entry, uint32_t source_generation) {
+// A segment keeps its original recipients while STR or a full FIFO delays it.
+struct PostTargets {
+    uint32_t mount = 0, generation = 0, queued_ms = 0;
+    std::array<uint32_t, unsigned(Engine::Count)> revision{};
+    std::array<bool, unsigned(Engine::Count)> pending{};
+    bool selected = false;
+    bool select(const EdfCatalog::Entry *entry, uint32_t generation);
+};
+
+bool PostTargets::select(const EdfCatalog::Entry *entry, uint32_t source_generation) {
     Config::Guard guard;
-    const auto current = SdStorage::mount_revision();
+    const auto current = entry ? SdStorage::mount_revision() : 0;
     if (mount && mount != current) return false;
     mount = current;
     generation = source_generation;
-    queued_ms = entry.file_prefix[0] ? EdfReport::preparation_started(entry.therapy_day, millis()) : millis();
+    queued_ms = entry && entry->file_prefix[0] ? EdfReport::preparation_started(entry->therapy_day, millis()) : millis();
     bool any = false;
     for (const auto &engine : engines) {
         const size_t i = size_t(engine.id);
@@ -2021,7 +2030,7 @@ bool PostTargets::select(const EdfCatalog::Entry &entry, uint32_t source_generat
     return any;
 }
 
-bool request_post_therapy(const EdfCatalog::Entry &entry, PostTargets &targets) {
+static bool request_post_therapy(const EdfCatalog::Entry *entry, PostTargets &targets) {
     if (AirSenseState::rop() == 1) return false;
     if (!queues_ready) return true;
     if (!targets.selected && !targets.select(entry, __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)))
@@ -2033,7 +2042,7 @@ bool request_post_therapy(const EdfCatalog::Entry &entry, PostTargets &targets) 
     request.queued_ms = targets.queued_ms;
     request.kind = RequestKind::PostTherapy;
     request.action = Action::Sync;
-    request.entry = entry;
+    if (entry) request.entry = *entry;
 
     // Reserve all remaining sends before the consumer can finish the first.
     // A full FIFO keeps only its own destination for the recorder's next try.
@@ -2043,6 +2052,7 @@ bool request_post_therapy(const EdfCatalog::Entry &entry, PostTargets &targets) 
         const size_t i = size_t(engine.id);
         if (!targets.pending[i]) continue;
         request.engine = engine.id;
+        request.network_only = engine.network_only(request.action, request.kind);
         request.config_revision = targets.revision[i];
         if (request_aborted(request)) {
             targets.pending[i] = false;
@@ -2070,6 +2080,13 @@ bool request_post_therapy(const EdfCatalog::Entry &entry, PostTargets &targets) 
         TaskCoordination::changed();
     }
     return complete;
+}
+
+void therapy_ended() {
+    // ROP produces one event per therapy. Its recipients never receive
+    // recording or STR posts, and therapy_started drained their FIFOs.
+    PostTargets targets{};
+    if (!request_post_therapy(nullptr, targets)) request_backlog_refresh();
 }
 
 // The recorder thread publishes segments and STR results in order. Other
@@ -2109,7 +2126,7 @@ struct RecordingBatch {
         closed = true;
         if (!queues_ready || !current()) return;
         PostTargets targets{mount};
-        if (!targets.select(entry, generation)) return;
+        if (!targets.select(&entry, generation)) return;
         // A session crossing noon has a separate prefix for each day.
         // Keep the normal single segment allocation-free.
         if (count) {
@@ -2138,7 +2155,7 @@ struct RecordingBatch {
     }
 
     void settled() {
-        if (summary && !first.targets.selected && !first.targets.select(first.entry, generation))
+        if (summary && !first.targets.selected && !first.targets.select(&first.entry, generation))
             clear();
     }
 
@@ -2148,7 +2165,7 @@ struct RecordingBatch {
             !current() || !queues_ready) return clear();
         if (summary) {
             if (collecting || !first.targets.selected) return;
-            if (request_post_therapy(first.entry, first.targets)) clear();
+            if (request_post_therapy(&first.entry, first.targets)) clear();
             return;
         }
         bool complete = true;
@@ -2160,7 +2177,7 @@ struct RecordingBatch {
                     if (segment.targets.pending[id] &&
                         segment.targets.revision[id] == Config::revision(engine.section)) return;
                 }
-            } else if (!request_post_therapy(segment.entry, segment.targets)) complete = false;
+            } else if (!request_post_therapy(&segment.entry, segment.targets)) complete = false;
         }
         // While collecting keep the batch identity so an STR notification
         // cannot retarget the same recording after all accounts changed.
@@ -2432,12 +2449,12 @@ uint32_t revision() { return 0; }
 PublicationStamp publication_stamp() { return {}; }
 bool busy() { return false; }
 void therapy_started() {}
+void therapy_ended() {}
 void recording_started() {}
 void recording_closed(const EdfCatalog::Entry &) {}
 void str_changed(const EdfCatalog::Entry &) {}
 void str_settled() {}
 void recording_progress(bool, bool) {}
-bool request_post_therapy(const EdfCatalog::Entry &, PostTargets &) { return false; }
 bool request_manual(Engine, Action, const char *, const char *, const char **error) {
     if (error) *error = "unsupported";
     return false;

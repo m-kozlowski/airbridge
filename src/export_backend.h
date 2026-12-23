@@ -156,9 +156,14 @@ struct EngineAdapter {
         return {Config::revision(section), cfg.*enabled, cfg.*automatic, configured(cfg)};
     }
 
-    bool accepts_post(const EdfCatalog::Entry &entry) const {
-        if (!supports(Action::Sync, RequestKind::PostTherapy) ||
-            (!entry.file_prefix[0] && schedule.post != PostScope::SessionAndStr)) return false;
+    bool receives_recordings() const {
+        return schedule.post == PostScope::Session || schedule.post == PostScope::SessionAndStr;
+    }
+
+    bool accepts_post(const EdfCatalog::Entry *entry) const {
+        if (!entry) return schedule.post == PostScope::Therapy && settings().scheduled();
+        if (!receives_recordings() || (!entry->file_prefix[0] && schedule.post != PostScope::SessionAndStr))
+            return false;
         return settings().scheduled();
     }
 
@@ -184,6 +189,8 @@ struct EngineAdapter {
             const auto &rule = operations.rules[i];
             if (!rule.valid() || operations.find(rule.action, rule.reason) != &rule) return false;
             if (!card_inventory && !rule.network_only) return false;
+            if (rule.reason == RequestKind::PostTherapy &&
+                rule.network_only != (schedule.post == PostScope::Therapy)) return false;
             if (rule.reason == RequestKind::Maintenance && operations.maintenance() != &rule) return false;
             if (rule.reason == RequestKind::Retry) {
                 if (!schedule.retry || (rule.accepts_range && !schedule.retry->prepare)) return false;

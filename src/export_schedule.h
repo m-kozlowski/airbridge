@@ -48,7 +48,6 @@ struct Operation {
             case RequestKind::Maintenance:
                 return preemptible && (action == Action::Sync || action == Action::Reconcile);
             case RequestKind::PostTherapy:
-                return action == Action::Sync && !network_only;
             case RequestKind::Supplement:
             case RequestKind::IdleBackfill:
                 return action == Action::Sync;
@@ -114,7 +113,7 @@ struct Request {
         if (kind == RequestKind::Supplement || (kind == RequestKind::Retry && retry_supplement))
             return SyncScope::Supplement;
         if (from_day[0] || to_day[0]) return SyncScope::Range;
-        if (kind == RequestKind::PostTherapy || entry.therapy_day[0] || entry.file_prefix[0])
+        if ((kind == RequestKind::PostTherapy && !network_only) || entry.therapy_day[0] || entry.file_prefix[0])
             return SyncScope::Recording;
         return SyncScope::Full;
     }
@@ -190,7 +189,7 @@ struct RetryHooks {
     void (*restore)() = nullptr;
 };
 
-enum class PostScope : uint8_t { None, Session, SessionAndStr };
+enum class PostScope : uint8_t { None, Session, SessionAndStr, Therapy };
 
 // Loaded by the destination under its inventory's SD grant. A missing
 // receipt is due immediately. Disabled or unreadable schedules stay idle.
@@ -330,7 +329,8 @@ struct IdleBackfill {
         if (!supplement) pending = !full || (!success && (!policy.retry || policy.retry_pending()));
         // An unrelated command can replace a protocol retry. The source
         // still owns its batch until a covering run has finished.
-        if (supplement) retry_supplement = !success && policy.retry_pending();
+        if (supplement && policy.supplement && request.window == policy.supplement())
+            retry_supplement = !success && policy.retry_pending();
         else if (full && success) retry_supplement = false;
         transfer.since_ms = now;
         if (!success && !policy.retry) {

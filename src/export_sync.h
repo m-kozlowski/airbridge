@@ -141,24 +141,15 @@ struct PublicationStamp {
     }
 };
 
-// A segment keeps its original recipients while STR or a full FIFO delays it.
-struct PostTargets {
-    uint32_t mount = 0, generation = 0, queued_ms = 0;
-    std::array<uint32_t, unsigned(Engine::Count)> revision{};
-    std::array<bool, unsigned(Engine::Count)> pending{};
-    bool selected = false;
-    bool select(const EdfCatalog::Entry &entry, uint32_t generation);
-};
-
 void init();
 void therapy_started();
+void therapy_ended();
 // Called in order by the recorder task. Only str_changed runs under SD.
 void recording_started();
 void recording_closed(const EdfCatalog::Entry &entry);
 void str_changed(const EdfCatalog::Entry &entry);
 void str_settled();
 void recording_progress(bool have_storage, bool collecting);
-bool request_post_therapy(const EdfCatalog::Entry &entry, PostTargets &targets);
 // A repair range is inclusive; one date selects a day, empty selects all local days.
 // Engines reject operations they cannot implement, without enqueuing any work.
 bool request_manual(Engine engine, Action action = Action::Sync,
