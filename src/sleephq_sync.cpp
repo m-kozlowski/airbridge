@@ -831,8 +831,15 @@ static bool missing_import(const SleepHqClient &client) {
 
 static const char *log_rejection(const SleepHqImportInfo &info) {
     const char *reason = info.failed_reason ? info.failed_reason.get() : "";
+    const size_t length = std::min<size_t>(160, strcspn(reason, "\r\n"));
+    // Keep the rejection text and import ID within the 128-byte log records.
+    size_t split = std::min<size_t>(80, length);
+    while (split && split < length && (reason[split] & 0xc0) == 0x80) --split;
     Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] import=%lu failed_reason=%.*s\n",
-              (unsigned long)info.id, int(std::min<size_t>(160, strcspn(reason, "\r\n"))), reason);
+              (unsigned long)info.id, int(split), reason);
+    if (length > split)
+        Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] import=%lu continued=%.*s\n",
+                  (unsigned long)info.id, int(length - split), reason + split);
     return reason;
 }
 
@@ -1305,6 +1312,8 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         return progress.again();
     }
     if (!work.id) {
+        Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Oximetry %s resuming import=%lu phase=check_file files=1\n",
+                  progress.current_day, (unsigned long)previous.id);
         work.id = previous.id;
         work.phase = Phase::Inventory;
     }
@@ -1607,6 +1616,10 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 return false;
             }
         }
+        if (state.import_id)
+            Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Day %s resuming import=%lu phase=%s files=%u\n",
+                      day, (unsigned long)state.import_id, state.phase == 2 ? "process" : "files",
+                      unsigned(snapshot.files.count));
         if (state.import_id && !repair) {
             const auto kind = sleephq_classify_import_status(info.status);
             const bool same = state.fingerprint == work.fingerprint;
@@ -1676,11 +1689,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             state.team_id = team_id_;
             progress.files_seen += details;
             progress.files_skipped += details;
-        } else if (state.import_id) {
-            Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Day %s resuming import=%lu\n",
-                      day, (unsigned long)state.import_id);
-        } else {
-            Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Day %s creating import reason=%s%s%s\n",
+        } else if (!state.import_id) {
+            Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] Day %s creating import reason=%s%s%s\n",
                       day, reason, filename ? " file=" : "", filename ? filename : "");
         }
         work.advance(complete ? Phase::Confirm : Phase::Destination);

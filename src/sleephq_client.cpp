@@ -327,12 +327,11 @@ bool SleepHqClient::finish_open(esp_err_t opened, uint32_t connect_started_ms) {
                 esp_http_client_get_and_clear_last_tls_error(
                     client_, &tls_error, &tls_flags);
             Log::logf(CAT_EXPORT, LOG_WARN,
-                      "[SLEEPHQ] connect failed esp=%s(0x%x) "
-                      "errno=%d/%.32s tls=%s(0x%x) code=%d "
-                      "verify=0x%x elapsed_ms=%u\n",
+                      "[SLEEPHQ] connect failed esp=%s(0x%x) errno=%d/%.32s\n",
                       esp_err_to_name(opened), static_cast<unsigned>(opened),
-                      socket_error,
-                      socket_error ? strerror(socket_error) : "none",
+                      socket_error, socket_error ? strerror(socket_error) : "none");
+            Log::logf(CAT_EXPORT, LOG_WARN,
+                      "[SLEEPHQ] tls=%s(0x%x) code=%d verify=0x%x elapsed_ms=%u\n",
                       esp_err_to_name(tls_result),
                       static_cast<unsigned>(tls_result), tls_error,
                       static_cast<unsigned>(tls_flags),
@@ -417,7 +416,8 @@ bool SleepHqClient::with_reconnect(bool read_only, Attempt attempt) {
 
     // The failed transport was discarded. Recheck cancellation and TLS RAM
     // on the next open, without replaying a submitted write.
-    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] reconnecting for %s\n", last_request_);
+    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] reconnecting for %.*s\n",
+              int(strcspn(last_request_, "?")), last_request_);
     return defer();
 }
 
@@ -551,8 +551,8 @@ bool SleepHqClient::read_response(SleepHqHttpResponse &out,
 
     operation_ = nullptr;
     if (!esp_http_client_is_persistent_connection(client_)) {
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] HTTP response closed connection: %s status=%d\n",
-                  last_request_, out.status);
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] HTTP response closed connection: %.*s status=%d\n",
+                  int(strcspn(last_request_, "?")), last_request_, out.status);
         disconnect();
     }
     if (!successful_status) {
@@ -1011,10 +1011,9 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
 
         const uint32_t now_ms = millis();
         if (static_cast<int32_t>(now_ms - next_progress_ms) >= 0) {
-            Log::logf(CAT_EXPORT, LOG_DEBUG,
-                      "[SLEEPHQ] upload progress path=%s bytes=%llu/%llu "
-                      "elapsed_ms=%lu\n",
-                      request.path,
+            Log::logf(CAT_EXPORT, LOG_INFO,
+                      "[SLEEPHQ] upload progress %s %llu/%llu B %lums\n",
+                      request.name,
                       static_cast<unsigned long long>(sent),
                       static_cast<unsigned long long>(request.size),
                       static_cast<unsigned long>(now_ms - upload_started_ms));
@@ -1059,9 +1058,9 @@ bool SleepHqClient::upload_file_once(const SleepHqUploadRequest &request,
     const uint32_t upload_elapsed_ms = millis() - upload_started_ms;
     if (response_ok &&
         upload_elapsed_ms >= SLEEPHQ_UPLOAD_PROGRESS_INTERVAL_MS) {
-        Log::logf(CAT_EXPORT, LOG_DEBUG,
-                  "[SLEEPHQ] upload complete path=%s bytes=%llu elapsed_ms=%lu\n",
-                  request.path,
+        Log::logf(CAT_EXPORT, LOG_INFO,
+                  "[SLEEPHQ] upload complete file=%s bytes=%llu elapsed_ms=%lu\n",
+                  request.name,
                   static_cast<unsigned long long>(out.bytes),
                   static_cast<unsigned long>(upload_elapsed_ms));
     }

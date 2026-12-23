@@ -1067,6 +1067,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
             return result == Step::Next ? RunResult::Next : RunResult::Yielded;
         }
         success = slot.cursor->finish(result == Step::Done);
+        if (!success) slot.cursor->log_partial(millis() - slot.started, run_interrupted(context));
         slot.cursor.reset();
     }
     const auto started = slot.started;
@@ -1110,7 +1111,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
         else
             snprintf(reused, sizeof(reused), "skipped=%u", result.files_skipped);
         Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[%s] Sync complete uploaded=%u %s bytes=%llu elapsed=%ums\n",
+                  "[%s] Sync complete uploaded=%u %s bytes=%llu ms=%u\n",
                   name, result.files_uploaded, reused,
                   (unsigned long long)result.bytes_uploaded, (unsigned)(millis() - started));
     }
@@ -1550,6 +1551,7 @@ struct Dispatcher {
         } else {
             const auto &adapter = *engine_adapter(request.engine);
             if (slot.cursor) {
+                slot.cursor->log_partial(millis() - slot.started, true);
                 slot.cursor->release_transport();
                 slot.cursor.reset();
                 adapter.set_state(State::Idle);

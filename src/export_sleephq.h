@@ -10,6 +10,7 @@ namespace ExportSync::Worker {
 
 struct SleepHqRetry : ExportRetry {
     static constexpr uint32_t HeapCheckMs = 10000;
+    const char *delay_source;
     uint8_t attempt;
     bool supplement;
     SourceWindow window;

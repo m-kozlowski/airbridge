@@ -193,12 +193,15 @@ static void sleephq_failed(const SleepHqProfile &profile, const char *error, con
                              delay_ms ? "retry_backoff" : "failed", delay_ms != 0);
     engine_adapter(profile.id)->set_state(State::Error, error);
     set_sleephq_retry(profile, delay_ms);
-    Log::logf(CAT_EXPORT, delay_ms ? LOG_WARN : LOG_ERROR,
-              "[SLEEPHQ] Sync %s: %s phase=%s import=%lu retry=%lus request=%s file=%s\n",
-              retry.deferred ? "deferred" : "failed", error,
-              progress.phase ? progress.phase : "admission",
+    retry.delay_source = server ? "Retry-After" : wait ? "tls_heap" : delay_ms ? "backoff" : "none";
+    const auto level = delay_ms ? LOG_WARN : LOG_ERROR;
+    Log::logf(CAT_EXPORT, level, "[SLEEPHQ] Sync %s: %s\n", retry.deferred ? "deferred" : "failed", error);
+    Log::logf(CAT_EXPORT, level, "[SLEEPHQ] day=%s phase=%s import=%lu retry=%lus source=%s attempt=%u\n",
+              progress.current_day[0] ? progress.current_day : "-", progress.phase ? progress.phase : "admission",
               (unsigned long)progress.import_id, (unsigned long)(delay_ms / 1000),
-              request[0] ? request : "-", progress.file[0] ? progress.file : "-");
+              retry.delay_source, unsigned(retry.attempt));
+    if (*request) Log::logf(CAT_EXPORT, level, "[SLEEPHQ] request=%s\n", request);
+    if (progress.file[0]) Log::logf(CAT_EXPORT, level, "[SLEEPHQ] file=%s\n", progress.file);
 }
 
 template<class Visit>
@@ -289,7 +292,7 @@ struct SleepHqTransfer final : TransferSteps {
     SleepHqSync::Config config;
     SleepHqSync::Progress progress{};
     SleepHqOximetry::Cursor ox_cursor{};
-    SleepHqSync::BacklogChanges changes{};
+    uint32_t confirmed_days = 0;
     const SyncScope scope = request.scope();
     SleepHqSync::Run sync;
     const uint32_t account = SleepHqSync::account_hash(config);
@@ -366,6 +369,7 @@ struct SleepHqTransfer final : TransferSteps {
         if (phase == Phase::Catalog && !remaining) phase = Phase::Oximetry;
         if (phase != Phase::Catalog) {
             const bool ox = phase == Phase::Oximetry;
+            SleepHqSync::BacklogChanges changes{};
             bool ok;
             if (ox) {
                 if (!run.selecting) {
@@ -389,7 +393,10 @@ struct SleepHqTransfer final : TransferSteps {
                 if (auto delay = sync.retry_after_ms())
                     profile.state.server = {run.config_revision, millis(), delay};
             }
-            if (changes.day_confirmed) profile.state.retry.attempt = 0;
+            if (changes.day_confirmed) {
+                ++confirmed_days;
+                profile.state.retry.attempt = 0;
+            }
             backlog_changed |= changes.other_entries;
             if (progress.next_step) return Step::Next;
             if (progress.poll_delay_ms) {
@@ -438,6 +445,13 @@ struct SleepHqTransfer final : TransferSteps {
         phase = Phase::Day;
         copy_text(date, sizeof(date), entry.therapy_day);
         return Step::Next;
+    }
+
+    void log_partial(uint32_t, bool) const override {
+        Log::logf(CAT_EXPORT, run.storage_yielded ? LOG_DEBUG : LOG_INFO,
+                  "[SLEEPHQ] Partial days=%u uploaded=%u attached=%u present=%u bytes=%llu\n",
+                  confirmed_days, progress.files_uploaded, progress.files_attached,
+                  progress.files_skipped, (unsigned long long)progress.bytes_uploaded);
     }
 
     bool finish(bool success) override {
@@ -515,6 +529,10 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     copy_text(status.current_day, sizeof(status.current_day), request.entry.therapy_day);
     portEXIT_CRITICAL(&profile.state.mux);
     publish_change();
+
+    if (request.kind == RequestKind::Retry && retry.delay_source)
+        Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Retry attempt=%u source=%s\n",
+                  unsigned(retry.attempt), retry.delay_source);
 
     const uint32_t config_revision = run.config_revision;
     // A repair cannot be inferred from inventory. Only another explicit
