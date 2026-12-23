@@ -214,6 +214,9 @@ struct IdleBackfill {
         bool required = false;
     } check;
     RetryDelay transfer;
+    // The displayed backlog can be cleared or invalidated by receipt writes.
+    // Remember the inputs of the last successful count independently.
+    uint32_t catalog = 0, recordings = 0, observations = 0;
     uint32_t revision = 0;
     uint32_t maintained_ms = 0;
     uint32_t maintenance_since = 0;
@@ -222,6 +225,16 @@ struct IdleBackfill {
     bool retry_oximetry = false;
     bool maintained = false;
     bool inventory_paused = false;
+    bool counted = false;
+
+    void observe(uint32_t generation, uint32_t files, uint32_t audit, bool outstanding) {
+        const bool changed = !counted || catalog != generation || recordings != files || observations != audit;
+        counted = true;
+        catalog = generation;
+        recordings = files;
+        observations = audit;
+        if (changed && outstanding) pending = true;
+    }
 
     bool ready(uint32_t config) const {
         return revision == config && !check.required && !transfer.blocked;

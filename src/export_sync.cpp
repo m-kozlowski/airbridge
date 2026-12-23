@@ -693,12 +693,19 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
         ox_queue.pending[i] = ready ? oximetry_files : 0;
         ox_queue.deadline[i] = ready ? deadline : 0;
     }
-    if (engine.inventory_current && ready && total.files > oximetry_files &&
-        (changed || !previous.known || !previous.files || previous.error[0]) &&
-        engine.supports(Action::Sync, RequestKind::IdleBackfill)) {
+    if (ready && engine.supports(Action::Sync, RequestKind::IdleBackfill)) {
         const auto settings = engine.settings();
-        if (settings.scheduled() && settings.revision == total.config_revision)
-            coordinator.backfill[i].pending = true;
+        auto &work = coordinator.backfill[i];
+        if (settings.scheduled() && settings.revision == total.config_revision && work.revision == settings.revision) {
+            const bool outstanding = total.files > oximetry_files;
+            if (engine.inventory_current) {
+                if (engine.inventory_current(total)) work.observe(0, total.files_revision, 0, outstanding);
+            } else {
+                const auto recordings = SdStorage::files_revision(SdStorage::FileScope::Recording);
+                if (total.files_revision == SdStorage::files_revision(SdStorage::FileScope::Export))
+                    work.observe(total.catalog_generation, recordings, backlog_source_revision, outstanding);
+            }
+        }
     }
     log_backlog_result(engine_name(engine.id), previous, total);
     if (engine.inventory_current) publish_change();
