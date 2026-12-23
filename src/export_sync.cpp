@@ -1508,18 +1508,30 @@ struct Dispatcher {
     size_t next = 0, next_inventory = 0;
 
     void publish_slots(const TaskCoordination::Conditions &state) const {
-        bool post = false, manual = false;
-        for (const auto &slot : transfers) {
-            if (!slot.pending || !state.can_sync(slot.request.network_only)) continue;
-            if (!engine_adapter(slot.request.engine)->schedule.server_ready(slot.request.config_revision, millis()))
-                continue;
-            post |= slot.request.kind == RequestKind::PostTherapy;
-            // A parked protocol (e.g. SleepHQ waiting for processing)
-            // yields the network. Only reserve through the first grant.
-            manual |= slot.request.kind == RequestKind::Manual && !slot.cursor;
+        TaskCoordination::Runtime::ExportClaims claims;
+        const auto now = millis();
+        const auto observe = [&](const Request &r, bool started) {
+            if (!state.can_sync(r.network_only) ||
+                !engine_adapter(r.engine)->schedule.server_ready(r.config_revision, now)) return;
+            claims.post |= r.kind == RequestKind::PostTherapy;
+            // A parked manual transfer yields the network after its first grant.
+            claims.manual |= r.kind == RequestKind::Manual && !started;
+        };
+        for (const auto &engine : engines) {
+            const auto i = size_t(engine.id);
+            const auto &slot = transfers[i];
+            if (slot.pending) observe(slot.request, bool(slot.cursor));
+            if (!queues_ready) continue;
+            // Only the head of each FIFO can run next. All requests on
+            // this account share its server deadline.
+            const auto count = uxQueueMessagesWaiting(request_queues[i]);
+            Request head;
+            if (count && xQueuePeek(request_queues[i], &head, 0)) {
+                claims.queued += count;
+                if (!request_aborted(head)) observe(head, false);
+            }
         }
-        TaskCoordination::runtime.post_slots(post);
-        TaskCoordination::runtime.manual_slots(manual);
+        TaskCoordination::runtime.export_claims(claims);
     }
 
     void submit(const Request &request) {
@@ -2009,8 +2021,7 @@ void therapy_started() {
             if (dropped.kind == RequestKind::Manual) TaskCoordination::runtime.dequeue_manual();
         }
     }
-    TaskCoordination::runtime.post_slots(false);
-    TaskCoordination::runtime.manual_slots(false);
+    TaskCoordination::runtime.export_claims({});
     request_backlog_refresh();
     for (const auto &engine : engines) {
         portENTER_CRITICAL(engine.published.mux);
@@ -2228,6 +2239,7 @@ static const char *enqueue_request(Engine id, Action action,
     request.kind = RequestKind::Manual;
     request.engine = id;
     request.action = action;
+    request.network_only = engine->network_only(action);
     request.generation =
         __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
     request.config_revision = Config::revision(engine->section);

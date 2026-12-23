@@ -1,5 +1,6 @@
 #pragma once
 
+#include <assert.h>
 #include <atomic>
 #include <stdint.h>
 #ifdef ESP_PLATFORM
@@ -225,15 +226,28 @@ public:
     void recording(bool active) { publish(Recording, active); }
     void night_handoff(bool active) { publish(NightHandoff, active); }
 
-    // Reserve before enqueue. A post-therapy sequence defers scheduled
-    // checks even between grants, without holding the card or network.
-    void queue_manual() { Guard guard(*this); commit(state + QueuedManual); }
-    void dequeue_manual() { Guard guard(*this); commit(state - QueuedManual); }
-    void manual_slots(bool pending) { flag(ManualSlots, pending); }
+    // Reserve before enqueue. Only the worker knows whether a destination
+    // is waiting for its server. Never drop a concurrent sender's claim.
+    void queue_manual() { reserve(queued_manual, QueuedManual); }
+    void dequeue_manual() { consume(queued_manual, QueuedManual); }
+    void queue_post() { reserve(queued_post, QueuedPost); }
+    void dequeue_post() { consume(queued_post, QueuedPost); }
 
-    void queue_post() { Guard guard(*this); commit(state + QueuedPost); }
-    void dequeue_post() { Guard guard(*this); commit(state - QueuedPost); }
-    void post_slots(bool pending) { flag(PostSlots, pending); }
+    struct ExportClaims {
+        bool post = false, manual = false;
+        unsigned queued = 0;
+    };
+
+    void export_claims(const ExportClaims &claims) {
+        Guard guard(*this);
+        auto next = state.load() & ~(ManualSlots | PostSlots);
+        // A send in progress already counts here but may be invisible
+        // to the FIFO scan. The next worker wake will cover it.
+        if (claims.queued == queued_manual + queued_post) next &= ~(QueuedManual | QueuedPost);
+        if (claims.manual) next |= ManualSlots;
+        if (claims.post) next |= PostSlots;
+        commit(next);
+    }
 
     bool try_export(bool ready) {
         Guard guard(*this);
@@ -285,15 +299,24 @@ private:
     };
 
     static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8, Live = 16, Recording = 32;
-    // Each queue count has at least 11 bits for four queued commands
-    // plus one producer reservation per destination (8-bit Engine).
     static constexpr uint32_t PostSlots = 64, ManualSlots = 128;
     // A closed recording can still be waiting for STR or a free FIFO
     // slot after the recorder has released the card and the network.
-    static constexpr uint32_t QueuedPost = 1u << 8, NightHandoff = 1u << 19, QueuedManual = 1u << 20;
-    static constexpr uint32_t QueuedPostMask = NightHandoff - QueuedPost;
-    static constexpr uint32_t PostTherapy = NightHandoff | PostSlots | QueuedPostMask;
-    static constexpr uint32_t ExportDemand = Transfer | Demand | ManualSlots | ~(QueuedManual - 1);
+    static constexpr uint32_t QueuedPost = 256, NightHandoff = 512, QueuedManual = 1024;
+    static constexpr uint32_t PostTherapy = NightHandoff | PostSlots | QueuedPost;
+    static constexpr uint32_t ExportDemand = Transfer | Demand | ManualSlots | QueuedManual;
+
+    void reserve(unsigned &count, uint32_t claim) {
+        Guard guard(*this);
+        ++count;
+        commit(state | claim);
+    }
+
+    void consume(unsigned &count, uint32_t claim) {
+        Guard guard(*this);
+        assert(count);
+        if (!--count) commit(state & ~claim);
+    }
 
     void set(bool &field, bool value) {
         Guard guard(*this);
@@ -326,6 +349,7 @@ private:
     mutable std::mutex mux;
 #endif
     std::atomic<uint32_t> state{0};
+    unsigned queued_manual = 0, queued_post = 0;
     Snapshot inputs;
     bool idle = true, stopped = false, local = true, lost = false;
 };
