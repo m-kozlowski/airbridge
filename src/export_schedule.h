@@ -129,6 +129,8 @@ struct Selection {
     const Request *network = nullptr;
     bool pending = false;
     bool off_card = false;
+    Engine verification = Engine::Count;
+    const Priority *round = nullptr;
 
     void consider(const Request &candidate) {
         if (!ready || candidate.priority < ready->priority) ready = &candidate;
@@ -140,7 +142,8 @@ struct Selection {
     }
 
     bool accepts(const Operation *incoming) const {
-        return eligible(incoming) && (!ready || incoming->priority < ready->priority);
+        return eligible(incoming) && (!round || *round == incoming->priority) &&
+            (!ready || incoming->priority < ready->priority);
     }
 };
 
