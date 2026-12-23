@@ -21,7 +21,12 @@ struct SleepHqRetry : ExportRetry {
 // A range repair replaces just those dates. Keep one bit per affected
 // date and another month mask for each extra rejected file on a date.
 struct WarningDates {
-    struct Month { uint32_t key, mask; };
+    struct __attribute__((packed)) Month {
+        uint16_t key;
+        uint32_t mask;
+        uint32_t base() const { return (key / 12 * 100 + key % 12 + 1) * 100; }
+    };
+    static_assert(sizeof(Month) == 6);
     std::unique_ptr<Month[], void (*)(void *)> rows{nullptr, nullptr};
     uint32_t count = 0;
     char first[9]{};
@@ -37,7 +42,7 @@ struct WarningDates {
                 return;
             }
         }
-        // 1 KiB per category, allocated only on a warning.
+        // 768 B per category, allocated only on a warning.
         if (used % 8 == 0) {
             auto *p = used == 128 ? nullptr :
                 aircannect::Memory::realloc_large(rows.get(), (used + 8) * sizeof(Month), false);
@@ -55,8 +60,10 @@ struct WarningDates {
         if (!count) memcpy(first, day, sizeof(first));
         ++count;
         const uint32_t date = strtoul(day, nullptr, 10);
-        const auto d = date % 100;
-        if (d && d <= 31) append({date / 100, 1u << (d - 1)});
+        const auto m = date / 100 % 100, d = date % 100;
+        const auto key = date / 10000 * 12 + m - 1;
+        if (m && m <= 12 && d && d <= 31 && key <= UINT16_MAX)
+            append({uint16_t(key), 1u << (d - 1)});
         else incomplete = true;
     }
 
@@ -76,7 +83,7 @@ struct WarningDates {
             }
             for (unsigned i = 0; !incomplete && i < used; ++i) {
                 auto row = rows[i];
-                const uint32_t base = row.key * 100;
+                const uint32_t base = row.base();
                 if (to > base && from <= base + 31) {
                     const auto low = from > base ? from - base - 1 : 0;
                     const auto high = to > base + 31 ? 31 : to - base;

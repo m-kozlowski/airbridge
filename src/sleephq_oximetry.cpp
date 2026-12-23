@@ -82,8 +82,8 @@ struct Candidate : Original {
 
 struct Counted {
     // Leave room for the suspended inventory during an archive update.
-    // The existing scratch file covers ordinals beyond the first 16,384.
-    static constexpr unsigned Bytes = 2048;
+    // The existing scratch file covers ordinals beyond the first 8,192.
+    static constexpr unsigned Bytes = 1024;
     uint8_t bits[Bytes]{};
     uint32_t current = 0, pages = 1;
     bool dirty = false, spilled = false;
