@@ -15,8 +15,6 @@ template <typename T>
 static RunResult run_logged(TransferSlot &, bool (*)(TransferSlot &),
                             const T &, bool generic_error = true);
 
-static Step refresh_backlog(LocalBudget &budget);
-
 constexpr Operation manual_sync{Action::Sync, RequestKind::Manual, Priority::Interactive};
 constexpr Operation manual_check{Action::Check, RequestKind::Manual, Priority::Interactive};
 constexpr Operation startup_check{Action::Check, RequestKind::Startup, Priority::Normal};
@@ -49,12 +47,6 @@ struct Destination {
             return !adapter.inventory && !adapter.inventory_current && !adapter.release_inventory;
         return adapter.inventory && adapter.inventory_current && adapter.release_inventory;
     }
-
-    constexpr EngineAdapter bind() const {
-        auto result = adapter;
-        if constexpr (sizeof...(Target)) result.inventory = refresh_backlog;
-        return result;
-    }
 };
 
 template<class... Entries>
@@ -62,7 +54,7 @@ struct Registry {
     using Targets = decltype(std::tuple_cat(std::declval<typename Entries::Targets>()...));
     std::array<EngineAdapter, sizeof...(Entries)> adapters;
     bool valid;
-    constexpr Registry(Entries... entries) : adapters{entries.bind()...}, valid((entries.valid() && ...)) {}
+    constexpr Registry(Entries... entries) : adapters{entries.adapter...}, valid((entries.valid() && ...)) {}
 };
 
 // A protocol binds its own settings, mutable state and receipt namespace.

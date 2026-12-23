@@ -271,8 +271,11 @@ struct IdleBackfill {
     bool pending = false;
     bool retry_supplement = false;
     bool maintained = false;
-    bool inventory_paused = false;
+    Step inventory = Step::Done;
+    bool recount = false;
     bool counted = false;
+
+    bool counting() const { return inventory == Step::Next || inventory == Step::Paused; }
 
     void observe(uint32_t generation, uint32_t files, uint32_t audit, bool outstanding) {
         const bool changed = !counted || catalog != generation || recordings != files || observations != audit;
@@ -472,7 +475,7 @@ struct Coordinator {
     bool has_backfill(const Destinations &destinations) const {
         for (const auto &engine : destinations) {
             const auto &work = backfill[size_t(engine.id)];
-            if (work.pending && !work.inventory_paused && work.ready(work.revision) &&
+            if (work.pending && !work.counting() && work.ready(work.revision) &&
                 work.allows(engine.schedule, RequestKind::IdleBackfill, work.revision))
                 return true;
         }

@@ -521,12 +521,14 @@ static bool take_supplement(Request &request, uint32_t &wait_ms, InventoryPlan p
         const auto config = settings.revision;
         if (!settings.scheduled() || !work.allows(engine.schedule, RequestKind::Supplement, config)) continue;
         if (!work.ready(config) || !work.transfer.due(millis(), wait_ms)) continue;
-        if (work.inventory_paused) continue;
-        if (supplements.unseen(engine)) {
-            if (recount) *recount = true;
+        if (work.recount || (work.inventory == Step::Done && supplements.unseen(engine))) {
+            if (recount) {
+                work.recount = true;
+                *recount = true;
+            }
             continue;
         }
-        if (!supplements.pending[i]) continue;
+        if (work.inventory != Step::Done || !supplements.pending[i]) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         if (supplements.sent[i] && supplements.generation[i] == generation && !work.retry_supplement)
             continue;
@@ -1125,21 +1127,17 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     return RunResult::Finished;
 }
 
-static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan plan, bool &recount) {
+static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan plan) {
     LocalBudget budget;
     if (supplements.changed(plan)) request_backlog_refresh();
-    bool settled = true;
-    if (!plan.catalog || !plan.card) recount = false;
+    bool settled = true, catalog_visited = false;
     for (size_t i = 0; i < engines.size(); ++i) {
         const size_t index = (next + i) % engines.size();
         const auto &engine = engines[index];
         if (!plan.includes(engine)) continue;
-        // A parked transfer owns the last published revision until it
-        // finishes. Count later arrivals against that revision afterwards.
-        if (engine.inventory_current && transfers[index].pending) continue;
-        const bool shared = std::any_of(std::begin(engines), &engine,
-            [&](const auto &prior) { return prior.inventory == engine.inventory; });
-        if (shared) continue;
+        // A parked independent transfer owns its last published revision.
+        const bool catalog = destination_keys[index].catalog;
+        if (catalog ? catalog_visited : transfers[index].pending) continue;
         if (!budget.left) {
             // Give the first skipped source the full allowance next turn.
             next = index;
@@ -1147,15 +1145,26 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan p
             return false;
         }
         budget.more = false;
-        const auto step = engine.inventory(budget);
-        // A partial count cannot authorize a transfer from its old rows.
-        for (const auto &dest : engines)
-            if (dest.inventory == engine.inventory)
-                coordinator.backfill[size_t(dest.id)].inventory_paused = step == Step::Paused || step == Step::Next;
+        const auto step = catalog ? refresh_backlog(budget) : engine.inventory(engine, budget);
+        catalog_visited |= catalog;
+        // Only catalog targets share a walk. A paused count holds its
+        // own work, but gives other ready sources another selection.
+        const auto record = [&](Engine id) {
+            auto &work = coordinator.backfill[size_t(id)];
+            work.inventory = step;
+            if (work.recount && step != Step::Next) {
+                work.recount = false;
+                wait_ms = 0;
+            }
+        };
+        if (catalog) {
+            for (const auto &dest : destination_keys)
+                if (dest.catalog) record(dest.id);
+        } else record(engine.id);
         if (step == Step::Next) {
             wait_ms = 0;
             settled = false;
-        } else if (step != Step::Paused && !engine.inventory_current) recount = false;
+        }
     }
     return settled;
 }
@@ -1386,7 +1395,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
     bool eligible = false;
     for (const auto &engine : engines) {
         auto &work = coordinator.backfill[size_t(engine.id)];
-        if (!work.pending || work.inventory_paused || !plan.includes(engine)) continue;
+        if (!work.pending || work.counting() || !plan.includes(engine)) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::IdleBackfill);
         if (!rule || occupied(engine) || !coordinator.can_start(*rule, state, now, &wait_ms)) continue;
         if (!eligible && !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) {
@@ -1443,7 +1452,7 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
         work.maintenance_idle = false;
         if (!rule || !coordinator.can_start(*rule, state, now, &wait_ms)) continue;
         const auto cfg = engine.settings();
-        if (work.inventory_paused || work.pending || !cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
+        if (work.counting() || work.pending || !cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
             !work.allows(engine.schedule, rule->reason, cfg.revision)) continue;
         if (const auto *stamp = engine.schedule.verification) {
             if (!stamp->current(cfg.revision, coordinator.mount) ||
@@ -1493,7 +1502,6 @@ struct Dispatcher {
     Engine running = Engine::Count;
     Grant waiting = Grant::None;
     size_t next = 0, next_inventory = 0;
-    bool recount = false;  // Finish counting new recordings before resuming idle work.
 
     void publish_slots(const TaskCoordination::Conditions &state) const {
         bool post = false, manual = false;
@@ -1861,9 +1869,9 @@ struct Dispatcher {
         const bool startup = defer_startup_inventory(state.tasks, wait_ms, catalog_deferred);
         bool changed = false;
         const bool automatic = take_retry(request, wait_ms, choice) || take_startup_check(request, wait_ms, choice) ||
-            (!startup && !recount && (active || chosen) &&
+            (!startup && (active || chosen) &&
              take_supplement(request, wait_ms, {true, !catalog_deferred}, choice, &changed));
-        if (!automatic && !startup && !recount && (active || chosen)) {
+        if (!automatic && !startup && (active || chosen)) {
             auto &slot = active ? transfers[size_t(running)] : *chosen;
             if (slot.request.kind == RequestKind::Maintenance && (!slot.cursor || checkpoint(slot)) &&
                 new_batch(choice, wait_ms))
@@ -1874,12 +1882,8 @@ struct Dispatcher {
             park(transfers[size_t(running)], "export_queue");
         }
         if (automatic) return submit(request);
-        if (changed) recount = true;
         if (active) return;
-        if (chosen && (!recount || engine_adapter(chosen->request.engine)->inventory_current ||
-                       chosen->request.priority < Priority::Idle || startup ||
-                       commands_waiting())) {
-            recount = false;
+        if (chosen && !changed) {
             const auto try_start = [&](TransferSlot &slot) {
                 const auto id = slot.request.engine;
                 waiting = start(slot, wait_ms);
@@ -1908,17 +1912,15 @@ struct Dispatcher {
             if (state.tasks.background_paused()) discard_inventory();
         }
         if (!plan.deferred) {
-            const bool counting = recount;
-            const bool settled = refresh_inventories(next_inventory, wait_ms, plan, recount);
+            const bool settled = refresh_inventories(next_inventory, wait_ms, plan);
             if (commands_waiting() && accept_command(nullptr)) return;
-            if (counting && !recount) return;
             // A cooperative SD wait may have consumed the reconnect signal.
             const Selection idle;
             bool settling = false;
             if (pending && (!state.online || !state.standby) && idle.state.network_ready()) return;
-            if (!recount && take_supplement(request, wait_ms, plan, idle))
+            if (take_supplement(request, wait_ms, plan, idle))
                 return submit(request);
-            if (take_idle_backfill(request, wait_ms, {plan.card, plan.catalog && !recount}, idle.state, &settling))
+            if (take_idle_backfill(request, wait_ms, plan, idle.state, &settling))
                 return submit(request);
             if (plan.card && !pending && settled && retire_legacy_receipts()) {
                 coordinator.interrupt_maintenance();
