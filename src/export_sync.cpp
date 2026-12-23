@@ -58,7 +58,7 @@ static bool commands_waiting(bool all = false) {
 }
 
 static TaskHandle_t export_task_handle = nullptr;
-SdStorage::Session storage;
+SdStorage::Session storage{SdStorage::FileScope::Receipts};
 static volatile uint32_t abort_generation = 1;
 static uint32_t status_revision = 0;
 static bool backlog_refresh = true;
@@ -339,6 +339,7 @@ bool resume_export_storage(const Request *request, RunContext &run) {
         check_export_progress(run);
         if (!storage.begin()) {
             run.awaiting_sd = true;
+            check_export_progress(run);
             return false;
         }
         if (current()) {
@@ -1689,7 +1690,11 @@ struct Dispatcher {
         else {
             if (slot.cursor) check_export_progress(run);
             else note_export_progress(begin_export_progress(request), "admission", "storage_busy");
-            if (!storage.begin()) return Grant::Storage;
+            if (!storage.begin()) {
+                if (slot.cursor) check_export_progress(run);
+                else check_waiting_exports(TaskCoordination::conditions());
+                return Grant::Storage;
+            }
         }
         const auto admitted = TaskCoordination::conditions();
         if (!current(slot) || !coordinator.can_start(request, admitted, millis(), &wait_ms)) {

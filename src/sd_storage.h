@@ -237,6 +237,11 @@ void release();
 
 class Session {
 public:
+    Session() = default;
+    // A background writer can declare the files it may replace this turn.
+    // A protected download then defers begin, before any mutation starts.
+    explicit Session(FileScope writes) : writes_(writes) {}
+
     // One background session and two interactive readers may coexist. A read
     // root protects a download's file/subtree from mutation, not all SD work.
     // Exclusive access reserves admission until other sessions finish. Call
@@ -333,6 +338,7 @@ private:
     uint32_t generation_ = 0;
     uint16_t report_before_ = 0;
     Access access_ = Access::Background;
+    FileScope writes_ = FileScope::Count;
     AdmissionNotify admission_notify_ = nullptr;
     void *admission_context_ = nullptr;
     IoObserver io_observer_ = nullptr;

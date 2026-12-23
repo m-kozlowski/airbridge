@@ -244,6 +244,7 @@ struct Request {
     TaskHandle_t caller;
     uint32_t file_id;
     Access access;
+    FileScope writes = FileScope::Count;
     const char *path;
     const char *destination;
     Session::AdmissionNotify admission_notify;
@@ -266,7 +267,14 @@ struct Lease {
     uint32_t generation = 0;
     uint16_t report_before = 0;
     Access access = Access::Background;
+    FileScope writes = FileScope::Count;
     char read_root[256] = {};
+    uint32_t read_scopes = 0;
+
+    void protect(const char *path) {
+        snprintf(read_root, sizeof(read_root), "%s", path ? path : "");
+        read_scopes = *read_root ? file_scope_mask(read_root) : 0;
+    }
 };
 // Slot zero is the sole background/exclusive owner; the other slots are readers.
 Lease sessions[3];
@@ -284,6 +292,7 @@ struct BackgroundWaiter {
     void *context = nullptr;
     char client[16] = {};
     bool request_yield = false;
+    FileScope writes = FileScope::Count;
 };
 // Report, export, ring archive, live CSV, recorder audit and EDF metadata.
 BackgroundWaiter background_waiters[6];
@@ -482,16 +491,28 @@ void revoke_sessions(bool preserve_waiters = false) {
     background_resume_pending = false;
 }
 
-void refresh_background_waiters(uint32_t remove = 0) {
+bool reader_conflict(FileScope writes) {
+    if (writes == FileScope::Count) return false;
+    for (size_t i = 1; i < std::size(sessions); ++i)
+        if (sessions[i].generation && (sessions[i].read_scopes & (1u << unsigned(writes)))) return true;
+    return false;
+}
+
+BackgroundWaiter *refresh_background_waiters(uint32_t remove = 0) {
     size_t next = 0;
     bool expired = false;
+    BackgroundWaiter *ready = nullptr;
     const BackgroundWaiter *peer = nullptr;
     for (const auto &waiting : background_waiters) {
         if (waiting.token && waiting.token != remove &&
             uint32_t(millis() - waiting.requested_ms) < BACKGROUND_RESUME_MS) {
-            background_waiters[next] = waiting;
-            if (!peer && waiting.request_yield) peer = &background_waiters[next];
-            ++next;
+            auto &slot = background_waiters[next++];
+            slot = waiting;
+            // A blocked writer keeps its order without making unrelated
+            // work yield or taking the only background lease.
+            if (reader_conflict(slot.writes)) continue;
+            if (!ready) ready = &slot;
+            if (!peer && slot.request_yield) peer = &slot;
         } else if (waiting.token && waiting.token != remove) expired = true;
     }
     const bool space = background_queue_full && next < std::size(background_waiters);
@@ -502,11 +523,12 @@ void refresh_background_waiters(uint32_t remove = 0) {
     if (peer) memcpy(first_background_client, peer->client, sizeof(first_background_client));
     else first_background_client[0] = 0;
     first_background_waiter_at = peer ? peer->requested_ms : 0;
-    __atomic_store_n(&first_background_waiter, background_waiters[0].token, __ATOMIC_RELEASE);
+    __atomic_store_n(&first_background_waiter, ready ? ready->token : 0, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
     // Expired callbacks no longer own their context. The export task has
     // process lifetime and can safely retry after losing a ticket.
     if (expired || space) TaskCoordination::changed();
+    return ready;
 }
 
 bool request_background_turn(Request &request) {
@@ -518,11 +540,12 @@ bool request_background_turn(Request &request) {
             snprintf(waiting.client, sizeof(waiting.client), "%s", pcTaskGetName(request.caller));
         }
         waiting.request_yield = request.access != Access::BackgroundOnRelease;
+        waiting.writes = request.writes;
         waiting.requested_ms = millis();
         waiting.notify = request.admission_notify;
         waiting.context = request.admission_context;
-        refresh_background_waiters();
-        return background_waiters[0].token == request.generation;
+        const auto *ready = refresh_background_waiters();
+        return ready && ready->token == request.generation;
     }
     if (!background_queue_full) {
         background_queue_full = true;
@@ -601,13 +624,12 @@ bool background_allowed(uint32_t expected) {
 
 void notify_background_waiter() {
     if (!background_waiters[0].token) return;
-    refresh_background_waiters();
-    if (!mounted() || !background_allowed() || maintenance_pending() ||
+    auto *waiting = refresh_background_waiters();
+    if (!waiting || !mounted() || !background_allowed() || maintenance_pending() ||
         direct_owner || exclusive_waiter || sessions[0].generation) return;
-    auto &waiting = background_waiters[0];
-    const auto notify = waiting.notify;
-    waiting.notify = nullptr;
-    if (notify) notify(waiting.context);
+    const auto notify = waiting->notify;
+    waiting->notify = nullptr;
+    if (notify) notify(waiting->context);
 }
 
 bool mutation_blocked(Request &request) {
@@ -627,8 +649,19 @@ bool mutation_blocked(Request &request) {
     return blocked;
 }
 
-bool read_blocked(const char *root) {
-    return writer.id && paths_overlap(root, writer_path);
+bool read_blocked(const char *root, bool starting = false) {
+    if (!root || !*root) return false;
+    if (writer.id && paths_overlap(root, writer_path)) return true;
+    const auto covers = [&](FileScope writes) {
+        return writes != FileScope::Count && (file_scope_mask(root) & (1u << unsigned(writes)));
+    };
+    if (sessions[0].generation && covers(sessions[0].writes)) return true;
+    // New downloads cannot starve the writer. An admitted ZIP must
+    // still be able to finish when an exclusive operation is queued.
+    if (starting)
+        for (const auto &waiting : background_waiters)
+            if (waiting.token && covers(waiting.writes)) return true;
+    return false;
 }
 
 void process_request(Request &value) {
@@ -708,7 +741,7 @@ void process_request(Request &value) {
             if (protected_background || (background_resume_pending &&
                 uint32_t(millis() - background_resume_at) < BACKGROUND_RESUME_MS) ||
                 xQueuePeek(background_requests, &pending, 0) == pdTRUE) return;
-            if (read_blocked(request->path)) return;
+            if (read_blocked(request->path, true)) return;
             for (size_t i = 1; i < 3; ++i)
                 if (!sessions[i].generation) { slot = &sessions[i]; break; }
         } else if (background) {
@@ -722,8 +755,9 @@ void process_request(Request &value) {
             if (++generation == 0) ++generation;
             request->generation = generation;
         }
-        snprintf(slot->read_root, sizeof(slot->read_root), "%s", request->path ? request->path : "");
+        slot->protect(request->path);
         slot->access = request->access;
+        slot->writes = request->writes;
         slot->report_before = request->report_before;
         __atomic_store_n(&slot->generation, request->generation, __ATOMIC_RELEASE);
         __atomic_add_fetch(&active_sessions, 1, __ATOMIC_RELEASE);
@@ -865,7 +899,9 @@ void io_task(void *) {
             TaskCoordination::changed();
         }
         const bool available = local_access_allowed() && mounted() && !recording_owner;
-        const bool blocked = waiting_for_readers();
+        // Pause the export progress clock for a protected receipt even
+        // before the writer has a ticket, and across ticket expiry.
+        const bool blocked = waiting_for_readers() || reader_conflict(FileScope::Receipts);
         const auto revision = mount_revision();
         const bool changed = available != local || mount != revision;
         if (changed || blocked != readers) {
@@ -2156,7 +2192,10 @@ bool Session::begin(Access access, const char *read_root, uint16_t before) {
     request.generation = generation_;
     request.admission_notify = admission_notify_;
     request.admission_context = admission_context_;
-    const bool admitted = dispatch(request, false);
+    if (access == Access::Background) request.writes = writes_;
+    // This only registers a FIFO ticket. Do not queue it behind a mutation
+    // already waiting for a download. The actual I/O stays in its own queue.
+    const bool admitted = dispatch(request, request.writes != FileScope::Count);
     generation_ = request.generation;
     access_ = access;
     report_before_ = before;
@@ -2235,7 +2274,7 @@ bool Session::protect_read(const char *path) {
         for (size_t i = 1; i < 3; ++i) {
             auto &session = sessions[i];
             if (session.generation != generation_) continue;
-            snprintf(session.read_root, sizeof(session.read_root), "%s", path ? path : "");
+            session.protect(path);
             return true;
         }
         return false;
