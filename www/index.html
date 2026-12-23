@@ -3185,9 +3185,24 @@ document.addEventListener('click', event => {
   if (!event.composedPath().includes(document.getElementById('reportDatePicker'))) closeReportCalendar();
 });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape' && !document.getElementById('reportCalendar').hidden) {
-    closeReportCalendar(); document.getElementById('reportDateButton').focus();
+  if (!['ArrowLeft','ArrowRight','Home','Escape'].includes(event.key) || event.defaultPrevented ||
+      event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (!document.getElementById('p-report').classList.contains('active') ||
+      event.target.closest?.('dialog, #themePicker')) return;
+  if (!document.getElementById('reportCalendar').hidden) {
+    if (event.key === 'Escape') {
+      closeReportCalendar(); document.getElementById('reportDateButton').focus();
+    }
+    return;
   }
+  const {view,full,gesture} = reportPlot;
+  if (reportLoading || !view || !full || document.getElementById('reportZoom').disabled ||
+      (!gesture && view[0]===full[0] && view[1]===full[1]) ||
+      event.target.isContentEditable || event.target.matches?.('input, textarea, select')) return;
+  if (event.key === 'Home' || event.key === 'Escape') resetReportViewport();
+  else if (!gesture) panReportViewport(event.key === 'ArrowLeft' ? -1 : 1);
+  else return;
+  event.preventDefault();
 });
 
 function reportMaskTime(day, minute) {
@@ -3376,7 +3391,7 @@ async function loadReport(latest = false, refresh = false, keepPicker = false) {
   if (reportController) reportController.abort();
   reportController = new AbortController();
   reportPlot.pending = null; reportPlot.request = false;
-  reportPlot.gesture = null; reportPlot.pointers.clear();
+  cancelReportGesture();
   if (!keepPicker) closeReportCalendar();
   if (refresh || reportPublishedSource !== reportSource()) {
     invalidateReportDays();
@@ -4584,11 +4599,11 @@ function clearReportPlots() {
   clearReportHistory();
   uiText(document.getElementById('reportHistoryNote'), '');
   reportPlot.summary = reportPlot.selection = reportPlot.full = reportPlot.view = null;
-  reportPlot.fullSeries = reportPlot.series = reportPlot.pending = reportPlot.cursor = reportPlot.gesture = null;
+  reportPlot.fullSeries = reportPlot.series = reportPlot.pending = reportPlot.cursor = null;
   reportPlot.axes = null;
   reportPlot.nightOxiExceptions.clear(); reportPlot.subsetOxiExceptions.clear();
   reportPlot.hiddenSessions.clear(); reportPlot.excluded = '';
-  reportPlot.pointers.clear();
+  cancelReportGesture();
   reportPlot.rows = [];
   reportPlot.availableChannels = [];
   document.getElementById('reportSessionDetails').hidden = true;
@@ -4610,7 +4625,7 @@ function suspendReport() {
   reportLoading = false;
   for (const id of ['reportOxiChoice','reportMaskCard','reportChartsCard']) document.getElementById(id).inert = false;
   invalidateReportDays();
-  reportPlot.pointers.clear(); reportPlot.gesture = null;
+  cancelReportGesture();
   document.getElementById('reportSpinner').style.display = 'none';
   document.getElementById('reportResult').setAttribute('aria-busy', 'false');
 }
@@ -4650,8 +4665,19 @@ function panReportViewport(direction) {
   if (reportPlot.serial!==serial) scheduleReportDraw(true);
 }
 
+function cancelReportGesture() {
+  const gesture = reportPlot.gesture;
+  if (!gesture) return;
+  reportPlot.gesture = reportPlot.cursor = null;
+  for (const id of reportPlot.pointers.keys()) {
+    if (gesture.canvas.hasPointerCapture(id)) gesture.canvas.releasePointerCapture(id);
+  }
+  reportPlot.pointers.clear();
+}
+
 function resetReportViewport() {
   if (!reportPlot.full) return;
+  cancelReportGesture();
   setReportViewport(...reportPlot.full);
   scheduleReportDraw(true);
 }
@@ -5353,13 +5379,6 @@ function bindReportPlot(canvas) {
   canvas.reportOverlay = {cursor,time,selection};
   uiText(canvas, uiMessage('report.gesture'), 'title');
   canvas.addEventListener('dblclick', resetReportViewport);
-  canvas.addEventListener('keydown', e => {
-    if (!reportPlot.view) return;
-    if (e.key === 'Home') resetReportViewport();
-    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') panReportViewport(e.key === 'ArrowLeft' ? -1 : 1);
-    else return;
-    e.preventDefault();
-  });
   canvas.addEventListener('pointerdown', e => {
     if (reportLoading || !reportPlot.view || (e.pointerType === 'mouse' && e.button !== 0)) return;
     if ((reportPlot.gesture && reportPlot.gesture.canvas !== canvas) || reportPlot.pointers.size >= 2) return;
@@ -5417,11 +5436,8 @@ function bindReportPlot(canvas) {
     const gesture = reportPlot.gesture;
     if (!gesture || gesture.canvas !== canvas || !reportPlot.pointers.has(e.pointerId)) return;
     if (cancelled) {
-      const pointers = [...reportPlot.pointers.keys()];
-      reportPlot.pointers.clear(); reportPlot.gesture = null;
-      reportPlot.cursor = null;
+      cancelReportGesture();
       setReportViewport(...gesture.initialView);
-      for (const id of pointers) if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
     } else {
       move(e);
       reportPlot.pointers.delete(e.pointerId);
