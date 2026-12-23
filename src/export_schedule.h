@@ -84,9 +84,36 @@ struct Selection {
     const Request *ready = nullptr;
     TaskCoordination::Conditions state = TaskCoordination::conditions();
 
+    const Request *network = nullptr;
+    bool pending = false;
+    bool off_card = false;
+
+    void consider(const Request &candidate) {
+        if (!ready || candidate.priority < ready->priority) ready = &candidate;
+        if (candidate.network_only && (!network || candidate.priority < network->priority)) network = &candidate;
+    }
+
+    bool eligible(const Operation *incoming) const {
+        return incoming && (!off_card || incoming->network_only) && (!active || active->yields_to(*incoming));
+    }
+
     bool accepts(const Operation *incoming) const {
-        return incoming && (!active || active->yields_to(*incoming)) &&
-               (!ready || incoming->priority < ready->priority);
+        return eligible(incoming) && (!ready || incoming->priority < ready->priority);
+    }
+};
+
+enum class Grant { None, Storage, Network };
+
+// Only skip sources that need the unavailable resource. Apply the same
+// decision when counting a batch and when choosing it for transfer.
+struct InventoryPlan {
+    bool card = true;
+    bool catalog = true;
+    bool deferred = false;
+
+    template<class Destination>
+    bool includes(const Destination &engine) const {
+        return (card || !engine.card_inventory) && (catalog || engine.inventory_current);
     }
 };
 
@@ -290,6 +317,13 @@ struct Coordinator {
         }
         if (delay && wait_ms) *wait_ms = std::min(*wait_ms, delay);
         return delay != 0;
+    }
+
+    InventoryPlan inventory_plan(const TaskCoordination::Conditions &state, Grant waiting,
+                                 bool startup, bool catalog_deferred, uint32_t now, uint32_t &wait_ms) const {
+        const bool deferred = waiting == Grant::Network || state.tasks.background_paused() || startup ||
+            foreground_busy(state.tasks, now, &wait_ms);
+        return {waiting == Grant::None && state.local && state.mounted, !catalog_deferred, deferred};
     }
 
     // A queued report with no reader must not extend the recording's

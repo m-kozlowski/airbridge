@@ -1120,16 +1120,15 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     return RunResult::Finished;
 }
 
-static bool refresh_inventories(size_t &next, uint32_t &wait_ms, bool catalog_deferred,
-                                bool &recount, bool card) {
+static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan plan, bool &recount) {
     LocalBudget budget;
-    if (card && ox_queue.changed()) request_backlog_refresh();
+    if (plan.card && ox_queue.changed()) request_backlog_refresh();
     bool settled = true;
-    if (catalog_deferred || !card) recount = false;
+    if (!plan.catalog || !plan.card) recount = false;
     for (size_t i = 0; i < engines.size(); ++i) {
         const size_t index = (next + i) % engines.size();
         const auto &engine = engines[index];
-        if (!card && engine.card_inventory) continue;
+        if (!plan.includes(engine)) continue;
         // A parked transfer owns the last published revision until it
         // finishes. Count later arrivals against that revision afterwards.
         if (engine.inventory_current && transfers[index].pending) continue;
@@ -1143,8 +1142,7 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, bool catalog_de
             return false;
         }
         budget.more = false;
-        const auto step = catalog_deferred && !engine.inventory_current
-            ? Step::Paused : engine.inventory(budget);
+        const auto step = engine.inventory(budget);
         // A partial count cannot authorize a transfer from its old rows.
         for (const auto &dest : engines)
             if (dest.inventory == engine.inventory)
@@ -1374,7 +1372,7 @@ static bool defer_startup_inventory(const TaskCoordination::Activity &tasks, uin
     return !independent;
 }
 
-static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog_deferred = false,
+static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPlan plan = InventoryPlan(),
                                const TaskCoordination::Conditions &state = TaskCoordination::conditions(),
                                bool *settling = nullptr) {
     if (!coordinator.has_backfill(engines)) return false;
@@ -1382,7 +1380,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, bool catalog
     bool eligible = false;
     for (const auto &engine : engines) {
         auto &work = coordinator.backfill[size_t(engine.id)];
-        if (!work.pending || work.inventory_paused || (catalog_deferred && !engine.inventory_current)) continue;
+        if (!work.pending || work.inventory_paused || !plan.includes(engine)) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::IdleBackfill);
         if (!rule || occupied(engine) || !coordinator.can_start(*rule, state, now, &wait_ms)) continue;
         if (!eligible && !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) {
@@ -1485,7 +1483,7 @@ static uint32_t backlog_wait(uint32_t wait_ms) {
 // another destination's request or resets its retry policy.
 struct Dispatcher {
     Engine running = Engine::Count;
-    bool awaiting_grant = false;  // A transfer can lose priority while waiting for SD or OTA.
+    Grant waiting = Grant::None;
     size_t next = 0, next_inventory = 0;
     bool recount = false;  // Finish counting new recordings before resuming idle work.
 
@@ -1536,7 +1534,7 @@ struct Dispatcher {
         publish_slots(TaskCoordination::conditions());
         storage.end();
         TaskCoordination::runtime.end_export();
-        awaiting_grant = false;
+        waiting = Grant::None;
         running = Engine::Count;
     }
 
@@ -1622,7 +1620,7 @@ struct Dispatcher {
 
     // Re-evaluate the grants after SD answers. A denied ticket stays in
     // the SD queue, without reserving the network or waiting on this stack.
-    bool start(TransferSlot &slot, uint32_t &wait_ms) {
+    Grant start(TransferSlot &slot, uint32_t &wait_ms) {
         auto &runtime = TaskCoordination::runtime;
         auto &request = slot.request;
         for (auto &peer : transfers) {
@@ -1630,10 +1628,10 @@ struct Dispatcher {
         }
         if (request.action == Action::Check) {
             storage.end();
-            if (!runtime.try_export(TaskCoordination::conditions().network_ready())) return false;
+            if (!runtime.try_export(TaskCoordination::conditions().network_ready())) return Grant::Network;
             running = request.engine;
             advance();
-            return true;
+            return Grant::None;
         }
         auto &run = slot.context;
         run.network_only = request.network_only;
@@ -1642,16 +1640,16 @@ struct Dispatcher {
             discard_inventory();
             if (slot.cursor) check_export_progress(run);
             else note_export_progress(begin_export_progress(request), "admission", "storage_busy");
-            if (!storage.begin()) return false;
+            if (!storage.begin()) return Grant::Storage;
         }
         const auto admitted = TaskCoordination::conditions();
         if (!current(slot) || !coordinator.can_start(request, admitted, millis(), &wait_ms)) {
             storage.end();
-            return true;
+            return Grant::None;
         }
         if (!runtime.try_export(true)) {
             storage.end();
-            return false;
+            return Grant::Network;
         }
         running = request.engine;
         if (!run.network_only) slot.epoch = SdStorage::card_epoch();
@@ -1666,7 +1664,7 @@ struct Dispatcher {
             run.operation.note_progress(millis());
             check_export_progress(run);
         } else begin_export_progress(request).queued = false;
-        return true;
+        return Grant::None;
     }
 
     void advance() {
@@ -1768,6 +1766,47 @@ struct Dispatcher {
         return false;
     }
 
+    TransferSlot *select_ready(Selection &choice, uint32_t &wait_ms) {
+        const auto &state = choice.state;
+        const auto *active = choice.active;
+        const char *preparing_prefix = nullptr;
+        for (size_t i = 0; i < size_t(Engine::Count); ++i) {
+            auto &slot = transfers[(next + i) % size_t(Engine::Count)];
+            if (!slot.pending) continue;
+            auto &request = slot.request;
+            if (active && (request.engine == running || !current(slot) ||
+                !choice.eligible(engine_adapter(request.engine)->operations.find(request.action, request.kind))))
+                continue;
+            bool ready = coordinator.can_start(request, state, millis(), &wait_ms);
+            if (request.action == Action::Check && request.kind == RequestKind::Manual)
+                ready = !state.tasks.foreground(false);
+            if (!active && !ready && (request.kind == RequestKind::Maintenance ||
+                (!slot.cursor && (request.kind == RequestKind::IdleBackfill || request.kind == RequestKind::Startup)))) {
+                return &slot;
+            }
+            choice.pending = true;
+            if (slot.cursor && slot.cursor->wait_ms) {
+                if (!ready || state.tasks.updating) slot.cursor->release_transport();
+                const uint32_t elapsed = millis() - slot.paused_at;
+                if (elapsed < slot.cursor->wait_ms) {
+                    wait_ms = std::min(wait_ms, slot.cursor->wait_ms - elapsed);
+                    continue;
+                }
+            }
+            if (!ready) continue;
+            if (request.kind == RequestKind::PostTherapy) {
+                const auto *prefix = request.entry.file_prefix;
+                if (preparing_prefix && !strcmp(preparing_prefix, prefix)) continue;
+                if (preparing(slot, wait_ms)) {
+                    preparing_prefix = prefix;
+                    continue;
+                }
+            }
+            choice.consider(request);
+        }
+        return nullptr;
+    }
+
     void turn() {
         if (TaskCoordination::media_release.load()) release_media();
         const Operation *active = nullptr;
@@ -1793,46 +1832,9 @@ struct Dispatcher {
         Selection choice{active};
         const auto &state = choice.state;
         if (!active) publish_slots(state);
-        TransferSlot *chosen = nullptr, *network = nullptr;
-        bool pending = false;
-        const char *preparing_prefix = nullptr;
-        for (size_t i = 0; i < size_t(Engine::Count); ++i) {
-            auto &slot = transfers[(next + i) % size_t(Engine::Count)];
-            if (!slot.pending) continue;
-            auto &request = slot.request;
-            if (active && (request.engine == running || !current(slot) ||
-                !choice.accepts(engine_adapter(request.engine)->operations.find(request.action, request.kind))))
-                continue;
-            bool ready = coordinator.can_start(request, state, millis(), &wait_ms);
-            if (request.action == Action::Check && request.kind == RequestKind::Manual)
-                ready = !state.tasks.foreground(false);
-            if (!active && !ready && (request.kind == RequestKind::Maintenance ||
-                (!slot.cursor && (request.kind == RequestKind::IdleBackfill || request.kind == RequestKind::Startup)))) {
-                return discard(slot);
-            }
-            pending = true;
-            if (slot.cursor && slot.cursor->wait_ms) {
-                if (!ready || state.tasks.updating) slot.cursor->release_transport();
-                const uint32_t elapsed = millis() - slot.paused_at;
-                if (elapsed < slot.cursor->wait_ms) {
-                    wait_ms = std::min(wait_ms, slot.cursor->wait_ms - elapsed);
-                    continue;
-                }
-            }
-            if (!ready) continue;
-            if (request.kind == RequestKind::PostTherapy) {
-                const auto *prefix = request.entry.file_prefix;
-                if (preparing_prefix && !strcmp(preparing_prefix, prefix)) continue;
-                if (preparing(slot, wait_ms)) {
-                    preparing_prefix = prefix;
-                    continue;
-                }
-            }
-            if (!chosen || request.priority < chosen->request.priority) chosen = &slot;
-            if (request.network_only && (!network || request.priority < network->request.priority)) network = &slot;
-        }
+        if (auto *expired = select_ready(choice, wait_ms)) return discard(*expired);
         check_waiting_exports(state);
-        choice.ready = chosen ? &chosen->request : nullptr;
+        auto *chosen = choice.ready ? &transfers[size_t(choice.ready->engine)] : nullptr;
         Request request;
         bool catalog_deferred = false;
         const bool startup = defer_startup_inventory(state.tasks, wait_ms, catalog_deferred);
@@ -1857,41 +1859,47 @@ struct Dispatcher {
                        chosen->request.priority < Priority::Idle || startup ||
                        commands_waiting())) {
             recount = false;
-            awaiting_grant = false;
             const auto try_start = [&](TransferSlot &slot) {
                 const auto id = slot.request.engine;
-                if (!start(slot, wait_ms)) return false;
+                waiting = start(slot, wait_ms);
+                if (waiting != Grant::None) return false;
                 next = (size_t(id) + 1) % engines.size();
                 return true;
             };
             if (try_start(*chosen)) return;
-            // A refused SD grant need not stall an independent transfer.
-            if (network && network != chosen && try_start(*network)) return;
-            awaiting_grant = true;
-        } else if (awaiting_grant) {
+            if (waiting == Grant::Storage) {
+                // A lower-priority network job may be due but not yet queued.
+                choice.ready = choice.network;
+                choice.off_card = true;
+                if (take_retry(request, wait_ms, choice) || take_startup_check(request, wait_ms, choice))
+                    return submit(request);
+                if (choice.network && try_start(transfers[size_t(choice.network->engine)])) return;
+            }
+        } else if (waiting != Grant::None) {
             release();
         }
 
-        const bool deferred = awaiting_grant || state.tasks.background_paused() || startup ||
-            coordinator.foreground_busy(state.tasks, checked, &wait_ms);
-        if (deferred || pending) coordinator.interrupt_maintenance();
-        if (!awaiting_grant && (deferred || catalog_deferred)) {
+        const bool pending = choice.pending;
+        const auto plan = coordinator.inventory_plan(state, waiting, startup, catalog_deferred, checked, wait_ms);
+        if (plan.deferred || pending) coordinator.interrupt_maintenance();
+        if (waiting == Grant::None && (plan.deferred || catalog_deferred)) {
             storage.end();
             if (state.tasks.background_paused()) discard_inventory();
         }
-        const bool card = state.local && state.mounted;
-        if (!deferred) {
+        if (!plan.deferred) {
             const bool counting = recount;
-            const bool settled = refresh_inventories(next_inventory, wait_ms, catalog_deferred, recount, card);
+            const bool settled = refresh_inventories(next_inventory, wait_ms, plan, recount);
             if (commands_waiting() && accept_command(nullptr)) return;
             if (counting && !recount) return;
             // A cooperative SD wait may have consumed the reconnect signal.
             const Selection idle;
             bool settling = false;
             if (pending && (!state.online || !state.standby) && idle.state.network_ready()) return;
-            if ((!recount && take_oximetry_request(request, wait_ms, catalog_deferred, idle)) ||
-                take_idle_backfill(request, wait_ms, catalog_deferred || recount, idle.state, &settling)) return submit(request);
-            if (card && !pending && settled && retire_legacy_receipts()) {
+            if (plan.card && !recount && take_oximetry_request(request, wait_ms, catalog_deferred, idle))
+                return submit(request);
+            if (take_idle_backfill(request, wait_ms, {plan.card, plan.catalog && !recount}, idle.state, &settling))
+                return submit(request);
+            if (plan.card && !pending && settled && retire_legacy_receipts()) {
                 coordinator.interrupt_maintenance();
                 return;
             }
@@ -1900,7 +1908,7 @@ struct Dispatcher {
             else if (!pending && take_maintenance(request, wait_ms)) return submit(request);
         }
         if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
-        wait_for_work(!deferred && card ? backlog_wait(wait_ms) : wait_ms);
+        wait_for_work(!plan.deferred && plan.card ? backlog_wait(wait_ms) : wait_ms);
     }
 };
 
