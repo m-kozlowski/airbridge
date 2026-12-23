@@ -482,6 +482,13 @@ struct SupplementQueue {
 static SupplementQueue supplements;
 
 static bool occupied(const EngineAdapter &engine, bool manual = false) {
+    if (!manual) {
+        // Check in handoff order. A night can arrive after the worker
+        // checked the FIFO, while the last network error is still visible.
+        if (engine.schedule.post != PostScope::None && TaskCoordination::runtime.activity().night_handoff &&
+            engine.settings().scheduled()) return true;
+        if (queues_ready && uxQueueMessagesWaiting(request_queues[size_t(engine.id)])) return true;
+    }
     portENTER_CRITICAL(engine.published.mux);
     const bool taken = engine.published.value.occupied(manual);
     portEXIT_CRITICAL(engine.published.mux);
@@ -1995,10 +2002,14 @@ void therapy_started() {
 }
 
 bool request_post_therapy(const EdfCatalog::Entry &entry, PostTargets &targets) {
-    if (!queues_ready || AirSenseState::rop() == 1) return false;
+    if (AirSenseState::rop() == 1) return false;
+    // Without a worker only a later boot can pick up these files.
+    if (!queues_ready) return true;
     Config::Guard guard;
     if (!targets.selected) {
-        targets.mount = SdStorage::mount_revision();
+        const auto mount = SdStorage::mount_revision();
+        if (targets.mount && targets.mount != mount) return true;
+        targets.mount = mount;
         targets.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         targets.queued_ms = entry.file_prefix[0] ? EdfReport::preparation_started(entry.therapy_day, millis()) : millis();
         for (const auto &engine : engines) {

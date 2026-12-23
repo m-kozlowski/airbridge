@@ -87,6 +87,7 @@ struct ReportActivity {
 struct Activity {
     ReportActivity reports;
     bool live, recording, exporting, requested, updating, checking, post_therapy;
+    bool night_handoff = false;
 
     bool foreground(bool respect_pending) const {
         return live || recording || (respect_pending && reports.foreground_pending);
@@ -212,7 +213,7 @@ public:
         const auto bits = state.load();
         return {{}, bool(bits & Live), bool(bits & Recording), bool(bits & Transfer),
                 bool(bits & ExportDemand), bool(bits & Update), bool(bits & Check),
-                bool(bits & PostTherapy)};
+                bool(bits & PostTherapy), bool(bits & NightHandoff)};
     }
 
     bool export_ready() const { return activity().requested; }
@@ -222,6 +223,7 @@ public:
 
     void live(bool active) { publish(Live, active); }
     void recording(bool active) { publish(Recording, active); }
+    void night_handoff(bool active) { publish(NightHandoff, active); }
 
     // Reserve before enqueue. A post-therapy sequence defers scheduled
     // checks even between grants, without holding the card or network.
@@ -283,11 +285,14 @@ private:
     };
 
     static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8, Live = 16, Recording = 32;
-    // Each queue count has 12 bits. At most four queued commands plus
-    // one producer reservation per destination (8-bit Engine).
+    // Each queue count has at least 11 bits for four queued commands
+    // plus one producer reservation per destination (8-bit Engine).
     static constexpr uint32_t PostSlots = 64, ManualSlots = 128;
-    static constexpr uint32_t QueuedPost = 1u << 8, QueuedManual = 1u << 20;
-    static constexpr uint32_t PostTherapy = PostSlots | (QueuedManual - QueuedPost);
+    // A closed recording can still be waiting for STR or a free FIFO
+    // slot after the recorder has released the card and the network.
+    static constexpr uint32_t QueuedPost = 1u << 8, NightHandoff = 1u << 19, QueuedManual = 1u << 20;
+    static constexpr uint32_t QueuedPostMask = NightHandoff - QueuedPost;
+    static constexpr uint32_t PostTherapy = NightHandoff | PostSlots | QueuedPostMask;
     static constexpr uint32_t ExportDemand = Transfer | Demand | ManualSlots | ~(QueuedManual - 1);
 
     void set(bool &field, bool value) {

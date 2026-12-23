@@ -141,7 +141,8 @@ struct PublicationStamp {
     }
 };
 
-// Retained by the recorder only while a destination FIFO is full.
+// The recorder pins the mount at close. Selection on the first enqueue
+// attempt also pins the destinations across retries of full queues.
 struct PostTargets {
     uint32_t mount = 0, generation = 0, queued_ms = 0;
     std::array<uint32_t, unsigned(Engine::Count)> revision{};

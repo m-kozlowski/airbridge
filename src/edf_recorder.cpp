@@ -3832,8 +3832,9 @@ static void close_segment(uint32_t captured_ms) {
     EdfCatalog::publish_session(published);
     if (complete) {
         summary_export_entry = catalog_entry;
-        summary_targets = {};
+        summary_targets = {SdStorage::mount_revision()};
         summary_export_pending = true;
+        TaskCoordination::runtime.night_handoff(true);
         EdfReport::session_closed(session_native_day);
     } else storage_ready = false;
     const bool gaps = finished.raw_dropped || finished.decode_errors || finished.sequence_gaps;
@@ -4328,10 +4329,30 @@ static bool scan_pending(EdfPending::Record *selected = nullptr) {
     return complete;
 }
 
-static void request_summary_export() {
-    if (!status.pending_str && summary_export_pending &&
+static void request_summary_export(bool str_failed = false) {
+    if ((!status.pending_str || str_failed) && summary_export_pending &&
         ExportSync::request_post_therapy(summary_export_entry, summary_targets))
         summary_export_pending = false;
+}
+
+static void finish_recording(bool have_storage) {
+    if (status.active) return;
+    auto &runtime = TaskCoordination::runtime;
+    const auto tasks = runtime.activity();
+    // stop_session resets the delay. Only a failed STR attempt sets it.
+    // Yielding the card or detecting a ZEN change continues the attempt.
+    const bool collecting = tasks.night_handoff && status.pending_str && !pending_retry_delay_ms;
+    if (tasks.recording && (!have_storage || !collecting || !AirSenseState::device_standby()))
+        runtime.recording(false);
+    if (!tasks.night_handoff) return;
+
+    // A remount starts a new inventory. Never send the old prefix
+    // against the new card. A busy FIFO only delays its own destination.
+    if (!have_storage || !SdStorage::local_access_allowed() || !SdStorage::mounted())
+        summary_export_pending = false;
+    else
+        request_summary_export(pending_retry_delay_ms != 0);
+    if (!summary_export_pending) runtime.night_handoff(false);
 }
 
 struct RoutineStrPass {
@@ -4788,7 +4809,7 @@ static void recorder_task(void *) {
             portENTER_CRITICAL(&status_mux);
             status.post_processing = false;
             portEXIT_CRITICAL(&status_mux);
-            TaskCoordination::runtime.recording(false);
+            finish_recording(false);
             // No normal work or automatic remount while the host owns the card.
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
@@ -4841,7 +4862,8 @@ static void recorder_task(void *) {
             trace_recorder_step(step_started, "audit_turn", true);
             if (audit.maintenance == CatalogAudit::Maintenance::None) {
                 if (pending_scanned && !status.pending_str &&
-                    (EdfCatalog::Sources::remainder_paused() || routine_str_paused()))
+                    (TaskCoordination::runtime.activity().night_handoff ||
+                     EdfCatalog::Sources::remainder_paused() || routine_str_paused()))
                     SdStorage::cancel_acquire();
                 else process_pending();
             }
@@ -4849,12 +4871,7 @@ static void recorder_task(void *) {
             cleanup_pending_import();
             trace_recorder_step(step_started, "pending_cleanup", true);
         }
-        // Keep the claim across ROP going idle and the final close. Only
-        // the just-recorded session can extend it through STR collection.
-        if (!status.active && TaskCoordination::runtime.activity().recording &&
-            (!have_storage || !status.pending_str || !summary_export_pending ||
-             pending_retry_delay_ms || !AirSenseState::device_standby()))
-            TaskCoordination::runtime.recording(false);
+        finish_recording(have_storage);
     }
 }
 
