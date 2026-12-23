@@ -77,11 +77,16 @@ public:
                 aircannect::BackgroundOperationControl &operation,
                 Progress &progress, ProgressCallback callback, void *context,
                 char *error, size_t error_size, BacklogChanges *changes = nullptr);
+    // In a catalog pass, overlap allows success before the date is confirmed.
+    // If waiting_to_submit(), finish processing_day() and resume the upload.
     bool sync_day(SdStorage::Session &storage, const char *day, bool repair,
                       aircannect::BackgroundOperationControl &operation,
                       Progress &progress, ProgressCallback callback,
                       void *callback_context, char *error, size_t error_size,
-                      BacklogChanges *changes = nullptr);
+                      BacklogChanges *changes = nullptr, bool overlap = false);
+    // Finish the last processing_day() before starting oximetry.
+    const char *processing_day() const;
+    bool waiting_to_submit() const;
     const char *last_request() const { return client_.last_request(); }
     uint32_t retry_after_ms() const { return client_.retry_after_ms(); }
     bool oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &journal, bool &found,
@@ -95,10 +100,15 @@ public:
 
 private:
     struct DayWork;
+    bool defer_confirmation();
+    void release_days();
+
     const Config config_;
     aircannect::SleepHqClient client_;
     uint32_t team_id_ = 0;
+    EdfCatalog::DayIndex days_;
     DayWork *day_ = nullptr;
+    DayWork *parked_ = nullptr;
     bool checkpointed_ = false;
     StorageAccessCallback access_ = nullptr;
     void *access_context_ = nullptr;

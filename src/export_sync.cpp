@@ -1683,10 +1683,10 @@ static bool run_sleephq(const Request &request, RunContext &run) {
             publish_sleephq_progress, &run, error, sizeof(error), &changes);
     }));
     bool backlog_changed = changes.other_entries;
-    auto sync_date = [&](const char *day) {
+    auto sync_date = [&](const char *day, bool overlap = false) {
         return continue_after_date(step([&] {
             const bool ok = sync.sync_day(storage, day, request.action == Action::Repair,
-                run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes);
+                run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes, overlap);
             backlog_changed |= changes.other_entries;
             return ok;
         }));
@@ -1730,8 +1730,12 @@ static bool run_sleephq(const Request &request, RunContext &run) {
             if (!incomplete) continue;
         }
         ++selected_days;
-        success = sync_date(entry.therapy_day);
+        success = sync_date(entry.therapy_day, true);
+        if (success && sync.waiting_to_submit()) {
+            success = sync_date(sync.processing_day()) && sync_date(entry.therapy_day, true);
+        }
     }
+    if (success && sync.processing_day()) success = sync_date(sync.processing_day());
     receipts.clear();
     if (success && !single_day) success = step([&] {
         return shq_oximetry(config, sync, request, run, progress, error, sizeof(error));
