@@ -147,6 +147,9 @@ void check_export_progress(RunContext &run, const char *wait_reason,
     // a reader. A loss of Wi-Fi cannot explain a stalled local operation.
     if (io_event) conditions.readers = *io_event == SdStorage::IoEvent::WaitingForReader;
     if (io_event && *io_event == SdStorage::IoEvent::Waiting) conditions.online = true;
+    // The address can change while the station remains online.
+    if (!wait_reason && run.network_only && run.storage_yielded)
+        wait_reason = run.yield_phase ? run.yield_phase : "export_queue";
     const auto *reason = conditions.wait(run.network_only, wait_reason);
     aircannect::JobProgressPoint point;
     const auto *source = run.transfer_progress;
@@ -1630,6 +1633,7 @@ struct Dispatcher {
                 deferred ? slot.cursor->wait_reason() : wait, true);
         } else {
             check_export_progress(run);
+            if (run.network_only) return;
             Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync paused for storage phase=%s reason=%s client=%s\n",
                       engine_name(slot.request.engine), run.yield_phase ? run.yield_phase : run.progress->phase,
                       run.yield_reason.reason ? run.yield_reason.reason : "-",
