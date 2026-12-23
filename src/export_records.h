@@ -333,44 +333,78 @@ bool collect_month(const SdStorage::Session &sd, const char *month, Table::Work 
 // of sessions, with no open files. Share the 86 KiB row budget across
 // catalog participants. Larger months use the ordinary direct lookup.
 class SessionReceipts {
+    static constexpr unsigned MaxPayload = 64;
     struct Record {
         char key[21];
         uint8_t size;
-        uint8_t data[64];
+        uint16_t offset; // From the end of the buffer, independent of key order.
     };
-    static constexpr unsigned Limit = 512 / std::max(2u, unsigned(ExportSync::receipt_columns.count));
+    static constexpr unsigned Accounts = std::max(2u, unsigned(ExportSync::receipt_columns.count));
+    static constexpr unsigned Limit = 512 / Accounts;
+    static constexpr size_t SlotBytes = 86 * 1024 / (2 * Accounts);
+    static_assert(SlotBytes <= UINT16_MAX);
+
     struct Month {
         std::unique_ptr<Record, decltype(&aircannect::Memory::free)> rows{nullptr, aircannect::Memory::free};
         char path[64]{};
-        unsigned capacity = 0, count = 0;
+        uint16_t capacity = 0, count = 0, payload = 0;
         bool overflow = false;
 
-        void reset() { count = 0; overflow = false; }
+        void reset() { count = payload = 0; overflow = false; }
+
+        uint8_t *tail(uint16_t offset) {
+            return reinterpret_cast<uint8_t *>(rows.get()) + capacity - offset;
+        }
+
+        void reserve(unsigned bank_size) {
+            const auto n = std::min(bank_size, Limit);
+            const auto bytes = std::min(SlotBytes, n * (sizeof(Record) + MaxPayload));
+            if (capacity >= bytes) return;
+            rows.reset(); // The previous bank's rows are no longer needed.
+            auto *buffer = aircannect::Memory::alloc_large(bytes, false);
+            rows.reset(static_cast<Record *>(buffer));
+            capacity = rows ? bytes : 0;
+        }
 
         void add(const Table::Row &row, unsigned bank_size) {
             if (overflow || row.key[0] == '!' || strchr(row.key, '#')) return; // Proofs and diagnostics.
-            if (count == Limit || strlen(row.key) >= sizeof(Record::key) || row.size > sizeof(Record::data)) {
+            if (count == Limit || strlen(row.key) >= sizeof(Record::key) || row.size > MaxPayload) {
                 overflow = true;
                 return;
             }
-            const auto n = std::min(bank_size, Limit);
-            if (!count && capacity < n) {
-                rows.reset(); // Never overlap two allocations when growing a slot.
-                auto *buffer = aircannect::Memory::alloc_large(n * sizeof(Record), false);
-                rows.reset(static_cast<Record *>(buffer));
-                capacity = rows ? n : 0;
-                if (!rows) {
-                    overflow = true;
-                    return;
-                }
+            if (!count) reserve(bank_size);
+            if ((count + 1) * sizeof(Record) + payload + row.size > capacity) {
+                overflow = true;
+                return;
             }
+
             auto &record = *new (rows.get() + count++) Record{};
             strcpy(record.key, row.key);
             record.size = row.size;
-            memcpy(record.data, row.data, row.size);
+            payload += row.size;
+            record.offset = payload;
+            memcpy(tail(payload), row.data, row.size);
+        }
+
+        // Close the gap between sorted keys and payloads once per month.
+        // Both allocations must fit in this slot even during the copy.
+        void retain(size_t &available) {
+            const size_t keys = count * sizeof(Record);
+            const size_t used = keys + payload;
+            if (!overflow && used && used <= available && used < capacity && used + capacity <= SlotBytes) {
+                auto *packed = static_cast<uint8_t *>(aircannect::Memory::alloc_large(used, false));
+                if (packed) {
+                    memcpy(packed, rows.get(), keys);
+                    memcpy(packed + keys, tail(payload), payload);
+                    rows.reset(reinterpret_cast<Record *>(packed));
+                    capacity = used;
+                }
+            }
+            if (capacity <= available) available -= capacity;
+            else *this = {};
         }
     } slots[2];
-    unsigned next = 0;
+    uint8_t latest = 0, previous = 0;
     uint32_t mount = 0, revision = 0, serial = 0;
 
     // The legacy SleepHQ journal belongs to the account, outside the two
@@ -378,7 +412,7 @@ class SessionReceipts {
     uint32_t inflight_serial = 0;
     char inflight_path[48]{};
     State inflight = State::Failed;
-    uint8_t journal[sizeof(Record::data)]{};
+    uint8_t journal[MaxPayload]{};
     size_t journal_size = 0;
 
     bool current() const {
@@ -388,6 +422,12 @@ class SessionReceipts {
 
     void discard_months() {
         for (auto &slot : slots) slot = {};
+    }
+
+    Month *touch(unsigned index) {
+        previous = latest;
+        latest = index;
+        return &slots[latest];
     }
 
     Month *lookup(const char *month) {
@@ -402,11 +442,8 @@ class SessionReceipts {
             discard_months();
         }
         serial = writes;
-        for (unsigned i = 0; i < 2; ++i) {
-            if (strcmp(slots[i].path, month)) continue;
-            next = i ^ 1;
-            return &slots[i];
-        }
+        for (unsigned i = 0; i < 2; ++i)
+            if (!strcmp(slots[i].path, month)) return touch(i);
         return nullptr;
     }
 
@@ -416,18 +453,17 @@ public:
         inflight_path[0] = 0;
     }
 
-    // Keep hot months first across all accounts. Eviction only affects
-    // reuse. A later miss must load and verify the bank again.
+    // Consecutive marker and day journal lookups can need both months.
+    // Once both use the same month, release the older one at handoff.
     void retain_month(bool recent, size_t &available) {
-        auto &slot = slots[next ^ unsigned(recent)];
-        const size_t bytes = slot.capacity * sizeof(Record);
-        if (bytes <= available) available -= bytes;
-        else slot = {};
+        if (recent) slots[latest].retain(available);
+        else if (previous != latest) slots[previous].retain(available);
+        else slots[latest ^ 1] = {};
     }
 
     Month *load(const SdStorage::Session &sd, const char *path, Table::Work &work, bool selected) {
         if (auto *hit = lookup(path)) return hit;
-        auto &slot = slots[next];
+        auto &slot = slots[latest ^ 1];
         if (strlen(path) >= sizeof(slot.path)) return nullptr;
         slot.path[0] = 0;
         const Table::Engine::Bank verified[] = {work.engine.banks[0], work.engine.banks[1]};
@@ -439,17 +475,16 @@ public:
         reset();
         if (!collect_month(sd, path, work, reset, add, selected ? verified : nullptr) ||
             !sd.valid() || !current()) return nullptr;
-        if (slot.overflow) {
+        if (slot.overflow || !slot.count) {
             slot.rows.reset();
             slot.capacity = 0;
-        } else if (slot.count) {
+        } else {
             std::sort(slot.rows.get(), slot.rows.get() + slot.count, [](const Record &a, const Record &b) {
                 return strcmp(a.key, b.key) < 0;
             });
         }
         strcpy(slot.path, path);
-        next ^= 1;
-        return &slot;
+        return touch(latest ^ 1);
     }
 
     State find(const SdStorage::Session &sd, const char *path, uint8_t *out, size_t capacity, size_t &size) {
@@ -485,7 +520,7 @@ public:
         if (r == end || strcmp(r->key, where.key)) return State::Missing;
         if (r->size > capacity) return State::Invalid;
         size = r->size;
-        memcpy(out, r->data, size);
+        memcpy(out, slot->tail(r->offset), size);
         return State::Ready;
     }
 };
