@@ -104,6 +104,7 @@ struct RunContext {
     uint32_t generation;
     BackgroundOperationControl operation;
     bool network_only;
+    uint32_t retry_after_ms;
     uint32_t config_revision;
     Config::Section section;
     // Reservation expiry cannot undo cancellation already observed by I/O.
@@ -1373,7 +1374,8 @@ static uint32_t export_retry_delay(uint8_t attempt) {
     return delays[attempt < 3 ? attempt : 2];
 }
 
-static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt) {
+static uint32_t sleephq_retry_delay(const char *error, uint8_t attempt, uint32_t retry_after_ms) {
+    if (retry_after_ms && !strcmp(error, "http_429")) return retry_after_ms;
     bool retryable = false;
     if (strncmp(error, "http_", 5) == 0) {
         unsigned code = 0;
@@ -1427,10 +1429,10 @@ static void reset_sleephq_retry(uint32_t revision) {
 }
 
 static void sleephq_failed(const char *error, const SleepHqSync::Progress &progress = {},
-                           const char *request = "") {
+                           const char *request = "", uint32_t retry_after_ms = 0) {
     sleephq_retry.waiting_for_heap = !strcmp(error, "tls_heap_guard");
     const uint32_t delay_ms = sleephq_retry.waiting_for_heap
-        ? SleepHqRetry::HeapCheckMs : sleephq_retry_delay(error, sleephq_retry.attempt);
+        ? SleepHqRetry::HeapCheckMs : sleephq_retry_delay(error, sleephq_retry.attempt, retry_after_ms);
     if (delay_ms && !sleephq_retry.waiting_for_heap && sleephq_retry.attempt < UINT8_MAX)
         ++sleephq_retry.attempt;
     sleephq_retry.blocked = !delay_ms;
@@ -1589,7 +1591,10 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     bool processing_pending = false;
     uint32_t failed_days = 0, invalid_journals = 0;
     auto continue_after_date = [&](bool ok) {
-        if (ok) return true;
+        if (ok) {
+            if (changes.day_confirmed) sleephq_retry.attempt = 0;
+            return true;
+        }
         if (single_day && !strcmp(error, "day_not_found")) {
             error[0] = 0;
             return true;
@@ -1685,7 +1690,7 @@ static bool run_sleephq(const Request &request, RunContext &run) {
     if (!success || run_interrupted(run)) {
         if (run_interrupted(run)) set_sleephq_state(State::Idle);
         else sleephq_failed(error[0] ? error : "sleephq_sync_failed",
-                            progress, sync.last_request());
+                            progress, sync.last_request(), sync.retry_after_ms());
         run.sleephq_progress = nullptr;
         return false;
     }
@@ -1752,7 +1757,7 @@ static bool check_sleephq(RunContext &run, char *error, size_t error_size) {
         return false;
     }
     return snapshot_sleephq_config(config, error, error_size, false) &&
-        SleepHqSync::check_account(config, run.operation, error, error_size);
+        SleepHqSync::check_account(config, run.operation, error, error_size, run.retry_after_ms);
 }
 
 static bool smb_transport_failure(const char *error) {
@@ -1762,7 +1767,8 @@ static bool smb_transport_failure(const char *error) {
            !strcmp(error, "host_not_resolved");
 }
 
-static void finish_startup_check(const Request &request, bool success, const char *error) {
+static void finish_startup_check(const Request &request, bool success, const char *error,
+                                 uint32_t retry_after_ms) {
     auto &work = backfill[size_t(request.engine)];
     if (!work.check_on_start || work.revision != request.config_revision) return;
     if (success) {
@@ -1776,7 +1782,7 @@ static void finish_startup_check(const Request &request, bool success, const cha
     if (heap) work.delay_ms = SleepHqRetry::HeapCheckMs;
     else if (request.engine == Engine::Smb)
         work.delay_ms = smb_transport_failure(error) ? export_retry_delay(work.attempts) : 0;
-    else work.delay_ms = sleephq_retry_delay(error, work.attempts);
+    else work.delay_ms = sleephq_retry_delay(error, work.attempts, retry_after_ms);
     work.blocked = !work.delay_ms;
     if (!heap && !work.blocked && work.attempts < 2) ++work.attempts;
 }
@@ -1811,7 +1817,7 @@ static void run_check(const Request &request) {
     if (run_aborted(&run)) {
         success = false;
         copy_text(error, sizeof(error), "preempted");
-    } else finish_startup_check(request, success, error);
+    } else finish_startup_check(request, success, error, run.retry_after_ms);
     set_check(request.engine, request.generation, success ? CheckState::Passed : CheckState::Failed,
               request.config_revision, success ? "" : error[0] ? error : "check_failed");
     __atomic_store_n(&check_pending, false, __ATOMIC_RELEASE);

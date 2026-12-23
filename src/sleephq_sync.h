@@ -41,7 +41,7 @@ using ProgressCallback = void (*)(void *context, const Progress &progress);
 using StorageAccessCallback = bool (*)(void *context, bool acquire);
 
 struct BacklogChanges {
-    bool entry;
+    bool day_confirmed;
     bool other_entries;
 };
 
@@ -49,7 +49,7 @@ bool configured(const Config &config);
 uint32_t account_hash(const Config &config);
 bool check_account(const Config &config,
                    aircannect::BackgroundOperationControl &operation,
-                   char *error, size_t error_size);
+                   char *error, size_t error_size, uint32_t &retry_after_ms);
 bool complete(SdStorage::Session &storage, const Config &config,
               const EdfCatalog::Entry &entry);
 enum class PendingFiles : uint8_t { None, Roots, Recording };
@@ -83,6 +83,7 @@ public:
                       void *callback_context, char *error, size_t error_size,
                       BacklogChanges *changes = nullptr);
     const char *last_request() const { return client_.last_request(); }
+    uint32_t retry_after_ms() const { return client_.retry_after_ms(); }
     bool oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &journal, bool &found,
                            aircannect::BackgroundOperationControl &operation, Progress &progress,
                            char *error, size_t error_size);

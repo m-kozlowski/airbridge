@@ -9,7 +9,10 @@
 #include <limits.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
+#include <time.h>
 
+#include "air10_clock.h"
 #include "debug_log.h"
 #include "hex_util.h"
 #include "json_util.h"
@@ -156,6 +159,12 @@ esp_err_t SleepHqClient::http_event(esp_http_client_event_t *event) {
     if (!self) return ESP_OK;
     if (event->event_id == HTTP_EVENT_ON_CONNECTED) ++self->tls_connections_;
     if (event->event_id == HTTP_EVENT_HEADERS_SENT) ++self->requests_sent_;
+    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
+        !strcasecmp(event->header_key, "Retry-After")) {
+        const char *value = event->header_value;
+        copy_cstr(self->retry_after_, sizeof(self->retry_after_),
+                  strlen(value) < sizeof(self->retry_after_) ? value : "");
+    }
     if (!self->operation_) return ESP_OK;
 
     if (event->event_id == HTTP_EVENT_ON_CONNECTED ||
@@ -171,6 +180,28 @@ esp_err_t SleepHqClient::http_event(esp_http_client_event_t *event) {
     return ESP_OK;
 }
 
+uint32_t SleepHqClient::retry_after_ms() const {
+    if (last_http_status_ != 429 || !retry_after_[0]) return 0;
+    char value[sizeof(retry_after_)];
+    copy_cstr(value, sizeof(value), retry_after_);
+    trim_ascii(value);
+    uint32_t delta = 0;
+    int64_t seconds;
+    if (parse_uint32_decimal(value, delta)) {
+        seconds = delta;
+    } else {
+        struct tm date = {};
+        const char *end = strptime(value, "%a, %d %b %Y %H:%M:%S GMT", &date);
+        if (!end || *end) return 0;
+        const int64_t due = Air10Clock::civil_seconds({date.tm_year + 1900, date.tm_mon + 1,
+            date.tm_mday, date.tm_hour, date.tm_min, date.tm_sec});
+        seconds = due - time(nullptr);
+    }
+    // Deadlines use signed millis() differences. Zero would disable retries.
+    if (seconds > INT32_MAX / 1000) return 0;
+    return seconds > 0 ? uint32_t(seconds) * 1000 : 1000;
+}
+
 bool SleepHqClient::open_request(
     const char *method,
     const char *path,
@@ -181,6 +212,7 @@ bool SleepHqClient::open_request(
     snprintf(last_request_, sizeof(last_request_), "%s %s",
              method ? method : "GET", path ? path : "/");
     last_http_status_ = 0;
+    retry_after_[0] = 0;
     // A cooperative SD yield here precedes the request. The previous response is drained.
     if (!operation_allows(operation, "prepare")) return false;
     if (content_length > INT_MAX) {

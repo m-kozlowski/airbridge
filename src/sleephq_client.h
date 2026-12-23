@@ -74,6 +74,7 @@ public:
     const char *last_error() const { return last_error_; }
     const char *last_request() const { return last_request_; }
     int last_http_status() const { return last_http_status_; }
+    uint32_t retry_after_ms() const;
 
     bool authenticate(const BackgroundOperationControl *operation = nullptr);
     bool resolve_team_id(
@@ -199,6 +200,7 @@ private:
     char last_error_[AC_SLEEPHQ_ERROR_MAX] = {};
     char last_request_[128] = {};
     int last_http_status_ = 0;
+    char retry_after_[40] = {};
 };
 
 }  // namespace aircannect

@@ -369,7 +369,8 @@ bool configured(const Config &config) {
 }
 
 bool check_account(const Config &config, BackgroundOperationControl &operation,
-                   char *error, size_t error_size) {
+                   char *error, size_t error_size, uint32_t &retry_after_ms) {
+    retry_after_ms = 0;
     uint32_t team_id = 0;
     struct Selection { uint32_t id; bool found; } selection = {};
     if ((config.team_id[0] && (!aircannect::parse_uint32_decimal(config.team_id, team_id) || !team_id)) ||
@@ -391,8 +392,10 @@ bool check_account(const Config &config, BackgroundOperationControl &operation,
             }, &selection, count, more, &operation);
         if (!selection.id) break;
     }
-    if (!success) set_error(error, error_size, client.last_error());
-    else if (selection.id && !selection.found) {
+    if (!success) {
+        retry_after_ms = client.retry_after_ms();
+        set_error(error, error_size, client.last_error());
+    } else if (selection.id && !selection.found) {
         success = false;
         set_error(error, error_size, "device_not_in_team");
     }
@@ -1733,6 +1736,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         set_error(error, error_size, "inflight_remove");
         return false;
     }
+    if (changes) changes->day_confirmed = true;
     Log::logf(CAT_EXPORT, LOG_INFO,
               "[SLEEPHQ] Day %s synchronized sessions=%lu import=%lu uploaded=%u attached=%u present=%u\n",
               day, (unsigned long)snapshot.count, (unsigned long)state.import_id,
