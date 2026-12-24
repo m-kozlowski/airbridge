@@ -2075,21 +2075,33 @@ static bool audit_catalog_entry(const char *day, const char *directory,
 static void check_closed_session(const EdfCatalog::Entry &entry) {
     const auto parent = audit.cursor.parent;
     uint16_t day;
-    if (!segment_state.audit && parent && !audit.days && parse_therapy_day(entry.therapy_day, day) &&
-        EdfCatalog::Sources::resume_append(entry, day) &&
-        push_item(audit.days, entry.therapy_day, 0, true)) {
-        audit.full_listing = false;
-        audit.sources_started = audit.root_done = true;
-        audit.listed = audit.sources_finished = false;
-        audit.summary = {};
-        audit.summary.found_days = 1;
-        audit.cursor.reset();
-        audit.cursor.parent = parent;
-        snprintf(audit.dir, sizeof(audit.dir), "/DATALOG/%.8s", entry.therapy_day);
-        segment_state.audit = true;
-    } else {
+    if (!parent || (segment_state.audit && audit.full_listing) || audit.partials || audit.sessions ||
+        audit.maintenance != CatalogAudit::Maintenance::None || !parse_therapy_day(entry.therapy_day, day) ||
+        !EdfCatalog::Sources::resume_append(entry, day)) {
         EdfCatalog::Sources::invalidate();
+        return;
     }
+    // A recording invalidates the FAT cursor, not the other pending days.
+    // Restart the interrupted directory with an empty observation batch.
+    if (!segment_state.audit) audit.summary = {};
+    auto **link = &audit.days;
+    while (*link && strcmp((*link)->name, entry.therapy_day)) link = &(*link)->next;
+    if (!*link) {
+        if (!push_item(*link, entry.therapy_day, 0, true)) {
+            EdfCatalog::Sources::invalidate();
+            return;
+        }
+        ++audit.summary.found_days;
+    }
+    audit.full_listing = false;
+    audit.sources_started = audit.root_done = true;
+    audit.listed = audit.sources_finished = audit.import_checked = audit.source_more = false;
+    audit.source_at = audit.observation_count = 0;
+    audit.source_after[0] = 0;
+    audit.cursor.reset();
+    audit.cursor.parent = parent;
+    snprintf(audit.dir, sizeof(audit.dir), "/DATALOG/%.8s", audit.days->name);
+    segment_state.audit = true;
 }
 
 static bool observe_source(const SdStorage::Reader::Entry &entry) {

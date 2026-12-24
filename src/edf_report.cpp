@@ -5918,7 +5918,7 @@ bool work_turn() {
     }
     bool scanned = EdfCatalog::Sources::ready();
     // An early calendar would replace the complete index with catalog-only
-    // entries. Let the one-day append finish while the worker keeps its keys.
+    // entries. Finish auditing the appended sessions while retaining the keys.
     const bool wait_for_append = !scanned && index_ready &&
         EdfCatalog::Sources::retains_prefix(source_revision, index_count);
     EdfDaySet affected;

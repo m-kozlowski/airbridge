@@ -53,7 +53,7 @@ uint32_t verified_mount = 0, verified_files = 0, verified_catalog_files = 0, ver
 uint32_t verified_count = 0;
 // Only resume_append carries evidence for earlier ordinals across an audit.
 uint32_t append_base = 0, unchanged_prefix = 0, append_generation = 0;
-uint32_t append_latest = 0;
+uint32_t append_latest = 0, append_end = 0;
 EdfDaySet changed_days;
 EdfDaySet pending_days{{}, 0, true};
 uint32_t pending_mount = 0, pending_files = 0;
@@ -118,7 +118,7 @@ void reset() {
     scan = {};
     retired = proof_generation = remaining = 0;
     portENTER_CRITICAL(&publication_mux);
-    unchanged_prefix = 0;
+    unchanged_prefix = append_end = 0;
     full_eof = verified = false;
     checked_dates = 0;
     auto *previous = seen;
@@ -274,10 +274,10 @@ uint32_t append_dates(uint32_t version, size_t count, uint32_t generation, EdfDa
     const SourceStorage storage;
     const auto journals = SdStorage::files_revision(SdStorage::FileScope::PendingBanks);
     portENTER_CRITICAL(&publication_mux);
-    // The extra ordinal and the STR commits above cover every generation.
+    // Recorder appends and STR commits must account for every generation.
     const bool valid = count && count == unchanged_prefix && version == append_base &&
         generation + 1 == append_generation && catalog.generation == append_latest &&
-        catalog.ready && catalog.entries == count + 1 && full_eof && !failed() &&
+        catalog.ready && catalog.entries == append_end && full_eof && !failed() &&
         storage.matches_verified() && pending_mount == storage.mount && pending_files == journals && !pending_days.full;
     if (valid) {
         dates = pending_days;
@@ -289,30 +289,40 @@ uint32_t append_dates(uint32_t version, size_t count, uint32_t generation, EdfDa
 }
 
 bool resume_append(const Entry &entry, uint16_t day) {
-    // All older ordinals still have the recorder's EOF proof on this mount.
-    // An intervening close, recovery, REINDEX or external edit needs a full scan.
-    if (scan.active || !verified || !seen || scan.count >= LIMIT) return false;
+    // A quick restart of therapy can leave earlier closes waiting for STR
+    // or part way through a directory. Only extend a proven recorder tail.
+    const bool continuing = scan.active;
+    const auto next = continuing ? append_end : scan.count;
+    if (!seen || !full_eof || failed() || next >= LIMIT ||
+        (continuing ? !append_end || !current() : !verified)) return false;
     Status catalog;
     get_status(catalog);
     uint32_t ordinal;
-    if (!catalog.ready || catalog.entries != scan.count + 1 ||
-        lookup(entry.file_prefix, nullptr, &ordinal) != Lookup::Found || ordinal != scan.count)
+    if (!catalog.ready || catalog.entries != next + 1 ||
+        (continuing && catalog.generation != append_latest + 1) ||
+        lookup(entry.file_prefix, nullptr, &ordinal) != Lookup::Found || ordinal != next)
         return false;
-    scan.active = true;
-    if (!current()) { scan.active = false; return false; }
+    if (!continuing) {
+        scan.active = true;
+        if (!current()) { scan.active = false; return false; }
+        scan.preserved_count = 0;
+        scan.preserve_overflow = false;
+        scan.written_bytes = scan.write_attempts = 0;
+    }
     portENTER_CRITICAL(&publication_mux);
-    changed_days = {};
+    if (!continuing) {
+        changed_days = {};
+        append_generation = catalog.generation;
+        append_base = revision();
+        unchanged_prefix = ordinal;
+    }
     changed_days.add(day);
-    append_latest = append_generation = catalog.generation;
-    append_base = revision();
-    unchanged_prefix = ordinal;
+    append_latest = catalog.generation;
+    append_end = catalog.entries;
     verified = false;
     checked_dates = 0;
     portEXIT_CRITICAL(&publication_mux);
-    scan.preserved_count = 0;
-    scan.preserve_overflow = false;
-    scan.written_bytes = scan.write_attempts = 0;
-    return true;
+    return !changed_days.full;
 }
 
 bool record(const SdStorage::Session &session, const Entry &entry,
@@ -325,13 +335,14 @@ bool record(const SdStorage::Session &session, const Entry &entry,
         return EdfCatalog::lookup(entry.file_prefix, &candidate, &index) == Lookup::Found &&
             !strcmp(candidate.therapy_day, entry.therapy_day);
     }) || index >= LIMIT) return false;
-    // A later audit import must not hide a row appended outside this scan.
-    if (index > scan.count) { invalidate(); return false; }
+    // Directory order can differ from close order. An unrelated audit
+    // import must never bridge a gap in the catalog.
+    if (index > scan.count && index >= append_end) { invalidate(); return false; }
     uint8_t row[ROW] = {}, old[ROW] = {};
     bool missing = true;
     if (!load(session, HEADER + uint64_t(index) * ROW,
               old, sizeof(old), missing, table_reader)) return false;
-    // A bit retained by a one-day append also proves that this row was
+    // A bit retained by a recorder append also proves that this row was
     // validated on this mount, even if the table was originally created here.
     const auto bit = uint8_t(1u << (index % 8));
     const bool reuse = (scan.old_valid || (index < unchanged_prefix && (seen[index / 8] & bit))) &&
@@ -379,7 +390,11 @@ bool record(const SdStorage::Session &session, const Entry &entry,
     portENTER_CRITICAL(&publication_mux);
     seen[index / 8] |= bit;
     portEXIT_CRITICAL(&publication_mux);
-    if (index == scan.count) ++scan.count;
+    if (index == scan.count) {
+        ++scan.count;
+        while (scan.count < append_end && (seen[scan.count / 8] & (1u << (scan.count % 8))))
+            ++scan.count;
+    }
     return current();
 }
 
