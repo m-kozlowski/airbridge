@@ -676,7 +676,15 @@ bool SleepHqClient::parse_uint32_field(const char *text, uint32_t &out) {
 bool SleepHqClient::resolve_team_id(
     uint32_t &team_id,
     const BackgroundOperationControl *operation) {
-    if (parse_uint32_field(config_.team_id, team_id)) return true;
+    // A configured team bypasses open_request. Honor an SD yield here
+    // too, so the caller checkpoints the day before releasing the card.
+    if (config_.team_id[0]) {
+        if (!operation_allows(operation, "team")) return false;
+        if (parse_uint32_field(config_.team_id, team_id)) {
+            set_error("");
+            return true;
+        }
+    }
 
     SleepHqHttpResponse response;
     if (!request("GET", "/api/v1/me", nullptr, nullptr, true, response,
