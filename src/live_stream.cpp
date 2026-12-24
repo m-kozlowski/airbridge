@@ -452,7 +452,7 @@ bool is_stream_active(const char *tag) {
 }
 
 bool is_active() {
-    return TaskCoordination::runtime.activity().live;
+    return TaskCoordination::runtime.stream_active();
 }
 
 }

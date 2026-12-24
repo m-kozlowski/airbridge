@@ -87,14 +87,14 @@ struct ReportActivity {
 // grant it. Do not retain this view across an SD turn or a network wait.
 struct Activity {
     ReportActivity reports;
-    bool live, recording, exporting, requested, updating, checking, post_therapy;
+    bool live_priority, recording, exporting, requested, updating, checking, post_therapy;
     bool night_handoff = false;
 
     bool foreground(bool respect_pending) const {
-        return live || recording || (respect_pending && reports.foreground_pending);
+        return live_priority || recording || (respect_pending && reports.foreground_pending);
     }
 
-    bool background_paused() const { return live || recording || exporting || updating; }
+    bool background_paused() const { return foreground(false) || exporting || updating; }
 
     // Never make an inventory wait for a report that needs its results.
     bool maintenance_paused() const {
@@ -103,7 +103,7 @@ struct Activity {
 
     const char *check_delay(bool within_budget, bool startup) const {
         if (recording) return "waiting_recorder";
-        if (live) return "waiting_live";
+        if (live_priority) return "waiting_live";
         if (requested) return "waiting_export";
         if (post_therapy) return "waiting_post_therapy";
         return reports.delay(within_budget, startup);
@@ -177,7 +177,6 @@ public:
     Snapshot snapshot() const {
         Guard guard(*this);
         auto copy = inputs;
-        copy.state.standby = idle && stopped;
         copy.state.local = local && !lost;
         copy.state.tasks = activity();
         return copy;
@@ -191,8 +190,19 @@ public:
         ++inputs.state.generation;
     }
 
-    void system_idle(bool value) { set(idle, value); }
-    void blower_stopped(bool value) { set(stopped, value); }
+    void system_idle(bool value) { set_device(idle, value); }
+    void blower_stopped(bool value) { set_device(stopped, value); }
+
+    void live(bool active) {
+        if (set_device(streaming, active))
+            changed(active ? Change::Export : Change::Released);
+    }
+
+    bool stream_active() const {
+        Guard guard(*this);
+        return streaming;
+    }
+
     void local_access(bool value) { set(local, value); }
     void media_lost(bool value) { set(lost, value); }
     void mounted(bool value) { set(inputs.state.mounted, value); }
@@ -223,7 +233,7 @@ public:
     // Fast path for owners interested only in resource claims.
     Activity activity() const {
         const auto bits = state.load();
-        return {{}, bool(bits & Live), bool(bits & Recording), bool(bits & Transfer),
+        return {{}, bool(bits & LivePriority), bool(bits & Recording), bool(bits & Transfer),
                 bool(bits & ExportDemand), bool(bits & Update), bool(bits & Check),
                 bool(bits & PostTherapy), bool(bits & NightHandoff)};
     }
@@ -233,7 +243,6 @@ public:
     bool updating() const { return activity().updating; }
     bool checking() const { return activity().checking; }
 
-    void live(bool active) { publish(Live, active); }
     void recording(bool active) { publish(Recording, active); }
     void night_handoff(bool active) { publish(NightHandoff, active); }
 
@@ -263,7 +272,7 @@ public:
     bool try_export(bool ready) {
         Guard guard(*this);
         const uint32_t current = state;
-        if (current & (Transfer | Live | Recording)) return false;
+        if (current & (Transfer | LivePriority | Recording)) return false;
         uint32_t next = current & ~Demand;
         if (ready) next |= Demand;
         if (!(current & Update)) next |= Transfer;
@@ -277,7 +286,7 @@ public:
 
     bool try_update(Operation operation) {
         const uint32_t blocked = Update | Transfer | Recording | Receipt |
-            (operation == Operation::ScheduledCheck ? ExportDemand | Live | PostTherapy : 0u);
+            (operation == Operation::ScheduledCheck ? ExportDemand | LivePriority | PostTherapy : 0u);
         Guard guard(*this);
         if (state & blocked) return false;
         commit(state | Update | (operation == Operation::Firmware ? 0u : Check));
@@ -309,7 +318,8 @@ private:
         }
     };
 
-    static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8, Live = 16, Recording = 32;
+    static constexpr uint32_t Demand = 1, Transfer = 2, Update = 4, Check = 8;
+    static constexpr uint32_t LivePriority = 16, Recording = 32;
     static constexpr uint32_t PostSlots = 64, ManualSlots = 128;
     // A closed recording can still be waiting for STR or a free FIFO
     // slot after the recorder has released the card and the network.
@@ -328,6 +338,22 @@ private:
         Guard guard(*this);
         assert(count);
         if (!--count) commit(state & ~claim);
+    }
+
+    // A dashboard can stay subscribed across therapy and recorder close.
+    // Publish standby and stream priority together whichever input changed.
+    bool set_device(bool &field, bool value) {
+        Guard guard(*this);
+        if (field == value) return false;
+        field = value;
+        const bool standby = idle && stopped;
+        const uint32_t current = state;
+        const uint32_t next = streaming && !standby ? current | LivePriority : current & ~LivePriority;
+        if (standby == inputs.state.standby && next == current) return false;
+        inputs.state.standby = standby;
+        state = next;
+        ++inputs.state.generation;
+        return true;
     }
 
     void set(bool &field, bool value) {
@@ -363,7 +389,7 @@ private:
     std::atomic<uint32_t> state{0};
     unsigned queued_manual = 0, queued_post = 0;
     Snapshot inputs;
-    bool idle = true, stopped = false, local = true, lost = false;
+    bool idle = true, stopped = false, streaming = false, local = true, lost = false;
 };
 
 inline Runtime runtime;

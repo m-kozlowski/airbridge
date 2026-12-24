@@ -17,7 +17,7 @@ enum class RequestKind : uint8_t {
     Maintenance,
 };
 
-// Lower values run first. Live and recording always win.
+// Lower values run first. Recording keeps priority through finalization.
 enum class Priority : uint8_t { Interactive, Urgent, Normal, Idle, Maintenance };
 
 struct Operation {
@@ -416,7 +416,7 @@ struct Coordinator {
     }
 
     // A queued report with no reader must not extend the recording's
-    // deadline. Keep real readers, live traffic and recording ahead of it.
+    // deadline. Keep real readers and recording ahead of it.
     bool can_start(const Request &request, TaskCoordination::Conditions state,
                    uint32_t now, uint32_t *wait_ms = nullptr) const {
         auto &reports = state.tasks.reports;
