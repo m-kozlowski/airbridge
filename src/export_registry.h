@@ -96,7 +96,7 @@ constexpr auto sleephq_destination() {
             return run_logged(slot, [](TransferSlot &s) { return start_sleephq(profile, s); },
                               profile.state.status, false);
         },
-        {PostScope::Session, sleephq_retry_delay, nullptr, &sleephq_hooks<profile>, sleephq_recordings}}};
+        {PostScope::Day, sleephq_retry_delay, nullptr, &sleephq_hooks<profile>, sleephq_recordings}}};
 }
 
 inline SmbState smb_state{};

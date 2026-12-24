@@ -206,7 +206,7 @@ struct RetryHooks {
     ServerDelay *server = nullptr;
 };
 
-enum class PostScope : uint8_t { None, Session, SessionAndStr, Therapy };
+enum class PostScope : uint8_t { None, Session, SessionAndStr, Day, Therapy };
 
 // Loaded by the destination under its inventory's SD grant. A missing
 // receipt is due immediately. Disabled or unreadable schedules stay idle.

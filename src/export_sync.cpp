@@ -2161,6 +2161,7 @@ struct PostTargets {
     std::array<uint32_t, unsigned(Engine::Count)> revision{};
     std::array<bool, unsigned(Engine::Count)> pending{};
     bool selected = false;
+    bool any() const { return std::any_of(pending.begin(), pending.end(), [](bool p) { return p; }); }
     bool select(const EdfCatalog::Entry *entry, uint32_t generation);
 };
 
@@ -2171,15 +2172,13 @@ bool PostTargets::select(const EdfCatalog::Entry *entry, uint32_t source_generat
     mount = current;
     generation = source_generation;
     queued_ms = entry && entry->file_prefix[0] ? EdfReport::preparation_started(entry->therapy_day, millis()) : millis();
-    bool any = false;
     for (const auto &engine : engines) {
         const size_t i = size_t(engine.id);
         pending[i] = engine.accepts_post(entry);
         revision[i] = Config::revision(engine.section);
-        any |= pending[i];
     }
     selected = true;
-    return any;
+    return any();
 }
 
 static bool request_post_therapy(const EdfCatalog::Entry *entry, PostTargets &targets) {
@@ -2241,9 +2240,8 @@ void therapy_ended() {
     if (!request_post_therapy(nullptr, targets)) request_backlog_refresh();
 }
 
-// The recorder thread publishes segments and STR results in order. Other
-// threads cancel the entire batch by advancing abort_generation. Only
-// completed STR passes may offer a standalone change to the queues.
+// The recorder owns segments until handoff. A new ROP cancels transfers,
+// but STR may still be pending for a closed segment on the same card.
 struct RecordingBatch {
     struct Segment {
         EdfCatalog::Entry entry;
@@ -2261,26 +2259,43 @@ struct RecordingBatch {
         TaskCoordination::runtime.night_handoff(false);
     }
 
-    bool current() const {
-        return generation == __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE) &&
-            mount == SdStorage::mount_revision();
+    Segment &at(size_t i) { return i ? extra[i - 1] : first; }
+
+    bool retained() const {
+        return mount == SdStorage::mount_revision() &&
+            (generation == __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE) ||
+             (closed && AirSenseState::rop() == 1));
     }
 
     void begin() {
-        // ZLE can start another segment within one ROP therapy.
-        if (closed && current()) return;
-        clear();
+        // Only a confirmed recording can adopt unsent prefixes. Keep
+        // each destination's original configuration and pending bit.
+        const auto media = SdStorage::mount_revision();
+        if (!closed || mount != media) clear();
         generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-        mount = SdStorage::mount_revision();
+        mount = media;
+        for (size_t i = 0; i < count; ++i) at(i).targets.generation = generation;
+        if (count) TaskCoordination::runtime.night_handoff(true);
     }
 
     void close(const EdfCatalog::Entry &entry) {
         closed = true;
-        if (!queues_ready || !current()) return;
+        if (!queues_ready || !retained()) return;
         PostTargets targets{mount};
         if (!targets.select(&entry, generation)) return;
-        // A session crossing noon has a separate prefix for each day.
-        // Keep the normal single segment allocation-free.
+        // All prefixes on one date share the latest report deadline.
+        // A day sync already includes the later sessions in the catalog.
+        for (size_t i = 0; i < count; ++i) {
+            auto &previous = at(i);
+            if (strcmp(previous.entry.therapy_day, entry.therapy_day)) continue;
+            previous.targets.queued_ms = targets.queued_ms;
+            for (const auto &engine : engines) {
+                const auto id = size_t(engine.id);
+                if (engine.schedule.post == PostScope::Day && previous.targets.pending[id] &&
+                    previous.targets.revision[id] == targets.revision[id]) targets.pending[id] = false;
+            }
+        }
+        if (count && !targets.any()) return;
         if (count) {
             void *memory = aircannect::Memory::realloc_large(extra, count * sizeof(Segment), false);
             if (!memory) {
@@ -2290,10 +2305,10 @@ struct RecordingBatch {
             }
             extra = static_cast<Segment *>(memory);
         }
-        (count ? extra[count - 1] : first) = {entry, targets};
+        at(count) = {entry, targets};
         ++count;
         TaskCoordination::runtime.night_handoff(true);
-        if (!current()) clear();
+        if (!retained()) clear();
     }
 
     void changed(const EdfCatalog::Entry &entry) {
@@ -2314,7 +2329,7 @@ struct RecordingBatch {
     void finish(bool have_storage, bool collecting) {
         if (!closed && !summary) return;
         if (!have_storage || !SdStorage::local_access_allowed() || !SdStorage::mounted() ||
-            !current() || !queues_ready) return clear();
+            !retained() || !queues_ready) return clear();
         if (summary) {
             if (collecting || !first.targets.selected) return;
             if (request_post_therapy(&first.entry, first.targets)) clear();
@@ -2322,7 +2337,7 @@ struct RecordingBatch {
         }
         bool complete = true;
         for (size_t i = 0; i < count; ++i) {
-            auto &segment = i ? extra[i - 1] : first;
+            auto &segment = at(i);
             if (collecting) {
                 for (const auto &engine : engines) {
                     const auto id = size_t(engine.id);

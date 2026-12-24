@@ -167,7 +167,8 @@ struct EngineAdapter {
     }
 
     bool receives_recordings() const {
-        return schedule.post == PostScope::Session || schedule.post == PostScope::SessionAndStr;
+        return schedule.post == PostScope::Session || schedule.post == PostScope::SessionAndStr ||
+            schedule.post == PostScope::Day;
     }
 
     bool accepts_post(const EdfCatalog::Entry *entry) const {
