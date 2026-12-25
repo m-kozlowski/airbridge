@@ -4,6 +4,7 @@
 #include "uart_arbiter.h"
 #include "wifi_setup.h"
 #include "edf_recorder.h"
+#include "task_coordination.h"
 #include "debug_log.h"
 #include "qframe.h"
 #include "board.h"
@@ -734,7 +735,10 @@ static void handle_clock_sync() {
             Log::logf(CAT_TIME, LOG_WARN, "ResMed clock %s read failed\n",
                       clock_sync_verifying ? "verification" : "before sync");
         } else if (clock_sync_verifying) {
-            if (verify_clock_sync(observed)) clock_sync_pending = false;
+            if (verify_clock_sync(observed)) {
+                clock_sync_pending = false;
+                TaskCoordination::runtime.wait_for_clock(false);
+            }
         } else {
             start_clock_write(observed);
             if (clock_sync_ticket || clock_calibration != ClockCalibration::None) return;
@@ -791,6 +795,11 @@ void Air10Clock::handle() {
         handle_phase_measurement();
     }
     priority_work = priority_work.load() || clock_sync_reserved || calendar_step || phase_measuring;
+
+    const auto tasks = TaskCoordination::runtime.activity();
+    if (tasks.clock_pending && (!tasks.clock_wait_ms(millis()) ||
+        (!Config::get().resmed_time && WiFiSetup::time_synced())))
+        TaskCoordination::runtime.wait_for_clock(false);
 }
 
 bool Air10Clock::background_work_pending() { return priority_work.load(); }

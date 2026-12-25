@@ -11,6 +11,7 @@
 #include <esp_timer.h>
 #include <time.h>
 #include <atomic>
+#include <utility>
 
 typedef enum {
     WF_OFF,
@@ -162,22 +163,37 @@ static void sync_ntp() {
     sntp_set_time_sync_notification_cb(ntp_sync_cb);
     if (esp_sntp_enabled()) esp_sntp_stop();
     esp_sntp_setoperatingmode(ESP_SNTP_OPMODE_POLL);
-    if (cfg.ntp_server.length() > 0) {
-#if LWIP_DHCP_GET_NTP_SRV
-        esp_sntp_servermode_dhcp(false);
-#endif
-        esp_sntp_setservername(0, cfg.ntp_server.c_str());
+    if (cfg.ntp_server.length()) {
         Log::logf(CAT_TIME, LOG_DEBUG, "NTP: configured server %s\n", cfg.ntp_server.c_str());
     } else {
-#if LWIP_DHCP_GET_NTP_SRV
-        esp_sntp_servermode_dhcp(true);
-#endif
-        esp_sntp_setservername(0, "pool.ntp.org");
-        Log::logf(CAT_TIME, LOG_DEBUG, "NTP: DHCP + pool.ntp.org fallback\n");
+        Log::logf(CAT_TIME, LOG_DEBUG, "NTP: %s\n",
+                  esp_sntp_getservername(0) ? "pool.ntp.org fallback" : "DHCP");
     }
     esp_sntp_init();
 }
 
+static void prepare_ntp(bool joining) {
+    // DHCP can replace slot zero before GOT_IP. Seed the fallback before
+    // association and keep the lease on a timezone change or forced sync.
+    static String configured;
+    String server;
+    {
+        Config::Guard guard;
+        server = Config::get().ntp_server;
+    }
+    if (!joining && server == configured) return;
+
+    const bool automatic = !server.length();
+#if LWIP_DHCP_GET_NTP_SRV
+    esp_sntp_servermode_dhcp(automatic);
+#endif
+    // Drop every address from the previous lease before replacing the
+    // hostname. lwIP retains its pointer until the slot is cleared.
+    for (uint8_t slot = 0; slot < CONFIG_LWIP_SNTP_MAX_SERVERS; ++slot)
+        esp_sntp_setserver(slot, nullptr);
+    configured = std::move(server);
+    esp_sntp_setservername(0, automatic ? "pool.ntp.org" : configured.c_str());
+}
 
 static void publish_station(uint32_t address) {
     const auto now = millis();
@@ -335,6 +351,7 @@ static void begin_connect(uint8_t idx, bool use_hint) {
 
     NetworkHint *h = use_hint ? NetworkHints::find_best(net.ssid.c_str()) : nullptr;
 
+    prepare_ntp(true);
     if (h) {
         Log::logf(CAT_WIFI, LOG_DEBUG, "Fast connect to '%s' ch=%d\n",
                   net.ssid.c_str(), h->channel);
@@ -376,6 +393,7 @@ static void begin_connect_candidate(uint8_t cand_idx) {
               c.bssid[0], c.bssid[1], c.bssid[2],
               c.bssid[3], c.bssid[4], c.bssid[5],
               c.channel, c.rssi);
+    prepare_ntp(true);
     WiFi.begin(net.ssid.c_str(), net.pass.c_str(), c.channel, c.bssid);
 
     // Apply cached PMF flag for this specific BSSID, if any.
@@ -618,8 +636,10 @@ bool WiFiSetup::init() {
     }
     apply_country_code();
 
-    if (cfg.wifi_net_count > 0) {
-        begin_connect(0, true);
+    for (uint8_t i = 0; i < cfg.wifi_net_count; ++i) {
+        if (!cfg.wifi_nets[i].enabled) continue;
+        TaskCoordination::runtime.wait_for_clock(true);
+        begin_connect(i, true);
         return true;
     }
     enter_ap_fallback();
@@ -733,6 +753,7 @@ void WiFiSetup::check() {
         setenv("TZ", cfg.tz.isEmpty() ? "UTC0" : cfg.tz.c_str(), 1);
         tzset();
         ntp_done = false;
+        if (WiFi.getMode() & WIFI_STA) prepare_ntp(false);
         if (WiFi.status() == WL_CONNECTED) {
             sync_ntp();
             ntp_done = true;

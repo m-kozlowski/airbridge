@@ -284,7 +284,10 @@ static void post_error(const char *message) {
 }
 
 static bool routine_str_paused() {
-    return TaskCoordination::runtime.snapshot().at(millis()).tasks.maintenance_paused() ||
+    const auto inputs = TaskCoordination::runtime.snapshot();
+    const auto now = millis();
+    const auto tasks = inputs.at(now).tasks;
+    return tasks.clock_wait_ms(now) || tasks.maintenance_paused() ||
         Air10Clock::background_work_pending() || Air10Stream::requested_pending();
 }
 

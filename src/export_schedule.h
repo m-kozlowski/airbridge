@@ -433,26 +433,31 @@ struct Coordinator {
             }
             reports.foreground_pending = false;
         }
-        return can_start(request.priority, state, now, wait_ms, request.network_only);
+        return can_start(request.priority, state, now, wait_ms, request.network_only,
+                         request.kind == RequestKind::Startup);
     }
 
     // Test a new operation before it consumes a retry or replaces a peer.
     bool can_start(const Operation &rule, const Schedule &schedule, uint32_t revision,
                    const TaskCoordination::Conditions &state, uint32_t now, uint32_t *wait_ms = nullptr) const {
         return schedule.server_ready(revision, now, wait_ms) &&
-            can_start(rule.priority, state, now, wait_ms, rule.network_only);
+            can_start(rule.priority, state, now, wait_ms, rule.network_only,
+                      rule.reason == RequestKind::Startup);
     }
 
     // Check at selection and again when the SD owner answers. An explicit
     // request can share the card with report readers. Passive work gives
     // way to OTA, whereas a ready command or retry can interrupt a check.
     bool can_start(Priority priority, const TaskCoordination::Conditions &state,
-                   uint32_t now, uint32_t *wait_ms = nullptr, bool network_only = false) const {
+                   uint32_t now, uint32_t *wait_ms = nullptr, bool network_only = false,
+                   bool startup_check = false) const {
         if (!state.can_sync(network_only)) return false;
         if (priority == Priority::Interactive) return true;
         constexpr uint32_t settle_ms = 15000;
-        if (state.online_ms < settle_ms) {
-            if (wait_ms) *wait_ms = std::min(*wait_ms, settle_ms - state.online_ms);
+        const uint32_t delay = startup_check ? state.tasks.clock_wait_ms(now) :
+            state.online_ms < settle_ms ? settle_ms - state.online_ms : 0;
+        if (delay) {
+            if (wait_ms) *wait_ms = std::min(*wait_ms, delay);
             return false;
         }
         if (foreground_busy(state.tasks, now, wait_ms)) return false;

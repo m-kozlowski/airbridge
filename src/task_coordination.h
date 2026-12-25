@@ -65,6 +65,8 @@ void settings_changed(Section section) {
 
 constexpr uint32_t ReportSettleMs = 60000;
 constexpr uint32_t ReportWaitMs = 120000;
+// From boot, including WiFi association, one SNTP retry and RTC readback.
+constexpr uint32_t ClockWaitMs = 45000;
 
 enum class Scan { Ready, Paused, Unavailable };
 
@@ -89,7 +91,11 @@ struct ReportActivity {
 struct Activity {
     ReportActivity reports;
     bool live_priority, recording, exporting, requested, updating, checking, post_therapy;
-    bool night_handoff = false, export_storage = false;
+    bool night_handoff = false, export_storage = false, clock_pending = false;
+
+    uint32_t clock_wait_ms(uint32_t now) const {
+        return clock_pending && now < ClockWaitMs ? ClockWaitMs - now : 0;
+    }
 
     bool foreground(bool respect_pending) const {
         return live_priority || recording || (respect_pending && reports.foreground_pending);
@@ -194,6 +200,10 @@ public:
     void system_idle(bool value) { set_device(idle, value); }
     void blower_stopped(bool value) { set_device(stopped, value); }
 
+    void wait_for_clock(bool waiting) {
+        if ((flag(ClockWait, waiting) & ClockWait) && !waiting) changed();
+    }
+
     void live(bool active) {
         if (set_device(streaming, active))
             changed(active ? Change::Export : Change::Released);
@@ -236,7 +246,8 @@ public:
         const auto bits = state.load();
         return {{}, bool(bits & LivePriority), bool(bits & Recording), bool(bits & Transfer),
                 bool(bits & ExportDemand), bool(bits & Update), bool(bits & Check),
-                bool(bits & PostTherapy), bool(bits & NightHandoff), bool(bits & ExportStorage)};
+                bool(bits & PostTherapy), bool(bits & NightHandoff), bool(bits & ExportStorage),
+                bool(bits & ClockWait)};
     }
 
     bool export_ready() const { return activity().requested; }
@@ -337,7 +348,7 @@ private:
     // A closed recording can still be waiting for STR or a free FIFO
     // slot after the recorder has released the card and the network.
     static constexpr uint32_t QueuedPost = 256, NightHandoff = 512, QueuedManual = 1024;
-    static constexpr uint32_t Receipt = 2048, ExportStorage = 4096;
+    static constexpr uint32_t Receipt = 2048, ExportStorage = 4096, ClockWait = 8192;
     static constexpr uint32_t PostTherapy = NightHandoff | PostSlots | QueuedPost;
     static constexpr uint32_t ExportDemand = Transfer | Demand | ManualSlots | QueuedManual;
 
