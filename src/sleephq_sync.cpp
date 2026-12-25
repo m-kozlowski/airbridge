@@ -591,6 +591,7 @@ struct DayState {
     uint8_t rejected_roots = 0; // Older ABHD v1 records left byte 7 zero.
     char processed_at[32] = {};
     bool grouped() const { return phase == Joined || phase == Submitted; }
+    bool submitted() const { return phase == PHASE_PROCESSING || phase == Submitted; }
 };
 
 static bool day_paths(const StatePaths &account, const char *day, StatePaths &paths) {
@@ -972,7 +973,7 @@ struct Run::DayWork {
     Journal legacy = {};
     aircannect::SleepHqImportInfo info;
     bool resuming_target = false, grouping = false, shared_roots = false;
-    bool changed_submission = false;
+    bool changed_submission = false, rechecked = false;
     uint32_t wait_deadline = 0;
     uint32_t remote_page = 1, fingerprint = 0, confirm_index = 0;
     size_t file_index = 0;
@@ -1015,6 +1016,24 @@ struct Run::DayWork {
         hash_rejected = false;
         wait_deadline = 0;
         remote_page = 1;
+    }
+
+    bool stage(Month &month, char *error, size_t error_size) {
+        const unsigned d = unsigned(day[6] - '0') * 10 + unsigned(day[7] - '0');
+        if (!d || d > 31) {
+            set_error(error, error_size, "invalid_day_or_config");
+            return false;
+        }
+        month.id = state.import_id;
+        month.roots = snapshot.files.root_mask();
+        month.catalog = catalog_revision;
+        month.files = files_revision;
+        copy_cstr(month.date, sizeof(month.date), day);
+        month.days |= 1u << (d - 1);
+        if (state.submitted()) month.step = Month::Step::Submit;
+        finished = true;
+        advance(Phase::Done);
+        return true;
     }
 
     // Only the local manifest is retained. Publish matches from a page after
@@ -1119,7 +1138,10 @@ struct Run::DayWork {
             source = storage;
             return true;
         }
-        if (!unchanged) seen_prefix = counted_prefix = 0;
+        if (!unchanged) {
+            seen_prefix = counted_prefix = 0;
+            rechecked = false;
+        }
         DaySnapshot fresh;
         if (!snapshot_day(storage, selected, fresh, catalog_pass ? &days : nullptr, error, error_size)) return false;
         const uint32_t catalog = EdfCatalog::revision();
@@ -1177,6 +1199,10 @@ bool Run::storage_access(bool acquire, bool detail) {
 }
 
 const char *Run::closing_day(const char *next) {
+    // Once the first date of the next month is staged (or skipped), finish
+    // the previous import before allowing another date to start.
+    if (parked_.step == Month::Step::Waiting && strcmp(month_.date, next))
+        std::swap(month_, parked_);
     if (!month_.days) return nullptr;
     if (month_.step == Month::Step::Upload) {
         if (!strncmp(month_.date, next, 6)) return nullptr;
@@ -1188,9 +1214,27 @@ const char *Run::closing_day(const char *next) {
     return month_.date;
 }
 
+bool Run::overlap_month(const char *next, Progress &progress) {
+    if (month_.step != Month::Step::Submit || !*next || !strncmp(month_.date, next, 6) ||
+        day_->phase != DayWork::Phase::WaitProcess || parked_.days) return false;
+    // The submitter's journal already holds the baseline. Reacquire its
+    // entries from the catalog when the upload returns the day workspace.
+    month_.step = Month::Step::Waiting;
+    std::swap(month_, parked_);
+    copy_cstr(month_.date, sizeof(month_.date), next);
+    poll_at_ = millis() + progress.poll_delay_ms;
+    process_deadline_ = day_->wait_deadline;
+    progress.poll_delay_ms = 0;
+    day_->finished = true;
+    return true;
+}
+
 void Run::finish_closing_day() {
     month_.days &= ~(1u << (31 - __builtin_clz(month_.days)));
-    if (!month_.days) month_ = {};
+    if (!month_.days) {
+        month_ = parked_;
+        parked_ = {};
+    }
 }
 
 void Run::release_buffers() {
@@ -1523,8 +1567,10 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     auto &info = work.info;
     using Phase = DayWork::Phase;
     using Step = Month::Step;
-    const bool submitting = month_.step == Step::Submit;
-    if (month_.id && (month_.catalog != work.catalog_revision || month_.files != work.files_revision)) {
+    const bool resuming_month = month_.step == Step::Waiting;
+    const bool submitting = month_.step == Step::Submit || resuming_month;
+    const auto &batch = month_.id ? month_ : parked_;
+    if (batch.id && (batch.catalog != work.catalog_revision || batch.files != work.files_revision)) {
         set_error(error, error_size, "source_changed");
         return false;
     }
@@ -1597,7 +1643,9 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         work.migrating = old == JournalLoad::Valid && !strcmp(legacy.therapy_day, day);
         if (closing) {
-            if (!state.grouped() || state.import_id != month_.id || state.team_id != team_id_) {
+            const bool waiting = submitting && state.submitted();
+            const bool expected = waiting || (!resuming_month && state.grouped());
+            if (!expected || state.import_id != month_.id || state.team_id != team_id_) {
                 set_error(error, error_size, "source_changed");
                 return false;
             }
@@ -1605,8 +1653,20 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             // same catalog and file revisions. No second EDF read is needed.
             progress.import_id = month_.id;
             work.fingerprint = state.fingerprint;
-            copy_cstr(info.processed_at, sizeof(info.processed_at), month_.processed_at);
-            work.advance(submitting ? Phase::Generation : Phase::Confirm);
+            if (waiting) {
+                progress.phase = "import_status";
+                work.advance(Phase::WaitProcess);
+                if (!resuming_month) return progress.again();
+                work.wait_deadline = process_deadline_;
+                const auto left = int32_t(poll_at_ - millis());
+                if (left > 0) {
+                    progress.poll_delay_ms = left;
+                    return false;
+                }
+            } else {
+                if (!submitting) copy_cstr(info.processed_at, sizeof(info.processed_at), processed_at_);
+                work.advance(submitting ? Phase::Generation : Phase::Confirm);
+            }
             return progress.again();
         }
         work.grouping = history && month_.step == Step::Upload && !work.migrating &&
@@ -1763,19 +1823,53 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 return false;
             }
         }
+        // After an interruption only a new month or an open upload can
+        // proceed alongside the earlier import. Drain it before recovery
+        // that could itself process or retry a date.
+        if (parked_.step == Step::Waiting && (!work.grouping ||
+            (state.import_id && (state.phase != DayState::Joined || !status_needs_process(info.status))))) {
+            std::swap(month_, parked_);
+            work.finished = true;
+            return progress.again();
+        }
+        // A short Retry-After can expire before an accepted submission
+        // leaves "created". Check once more before reusing its destination.
+        if (state.import_id && state.submitted() && state.result == ProcessResult::None &&
+            !work.rechecked && status_needs_process(info.status)) {
+            work.rechecked = true;
+            progress.import_id = state.import_id;
+            progress.phase = "import_status";
+            progress.poll_delay_ms = IMPORT_POLL_INTERVAL_MS;
+            return false;
+        }
         if (state.import_id)
             Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Day %s resuming import=%lu phase=%s files=%u\n",
-                      day, (unsigned long)state.import_id, state.phase == 2 ? "process" : "files",
+                      day, (unsigned long)state.import_id, state.submitted() ? "process" : "files",
                       unsigned(snapshot.files.count));
+        const auto kind = sleephq_classify_import_status(info.status);
+        const bool timed_out = state.result == ProcessResult::TimedOut;
+        const bool active = kind == SleepHqImportStatusKind::Transient && !status_needs_process(info.status);
+        // A queued or running job still owns the processing slot.
+        // After a timeout, one status GET is enough to renew the backoff.
+        if (state.submitted() && active) {
+            if (timed_out) {
+                set_error(error, error_size, "import_process_timeout");
+                return false;
+            }
+            // Rejoin a verified submission after a restart or 429. Only
+            // this date is proven. Its peers still reconcile by path.
+            if (history && !month_.id && !work.migrating && state.fingerprint == work.fingerprint) {
+                if (!verify_source(source, operation, error, error_size)) return false;
+                return work.stage(month_, error, error_size);
+            }
+        }
         if (state.grouped() && !repair) {
             // Only the submitter owns the processing wait. Its peers must
             // not each start another 15-minute wait for the same import.
-            const auto kind = sleephq_classify_import_status(info.status);
             const bool submitted = state.phase == DayState::Submitted;
             const bool stale = !info.processed_at[0] ||
                 (submitted && !strcmp(info.processed_at, state.processed_at));
-            const bool waiting = submitted ? state.result == ProcessResult::TimedOut :
-                !status_needs_process(info.status);
+            const bool waiting = submitted ? timed_out : !status_needs_process(info.status);
             if (kind == SleepHqImportStatusKind::Success ? stale :
                 kind != SleepHqImportStatusKind::Failure && waiting) {
                 set_error(error, error_size, "import_still_processing");
@@ -1784,9 +1878,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         if (state.import_id && closed_group()) return progress.again();
         if (state.import_id && !repair) {
-            const auto kind = sleephq_classify_import_status(info.status);
             const bool same = state.fingerprint == work.fingerprint;
-            const bool timed_out = state.result == ProcessResult::TimedOut;
             const bool newer = info.processed_at[0] && strcmp(state.processed_at, info.processed_at);
             if (kind == SleepHqImportStatusKind::Failure && same && (timed_out || state.phase == 2))
                 return remember_result(ProcessResult::Rejected, "import_failed");
@@ -2012,22 +2104,10 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         }
         if (!verify_source(source, operation, error, error_size)) return false;
         if (work.grouping) {
-            const unsigned d = unsigned(day[6] - '0') * 10 + unsigned(day[7] - '0');
-            if (!d || d > 31) {
-                set_error(error, error_size, "invalid_day_or_config");
-                return false;
-            }
-            month_.id = state.import_id;
-            month_.roots = snapshot.files.root_mask();
-            month_.catalog = work.catalog_revision;
-            month_.files = work.files_revision;
-            copy_cstr(month_.date, sizeof(month_.date), day);
-            month_.days |= 1u << (d - 1);
+            if (!work.stage(month_, error, error_size)) return false;
             Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] Day %s staged import=%lu uploaded=%u attached=%u present=%u\n",
                       day, (unsigned long)state.import_id, progress.files_uploaded - work.uploaded_before,
                       progress.files_attached - work.attached_before, progress.files_skipped - work.present_before);
-            work.finished = true;
-            work.advance(Phase::Done);
             return true;
         }
         work.advance(Phase::Generation);
@@ -2085,7 +2165,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     }
     if (submitting) {
         month_.step = Step::Check;
-        copy_cstr(month_.processed_at, sizeof(month_.processed_at), info.processed_at);
+        copy_cstr(processed_at_, sizeof(processed_at_), info.processed_at);
     }
     if (!verify_source(source, operation, error, error_size) || !need_entries()) return false;
     for (uint32_t &i = work.confirm_index; i < snapshot.count; ++i) {

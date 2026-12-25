@@ -365,8 +365,7 @@ struct SleepHqTransfer final : TransferSteps {
             if (!sync.resume_reply(storage, progress, error, sizeof(error))) return Step::Failed;
             return Step::Next;
         }
-        // Drain one month before starting the next. Keep the next date
-        // across yields while earlier journals are being confirmed.
+        // Keep the selected date across yields and earlier confirmations.
         const bool history = (scope == SyncScope::Full || scope == SyncScope::Range) &&
             request.action == Action::Sync;
         if (phase == Phase::Catalog && !remaining && month_index < pending.used) {
@@ -423,6 +422,7 @@ struct SleepHqTransfer final : TransferSteps {
             backlog_changed |= changes.other_entries;
             if (progress.next_step) return Step::Next;
             if (progress.poll_delay_ms) {
+                if (closing && !end && sync.overlap_month(date, progress)) return Step::Next;
                 wait_ms = progress.poll_delay_ms;
                 return Step::Paused;
             }

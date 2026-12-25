@@ -91,8 +91,9 @@ public:
     bool pause_for_yield(const SdStorage::Session &storage);
     void release_buffers();
     void release_transport() { client_.disconnect(); }
-    // Drain staged dates before changing month or starting oximetry.
+    // One upload can use the processing wait across a month boundary.
     const char *closing_day(const char *next);
+    bool overlap_month(const char *next, Progress &progress);
     void finish_closing_day();
     bool refresh_pending() const { return refresh_pending_; }
     void clear_refresh() { refresh_pending_ = false; }
@@ -119,13 +120,15 @@ public:
 private:
     struct DayWork;
     struct Month {
-        enum class Step : uint8_t { Upload, Submit, Check, Split };
+        enum class Step : uint8_t { Upload, Submit, Waiting, Check, Split };
         Step step = Step::Upload;
         uint8_t roots = 0;
         uint32_t id = 0, days = 0, catalog = 0, files = 0;
         char date[9]{};
-        char processed_at[sizeof(aircannect::SleepHqImportInfo::processed_at)]{};
-    } month_;
+    } month_, parked_;
+    // Only one month can be processing. Both use the same day workspace.
+    uint32_t poll_at_ = 0, process_deadline_ = 0;
+    char processed_at_[sizeof(aircannect::SleepHqImportInfo::processed_at)]{};
     const ExportSync::ReceiptAccount account_;
     aircannect::SleepHqClient client_;
     uint32_t team_id_ = 0;
