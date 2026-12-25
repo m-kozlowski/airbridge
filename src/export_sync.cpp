@@ -344,7 +344,8 @@ bool resume_export_storage(const Request *request, RunContext &run) {
         }
         if (current()) {
             // Preserve a transport cancellation through SD reacquisition.
-            if (!run.off_card) run.storage_yielded = false;
+            if (run.off_card) TaskCoordination::runtime.export_storage(true);
+            else run.storage_yielded = false;
             run.off_card = false;
             run.operation.note_progress(millis());
             check_export_progress(run);
@@ -371,6 +372,7 @@ bool export_storage_access(void *context, bool acquire) {
         storage.end();
         run.off_card = true;
         if (run.trace_sd) run.released_at = micros();
+        TaskCoordination::runtime.export_storage(false);
         return true;
     }
     if (!run.off_card) return false;
@@ -1732,7 +1734,7 @@ struct Dispatcher {
         auto &runtime = TaskCoordination::runtime;
         auto &request = slot.request;
         const auto grant = [&](bool ready) {
-            if (!runtime.try_export(ready)) return false;
+            if (!runtime.try_export(ready, request.network_only)) return false;
             running = request.engine;
             coordinator.idle = false;
             coordinator.interrupt_maintenance();

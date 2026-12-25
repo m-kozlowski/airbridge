@@ -23,10 +23,11 @@ inline void subscribe(Worker worker, Wake notify) {
     subscribers[unsigned(worker)].store(notify);
 }
 
+inline void wake(Worker worker) {
+    if (auto notify = subscribers[unsigned(worker)].load()) notify();
+}
+
 inline void changed(Change reason = Change::Export) {
-    const auto wake = [](Worker worker) {
-        if (auto notify = subscribers[unsigned(worker)].load()) notify();
-    };
     if (reason != Change::ExportEnded) wake(Worker::Exports);
     if (reason == Change::Released || reason == Change::ExportEnded ||
         reason == Change::Device || reason == Change::Card) {
@@ -88,13 +89,13 @@ struct ReportActivity {
 struct Activity {
     ReportActivity reports;
     bool live_priority, recording, exporting, requested, updating, checking, post_therapy;
-    bool night_handoff = false;
+    bool night_handoff = false, export_storage = false;
 
     bool foreground(bool respect_pending) const {
         return live_priority || recording || (respect_pending && reports.foreground_pending);
     }
 
-    bool background_paused() const { return foreground(false) || exporting || updating; }
+    bool background_paused() const { return foreground(false) || export_storage || updating; }
 
     // Never make an inventory wait for a report that needs its results.
     bool maintenance_paused() const {
@@ -235,7 +236,7 @@ public:
         const auto bits = state.load();
         return {{}, bool(bits & LivePriority), bool(bits & Recording), bool(bits & Transfer),
                 bool(bits & ExportDemand), bool(bits & Update), bool(bits & Check),
-                bool(bits & PostTherapy), bool(bits & NightHandoff)};
+                bool(bits & PostTherapy), bool(bits & NightHandoff), bool(bits & ExportStorage)};
     }
 
     bool export_ready() const { return activity().requested; }
@@ -269,19 +270,31 @@ public:
         commit(next);
     }
 
-    bool try_export(bool ready) {
+    bool try_export(bool ready, bool network_only = false) {
         Guard guard(*this);
         const uint32_t current = state;
         if (current & (Transfer | LivePriority | Recording)) return false;
         uint32_t next = current & ~Demand;
         if (ready) next |= Demand;
-        if (!(current & Update)) next |= Transfer;
+        if (!(current & Update)) next |= Transfer | (network_only ? 0u : ExportStorage);
         commit(next);
         return next & Transfer;
     }
 
+    // Keep the connection reserved across SD handoffs. Only resumable
+    // work can use the short gaps between successive upload blocks.
+    void export_storage(bool held) {
+        {
+            Guard guard(*this);
+            const uint32_t current = state;
+            if (!(current & Transfer) || bool(current & ExportStorage) == held) return;
+            commit(current ^ ExportStorage);
+        }
+        if (!held) wake(Worker::Reports);
+    }
+
     void end_export() {
-        if (flag(Transfer | Demand, false) & Transfer) changed(Change::ExportEnded);
+        if (flag(Transfer | Demand | ExportStorage, false) & Transfer) changed(Change::ExportEnded);
     }
 
     bool try_update(Operation operation) {
@@ -324,7 +337,7 @@ private:
     // A closed recording can still be waiting for STR or a free FIFO
     // slot after the recorder has released the card and the network.
     static constexpr uint32_t QueuedPost = 256, NightHandoff = 512, QueuedManual = 1024;
-    static constexpr uint32_t Receipt = 2048;
+    static constexpr uint32_t Receipt = 2048, ExportStorage = 4096;
     static constexpr uint32_t PostTherapy = NightHandoff | PostSlots | QueuedPost;
     static constexpr uint32_t ExportDemand = Transfer | Demand | ManualSlots | QueuedManual;
 
