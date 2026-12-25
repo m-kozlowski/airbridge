@@ -7,6 +7,7 @@
 #include "live_stream.h"
 #include "edf_recorder.h"
 #include "export_sync.h"
+#include "task_coordination.h"
 #include "web_ui.h"
 #include "debug_log.h"
 #include <atomic>
@@ -83,6 +84,7 @@ static void accept_rop(const char *text, Arbiter::VarResult result,
         airsense_seen_ms = millis();
         const int new_rop = text[3] - '0';
         const int prev_rop = cached_rop.exchange(new_rop);
+        TaskCoordination::runtime.blower_stopped(new_rop == 0);
         const auto state = Arbiter::get_state();
         if (new_rop == 1 && state == SYS_IDLE) {
             Arbiter::set_state(SYS_THERAPY);
@@ -92,11 +94,12 @@ static void accept_rop(const char *text, Arbiter::VarResult result,
             Arbiter::set_state(SYS_IDLE);
             Log::logf(CAT_HEALTH, LOG_INFO, "Therapy ended\n");
             EdfRecorder::request_stop();
+            ExportSync::therapy_ended();
             Air10Clock::request_post_therapy_sync();
             mhr_requested = true;
         }
         if (new_rop != prev_rop) {
-            ExportSync::wake();
+            TaskCoordination::changed(TaskCoordination::Change::Device);
             WebUI::push_status_event();
         }
         health_requested |= new_rop != prev_rop;

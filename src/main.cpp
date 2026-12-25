@@ -224,6 +224,9 @@ void setup() {
     OxiUdp::init();
 
     EdfRecorder::init();
+#if AB_STORAGE_HAS_SDCARD
+    ExportSync::init();
+#endif
     SleepReport::init();
 
     Log::logf(CAT_GENERAL, LOG_DEBUG, "Startup initialization complete\n");

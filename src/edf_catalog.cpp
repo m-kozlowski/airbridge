@@ -1,5 +1,5 @@
 #include "edf_catalog.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 
 #include "board.h"
 
@@ -67,7 +67,7 @@ static void set_error(const char *message) {
     status.error[sizeof(status.error) - 1] = 0;
     __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
-    ExportSync::wake();
+    TaskCoordination::changed();
     Log::logf(CAT_EDF, LOG_ERROR, "catalog: %s\n",
               message ? message : "catalog error");
 }
@@ -454,7 +454,7 @@ static bool load_catalog(bool recover = false) {
     portENTER_CRITICAL(&status_mux);
     status.ready = true; __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
-    ExportSync::wake();
+    TaskCoordination::changed();
     return true;
 }
 
@@ -466,7 +466,7 @@ void init() {
     status.error[0] = 0;
     __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
-    ExportSync::wake();
+    TaskCoordination::changed();
     storage = SdStorage::filesystem();
     if (!storage) return;
     if (!mutex) mutex = xSemaphoreCreateMutex();
@@ -536,7 +536,7 @@ bool commit(const Entry &entry) {
         if (change_count < 32) ++change_count;
         __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
         portEXIT_CRITICAL(&status_mux);
-        ExportSync::wake();
+        TaskCoordination::changed();
         Metadata::catalog_committed(changed_index, entry, status.entries, status.generation);
         Log::logf(CAT_EDF, LOG_DEBUG,
                   "catalog commit %s entries=%u generation=%u\n",
@@ -577,7 +577,7 @@ bool retire_absent(uint32_t ordinal, uint32_t generation) {
             status.ready = true;
             __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
             portEXIT_CRITICAL(&status_mux);
-            ExportSync::wake();
+            TaskCoordination::changed();
             Log::logf(CAT_EDF, LOG_INFO, "retired missing session %.15s entries=%u\n",
                       reinterpret_cast<const char *>(intent + 12), last);
         }
@@ -586,13 +586,13 @@ bool retire_absent(uint32_t ordinal, uint32_t generation) {
     return ok;
 }
 
-bool visit_loaded(uint32_t generation, EntryVisitor visit) {
+bool visit_loaded(uint32_t generation, EntryVisitor visit, uint32_t first, uint32_t end) {
     if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
     Status loaded;
     get_status(loaded);
     bool ok = loaded.ready && loaded.generation == generation;
     Entry entry;
-    for (uint32_t i = 0; ok && i < loaded.entries; ++i)
+    for (uint32_t i = first; ok && i < loaded.entries && i < end; ++i)
         ok = metadata_entry(i, entry) && visit(i, entry);
     xSemaphoreGive(mutex);
     return ok;
@@ -690,60 +690,47 @@ bool find(const char *file_prefix, Entry &entry) {
 }
 
 DayIndex::~DayIndex() {
-    aircannect::Memory::free(order_);
+    aircannect::Memory::free(ends_);
 }
 
-// Under the catalog mutex. Keep the ordinal order and one flag per
-// original ordinal together, including sessions in other receipt months.
+// Append order normally gives one sorted range. Removing a recording
+// can move the tail into its place, and the clock can move backwards.
+// Mark changes of direction so each range can be searched in place.
+// A retired prefix can leave a whole run of newest-first entries.
 bool DayIndex::prepare() {
     const auto n = status.entries;
     if (count_ == n && revision_ == revision()) return true;
+    const auto bytes = ((n + 31) / 32) * sizeof(*ends_);
     if (count_ != n) {
-        aircannect::Memory::free(order_);
+        aircannect::Memory::free(ends_);
         count_ = 0;
-        order_ = static_cast<uint16_t *>(aircannect::Memory::alloc_large(
-            n * (sizeof(uint16_t) + sizeof(uint8_t)), n <= 128));
-        if (!order_) return false;
-        visited_ = reinterpret_cast<uint8_t *>(order_ + n);
+        ends_ = static_cast<uint32_t *>(aircannect::Memory::alloc_large(bytes, n <= 128));
+        if (!ends_) return false;
         count_ = n;
     }
-    sort_ordinals(order_, n, 0, 8);
-    memset(visited_, 0, n);
+    memset(ends_, 0, bytes);
+    first_end_ = n;
+    int direction = 0;
+    for (uint32_t i = 1; i < n; ++i) {
+        const auto *next = entries + size_t(i) * entry_stride;
+        const int cmp = memcmp(next - entry_stride, next, 8);
+        if (!cmp) continue;
+        if (!direction) direction = cmp;
+        if ((direction < 0) == (cmp < 0)) continue;
+        if (first_end_ == n) first_end_ = i;
+        ends_[(i - 1) / 32] |= 1u << ((i - 1) % 32);
+        direction = 0;
+    }
     revision_ = revision();
     return true;
 }
 
-bool DayIndex::visited(uint32_t ordinal) const {
-    return ordinal < count_ && revision_ == revision() && visited_[ordinal] == Marked;
-}
-
-uint32_t DayIndex::lower_bound(const char *day) const {
-    return std::lower_bound(order_, order_ + count_, day, [](uint16_t i, const char *key) {
-        return memcmp(entries + size_t(i) * entry_stride, key, 8) < 0;
-    }) - order_;
-}
-
-bool DayIndex::mark_first_ready(const char *day, uint32_t generation) {
-    if (!mutex || !day || !valid_digits(day, 8) || xSemaphoreTake(mutex, 0) != pdTRUE) return false;
-    Status current;
-    get_status(current);
-    bool ok = current.ready && current.generation == generation && current.entries && prepare();
-    if (ok) {
-        const auto first = lower_bound(day);
-        ok = first < count_ && !memcmp(entries + size_t(order_[first]) * entry_stride, day, 8);
-        if (ok && !visited_[order_[first]]) {
-            // Remember incomplete groups too, so another receipt doesn't rescan them.
-            auto &mark = visited_[order_[first]];
-            mark = Marked;
-            for (auto i = first; i < count_; ++i) {
-                const auto *row = entries + size_t(order_[i]) * entry_stride;
-                if (memcmp(row, day, 8)) break;
-                if (!receipt_in_month(row, false)) { mark = Incomplete; break; }
-            }
-        }
-    }
-    xSemaphoreGive(mutex);
-    return ok;
+uint32_t DayIndex::run_end(uint32_t first) const {
+    if (!first) return first_end_;
+    uint32_t i = first / 32;
+    auto ends = ends_[i] & (UINT32_MAX << (first % 32));
+    while (!ends && ++i * 32 < count_) ends = ends_[i];
+    return ends ? i * 32 + __builtin_ctz(ends) + 1 : count_;
 }
 
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
@@ -756,35 +743,45 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index
     if (!mutex || !day || !valid_digits(day, 8) ||
         xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
 
-    bool success = load_catalog();
-    uint32_t first = 0, capacity = 0;
-    if (success && index && status.entries) {
-        success = index->prepare();
-        if (success) first = index->lower_bound(day);
-    }
-    for (uint32_t i = first; success && i < status.entries; i++) {
-        const uint32_t ordinal = index ? index->order_[i] : i;
-        const auto *bytes = entries + size_t(ordinal) * entry_stride;
-        if (memcmp(bytes, day, 8)) {
-            if (index) break;
-            continue;
+    uint32_t capacity = 0;
+    const auto collect = [&] {
+        const auto row = [](uint32_t i) { return entries + size_t(i) * entry_stride; };
+        for (uint32_t i = 0; i < status.entries;) {
+            const auto end = index ? index->run_end(i) : status.entries;
+            if (index) {
+                const bool reverse = memcmp(row(i), row(end - 1), 8) > 0;
+                auto high = end;
+                while (i < high) {
+                    const auto mid = i + (high - i) / 2;
+                    const int cmp = memcmp(row(mid), day, 8);
+                    if (reverse ? cmp > 0 : cmp < 0) i = mid + 1;
+                    else high = mid;
+                }
+            }
+            for (; i < end; ++i) {
+                const auto *bytes = row(i);
+                if (memcmp(bytes, day, 8)) {
+                    if (index) break;
+                    continue;
+                }
+                Entry entry;
+                if (!decode_entry(bytes, entry_stride, entry)) return false;
+                if (count == capacity) {
+                    const uint32_t next = capacity ? capacity * 2 : 4;
+                    void *grown = aircannect::Memory::realloc_large(
+                        out, next * sizeof(Entry), next <= 32);
+                    if (!grown) return false;
+                    out = static_cast<Entry *>(grown);
+                    capacity = next;
+                }
+                out[count++] = entry;
+            }
+            i = end;
         }
-        Entry entry;
-        success = decode_entry(bytes, entry_stride, entry);
-        if (!success) break;
-        if (count == capacity) {
-            const uint32_t next = capacity ? capacity * 2 : 4;
-            // A typical day needs only a few entries; large days require PSRAM.
-            void *grown = aircannect::Memory::realloc_large(
-                out, next * sizeof(Entry), next <= 32);
-            if (!grown) { success = false; break; }
-            out = static_cast<Entry *>(grown);
-            capacity = next;
-        }
-        out[count++] = entry;
-    }
-    if (success && index)
-        for (uint32_t i = first; i < first + count; ++i) index->visited_[index->order_[i]] = DayIndex::Marked;
+        return true;
+    };
+
+    const bool success = load_catalog() && (!index || !status.entries || index->prepare()) && collect();
     xSemaphoreGive(mutex);
     if (!success) {
         aircannect::Memory::free(out);
@@ -842,7 +839,7 @@ uint32_t revision() { return 0; }
 bool commit(const Entry &) { return false; }
 bool retire_absent(uint32_t, uint32_t) { return false; }
 bool changes_since(uint32_t, Changes &out) { out = {}; return false; }
-bool visit_loaded(uint32_t, EntryVisitor) { return false; }
+bool visit_loaded(uint32_t, EntryVisitor, uint32_t, uint32_t) { return false; }
 bool read(uint32_t, Entry &) { return false; }
 bool find(const char *, Entry &) { return false; }
 Lookup lookup(const char *, Entry *, uint32_t *) { return Lookup::Unavailable; }

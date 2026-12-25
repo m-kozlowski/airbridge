@@ -1,5 +1,5 @@
 #include "sd_storage.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 #include "oxi_export_path.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "fatfs_cursor.h"
@@ -114,6 +114,7 @@ uint32_t file_scope_mask(const char *path) {
         {"/airbridge/pending", recording},
         {"/airbridge/strjobs", recording | (1u << unsigned(FileScope::PendingBanks))},
         {"/airbridge/exports", receipts | (1u << unsigned(FileScope::ReceiptBanks))},
+        {"/airbridge/oxi-index/count.tmp", 1u << unsigned(FileScope::Receipts)},
         {"/airbridge/report", reports},
         {"/airbridge/report-v2", reports},
         {"/airbridge/report-v2-gc.bin", reports},
@@ -244,6 +245,7 @@ struct Request {
     TaskHandle_t caller;
     uint32_t file_id;
     Access access;
+    FileScope writes = FileScope::Count;
     const char *path;
     const char *destination;
     Session::AdmissionNotify admission_notify;
@@ -266,7 +268,14 @@ struct Lease {
     uint32_t generation = 0;
     uint16_t report_before = 0;
     Access access = Access::Background;
+    FileScope writes = FileScope::Count;
     char read_root[256] = {};
+    uint32_t read_scopes = 0;
+
+    void protect(const char *path) {
+        snprintf(read_root, sizeof(read_root), "%s", path ? path : "");
+        read_scopes = *read_root ? file_scope_mask(read_root) : 0;
+    }
 };
 // Slot zero is the sole background/exclusive owner; the other slots are readers.
 Lease sessions[3];
@@ -284,6 +293,7 @@ struct BackgroundWaiter {
     void *context = nullptr;
     char client[16] = {};
     bool request_yield = false;
+    FileScope writes = FileScope::Count;
 };
 // Report, export, ring archive, live CSV, recorder audit and EDF metadata.
 BackgroundWaiter background_waiters[6];
@@ -475,23 +485,44 @@ void revoke_sessions(bool preserve_waiters = false) {
     if (!preserve_waiters) {
         const bool revoked = background_waiters[0].token;
         for (auto &waiting : background_waiters) waiting = {};
-        if (revoked) ExportSync::wake();
+        if (revoked) TaskCoordination::changed();
         background_queue_full = false;
         __atomic_store_n(&first_background_waiter, 0, __ATOMIC_RELEASE);
     }
     background_resume_pending = false;
 }
 
-void refresh_background_waiters(uint32_t remove = 0) {
+bool reader_conflict(FileScope writes) {
+    if (writes == FileScope::Count) return false;
+    for (size_t i = 1; i < std::size(sessions); ++i)
+        if (sessions[i].generation && (sessions[i].read_scopes & (1u << unsigned(writes)))) return true;
+    return false;
+}
+
+// USB closes ordinary admission immediately. Only the export lease can
+// finish a receipt reserved while the original card was still local.
+bool receipt_handoff() {
+    return __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE) == Mode::ToUsb &&
+        TaskCoordination::runtime.receipt_reserved() && !__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE);
+}
+
+BackgroundWaiter *refresh_background_waiters(uint32_t remove = 0) {
     size_t next = 0;
     bool expired = false;
+    BackgroundWaiter *ready = nullptr;
     const BackgroundWaiter *peer = nullptr;
+    const bool closing = receipt_handoff();
     for (const auto &waiting : background_waiters) {
         if (waiting.token && waiting.token != remove &&
+            (!closing || waiting.writes == FileScope::Receipts) &&
             uint32_t(millis() - waiting.requested_ms) < BACKGROUND_RESUME_MS) {
-            background_waiters[next] = waiting;
-            if (!peer && waiting.request_yield) peer = &background_waiters[next];
-            ++next;
+            auto &slot = background_waiters[next++];
+            slot = waiting;
+            // A blocked writer keeps its order without making unrelated
+            // work yield or taking the only background lease.
+            if (reader_conflict(slot.writes)) continue;
+            if (!ready) ready = &slot;
+            if (!peer && slot.request_yield) peer = &slot;
         } else if (waiting.token && waiting.token != remove) expired = true;
     }
     const bool space = background_queue_full && next < std::size(background_waiters);
@@ -502,11 +533,12 @@ void refresh_background_waiters(uint32_t remove = 0) {
     if (peer) memcpy(first_background_client, peer->client, sizeof(first_background_client));
     else first_background_client[0] = 0;
     first_background_waiter_at = peer ? peer->requested_ms : 0;
-    __atomic_store_n(&first_background_waiter, background_waiters[0].token, __ATOMIC_RELEASE);
+    __atomic_store_n(&first_background_waiter, ready ? ready->token : 0, __ATOMIC_RELEASE);
     portEXIT_CRITICAL(&status_mux);
     // Expired callbacks no longer own their context. The export task has
     // process lifetime and can safely retry after losing a ticket.
-    if (expired || space) ExportSync::wake();
+    if (expired || space) TaskCoordination::changed();
+    return ready;
 }
 
 bool request_background_turn(Request &request) {
@@ -518,11 +550,12 @@ bool request_background_turn(Request &request) {
             snprintf(waiting.client, sizeof(waiting.client), "%s", pcTaskGetName(request.caller));
         }
         waiting.request_yield = request.access != Access::BackgroundOnRelease;
+        waiting.writes = request.writes;
         waiting.requested_ms = millis();
         waiting.notify = request.admission_notify;
         waiting.context = request.admission_context;
-        refresh_background_waiters();
-        return background_waiters[0].token == request.generation;
+        const auto *ready = refresh_background_waiters();
+        return ready && ready->token == request.generation;
     }
     if (!background_queue_full) {
         background_queue_full = true;
@@ -558,8 +591,9 @@ uint32_t retain_file(OpenFile &slot, const fs::File &file, uint32_t owner) {
     return slot.id;
 }
 
-ExclusiveBlock background_block(bool recording_active) {
-    if (!local_access_allowed()) return ExclusiveBlock::Usb;
+ExclusiveBlock background_block(bool recording_active, FileScope writes = FileScope::Count) {
+    if (!local_access_allowed() && !(writes == FileScope::Receipts && receipt_handoff()))
+        return ExclusiveBlock::Usb;
     if (!mounted()) return ExclusiveBlock::Unmounted;
     if (recording_active || __atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE))
         return ExclusiveBlock::Recording;
@@ -581,33 +615,34 @@ bool background_slot(Access access) {
     return access == Access::Background || access == Access::LiveOximetry || access == Access::BackgroundOnRelease;
 }
 
-bool access_allowed(Access access, uint16_t before) {
+bool access_allowed(Access access, uint16_t before, FileScope writes) {
     if (before) return access == Access::ReadOnly && before == recording_before() &&
         local_access_allowed() && !__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE);
     if (access == Access::Firmware) return firmware_allowed();
     if (access == Access::LiveOximetry)
         return local_access_allowed() && !__atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE) &&
                AirSenseState::live_oximetry_allowed();
-    return background_allowed();
+    return background_block(__atomic_load_n(&recording_owner, __ATOMIC_ACQUIRE) != nullptr, writes)
+        == ExclusiveBlock::None;
 }
 
 bool background_allowed(uint32_t expected) {
     if (!expected) return false;
     for (const Lease &session : sessions)
         if (expected == __atomic_load_n(&session.generation, __ATOMIC_ACQUIRE))
-            return access_allowed(session.access, session.report_before);
+            return access_allowed(session.access, session.report_before, session.writes);
     return false;
 }
 
 void notify_background_waiter() {
     if (!background_waiters[0].token) return;
-    refresh_background_waiters();
-    if (!mounted() || !background_allowed() || maintenance_pending() ||
+    auto *waiting = refresh_background_waiters();
+    if (!waiting || !access_allowed(Access::Background, 0, waiting->writes) ||
+        (maintenance_pending() && !receipt_handoff()) ||
         direct_owner || exclusive_waiter || sessions[0].generation) return;
-    auto &waiting = background_waiters[0];
-    const auto notify = waiting.notify;
-    waiting.notify = nullptr;
-    if (notify) notify(waiting.context);
+    const auto notify = waiting->notify;
+    waiting->notify = nullptr;
+    if (notify) notify(waiting->context);
 }
 
 bool mutation_blocked(Request &request) {
@@ -627,8 +662,19 @@ bool mutation_blocked(Request &request) {
     return blocked;
 }
 
-bool read_blocked(const char *root) {
-    return writer.id && paths_overlap(root, writer_path);
+bool read_blocked(const char *root, bool starting = false) {
+    if (!root || !*root) return false;
+    if (writer.id && paths_overlap(root, writer_path)) return true;
+    const auto covers = [&](FileScope writes) {
+        return writes != FileScope::Count && (file_scope_mask(root) & (1u << unsigned(writes)));
+    };
+    if (sessions[0].generation && covers(sessions[0].writes)) return true;
+    // New downloads cannot starve the writer. An admitted ZIP must
+    // still be able to finish when an exclusive operation is queued.
+    if (starting)
+        for (const auto &waiting : background_waiters)
+            if (waiting.token && covers(waiting.writes)) return true;
+    return false;
 }
 
 void process_request(Request &value) {
@@ -680,11 +726,11 @@ void process_request(Request &value) {
 #endif
     } else if (request->kind == Request::Begin) {
         refresh_background_waiters();
-        if (!mounted() || !access_allowed(request->access, request->report_before)) return;
+        if (!mounted() || !access_allowed(request->access, request->report_before, request->writes)) return;
         const bool background = background_slot(request->access);
         const bool background_turn = background &&
             request_background_turn(*request);
-        if (maintenance_pending()) return;
+        if (maintenance_pending() && !receipt_handoff()) return;
         if (request->access == Access::Exclusive || request->access == Access::Firmware) {
             if (!exclusive_waiter) {
                 if (protected_background || (background_resume_pending &&
@@ -708,7 +754,7 @@ void process_request(Request &value) {
             if (protected_background || (background_resume_pending &&
                 uint32_t(millis() - background_resume_at) < BACKGROUND_RESUME_MS) ||
                 xQueuePeek(background_requests, &pending, 0) == pdTRUE) return;
-            if (read_blocked(request->path)) return;
+            if (read_blocked(request->path, true)) return;
             for (size_t i = 1; i < 3; ++i)
                 if (!sessions[i].generation) { slot = &sessions[i]; break; }
         } else if (background) {
@@ -722,8 +768,9 @@ void process_request(Request &value) {
             if (++generation == 0) ++generation;
             request->generation = generation;
         }
-        snprintf(slot->read_root, sizeof(slot->read_root), "%s", request->path ? request->path : "");
+        slot->protect(request->path);
         slot->access = request->access;
+        slot->writes = request->writes;
         slot->report_before = request->report_before;
         __atomic_store_n(&slot->generation, request->generation, __ATOMIC_RELEASE);
         __atomic_add_fetch(&active_sessions, 1, __ATOMIC_RELEASE);
@@ -839,10 +886,12 @@ void release_lost_card() {
     clear_bus_status();
     local_epoch = 0;
     __atomic_store_n(&status.mounted, false, __ATOMIC_RELEASE);
+    TaskCoordination::runtime.mounted(false);
     portEXIT_CRITICAL(&status_mux);
     end_local_card();
     loss_notified = false;
     __atomic_store_n(&media_lost, false, __ATOMIC_RELEASE);
+    TaskCoordination::runtime.media_lost(false);
 }
 
 // Includes recording startup and the verified catalog commit at close.
@@ -860,15 +909,21 @@ void io_task(void *) {
         if (__atomic_load_n(&background_send_blocked, __ATOMIC_ACQUIRE) &&
             uxQueueSpacesAvailable(background_requests)) {
             __atomic_store_n(&background_send_blocked, false, __ATOMIC_RELEASE);
-            ExportSync::wake();
+            TaskCoordination::changed();
         }
         const bool available = local_access_allowed() && mounted() && !recording_owner;
-        const bool blocked = waiting_for_readers();
-        if (available != local || blocked != readers || mount != mount_revision()) {
+        // Pause the export progress clock for a protected receipt even
+        // before the writer has a ticket, and across ticket expiry.
+        const bool blocked = waiting_for_readers() || reader_conflict(FileScope::Receipts);
+        const auto revision = mount_revision();
+        const bool changed = available != local || mount != revision;
+        if (changed || blocked != readers) {
             local = available;
             readers = blocked;
-            mount = mount_revision();
-            ExportSync::wake();
+            TaskCoordination::runtime.waiting_for_readers(blocked);
+            mount = revision;
+            using TaskCoordination::Change;
+            TaskCoordination::changed(changed ? Change::Card : Change::Export);
         }
         if (!request) {
             if (Log::get_cat_level(CAT_STORAGE) >= LOG_DEBUG) {
@@ -973,13 +1028,14 @@ void *diagnostic_caller() {
 // Confirm a final transfer failure with one status command before declaring loss.
 static DRESULT check_media(BYTE drive, DRESULT result) {
     if ((result != RES_ERROR && result != RES_NOTRDY) ||
-        drive != local_fat_drive || !mounted() || !local_access_allowed()) return result;
+        drive != local_fat_drive || !mounted() || (!local_access_allowed() && !receipt_handoff())) return result;
 #if AB_STORAGE_SPI_SD_ENABLED
     if (!(disk_status(drive) & (STA_NODISK | STA_NOINIT))) return result;
 #else
     if (mounted_sdmmc && sdmmc_get_status(mounted_sdmmc) == ESP_OK) return result;
 #endif
     __atomic_store_n(&media_lost, true, __ATOMIC_RELEASE);
+    TaskCoordination::runtime.media_lost(true);
     wake_worker();
     return result;
 }
@@ -1516,6 +1572,7 @@ void mount_card(bool known_usb_return) {
         ++file_mutation_revision[i];
     }
     __atomic_store_n(&status.mounted, true, __ATOMIC_RELEASE);
+    TaskCoordination::runtime.mounted(true);
     portEXIT_CRITICAL(&status_mux);
 #if !AB_STORAGE_SPI_SD_ENABLED
     mount_card_info = nullptr;
@@ -1533,35 +1590,56 @@ void mount_card(bool known_usb_return) {
               static_cast<unsigned long long>(card_bytes / (1024 * 1024)));
 }
 
+#if AB_USB_MSC_ENABLED
+void publish_mode(Mode mode) {
+    if (mode == Mode::ToUsb) TaskCoordination::runtime.local_access(false);
+    __atomic_store_n(&status.mode, mode, __ATOMIC_RELEASE);
+    if (mode != Mode::ToUsb) TaskCoordination::runtime.local_access(mode == Mode::Local);
+    if (mode == Mode::ToUsb) TaskCoordination::request_media_release(wake_worker);
+}
+#endif
+
 void advance_usb() {
 #if AB_USB_MSC_ENABLED
     bool usb_failed = false;
     const Mode mode = __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE);
     if (mode == Mode::ToUsb) {
+        if (TaskCoordination::runtime.receipt_reserved()) {
+            // An existing receipt grant can be between two journal writes.
+            // Evict unrelated readers, including a stalled receipt download.
+            if (!sessions[0].generation || sessions[0].writes != FileScope::Receipts) {
+                if (active_sessions || exclusive_waiter) revoke_sessions();
+            }
+            return;
+        }
         revoke_sessions();
         if (direct_owner || recording_owner) return;
+        // ToUsb becomes visible before request_usb finishes registering
+        // the export hold. Check it after acquiring the publisher's lock.
+        portENTER_CRITICAL(&status_mux);
+        const bool releasing = TaskCoordination::media_release.load();
+        const bool recording_closed = local_epoch && local_epoch == recorder_checked_epoch;
+        portEXIT_CRITICAL(&status_mux);
+        if (releasing) return;
         // Covers an update/reboot admitted just before the handoff request.
         if (OtaManager::busy()) {
             mount_error("update or reboot active");
-            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            publish_mode(Mode::Local);
             return;
         }
-        portENTER_CRITICAL(&status_mux);
-        const bool recording_closed = local_epoch && local_epoch == recorder_checked_epoch;
-        portEXIT_CRITICAL(&status_mux);
         if (!recording_closed) {
             mount_error("EDF recovery pending");
-            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            publish_mode(Mode::Local);
             return;
         }
         if (!AirSenseState::local_background_allowed()) {
             mount_error("device_not_idle");
-            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            publish_mode(Mode::Local);
             return;
         }
         if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE) || !mounted()) {
             mount_error("SD unavailable for USB");
-            __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+            publish_mode(Mode::Local);
             return;
         }
         usb_write_started = false;
@@ -1571,6 +1649,7 @@ void advance_usb() {
         local_epoch = 0;
         clear_bus_status();
         __atomic_store_n(&status.mounted, false, __ATOMIC_RELEASE);
+        TaskCoordination::runtime.mounted(false);
         portEXIT_CRITICAL(&status_mux);
         end_local_card();
 #if AB_STORAGE_SPI_SD_ENABLED
@@ -1600,7 +1679,7 @@ void advance_usb() {
 #else
             set_bus_status(&usb_card);
 #endif
-            __atomic_store_n(&status.mode, Mode::Usb, __ATOMIC_RELEASE);
+            publish_mode(Mode::Usb);
             portEXIT_CRITICAL(&status_mux);
 #if AB_STORAGE_SPI_SD_ENABLED
             result = UsbStorage::expose(usb_sectors);
@@ -1614,7 +1693,7 @@ void advance_usb() {
         } else {
             Log::logf(CAT_STORAGE, LOG_ERROR, "USB handoff failed: %s\n", esp_err_to_name(result));
             usb_failed = true;
-            __atomic_store_n(&status.mode, Mode::ToLocal, __ATOMIC_RELEASE);
+            publish_mode(Mode::ToLocal);
         }
     }
     if (__atomic_load_n(&status.mode, __ATOMIC_ACQUIRE) == Mode::ToLocal) {
@@ -1657,7 +1736,7 @@ void advance_usb() {
             return;
         }
         if (usb_failed) mount_error("USB handoff failed");
-        __atomic_store_n(&status.mode, Mode::Local, __ATOMIC_RELEASE);
+        publish_mode(Mode::Local);
         Log::logf(CAT_STORAGE, LOG_INFO, "SD returned from USB\n");
     }
 #endif
@@ -1693,17 +1772,20 @@ bool request_usb(bool enabled, const char **error) {
             else if (!local_epoch || local_epoch != recorder_checked_epoch) rejected = "EDF recovery pending";
             else {
                 status.error[0] = 0;
-                __atomic_store_n(&status.mode, Mode::ToUsb, __ATOMIC_RELEASE);
+                publish_mode(Mode::ToUsb);
             }
         } else if (!enabled && status.mode == Mode::Usb) {
-            __atomic_store_n(&status.mode, Mode::ToLocal, __ATOMIC_RELEASE);
+            publish_mode(Mode::ToLocal);
         } else if (!enabled && status.mode == Mode::ToLocal && status.error[0]) {
             status.error[0] = 0;
         } else if ((enabled && status.mode != Mode::Usb) ||
                    (!enabled && status.mode != Mode::Local)) rejected = "USB handoff in progress";
     }
     portEXIT_CRITICAL(&status_mux);
-    if (!rejected) wake_worker();
+    if (!rejected) {
+        if (enabled) TaskCoordination::changed(TaskCoordination::Change::Card);
+        wake_worker();
+    }
 #else
     (void)enabled;
     rejected = "USB storage unsupported";
@@ -1716,7 +1798,7 @@ void usb_ejected() {
 #if AB_USB_MSC_ENABLED
     portENTER_CRITICAL(&status_mux);
     if (status.mode == Mode::Usb)
-        __atomic_store_n(&status.mode, Mode::ToLocal, __ATOMIC_RELEASE);
+        publish_mode(Mode::ToLocal);
     portEXIT_CRITICAL(&status_mux);
     wake_worker();
 #endif
@@ -1758,7 +1840,7 @@ uint32_t mount_revision() {
 uint64_t card_epoch() {
 #if AB_STORAGE_HAS_SDCARD
     portENTER_CRITICAL(&status_mux);
-    const uint64_t value = status.mounted && local_access_allowed() ? local_epoch : 0;
+    const uint64_t value = status.mounted && (local_access_allowed() || receipt_handoff()) ? local_epoch : 0;
     portEXIT_CRITICAL(&status_mux);
     return value;
 #else
@@ -1984,7 +2066,7 @@ void notify_files_changed(const char *path, const char *destination) {
     if (changed && (mask & (1u << unsigned(FileScope::SessionFiles))))
         changed(path, destination, revision);
     if (mask & ((1u << unsigned(FileScope::SessionFiles)) | (1u << unsigned(FileScope::Export)) |
-                (1u << unsigned(FileScope::OximetryExport)))) ExportSync::wake();
+                (1u << unsigned(FileScope::OximetryExport)))) TaskCoordination::changed();
 }
 
 void notify_str_changed() {
@@ -2010,7 +2092,7 @@ bool acquire(uint16_t first_day) {
     const bool taken = dispatch(request, true);
     cancel_acquire();
     __atomic_sub_fetch(&recorder_waiting, 1, __ATOMIC_ACQ_REL);
-    if (!taken) ExportSync::wake();
+    if (!taken) TaskCoordination::changed();
     return taken;
 #else
     (void)first_day;
@@ -2132,7 +2214,10 @@ bool Session::begin(Access access, const char *read_root, uint16_t before) {
     request.generation = generation_;
     request.admission_notify = admission_notify_;
     request.admission_context = admission_context_;
-    const bool admitted = dispatch(request, false);
+    if (access == Access::Background) request.writes = writes_;
+    // This only registers a FIFO ticket. Do not queue it behind a mutation
+    // already waiting for a download. The actual I/O stays in its own queue.
+    const bool admitted = dispatch(request, request.writes != FileScope::Count);
     generation_ = request.generation;
     access_ = access;
     report_before_ = before;
@@ -2211,7 +2296,7 @@ bool Session::protect_read(const char *path) {
         for (size_t i = 1; i < 3; ++i) {
             auto &session = sessions[i];
             if (session.generation != generation_) continue;
-            snprintf(session.read_root, sizeof(session.read_root), "%s", path ? path : "");
+            session.protect(path);
             return true;
         }
         return false;

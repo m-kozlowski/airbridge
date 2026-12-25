@@ -126,7 +126,8 @@ bool commit(const Entry &entry);
 bool retire_absent(uint32_t ordinal, uint32_t generation);
 // Enumerate a single already-loaded generation. The callback only copies RAM.
 using EntryVisitor = std::function<bool(uint32_t, const Entry &)>;
-bool visit_loaded(uint32_t generation, EntryVisitor visit);
+bool visit_loaded(uint32_t generation, EntryVisitor visit,
+                  uint32_t first = 0, uint32_t end = UINT32_MAX);
 bool read(uint32_t index, Entry &entry);
 struct MonthSpan {
     char date[7]{};
@@ -145,29 +146,21 @@ bool find(const char *file_prefix, Entry &entry);
 // Caller releases the matching entries with Memory::free, including on errors.
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count);
 
-// One catalog pass. Index only on the first requested day. A catalog
-// revision invalidates both the ordering and the visited ordinals.
+// Index the sorted date ranges lazily. Selection belongs to the caller.
 class DayIndex {
 public:
     DayIndex() = default;
     ~DayIndex();
     DayIndex(const DayIndex &) = delete;
     DayIndex &operator=(const DayIndex &) = delete;
-    bool visited(uint32_t ordinal) const;
-    bool empty() const { return !count_; }
-    // For descending walks, mark only the last ordinal reached for a day
-    // whose sessions are all ready. Uses the loaded catalog without SD I/O.
-    bool mark_first_ready(const char *day, uint32_t generation);
 
 private:
     friend bool snapshot_day(const char *, Entry *&, uint32_t &, DayIndex *);
-    enum : uint8_t { Marked = 1, Incomplete = 2 };
     bool prepare();
-    uint32_t lower_bound(const char *day) const;
+    uint32_t run_end(uint32_t first) const;
 
-    uint16_t *order_ = nullptr;
-    uint8_t *visited_ = nullptr;
-    uint32_t count_ = 0, revision_ = 0;
+    uint32_t *ends_ = nullptr;
+    uint32_t count_ = 0, revision_ = 0, first_end_ = 0;
 };
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index);
 

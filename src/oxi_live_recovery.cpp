@@ -12,9 +12,8 @@ struct RecoveryTurn : Session {
     ~RecoveryTurn() { end(); }
     bool acquire() {
         const auto start = millis();
-        while (mounted() && local_access_allowed() && AirSenseState::local_background_allowed() &&
-               millis() - start < 1500) {
-            if (begin()) return true;
+        while (TaskCoordination::local_scan() == TaskCoordination::Scan::Ready && millis() - start < 1500) {
+            if (begin()) return TaskCoordination::local_scan() == TaskCoordination::Scan::Ready;
             vTaskDelay(pdMS_TO_TICKS(100));
         }
         return false;
@@ -71,7 +70,7 @@ bool publish_partial(Session &sd, const std::string &part, const std::string &so
 bool drain_directory(const std::string &directory, const std::string &legacy_source) {
     RecoveryTurn sd;
     return sd.acquire() && entries(sd, directory, [&](const Reader::Entry &e) {
-        if (sd.yield_requested()) return false;
+        if (TaskCoordination::local_scan() != TaskCoordination::Scan::Ready || sd.yield_requested()) return false;
         if (e.directory) return true;
         std::string_view name(e.name), source(legacy_source);
         if (source.empty()) {

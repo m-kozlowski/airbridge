@@ -69,7 +69,7 @@ void pending_str_added(uint16_t day, bool first);
 void str_committed(uint16_t day);
 // Returns the covered catalog generation (zero for unknown) and excluded dates.
 uint32_t append_dates(uint32_t version, size_t count, uint32_t generation, EdfDaySet &dates);
-// The one-day append retained both rows and presence for [0, count) from version.
+// The recorder retained both rows and presence for [0, count) from version.
 // Readiness and card revisions still gate consumption of the completed inventory.
 uint32_t retained_prefix(uint32_t version);
 inline bool retains_prefix(uint32_t version, size_t count) {

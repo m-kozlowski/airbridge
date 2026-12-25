@@ -1,5 +1,5 @@
 #include "wifi_setup.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 #include "app_config.h"
 #include "debug_log.h"
 #include "network_hints.h"
@@ -25,7 +25,9 @@ typedef enum {
 
 static wifi_state_t wf_state = WF_OFF;
 static std::atomic<uint32_t> status_revision{0};
-static std::atomic<uint32_t> sta_address{0}, ap_address{0};
+static portMUX_TYPE station_mux = portMUX_INITIALIZER_UNLOCKED;
+static WiFiSetup::Station station_state{};
+static std::atomic<uint32_t> ap_address{0};
 static std::atomic<bool> ap_address_pending{false};
 static String active_ap_ssid;
 static uint32_t state_entered_ms = 0;
@@ -137,7 +139,7 @@ static void observe_wall_clock(ClockSource source) {
     clock_set_ms = now;
     clock_epoch_ms = int64_t(tv.tv_sec) * 1000 + tv.tv_usec / 1000;
     portEXIT_CRITICAL(&clock_mux);
-    ExportSync::wake();
+    TaskCoordination::changed();
 }
 
 static void ntp_sync_cb(struct timeval *tv) {
@@ -177,6 +179,19 @@ static void sync_ntp() {
 }
 
 
+static void publish_station(uint32_t address) {
+    const auto now = millis();
+    portENTER_CRITICAL(&station_mux);
+    const bool changed = address != station_state.address;
+    if (changed) {
+        station_state = {address, now, station_state.generation + 1};
+        TaskCoordination::runtime.station(address != 0, now, station_state.generation);
+    }
+    portEXIT_CRITICAL(&station_mux);
+    status_revision.fetch_add(1);
+    if (changed) TaskCoordination::changed(TaskCoordination::Change::Network);
+}
+
 static void wifi_event_cb(WiFiEvent_t event, WiFiEventInfo_t info) {
     switch (event) {
     case ARDUINO_EVENT_WIFI_SCAN_DONE:
@@ -186,24 +201,17 @@ static void wifi_event_cb(WiFiEvent_t event, WiFiEventInfo_t info) {
         }
         break;
     case ARDUINO_EVENT_WIFI_STA_GOT_IP:
-        sta_address.store(info.got_ip.ip_info.ip.addr);
         got_ip = true;
         hint_refresh_pending = true;
-        status_revision.fetch_add(1);
-        ExportSync::wake();
+        publish_station(info.got_ip.ip_info.ip.addr);
         break;
     case ARDUINO_EVENT_WIFI_STA_DISCONNECTED:
-        sta_address.store(0);
         sta_disconnected = true;
         last_disconnect_reason = info.wifi_sta_disconnected.reason;
-        status_revision.fetch_add(1);
-        ExportSync::wake();
-        break;
+        [[fallthrough]];
     case ARDUINO_EVENT_WIFI_STA_LOST_IP:
     case ARDUINO_EVENT_WIFI_STA_STOP:
-        sta_address.store(0);
-        status_revision.fetch_add(1);
-        ExportSync::wake();
+        publish_station(0);
         break;
     case ARDUINO_EVENT_WIFI_AP_STOP:
         ap_address.store(0);
@@ -1035,8 +1043,15 @@ void WiFiSetup::resume_roaming()  { roaming_suspended = false; }
 
 uint32_t WiFiSetup::revision() { return status_revision.load(); }
 
+WiFiSetup::Station WiFiSetup::station() {
+    portENTER_CRITICAL(&station_mux);
+    const auto value = station_state;
+    portEXIT_CRITICAL(&station_mux);
+    return value;
+}
+
 void WiFiSetup::addresses(uint32_t &sta, uint32_t &ap) {
-    sta = sta_address.load();
+    sta = station().address;
     ap = ap_address.load();
 }
 

@@ -29,6 +29,7 @@ namespace aircannect {
 
 void log_smb_field(log_level_t level, const char *key, const char *value) {
     // Leave room for the prefix, continuation sign, newline and terminator.
+    if (!value) return;
     const char *end = value + strlen(value);
     for (const char *p = value; p < end;) {
         const char *next = end - p > 104 ? p + 104 : end;

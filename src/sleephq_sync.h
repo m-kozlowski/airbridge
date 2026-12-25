@@ -5,17 +5,21 @@
 
 #include "background_operation_control.h"
 #include "edf_catalog.h"
+#include "export_destination.h"
+#include "export_progress.h"
 #include "sleephq_client.h"
+#include "sleephq_oximetry_journal.h"
 #include "sd_storage.h"
 
 namespace ExportRecords { class SessionReceipts; }
-namespace SleepHqOximetry { struct Journal; }
 
 namespace SleepHqSync {
 
-using Config = aircannect::SleepHqConfig;
+struct Config : aircannect::SleepHqConfig {
+    ExportSync::Engine destination = ExportSync::Engine::SleepHq;
+};
 
-struct Progress {
+struct Progress : ExportSync::TransferProgress {
     uint32_t files_seen;
     uint32_t files_uploaded;
     uint32_t files_skipped;
@@ -23,17 +27,20 @@ struct Progress {
     uint64_t bytes_uploaded;
     uint32_t import_id;
     char current_day[9];
-    uint32_t failed_oximetry_files = 0;
-    char first_failed_oximetry_day[9]{};
     char import_status[aircannect::AC_SLEEPHQ_STATUS_MAX];
-    const char *phase;
-    char file[128];
-    // Attempt-local traversal cursor; the export owner retains its high-water.
-    uint32_t checkpoint_step = 0;
-    uint64_t checkpoint_units = 0;
-    // A bounded response must finish; hard cancellation is never deferred.
-    bool network_request = false;
     class Run *transfer = nullptr;
+    // On false, next_step continues this Run immediately, poll_delay_ms
+    // suspends it. Only a failure leaves both clear. A recording walk may
+    // issue at most one network request across all its callbacks per turn.
+    uint32_t poll_delay_ms = 0;
+    bool issued = false, next_step = false;
+    aircannect::SleepHqImportInfo pending_status{};
+    ExportSync::LocalBudget budget{};
+
+    bool again() {
+        next_step = true;
+        return false;
+    }
 };
 
 using ProgressCallback = void (*)(void *context, const Progress &progress);
@@ -47,12 +54,21 @@ struct BacklogChanges {
 
 bool configured(const Config &config);
 uint32_t account_hash(const Config &config);
-bool check_account(const Config &config,
-                   aircannect::BackgroundOperationControl &operation,
-                   char *error, size_t error_size, uint32_t &retry_after_ms);
+struct AccountCheck {
+    aircannect::SleepHqClient client;
+    uint32_t team = 0, device = 0, page = 0;
+    bool initialized = false;
+
+    bool step(const Config &config, aircannect::BackgroundOperationControl &operation,
+              char *error, size_t error_size, bool &done);
+};
 bool complete(SdStorage::Session &storage, const Config &config,
               const EdfCatalog::Entry &entry);
 enum class PendingFiles : uint8_t { None, Roots, Recording };
+bool pending_receipts(SdStorage::Session &storage, ExportSync::ReceiptAccount account,
+                      const EdfCatalog::Entry &entry, PendingFiles &files,
+                      bool &incomplete, char *error, size_t error_size,
+                      ExportRecords::SessionReceipts *receipts);
 bool pending_files(SdStorage::Session &storage, const Config &config,
                    const EdfCatalog::Entry &entry, PendingFiles &files,
                    bool &incomplete, char *error, size_t error_size,
@@ -68,25 +84,28 @@ public:
     Run &operator=(const Run &) = delete;
     // Only the export worker calls this, including multipart source reads.
     bool storage_access(bool acquire, bool detail = false);
+    bool resume_reply(SdStorage::Session &storage, Progress &progress, char *error, size_t error_size);
+    bool take_client_step() { return client_.take_next_step(); }
+    bool upload_active() const { return client_.upload_active(); }
     // Call only after I/O unwinds, before ending a still-valid yielded lease.
     bool pause_for_yield(const SdStorage::Session &storage);
-    bool visited(uint32_t ordinal) const;
+    void release_buffers();
+    void release_transport() { client_.disconnect(); }
+    // One upload can use the processing wait across a month boundary.
+    const char *closing_day(const char *next);
+    bool overlap_month(const char *next, Progress &progress);
+    void finish_closing_day();
     bool refresh_pending() const { return refresh_pending_; }
     void clear_refresh() { refresh_pending_ = false; }
     bool resume(SdStorage::Session &storage,
                 aircannect::BackgroundOperationControl &operation,
                 Progress &progress, ProgressCallback callback, void *context,
                 char *error, size_t error_size, BacklogChanges *changes = nullptr);
-    // In a catalog pass, overlap allows success before the date is confirmed.
-    // If waiting_to_submit(), finish processing_day() and resume the upload.
     bool sync_day(SdStorage::Session &storage, const char *day, bool repair,
                       aircannect::BackgroundOperationControl &operation,
                       Progress &progress, ProgressCallback callback,
                       void *callback_context, char *error, size_t error_size,
-                      BacklogChanges *changes = nullptr, bool overlap = false);
-    // Finish the last processing_day() before starting oximetry.
-    const char *processing_day() const;
-    bool waiting_to_submit() const;
+                      BacklogChanges *changes = nullptr, bool history = false);
     const char *last_request() const { return client_.last_request(); }
     uint32_t retry_after_ms() const { return client_.retry_after_ms(); }
     bool oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &journal, bool &found,
@@ -100,20 +119,39 @@ public:
 
 private:
     struct DayWork;
-    bool defer_confirmation();
-    void release_days();
-
-    const Config config_;
+    struct Month {
+        enum class Step : uint8_t { Upload, Submit, Waiting, Check, Split };
+        Step step = Step::Upload;
+        uint8_t roots = 0;
+        uint32_t id = 0, days = 0, catalog = 0, files = 0;
+        char date[9]{};
+    } month_, parked_;
+    // Only one month can be processing. Both use the same day workspace.
+    uint32_t poll_at_ = 0, process_deadline_ = 0;
+    char processed_at_[sizeof(aircannect::SleepHqImportInfo::processed_at)]{};
+    const ExportSync::ReceiptAccount account_;
     aircannect::SleepHqClient client_;
     uint32_t team_id_ = 0;
-    EdfCatalog::DayIndex days_;
     DayWork *day_ = nullptr;
-    DayWork *parked_ = nullptr;
     bool checkpointed_ = false;
     StorageAccessCallback access_ = nullptr;
     void *access_context_ = nullptr;
     SdStorage::Session *day_storage_ = nullptr;
     uint32_t oximetry_revision_ = 0;
+    uint32_t reservation_id_ = 0, reservation_page_ = 1;
+    bool reservation_ready_ = false, reservation_found_ = false;
+    struct OximetryWork {
+        enum class Phase { Select, Destination, Inventory, Upload, Status, Recheck, Process, Wait };
+        Phase phase = Phase::Select;
+        uint32_t id = 0, deadline = 0;
+        char prior[sizeof(aircannect::SleepHqImportInfo::processed_at)]{};
+        bool failed = false, found = false;
+        aircannect::SleepHqUploadResult ack{};
+        uint32_t page = 0;
+        SleepHqOximetry::Journal destination{};
+        std::string journal;
+        bool replacing = false;
+    } ox_check_;
     ExportRecords::SessionReceipts *receipts_;
     bool refresh_pending_ = false;
 };

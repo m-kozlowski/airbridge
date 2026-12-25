@@ -333,7 +333,7 @@ returns a string-valued `ok` and a `result`.
 
 `GET /api/export` returns `smb` and `sleephq` status objects on SD builds
 and `{"supported":false}` on builds without SD. On SD builds, the `exports` event on
-`/events` gives the initial export state and then patches to each destination. Each destination reports `state`, `last_sync_epoch`,
+`/events` gives the initial export state and then patches to each destination. Each destination reports `name`, `state`, `last_sync_epoch`,
 `backlog_state`, `backlog_sessions`, `backlog_files` and `error`. Read backlog
 counts when `backlog_state` is `"ready"`. SleepHQ can finish with dates pending.
 
@@ -349,7 +349,10 @@ REPAIR also skips dates with damaged import progress.
 
 Read `activity.phase`, `activity.wait` and `activity.file` for progress,
 `last_run` and `sync_blocked` for sync status, and `check_state` and
-`check_error` for the outcome of a destination check.
+`check_error` for the outcome of a destination check. A nonempty
+`check_blocked` gives the reason a check cannot start. SMB and SleepHQ
+connection checks work when the SD card is absent or in use by USB.
+File transfers require local access to the card.
 
 Use `POST /api/export/smb` or `POST /api/export/sleephq` with no body.
 `action=sync` (the default) starts a sync and `action=check` checks the
@@ -412,7 +415,10 @@ when some writes may already have succeeded.
 | `POST /api/ota/install` | Install the checked release, or pass a direct image URL as `url`. Returns `202` with update status. |
 | `POST /api/reboot` | Returns `{"ok":true}` and restarts AirBridge. |
 
-Follow `ota` events for progress and errors. `release_installable` means
+Follow `ota` events for progress and errors. `check_blocked` gives the
+reason a check cannot be requested, or an empty string. A check can
+return `202` and wait for an export or report while installation remains
+blocked. `release_installable` means
 an image is available for `release_target`, including an older or equal version.
 When `version_comparable` is true, compare `update_version` with
 `version` to decide whether to offer an update. A blocked request returns

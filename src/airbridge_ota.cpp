@@ -1,11 +1,10 @@
 #include "airbridge_ota.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 #include "sd_storage.h"
 
 #include "app_config.h"
 #include "build_info.h"
 #include "debug_log.h"
-#include "edf_report.h"
 #include "export_sync.h"
 #include "ota_release_manifest.h"
 #include "ota_url_client.h"
@@ -15,13 +14,11 @@
 #include "oxi_ble.h"
 #include "uart_arbiter.h"
 #include "airsense_state.h"
-#include "wifi_setup.h"
 #include "live_stream.h"
 
 #include <algorithm>
 #include <atomic>
 #include <string_view>
-#include <WiFi.h>
 #include <esp_heap_caps.h>
 #include <esp_freertos_hooks.h>
 #include <esp_ota_ops.h>
@@ -37,7 +34,6 @@ static constexpr size_t MANIFEST_MAX_BYTES = 4 * 1024;
 static constexpr size_t RELEASE_NOTES_MAX_BYTES = 32 * 1024;
 static constexpr size_t RELEASE_NOTES_INTERNAL_BYTES = 4 * 1024;
 static constexpr uint32_t INITIAL_CHECK_DELAY_MS = 60 * 1000;
-static constexpr uint32_t REPORT_WAIT_MS = 120 * 1000;
 static constexpr uint32_t CHECK_INTERVAL_MS = 24UL * 60 * 60 * 1000;
 static constexpr uint32_t RETRY_INTERVAL_MS = 60UL * 60 * 1000;
 static constexpr uint32_t HEAP_RETRY_MS = 10000;
@@ -53,6 +49,7 @@ enum Operation : uint8_t {
     OP_MANUAL,
     OP_RESMED,
 };
+enum class UpdateTarget { Bridge, ResmedStaging, ResmedFlash };
 
 struct RuntimeStatus {
     bool initialized = false;
@@ -67,6 +64,7 @@ struct RuntimeStatus {
     uint32_t last_check_ms = 0;
     uint32_t next_check_ms = 0;
     uint32_t report_wait_since_ms = 0;
+    uint32_t manual_since_ms = 0;
     bool therapy_active = false;
     uint32_t resume_checks_ms = 0;
     uint32_t reboot_at_ms = 0;
@@ -85,9 +83,9 @@ struct RuntimeStatus {
 
 static RuntimeStatus runtime;
 static std::atomic<uint32_t> status_revision{0};
-static std::atomic<bool> export_waiting{false};
 static const char *last_blocked = nullptr;
 static const char *last_upload_blocked = nullptr;
+static const char *last_check_blocked = nullptr;
 static SemaphoreHandle_t mutex = nullptr;
 static char work_url[OtaRelease::URL_MAX] = {};
 static OtaRelease::Artifact available_artifact;
@@ -157,9 +155,8 @@ bool lock(TickType_t timeout = portMAX_DELAY) {
 
 void unlock(bool changed = false) {
     if (changed) status_revision.fetch_add(1);
-    const bool available = !esp_busy_locked();
+    if (!esp_busy_locked()) TaskCoordination::runtime.end_update();
     if (mutex) xSemaphoreGiveRecursive(mutex);
-    if (available && export_waiting.exchange(false)) ExportSync::wake();
 }
 
 uint8_t progress_percent(size_t bytes, size_t total) {
@@ -185,14 +182,11 @@ const char *reboot_image_blocked() {
 
 // Never move the original deadline on interruption or a TLS memory retry.
 // A stalled report must not hide an update that could fix it.
-const char *report_delay_locked(bool starting) {
-    const auto reports = EdfReport::activity();
-    if (reports.recent_request) return "waiting_reader";
-    if (runtime.report_wait_since_ms &&
-        uint32_t(millis() - runtime.report_wait_since_ms) >= REPORT_WAIT_MS) return nullptr;
-    if (reports.foreground_pending) return "waiting_report";
-    if (starting && !runtime.last_check_ms && reports.background) return "waiting_startup";
-    return nullptr;
+const char *automatic_delay_locked(bool starting) {
+    const bool within_budget = !runtime.report_wait_since_ms ||
+        uint32_t(millis() - runtime.report_wait_since_ms) < TaskCoordination::ReportWaitMs;
+    return TaskCoordination::conditions().tasks.check_delay(
+        within_budget, starting && !runtime.last_check_ms);
 }
 
 // Observe transitions from the main loop even while HTTPS is blocked in a read.
@@ -204,7 +198,7 @@ bool check_interrupted_locked() {
     }
     runtime.therapy_active = therapy;
     if (!check) return false;
-    if (therapy || (!check->manual && (ExportSync::work_ready() || report_delay_locked(false))))
+    if (therapy || (!check->manual && automatic_delay_locked(false)))
         check->interrupted = true;
     return check->interrupted;
 }
@@ -214,13 +208,12 @@ bool automatic_check_due_locked(const char *blocked = nullptr) {
     const uint32_t now = millis();
     if (runtime.resume_checks_ms && deadline_due(now, runtime.resume_checks_ms))
         runtime.resume_checks_ms = 0;
-    if (!runtime.enabled || runtime.operation != OP_NONE || runtime.reboot_pending ||
+    if (!runtime.enabled || runtime.manual_since_ms || runtime.operation != OP_NONE || runtime.reboot_pending ||
         !deadline_due(now, runtime.next_check_ms)) return false;
     if (!runtime.report_wait_since_ms) runtime.report_wait_since_ms = runtime.next_check_ms;
     if (runtime.therapy_active) blocked = "waiting_therapy";
     else if (runtime.resume_checks_ms) blocked = "waiting_post_therapy";
-    else if (ExportSync::work_ready()) blocked = "waiting_export";
-    else if (!blocked) blocked = report_delay_locked(true);
+    else if (!blocked) blocked = automatic_delay_locked(true);
     if (blocked) check_timing.enter(blocked);
     return !blocked;
 }
@@ -365,7 +358,10 @@ void check_task(void *argument) {
 
 // Called with the OTA mutex held and OP_CHECK reserved.
 const char *launch_check(bool manual) {
-    if (!manual && (ExportSync::work_ready() || report_delay_locked(true))) return "background_work_active";
+    using Op = TaskCoordination::Runtime::Operation;
+    if ((!manual && automatic_delay_locked(true)) ||
+        !TaskCoordination::runtime.try_update(manual ? Op::ManualCheck : Op::ScheduledCheck))
+        return "background_work_active";
     check_timing.enter(manual ? "manual" : "scheduled");
     const auto tls = aircannect::TlsMemory::status();
     const bool external = tls.installed && tls.psram_enabled;
@@ -385,10 +381,8 @@ const char *launch_check(bool manual) {
     check->external_stack = external;
     const auto caps = external ? MALLOC_CAP_SPIRAM : MALLOC_CAP_INTERNAL;
     check_timing.enter("task_dispatch");
-    if (manual) EdfReport::set_manual_update_check(true);
     if (xTaskCreatePinnedToCoreWithCaps(check_task, "ota_check", TASK_STACK_BYTES,
             check.get(), tskIDLE_PRIORITY, &check->task, 0, caps | MALLOC_CAP_8BIT) != pdPASS) {
-        if (manual) EdfReport::set_manual_update_check(false);
         check.reset();
         check_timing.enter("task_failed", true);
         return "update_task_alloc_failed";
@@ -428,7 +422,6 @@ void finish_check() {
 
     if (!lock()) return;
     runtime.operation = OP_NONE;
-    if (result->manual) EdfReport::set_manual_update_check(false);
     if (result->generation != check_generation || result->deferred ||
         (result->interrupted && strcmp(result->error, "ble_restore_failed"))) {
         if (result->generation == check_generation) {
@@ -659,57 +652,42 @@ bool start_worker(TaskFunction_t function, const char *name, void *argument = nu
     return result == pdPASS;
 }
 
-bool background_work_idle() {
-    return SdStorage::local_access_allowed() && !OxiArbiter::is_feeding() && !ExportSync::transfer_active();
-}
-
-const char *manual_start_blocked() {
-    if (!runtime.initialized) return "ota_unavailable";
-    if (runtime.operation != OP_NONE || runtime.reboot_pending) return "ota_busy";
-    if (!SdStorage::local_access_allowed()) return "usb_storage_active";
-    if (!AirSenseState::esp_update_allowed()) return "device_not_idle";
-    if (ResmedOta::is_active()) return "resmed_ota_active";
-    if (!background_work_idle()) return "background_work_active";
-    return nullptr;
-}
-
-const char *start_blocked() {
-    const char *blocked = manual_start_blocked();
-    if (blocked) return blocked;
-    return WiFi.status() == WL_CONNECTED ? nullptr : "network_unavailable";
-}
-
-struct BlockedInputs {
-    uint32_t network;
-    bool initialized, ota_busy, esp_update_allowed, resmed_active, background_idle, storage_local;
-
-    bool operator==(const BlockedInputs &other) const {
-        return network == other.network && initialized == other.initialized &&
-            ota_busy == other.ota_busy && esp_update_allowed == other.esp_update_allowed &&
-            resmed_active == other.resmed_active && background_idle == other.background_idle &&
-            storage_local == other.storage_local;
+const char *update_blocked_locked(UpdateTarget target = UpdateTarget::Bridge, bool from_upload = false,
+                                  const TaskCoordination::Conditions &state = TaskCoordination::conditions(),
+                                  const char **check_reason = nullptr) {
+    const bool flash = target == UpdateTarget::ResmedFlash;
+    const TaskCoordination::UpdateConditions inputs{
+        runtime.initialized && (!flash || mutex),
+        runtime.operation != (from_upload ? OP_MANUAL : OP_NONE) || runtime.reboot_pending,
+        flash ? AirSenseState::system_idle() : AirSenseState::esp_update_allowed(),
+        ResmedOta::is_active(), OxiArbiter::is_feeding(), target != UpdateTarget::Bridge && ExportSync::busy()
+    };
+    if (check_reason) {
+        *check_reason = inputs.blocked(state, true);
+        if (!*check_reason && !state.online) *check_reason = "network_unavailable";
     }
-};
+    return inputs.blocked(state);
+}
 
-// Called under the OTA mutex. Admission requests still use start_blocked directly.
+const char *start_blocked(const char **upload_reason = nullptr, const char **check_reason = nullptr) {
+    const auto state = TaskCoordination::conditions();
+    const auto *upload = update_blocked_locked(UpdateTarget::Bridge, false, state, check_reason);
+    if (upload_reason) *upload_reason = upload;
+    if (upload) return upload;
+    return state.online ? nullptr : "network_unavailable";
+}
+
 const char *cached_start_blocked() {
-    static BlockedInputs previous = {};
-    static bool observed = false;
-    const BlockedInputs inputs = {WiFiSetup::revision(), runtime.initialized,
-        runtime.operation != OP_NONE || runtime.reboot_pending,
-        AirSenseState::esp_update_allowed(), ResmedOta::is_active(), background_work_idle(),
-        SdStorage::local_access_allowed()};
-    if (!observed || !(inputs == previous)) {
-        const char *previous_upload_blocked = last_upload_blocked;
-        last_upload_blocked = manual_start_blocked();
-        const char *blocked = start_blocked();
-        if (blocked != last_blocked || last_upload_blocked != previous_upload_blocked)
-            status_revision.fetch_add(1);
+    const char *upload, *manual;
+    const auto *blocked = start_blocked(&upload, &manual);
+    if (runtime.manual_since_ms) manual = "ota_busy";
+    if (blocked != last_blocked || upload != last_upload_blocked || manual != last_check_blocked) {
+        last_check_blocked = manual;
+        status_revision.fetch_add(1);
+        last_upload_blocked = upload;
         last_blocked = blocked;
-        previous = inputs;
-        observed = true;
     }
-    return last_blocked;
+    return blocked;
 }
 
 }  // namespace
@@ -763,6 +741,7 @@ bool request_reboot(bool (*prepare)()) {
     }
     const bool changed = !runtime.reboot_pending;
     if (changed) {
+        TaskCoordination::runtime.reboot_pending();
         runtime.reboot_pending = true;
         runtime.reboot_at_ms = millis() + REBOOT_DELAY_MS;
         runtime.reboot_prepare = prepare;
@@ -788,7 +767,12 @@ void expire_upload_locked() {
     }
 }
 
-static bool start_check(bool manual, const char **error) {
+static bool manual_report_wait(uint32_t since) {
+    const auto reports = TaskCoordination::conditions().tasks.reports;
+    return reports.delay(!since || uint32_t(millis() - since) < TaskCoordination::ReportWaitMs, false);
+}
+
+static bool start_check(bool manual, const char **error, bool resume = false) {
     Config::Guard guard;
     auto &cfg = Config::get();
     if (error) *error = nullptr;
@@ -796,23 +780,39 @@ static bool start_check(bool manual, const char **error) {
         if (error) *error = "ota_unavailable";
         return false;
     }
-    const char *rejected = start_blocked();
+    const char *manual_blocked;
+    const char *blocked = start_blocked(nullptr, &manual_blocked);
+    const char *rejected = manual ? manual_blocked : blocked;
+    if (resume != bool(runtime.manual_since_ms)) rejected = "ota_busy";
     if (!runtime.enabled) rejected = "update_check_disabled";
     else if (cfg.update_url.length() >= sizeof(work_url) ||
              !OtaUrl::supported(cfg.update_url.c_str()))
         rejected = "update_url_invalid";
     if (!rejected) {
-        runtime.operation = OP_CHECK;
-        snprintf(work_url, sizeof(work_url), "%s", cfg.update_url.c_str());
-        rejected = launch_check(manual);
-        if (!rejected) {
-            unlock(true);
+        const bool wait = manual && (blocked || manual_report_wait(runtime.manual_since_ms));
+        if (!wait) {
+            runtime.operation = OP_CHECK;
+            snprintf(work_url, sizeof(work_url), "%s", cfg.update_url.c_str());
+            rejected = launch_check(manual);
+            if (!rejected) {
+                runtime.manual_since_ms = 0;
+                unlock(true);
+                return true;
+            }
+            runtime.operation = OP_NONE;
+        }
+
+        // A transfer can win the network between the check and the claim.
+        if (wait || (manual && !strcmp(rejected, "background_work_active"))) {
+            if (!resume) runtime.manual_since_ms = std::max<uint32_t>(1, millis());
+            unlock(!resume);
             return true;
         }
-        runtime.operation = OP_NONE;
-        if (!strcmp(rejected, "tls_heap_guard") || !strcmp(rejected, "background_work_active")) {
-            if (!manual) runtime.next_check_ms = millis() + HEAP_RETRY_MS;
-        } else {
+        runtime.manual_since_ms = 0;
+        const bool temporary = !strcmp(rejected, "tls_heap_guard") ||
+            !strcmp(rejected, "background_work_active");
+        if (!manual && temporary) runtime.next_check_ms = millis() + HEAP_RETRY_MS;
+        else if (!temporary || resume) {
             set_error_locked(rejected);
             status_revision.fetch_add(1);
         }
@@ -827,14 +827,16 @@ void handle() {
     bool initialized = false;
     bool reboot = false;
     bool (*prepare)() = nullptr;
-    bool auto_check = false;
+    bool auto_check = false, manual_check = false;
     if (lock(pdMS_TO_TICKS(10))) {
         expire_upload_locked();
         initialized = runtime.initialized;
         reboot = runtime.operation == OP_NONE && runtime.reboot_pending &&
                  deadline_due(millis(), runtime.reboot_at_ms);
         if (reboot) prepare = runtime.reboot_prepare;
-        auto_check = automatic_check_due_locked(cached_start_blocked());
+        const auto *blocked = cached_start_blocked();
+        auto_check = automatic_check_due_locked(blocked);
+        manual_check = runtime.manual_since_ms && !blocked && !manual_report_wait(runtime.manual_since_ms);
         unlock();
     }
     if (reboot) {
@@ -857,7 +859,8 @@ void handle() {
         return;
     }
     if (!initialized) return;
-    if (auto_check) {
+    if (manual_check) start_check(true, nullptr, true);
+    else if (auto_check) {
         if (!start_check(false, nullptr) && lock(pdMS_TO_TICKS(10))) {
             if (automatic_check_due_locked(start_blocked()))
                 runtime.next_check_ms = millis() + RETRY_INTERVAL_MS;
@@ -882,6 +885,8 @@ bool request_install(const char **error, const char *url) {
     if (!rejected && !url && ((runtime.result != State::Available && runtime.result != State::Current) ||
                      !available_artifact.size))
         rejected = "update_not_available";
+    if (!rejected && !TaskCoordination::runtime.try_update(TaskCoordination::Runtime::Operation::Firmware))
+        rejected = "background_work_active";
     if (!rejected) {
         snprintf(work_url, sizeof(work_url), "%s", url ? url : "");
         runtime.operation = OP_INSTALL;
@@ -912,6 +917,7 @@ void config_changed() {
     if (!lock()) return;
     // Keep the worker's lease until it exits; invalidation cancels its fetch.
     ++check_generation;
+    runtime.manual_since_ms = 0;
     runtime.enabled = runtime.initialized && cfg.update_url.length() > 0;
     runtime.result = State::Idle;
     runtime.update_version[0] = '\0';
@@ -947,6 +953,7 @@ bool get_status(Status &status) {
     if (!lock(pdMS_TO_TICKS(50))) return false;
     status.blocked = cached_start_blocked();
     status.upload_blocked = last_upload_blocked;
+    status.check_blocked = last_check_blocked;
     status.revision = status_revision.load();
     status.boot_id = runtime.boot_id;
     status.running_partition = runtime.running_partition;
@@ -957,6 +964,7 @@ bool get_status(Status &status) {
         runtime.operation == OP_CHECK ? State::Checking :
         runtime.operation == OP_INSTALL ? State::Installing :
         runtime.operation != OP_NONE ? State::Busy :
+        runtime.manual_since_ms ? State::Checking :
         runtime.result == State::Error ? State::Error :
         !runtime.enabled ? State::Disabled : runtime.result;
     status.bytes = runtime.bytes;
@@ -1039,8 +1047,10 @@ bool claim_prepared_upload(uint32_t &lease, const char **error, uint32_t expecte
 bool begin_manual_upload(const char **error, bool resmed_staging) {
     if (error) *error = "ota_unavailable";
     if (!lock()) return false;
-    const char *blocked = manual_start_blocked();
-    if (!blocked && resmed_staging && ExportSync::busy()) blocked = "background_work_active";
+    const char *blocked = update_blocked_locked(resmed_staging ? UpdateTarget::ResmedStaging : UpdateTarget::Bridge);
+    if (!blocked && !resmed_staging &&
+        !TaskCoordination::runtime.try_update(TaskCoordination::Runtime::Operation::Firmware))
+        blocked = "background_work_active";
     const bool allowed = !blocked;
     if (allowed) {
         runtime.operation = OP_MANUAL;
@@ -1117,14 +1127,7 @@ const OtaImage::Status &image_status() { return image_writer.status(); }
 
 const char *resmed_flash_blocked(bool from_manual_upload) {
     if (!lock(pdMS_TO_TICKS(20))) return "ota_busy";
-    const char *blocked = nullptr;
-    if (!mutex || !runtime.initialized) blocked = "ota_unavailable";
-    else if (runtime.operation != (from_manual_upload ? OP_MANUAL : OP_NONE) ||
-             runtime.reboot_pending) blocked = "ota_busy";
-    else if (!SdStorage::local_access_allowed()) blocked = "usb_storage_active";
-    else if (!AirSenseState::system_idle()) blocked = "device_not_idle";
-    else if (ResmedOta::is_active()) blocked = "resmed_ota_active";
-    else if (!background_work_idle() || ExportSync::busy()) blocked = "background_work_active";
+    const auto *blocked = update_blocked_locked(UpdateTarget::ResmedFlash, from_manual_upload);
     unlock();
     return blocked;
 }
@@ -1157,17 +1160,6 @@ void cancel_resmed_flash_claim() {
 bool busy() {
     if (!lock(pdMS_TO_TICKS(20))) return true;
     bool result = runtime.operation != OP_NONE || runtime.reboot_pending;
-    unlock();
-    return result;
-}
-
-bool esp_busy() {
-    // Arm before trying the mutex. A lock timeout also means busy and
-    // must not miss the release even if no OTA operation was running.
-    export_waiting = true;
-    if (!lock(pdMS_TO_TICKS(20))) return true;
-    const bool result = esp_busy_locked();
-    export_waiting = result;
     unlock();
     return result;
 }

@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <esp_http_client.h>
+#include <esp_rom_md5.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -37,6 +38,9 @@ struct SleepHqUploadRequest {
     SleepHqUploadResetCallback reset = nullptr;
     void *ctx = nullptr;
     const BackgroundOperationControl *operation = nullptr;
+    // A resumable source may return success with zero bytes to yield.
+    // Rebind its local reader to the bytes already sent on this POST.
+    uint64_t *offset = nullptr;
 };
 
 struct SleepHqAttachRequest {
@@ -67,7 +71,15 @@ public:
     bool configure(const SleepHqConfig &config);
     bool configured() const;
 
+    // A false result with another step pending resumes the same operation.
+    // Consume this flag before interpreting a failure or advancing a cursor.
+    bool take_next_step() {
+        const bool next = next_step_;
+        next_step_ = false;
+        return next;
+    }
     bool has_transport() const;
+    bool upload_active() const { return upload_.id != 0; }
     void disconnect();
     // On a reused connection the last write may have run without a reply.
     bool reply_lost() const { return drop_ == Drop::BeforeReply; }
@@ -89,14 +101,11 @@ public:
                      const BackgroundOperationControl *operation = nullptr);
     bool upload_file(const SleepHqUploadRequest &request,
                      SleepHqUploadResult &out);
-    bool list_processed_day_files(uint32_t team_id,
-                                  uint32_t page,
-                                  SleepHqRemoteFileCallback callback,
-                                  void *ctx,
-                                  size_t &count,
-                                  bool &has_more,
-                                  const BackgroundOperationControl *operation,
-                                  const char *day_path);
+    // A nonzero import scopes the date to its staged files, including unprocessed ones.
+    bool list_day_files(uint32_t team_id, uint32_t page, SleepHqRemoteFileCallback callback,
+                        void *ctx, size_t &count, bool &has_more,
+                        const BackgroundOperationControl *operation, const char *day_path,
+                        uint32_t import_id = 0);
     bool list_import_files(uint32_t import_id, uint32_t page,
                            SleepHqRemoteFileCallback callback, void *ctx,
                            size_t &count, bool &has_more,
@@ -122,7 +131,12 @@ private:
     template <typename Attempt>
     bool with_reconnect(bool read_only, Attempt attempt);
 
-    uint32_t oximetry_device_id_ = 0;
+    template <typename Attempt>
+    bool authorized(const BackgroundOperationControl *operation, SleepHqHttpResponse &response,
+                    Attempt attempt, const SleepHqUploadRequest *upload = nullptr);
+    bool defer();
+    bool next_step_ = false, refreshed_ = false;
+    uint32_t oximetry_device_id_ = 0, device_page_ = 1;
     bool resolve_oximetry_device(const BackgroundOperationControl *operation);
     bool read_list(const char *path, SleepHqRemoteFileListStreamParser &parser,
                    size_t &count, bool &has_more,
@@ -178,6 +192,7 @@ private:
                             void *ctx,
                             size_t &count,
                             bool &has_more);
+    bool open_upload(const SleepHqUploadRequest &request);
     bool upload_file_once(const SleepHqUploadRequest &request,
                           SleepHqUploadResult &out,
                           SleepHqHttpResponse &response);
@@ -187,6 +202,12 @@ private:
 
     void set_error(const char *error);
 
+    struct Multipart {
+        uint32_t id = 0, started = 0, next_log = 0;
+        uint64_t sent = 0, size = 0;
+        char boundary[40]{}, name[80]{}, path[40]{}, hash[AC_SLEEPHQ_CONTENT_HASH_MAX]{};
+        md5_context_t md5;
+    } upload_;
     SleepHqConfig config_;
     esp_http_client_handle_t client_ = nullptr;
 #if AB_TLS_PROFILE_ENABLED

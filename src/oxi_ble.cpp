@@ -1,5 +1,5 @@
 #include "oxi_ble.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 #include "oxi_ble_policy.h"
 #include "oxi_ble_measurement.h"
 #include "oxi_pc60fw.h"
@@ -203,7 +203,7 @@ static void publish_recordings_policy() {
     const auto revision = crc32_ieee_finish(crc);
     const bool changed = recordings_policy_revision.exchange(revision) != revision;
     portEXIT_CRITICAL(&known_mux);
-    if (changed) ExportSync::wake();
+    if (changed) TaskCoordination::changed();
 }
 #endif
 

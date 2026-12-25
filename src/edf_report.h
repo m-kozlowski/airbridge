@@ -5,6 +5,7 @@
 #include <atomic>
 #include "board.h"
 #include "storage_browser.h"
+#include "task_coordination.h"
 
 // Local EDF ownership is independent of the UART/ClinicalJobs report path.
 namespace EdfReport {
@@ -59,14 +60,9 @@ struct Status {
 };
 
 // Scheduling hints only. Ready results can coexist with an unfinished GC.
-struct Activity {
-    bool recent_request = false;
-    bool foreground_pending = false;  // Queued or running requests and unreleased readers.
-    bool background = false;
-};
+using Activity = TaskCoordination::ReportActivity;
 
 Activity activity();
-void set_manual_update_check(bool active);
 void init();
 void tick();  // Nonblocking maintenance/wakeup; no filesystem or EDF parsing.
 void get_status(Status &out);
@@ -92,6 +88,7 @@ void session_closed(uint16_t day);
 // wait when journals cannot progress, without discarding the recorder's retry.
 void str_attempt_finished(uint16_t day);
 bool closed_session_pending();
+uint32_t preparation_started(const char *therapy_day, uint32_t now);
 // Start with id=0. Retry busy admission within the same bounded wait as the job.
 bool preparation_pending(const char *therapy_day, uint32_t &id);
 void cancel(uint32_t id);

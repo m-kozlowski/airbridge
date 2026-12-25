@@ -6533,7 +6533,9 @@ async function saveConfig(rootId, messageId) {
 }
 
 
-const SYNC_ENDPOINTS = {smb: 'SMB', sleephq: 'SleepHQ'};
+function syncEndpoint(id, value) {
+  return /^[a-z][a-z0-9_]*$/.test(id) && value && typeof value === 'object' && !Array.isArray(value);
+}
 
 function syncStorageTimestamp(epochSeconds) {
   const date = new Date(epochSeconds * 1000);
@@ -6607,12 +6609,12 @@ function syncCardStatus(id, state, fresh, requestError) {
 
 function createSyncCards() {
   const cards = document.getElementById('syncCards');
-  if (cards.children.length) return;
-  for (const [id, name] of Object.entries(SYNC_ENDPOINTS)) {
+  for (const [id, state] of Object.entries(exportsSnapshot)) {
+    if (!syncEndpoint(id, state) || document.getElementById(id + 'SyncCard')) continue;
     const card = document.createElement('div');
     card.className = 'card sync-card';
     card.id = id + 'SyncCard';
-    card.innerHTML = `<div class="card-header"><span class="label">${name}</span></div>
+    card.innerHTML = `<div class="card-header"><span class="label" data-sync="name"></span></div>
       <div class="sync-status" role="status" aria-live="polite" aria-atomic="true" tabindex="0">
         <div data-sync="state"></div><div data-sync="file"></div><div class="sync-error" data-sync="error"></div>
       </div>
@@ -6628,7 +6630,7 @@ function createSyncCards() {
         <h4 class="sync-run-heading"><span data-i18n="sync.lastRun"></span><span data-sync="run-result" tabindex="0"></span></h4>
         <div class="time-row"><span class="label" data-i18n="sync.uploadedFiles"></span><span class="value" data-sync="uploaded"></span></div>
         <div class="time-row"><span class="label" data-i18n="sync.skippedFiles"></span><span class="value" data-sync="skipped"></span></div>
-        ${id === 'sleephq' ? '<div class="time-row"><span class="label" data-i18n="sync.attachedFiles"></span><span class="value" data-sync="attached"></span></div>' : ''}
+        ${state.import_id !== undefined ? '<div class="time-row"><span class="label" data-i18n="sync.attachedFiles"></span><span class="value" data-sync="attached"></span></div>' : ''}
         <h4 data-i18n="sync.waitingToSync"></h4>
         <div class="time-row"><span class="label" data-i18n="sync.sessionCount"></span><span class="value" data-sync="pending-sessions"></span></div>
         <div class="time-row"><span class="label" data-i18n="sync.fileCount"></span><span class="value" data-sync="pending-files"></span></div>
@@ -6660,10 +6662,8 @@ function renderExports(changed = null) {
   if (!supported) return;
   if (!document.getElementById('p-sync').classList.contains('active')) return;
   createSyncCards();
-  for (const id of Object.keys(SYNC_ENDPOINTS)) {
-    if (changed && !changed[id]) continue;
-    const state = data[id];
-    if (!state) continue;
+  for (const [id, state] of Object.entries(data)) {
+    if (!syncEndpoint(id, state) || (changed && !changed[id])) continue;
     const card = document.getElementById(id + 'SyncCard');
     const text = (key, value) => { uiText(card.querySelector('[data-sync="' + key + '"]'), value); };
     const status = syncCardStatus(id, state, exportsFresh, syncRequestErrors.get(id));
@@ -6671,8 +6671,9 @@ function renderExports(changed = null) {
     text('file', status.file);
     text('error', status.reason);
     card.dataset.syncTone = status.tone;
-    text('endpoint', id === 'smb' ? state.endpoint || uiMessage('sync.notConfigured') :
-      uiMessage('common.value', {value:{items:['SleepHQ',
+    text('name', state.name);
+    text('endpoint', uiMessage('common.value', {value:{items:[
+        (state.endpoint ?? state.name) || uiMessage('sync.notConfigured'),
         ...(state.team_id ? [uiMessage('sync.team', {id:String(state.team_id)})] : []),
         ...(state.device_id ? [uiMessage('sync.device', {id:String(state.device_id)})] : [])], separator:' / '}}));
     text('last', state.last_sync_epoch ? syncStorageTimestamp(state.last_sync_epoch) : '\u2014');
@@ -6689,7 +6690,7 @@ function renderExports(changed = null) {
     text('run-result', run?.available ? uiMessage('common.value', {value:{items:[
       uiMessage(run.success ? 'sync.runSucceeded' : 'sync.runFailed'),
       ...(run.finished_epoch ? [syncStorageTimestamp(run.finished_epoch)] : []),
-      ...(id === 'sleephq' && run.import_id ? [uiMessage(run.import_status ? 'sync.importStatus' : 'sync.import', {
+      ...(run.import_id ? [uiMessage(run.import_status ? 'sync.importStatus' : 'sync.import', {
         id:String(run.import_id), status:uiMessage('sync.importState.' + run.import_status, {}, run.import_status)})] : []),
       ...(run.error ? [uiError(run.error)] : [])], separator:' / '}}) : '\u2014');
     card.querySelector('[data-sync="run-result"]').dataset.error = String(!!run?.available && !run.success);
@@ -6701,8 +6702,8 @@ function renderExports(changed = null) {
       state.check_state === 'failed' ? uiMessage('sync.checkFailed') :
       ['pending','working'].includes(state.check_state) ? uiMessage('sync.checking') : '');
     card.querySelector('[data-sync="check-result"]').dataset.error = String(!!checkError || state.check_state === 'failed');
-    card.querySelector('[data-sync="start"]').disabled = !exportsFresh || !!state.sync_blocked || syncRequests.size > 0;
-    card.querySelector('[data-sync="check"]').disabled = !exportsFresh || !!state.check_blocked || syncRequests.size > 0;
+    card.querySelector('[data-sync="start"]').disabled = !exportsFresh || !!state.sync_blocked || syncRequests.has(id);
+    card.querySelector('[data-sync="check"]').disabled = !exportsFresh || !!state.check_blocked || syncRequests.has(id);
   }
 }
 
@@ -7008,7 +7009,7 @@ function applyExports(data) {
   const wasFresh = exportsFresh;
   if (!exportsSnapshot) exportsSnapshot = {};
   for (const [key, value] of Object.entries(data)) {
-    if (key === 'smb' || key === 'sleephq') {
+    if (syncEndpoint(key, value)) {
       const previous = exportsSnapshot[key] || {};
       const failed = syncRequestErrors.get(key);
       const progressed = failed?.check
@@ -7029,7 +7030,7 @@ function applyExports(data) {
 }
 
 async function startSync(id, check = false) {
-  if (syncRequests.size) return;
+  if (syncRequests.has(id)) return;
   syncRequests.add(id);
   syncRequestErrors.delete(id);
   renderExports();
@@ -7455,7 +7456,7 @@ function renderOtaStatus(d, keepMessage = false) {
   install.style.display = installable ? '' : 'none';
   uiText(install, d.update_version ? uiMessage('ota.installVersion', {version:d.update_version}) : uiMessage('ota.install'));
   const blocked = d.blocked ? uiMessage('ota.blockedReason', {reason:uiError(d.blocked)}) : '';
-  uiText(check, blocked, 'title');
+  uiText(check, d.check_blocked ? uiMessage('ota.blockedReason', {reason:uiError(d.check_blocked)}) : '', 'title');
   uiText(install, blocked, 'title');
 
   var progress = document.getElementById('otaReleaseProgress');
@@ -7585,7 +7586,7 @@ function renderEspInstall(d = otaStatus) {
   const url = efu.value.trim(), file = efi.files[0];
   const blocked = url ? d?.blocked : d?.upload_blocked;
   document.getElementById('btnOtaCheck').disabled = !d || active ||
-    d.state === 'disabled' || !!d.blocked;
+    d.state === 'disabled' || !!d.check_blocked;
   document.getElementById('btnOtaInstall').disabled = !d || active ||
     !d.release_installable || !!d.blocked;
   efi.disabled = efu.disabled = !d || active;

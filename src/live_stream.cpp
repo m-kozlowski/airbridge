@@ -1,5 +1,5 @@
 #include "live_stream.h"
-#include "export_wake.h"
+#include "task_coordination.h"
 #include "uart_arbiter.h"
 #include "debug_log.h"
 #include <string.h>
@@ -73,6 +73,17 @@ static int create_stream(const char *tag, decode_fn_t decode_fn,
     return -1;
 }
 
+// Only the control owner mutates subscriptions, including a failed reattach.
+static void publish_streams() {
+    for (const auto &stream : streams) {
+        if (stream.in_use && stream.subscribed) {
+            TaskCoordination::runtime.live(true);
+            return;
+        }
+    }
+    TaskCoordination::runtime.live(false);
+}
+
 static bool device_subscribe(int sidx, bool on, cmd_source_t src = CMD_SRC_INTERNAL) {
     if (on && streams[sidx].prepare_fn && !streams[sidx].prepare_fn()) return false;
     char cmd[16];
@@ -85,7 +96,7 @@ static bool device_subscribe(int sidx, bool on, cmd_source_t src = CMD_SRC_INTER
     streams[sidx].sync_pending = !ok;
     if (ok) {
         streams[sidx].subscribed = on;
-        ExportSync::wake();
+        publish_streams();
     }
     return ok;
 }
@@ -368,7 +379,7 @@ void reattach() {
     for (int i = 0; i < LIVE_STREAMS_MAX; i++) {
         if (!streams[i].in_use || streams[i].ref_count == 0) continue;
         streams[i].subscribed = false;
-        ExportSync::wake();
+        publish_streams();
         if (device_subscribe(i, true)) {
             streams[i].subscribed = true;
             Log::logf(CAT_STREAM, LOG_DEBUG,
@@ -441,12 +452,7 @@ bool is_stream_active(const char *tag) {
 }
 
 bool is_active() {
-    if (!initialized) return false;
-    ControlGuard guard;
-    for (int i = 0; i < LIVE_STREAMS_MAX; i++) {
-        if (streams[i].in_use && streams[i].subscribed) return true;
-    }
-    return false;
+    return TaskCoordination::runtime.stream_active();
 }
 
 }

@@ -7,6 +7,7 @@
 #include "edf_clock_stamp.h"
 #include "memory_manager.h"
 #include "sd_storage.h"
+#include "local_work.h"
 #include "wifi_setup.h"
 #include <FS.h>
 #include <atomic>
@@ -256,7 +257,7 @@ Result step(uint32_t now) {
         consumed = true;
     }
     if (!queued && (!recovered || awaiting_publish) && !recorder.load() && int32_t(now - next_recovery) >= 0 &&
-        AirSenseState::local_background_allowed()) {
+        TaskCoordination::local_scan() == TaskCoordination::Scan::Ready) {
         if (recover_partials(!recovered)) {
             recovered = true;
             awaiting_publish = false;
@@ -322,8 +323,10 @@ void init() {
     if (input[0] && input[1] &&
         (xTaskCreatePinnedToCoreWithCaps(task, "oxi_csv", 6144, nullptr, 1, &worker, tskNO_AFFINITY,
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS ||
-         xTaskCreate(task, "oxi_csv", 6144, nullptr, 1, &worker) == pdPASS))
+         xTaskCreate(task, "oxi_csv", 6144, nullptr, 1, &worker) == pdPASS)) {
+        TaskCoordination::subscribe(TaskCoordination::Worker::LiveCsv, [] { xTaskNotifyGive(worker); });
         return;
+    }
     for (auto &q : input) {
         if (q) vQueueDeleteWithCaps(q);
         q = nullptr;

@@ -6,8 +6,7 @@
 #include "crc.h"
 #include "oxi_export_changes.h"
 #include "export_records.h"
-
-#include <optional>
+#include "export_progress.h"
 
 namespace OxiExport {
 using SdStorage::Session;
@@ -144,7 +143,7 @@ inline bool inspect(const Session &sd, const std::string &source, const std::str
 // or damaging this checkpoint costs a full inventory, never a lost upload.
 struct Progress {
     static constexpr unsigned Pending = 16, Days = 32;
-    static constexpr uint32_t SmbPolicy = 1; // An overflow entry includes all sources from its date onward.
+    static constexpr uint32_t SmbPolicy = 1;
     struct Checkpoint {
         uint32_t magic = 0, policy = 0;
         uint64_t archive = 0;
@@ -158,31 +157,40 @@ struct Progress {
     uint64_t archive = 0;
     uint32_t generation = 0;
     unsigned count = 0;
-    bool full = true, ready = false, overflow = false;
+    uint32_t pending_from = 0;
+    bool full = true, ready = false;
 
     ~Progress() { aircannect::Memory::free(view); aircannect::Memory::free(days); }
-    void release_changes() { aircannect::Memory::free(view); view = nullptr; }
+    void release_changes() {
+        aircannect::Memory::free(view);
+        view = nullptr;
+        if (full) {
+            aircannect::Memory::free(days);
+            days = nullptr;
+            count = pending_from = 0;
+        }
+    }
+    bool in_range(uint32_t date) const { return pending_from && date >= pending_from; }
     void add(const Day &day) {
+        if (in_range(day.date)) return;
         for (unsigned i=0; i<count; ++i) if (days[i]==day) return;
         if (count==Days) { full=true; return; }
         auto *next = static_cast<Day *>(aircannect::Memory::realloc_large(days, (count+1)*sizeof(Day)));
         if (!next) { full=true; return; }
         days=next; days[count++]=day;
     }
-    void pending(const Day &day) {
-        for (unsigned i=0; i<checkpoint.count; ++i) if (checkpoint.pending[i]==day) return;
-        if (checkpoint.count==Pending) { overflow=true; return; }
-        checkpoint.pending[checkpoint.count++]=day;
+    void pending(Day day) {
+        // Keep the oldest exceptions exact regardless of traversal order.
+        // A full list folds the two newest dates into one all-source range.
+        for (unsigned i=0; i<checkpoint.count; ++i) {
+            auto &saved = checkpoint.pending[i];
+            if (saved==day) return;
+            if (day.date < saved.date) std::swap(day, saved);
+        }
+        if (checkpoint.count==Pending) checkpoint.pending[Pending-1].source[0] = 0;
+        else checkpoint.pending[checkpoint.count++] = day;
     }
-    void pending_smb(const Day &day) {
-        // Keep isolated dates exact, including an old BIN still missing its CSV.
-        // On overflow the last slot covers every source from its date onward.
-        if (checkpoint.count < Pending) { pending(day); return; }
-        auto &tail = checkpoint.pending[Pending-1];
-        tail.source[0] = 0;
-        tail.date = std::min(tail.date,day.date);
-    }
-    void begin(const Session &sd,const std::string &account,uint32_t policy,uint32_t *pending_from = nullptr) {
+    void begin(const Session &sd,const std::string &account,uint32_t policy) {
         release_changes();
         view=static_cast<View *>(aircannect::Memory::alloc_large(sizeof(View)));
         if (view) new(view) View{};
@@ -195,11 +203,13 @@ struct Progress {
         full=!ready || !valid || checkpoint.archive!=archive ||
             checkpoint.generation<view->changes.floor || checkpoint.generation>generation;
         if (!full) {
+            const auto &last = checkpoint.pending[Pending-1];
+            pending_from = checkpoint.count==Pending && !last.source[0] ? last.date : 0;
             for (unsigned i=0; i<checkpoint.count; ++i) {
                 const auto &d=checkpoint.pending[i];
                 if (d.date<10000000 || d.date>99999999) { full=true; break; }
-                if (pending_from && !d.source[0] && i==Pending-1) *pending_from=d.date;
-                else if (memchr(d.source,0,sizeof(d.source)) && O2Ring::valid_source(d.source)) add(d);
+                if (pending_from && i==Pending-1) break;
+                if (memchr(d.source,0,sizeof(d.source)) && O2Ring::valid_source(d.source)) add(d);
                 else { full=true; break; }
             }
             for (unsigned i=0; i<view->changes.count; ++i) {
@@ -207,13 +217,13 @@ struct Progress {
                 if (e.generation>checkpoint.generation) add(e.day);
             }
         }
-        if (full) { count=0; checkpoint.device[0]=0; if (pending_from) *pending_from=0; }
+        if (full) { count=pending_from=0; checkpoint.device[0]=0; }
         checkpoint.count=0;
         checkpoint.policy=policy;
     }
-    bool finish(const Session &sd,const std::string &account,bool count_only, bool pending_changed = false) {
-        if (count_only || !ready || overflow ||
-            (!full && !count && !pending_changed && checkpoint.generation==generation)) return true;
+    bool finish(const Session &sd,const std::string &account,bool already_counted) {
+        if (already_counted || !ready ||
+            (!full && !count && !pending_from && checkpoint.generation==generation)) return true;
         View now;
         if (!changes(now) || now.archive!=archive || now.generation!=generation) return false;
         checkpoint.magic=0x3158504f;
@@ -223,93 +233,56 @@ struct Progress {
     }
 };
 
-// The count walks dates in source/month order. Only the current month's
-// file receipts are needed. Bank selection and integrity checks belong to Table.
-class SmbMonthReceipts {
-    struct Entry {
-        char name[41];
-        File::Stamp stamp;
-        uint16_t size;
-    };
-    // 128 entries fit the 117964-byte export overlap budget. The next
-    // doubling would add 10 KiB with only 2709 bytes of measured headroom.
-    static constexpr size_t MaxEntries = 128;
-    OxiArchive::Items<Entry> entries;
-    std::optional<ExportRecords::Batch> daily;
-    std::string month;
-    uint32_t revision = SdStorage::files_revision(SdStorage::FileScope::Export);
-    uint32_t mount = SdStorage::mount_revision();
-
-public:
-    Read find(const Session &sd, const std::string &source, const std::string &name,
-              const std::string &path, File::Stamp &stamp) {
-        using namespace ExportRecords;
-        Address where;
-        if (!sd.valid() || mount != SdStorage::mount_revision() ||
-            revision != SdStorage::files_revision(SdStorage::FileScope::Export) ||
-            !address(path.c_str(), where)) return Read::Error;
-        if (month != where.month) {
-            entries.clear();
-            daily.reset();
-            StorageMonths::Owned<Table> work;
-            if (!work.value) return Read::Error;
-            if (month.empty()) {
-                if (!prepare(sd,path.c_str(),*work.value)) return Read::Error;
-                revision = SdStorage::files_revision(SdStorage::FileScope::Export);
-            }
-            bool overflow = false;
-            const auto reset = [&] { entries.count = 0; overflow = false; };
-            const auto add = [&](const Table::Row &row) {
-                if (overflow) return true;
-                std::string_view key(row.key);
-                if (key.size() < 15 || key[8] != '/' || key.substr(key.size()-5) != ".done") return true;
-                const auto file = key.substr(9,key.size()-14);
-                // Both recording names encode their directory date, so the basename
-                // uniquely identifies a receipt inside this source/month.
-                if (recording(source,key.substr(0,8),file)==Kind::Other) return true;
-                Entry entry{};
-                file.copy(entry.name,sizeof(entry.name)-1);
-                entry.size = row.size;
-                if (row.size == sizeof(entry.stamp)) memcpy(&entry.stamp,row.data,row.size);
-                if (entries.count == MaxEntries || !entries.push(entry)) {
-                    entries.clear();
-                    overflow = true;
-                }
-                return true;
-            };
-            if (!collect_month(sd,where.month,*work.value,reset,add)) return Read::Error;
-            if (overflow) daily.emplace(sd);
-            if (entries.count > 1)
-                std::sort(entries.p, entries.p + entries.count,
-                    [](const Entry &a, const Entry &b) { return strcmp(a.name,b.name) < 0; });
-            month = where.month;
-        }
-        if (daily) return OxiExport::read(sd,path,stamp,&*daily);
-        if (!entries.count) return Read::Missing;
-        auto *end = entries.p + entries.count;
-        const auto *entry = std::lower_bound(entries.p, end, name.c_str(),
-            [](const Entry &a, const char *key) { return strcmp(a.name, key) < 0; });
-        if (entry == end || name != entry->name) return Read::Missing;
-        if (entry->size != sizeof(stamp)) return Read::Error;
-        stamp = entry->stamp;
-        return Read::Ok;
-    }
+struct SmbListings {
+    OxiArchive::SavedNames<3,33> sources;
+    OxiArchive::CalendarCursor calendar;
+    OxiArchive::SavedNames<3,41> files;
 };
 
-// Do not hold a directory reader across an upload or a storage yield.
+// A deferred visitor leaves its day uncommitted. Resume with fresh
+// file stamps and receipts on that day, without retaining an SD reader.
+struct SmbCursor {
+    struct Work : Progress {
+        ExportRecords::Batch::Month month;
+        size_t file = 0;
+        bool complete = true, unsent = false;
+    };
+    struct Free {
+        void operator()(Work *p) const { p->~Work(); aircannect::Memory::free(p); }
+    };
+    std::unique_ptr<Work,Free> progress;
+    uint32_t date = 0;
+    unsigned index = 0;
+    size_t source = 0;
+};
+
 template<class Visit, class Stop>
-bool walk_smb(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop) {
+bool walk_smb(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop,
+              SmbCursor *resume = nullptr, ExportSync::LocalBudget *budget = nullptr,
+              SmbListings *saved = nullptr, bool verify_remote = false) {
     using namespace OxiArchive;
-    auto *mem=aircannect::Memory::alloc_large(sizeof(Progress),sizeof(Progress)<=4096);
-    if (!mem) return false;
-    const auto destroy=[](Progress *p) { p->~Progress(); aircannect::Memory::free(p); };
-    std::unique_ptr<Progress,decltype(destroy)> progress(new(mem) Progress{},destroy);
-    uint32_t pending_from = 0;
-    progress->begin(sd,account,Progress::SmbPolicy,&pending_from);
-    progress->release_changes();
-    ExportRecords::Batch receipts(sd);
-    SmbMonthReceipts month;
+    SmbCursor local;
+    auto &cursor = resume ? *resume : local;
+    auto &progress = cursor.progress;
+    if (!progress) {
+        using Work = SmbCursor::Work;
+        auto *mem=aircannect::Memory::alloc_large(sizeof(Work),sizeof(Work)<=4096);
+        if (!mem) return false;
+        progress.reset(new(mem) Work{});
+        if (!verify_remote) {
+            progress->begin(sd,account,Progress::SmbPolicy);
+            progress->release_changes();
+        }
+    }
+    constexpr auto bytes = ExportSync::LocalBudget::InventoryBytes;
+    static_assert(sizeof(SmbCursor::Work) + Progress::Days * sizeof(Day) < bytes);
+    const auto available = bytes - sizeof(SmbCursor::Work) - progress->count * sizeof(Day);
+    ExportRecords::Batch receipts(sd, check_only ? &progress->month : nullptr, available);
     auto walk_day=[&](const Day &day) {
+        if (budget && !budget->left) {
+            budget->more = true;
+            return false;
+        }
         const std::string source=day.source;
         char number[9]; snprintf(number,sizeof(number),"%08u",unsigned(day.date));
         const std::string date=number, dir=OximetryCsv::source_day(source,date);
@@ -317,9 +290,14 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
         if (stop()) return false;
         struct Filename { char text[41]; };
         Items<Filename> files;
-        if (!names(sd,dir,files,false,[&](auto n) { return recording(source,date,n)!=Kind::Other; })) return false;
-        bool complete=true, unsent=false;
-        for (size_t i=0; i<files.count; ++i) {
+        if (!list_names(files, saved ? &saved->files : nullptr, [&] {
+            return names(sd,dir,files,false,[&](auto n) { return recording(source,date,n)!=Kind::Other; });
+        })) return false;
+        auto &complete = progress->complete;
+        auto &unsent = progress->unsent;
+        if (budget && !files.count && !budget->take()) return false;
+        for (auto &i=progress->file; i<files.count; ++i) {
+            if (budget && !budget->take()) return false;
             if (stop()) return false;
             const std::string name=files.p[i].text;
             const auto kind=recording(source,date,name);
@@ -333,16 +311,24 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
             bool eligible;
             if (!inspect(sd,source,name,kind,false,f,eligible)) return false;
             if (!eligible) { complete=false; continue; }
+            if (verify_remote) {
+                if (!visit(f)) return false;
+                continue;
+            }
             File::Stamp confirmed{};
             const auto path = f.receipt + ".done";
-            const auto receipt = check_only ? month.find(sd,source,name,path,confirmed) : read(sd,path,confirmed,&receipts);
+            const auto receipt = read(sd,path,confirmed,&receipts);
             if (receipt==Read::Error) return false;
             if (receipt==Read::Ok && confirmed==f.stamp) continue;
             unsent = check_only;
             if (!visit(f)) return false;
             if (!check_only && (!save(sd,path,f.stamp,&receipts) || !receipts.finish())) return false;
         }
-        if (!complete || unsent) progress->pending_smb(day);
+        if (!complete || unsent) progress->pending(day);
+        if (saved) saved->files.count = 0;
+        progress->file = 0;
+        complete = true;
+        unsent = false;
         return true;
     };
     if (!progress->full) {
@@ -351,25 +337,30 @@ bool walk_smb(const Session &sd, const std::string &account, bool check_only, Vi
                 const int order=strcmp(a.source,b.source);
                 return order ? order<0 : a.date<b.date;
             });
-        for (unsigned i=0; i<progress->count; ++i) {
-            const auto &day=progress->days[i];
-            if (pending_from && day.date >= pending_from) continue;
-            if (!walk_day(day)) return false;
-        }
+        for (auto &i=cursor.index; i<progress->count; ++i)
+            if (!walk_day(progress->days[i])) return false;
     }
+    const auto pending_from = progress->pending_from;
     if (progress->full || pending_from) {
         Items<Name> sources;
-        if (!names(sd,OximetryCsv::Root,sources,true,O2Ring::valid_source)) return false;
-        for (size_t s=0; s<sources.count; ++s) {
+        if (!list_names(sources, saved ? &saved->sources : nullptr, [&] {
+            if (!names(sd,OximetryCsv::Root,sources,true,O2Ring::valid_source)) return false;
+            sort_names(sources);
+            return true;
+        })) return false;
+        for (auto &s=cursor.source; s<sources.count; ++s) {
             const auto source=sources.p[s].text;
             const std::string base=std::string(OximetryCsv::Root)+"/"+source;
             if (stop() || !recording_days_with_revisions(base,"",nullptr,[&](const char *date,uint32_t) {
                 Day day{};strcpy(day.source,source);day.date=strtoul(date,nullptr,10);
+                cursor.date=day.date;
                 return walk_day(day);
-            }, &sd, pending_from)) return false;
+            }, &sd, std::max(pending_from,cursor.date), saved ? &saved->calendar : nullptr)) return false;
+            cursor.date=0;
         }
     }
+    if (verify_remote) return !stop();
     const bool already_counted = check_only && !progress->full && progress->checkpoint.generation==progress->generation;
-    return !stop() && progress->finish(sd,account,already_counted,pending_from!=0);
+    return !stop() && progress->finish(sd,account,already_counted);
 }
 }

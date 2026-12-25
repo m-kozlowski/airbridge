@@ -118,6 +118,7 @@ SMB and SleepHQ export require SD support and a mounted card.
 |-----|---------|-------------|
 | `smb_enabled` | false | Enable SMB export |
 | `smb_auto_after_therapy` | true | Export mode: `true` for automatic, `false` for manual |
+| `smb_daily_verify` | false | In automatic mode, check the share daily and restore missing files |
 | `smb_endpoint` | *(empty)* | Destination in `//host/share/optional/path` form |
 | `smb_user` | *(empty)* | SMB username |
 | `smb_password` | *(empty)* | SMB password |

@@ -6,7 +6,6 @@
 #include "oxi_sources.h"
 
 namespace SleepHqOximetry {
-namespace {
 using ReportOximetry::Original;
 using OxiExport::File;
 using SdStorage::Session;
@@ -43,10 +42,13 @@ struct Folder {
 };
 
 struct Candidate : Original {
+    enum class Format { Previous, Preferred, Fallback, Done };
     File::Stamp stamp{};
     Journal prior{};
-    uint32_t index, period_ms = 0;
+    uint32_t index = 0, period_ms = 0;
     int64_t clock_offset = INT64_MIN;
+    Format format = Format::Previous;
+    bool opened = false;
     bool counterpart = false;
     bool reserved = false, checked = false;
     bool resume = false, published = false, confirmed = false, blocked = false, remember = false;
@@ -54,8 +56,8 @@ struct Candidate : Original {
     bool check_reservation(bool count_only, const CheckUpload &check_upload) {
         // A count cannot consult SleepHQ. Keep the pending import in the queue.
         if (!reserved || checked || count_only) return true;
-        checked = true;
-        return check_upload && check_upload(name, prior, reserved);
+        checked = check_upload && check_upload(name, prior, reserved);
+        return checked;
     }
     bool suppressed_by(const Candidate &other, bool counted = false) {
         if (!other.published || !overlaps(*this, other)) return false;
@@ -79,7 +81,9 @@ struct Candidate : Original {
 };
 
 struct Counted {
-    static constexpr unsigned Bytes = 4096;
+    // Leave room for the suspended inventory during an archive update.
+    // The existing scratch file covers ordinals beyond the first 8,192.
+    static constexpr unsigned Bytes = 1024;
     uint8_t bits[Bytes]{};
     uint32_t current = 0, pages = 1;
     bool dirty = false, spilled = false;
@@ -123,6 +127,7 @@ struct Receipts {
     } cache[4];
     bool prefer_bin;
     const Downloads &downloads;
+    ExportSync::LocalBudget *budget = nullptr;
     unsigned slot = 0;
 
     std::string relative(const Original &o) const { return std::string(o.source) + "/" + std::string(day(o)); }
@@ -139,9 +144,9 @@ struct Receipts {
         const auto receipt = OxiExport::read(sd, account + "/ox/" + path + ".done", saved, &records);
         if (receipt == OxiExport::Read::Error) return nullptr;
         auto &d = cache[slot++ % 4];
-        bool force=progress.full;
         OxiExport::Day candidate{}; strcpy(candidate.source,o.source);
         candidate.date=strtoul(std::string(day(o)).c_str(),nullptr,10);
+        bool force=progress.full || progress.in_range(candidate.date);
         for (unsigned i=0; i<progress.count; ++i) force |= progress.days[i]==candidate;
         d = {Folder(o), rev, !force && rev && receipt == OxiExport::Read::Ok && saved == rev};
         return &d;
@@ -169,6 +174,10 @@ struct Receipts {
         bool exists = false;
         if (!sd.run([&](fs::FS &fs) { exists = fs.exists(f.local.c_str()); return true; })) return false;
         if (!exists) return true;
+        // The catalog row paid for the first file. A second representation
+        // such as an old BIN beside a CSV needs its own allowance.
+        if (c.opened && budget && !budget->take()) return false;
+        c.opened = true;
         c.period_ms = 0;
         c.clock_offset = INT64_MIN;
         if (!OxiExport::inspect(sd, c.source, c.name, kind, true, f, c.published, &c.period_ms, &c.clock_offset)) return false;
@@ -188,21 +197,26 @@ struct Receipts {
     }
     bool inspect(Candidate &c) {
         using OxiExport::Kind;
+        using Format = Candidate::Format;
         if (c.live) return inspect_file(c, Kind::Csv, false);
 
         // A receipt for either representation covers the same original.
         char *extension = strrchr(c.name, '.') + 1;
-        if (!prefer_bin) strcpy(extension, "bin");
-        if (!inspect_file(c, prefer_bin ? Kind::Csv : Kind::Bin, true)) return false;
-        if (c.confirmed || (c.resume && c.published)) return true;
-        strcpy(extension, prefer_bin ? "bin" : "csv");
-        c.published = false;
-        if (!inspect_file(c, prefer_bin ? Kind::Bin : Kind::Csv, false)) return false;
-        if (prefer_bin && !c.published && !downloads(c.device)) {
-            strcpy(extension, "csv");
-            return inspect_file(c, Kind::Csv, false);
+        if (c.format == Format::Previous) {
+            if (!prefer_bin) strcpy(extension, "bin");
+            if (!inspect_file(c, prefer_bin ? Kind::Csv : Kind::Bin, true)) return false;
+            if (c.confirmed || (c.resume && c.published)) return true;
+            c.format = Format::Preferred;
         }
-        return true;
+        if (c.format == Format::Preferred) {
+            strcpy(extension, prefer_bin ? "bin" : "csv");
+            c.published = false;
+            if (!inspect_file(c, prefer_bin ? Kind::Bin : Kind::Csv, false)) return false;
+            if (!prefer_bin || c.published || downloads(c.device)) return true;
+            c.format = Format::Fallback;
+        }
+        strcpy(extension, "csv");
+        return inspect_file(c, Kind::Csv, false);
     }
     bool finish(const Day &d) const {
         if (!d.revision || d.clean) return true;
@@ -218,23 +232,75 @@ struct Receipts {
     }
 };
 
-struct CatalogWork { OxiDayRegistry::ExportCatalog catalog; Counted counted; OxiExport::Progress progress; };
-static_assert(sizeof(CatalogWork) < 17*1024);
+// Local slices retain the query position, never an SD session.
+// A network pause still saves only the current recording in Cursor.
+struct CatalogWork {
+    OxiDayRegistry::ExportCatalog catalog;
+    Counted counted;
+    OxiExport::Progress progress;
+    ExportRecords::Batch::Month month;
+    OxiDayRegistry::V6::RecordingRow key{}, before{};
+    OxiDayRegistry::V6::UtcIndex::Cursor utc{};
+    unsigned change = 0, before_index = 0, ordinal = 0, skip = 0;
+    Candidate candidate{}, peer{};
+    bool restore = false, visiting = false, charged = false;
+    Receipts::Day folder;
+    unsigned date_index = 0;
+    bool complete = true, selected = false, ambiguous = false;
+    time_t deadline = 0;
+};
+
+void Cursor::Free::operator()(CatalogWork *work) const {
+    work->~CatalogWork();
+    aircannect::Memory::free(work);
+}
+
+namespace {
+constexpr size_t CountBytes = ExportSync::LocalBudget::InventoryBytes;
+static_assert(sizeof(CatalogWork) + OxiExport::Progress::Days * sizeof(OxiExport::Day) < CountBytes);
 
 bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry::Identity id,
                   std::string_view pref, const char *from, const char *to, bool count_only,
                   const Visit &visit, const Stop &stop, const Stop &stale,
                   const Downloads &downloads, time_t now, time_t &deadline, bool prefer_bin, uint32_t download_policy,
-                  const CheckUpload &check_upload) {
+                  const CheckUpload &check_upload, Cursor *resume, uint32_t files, ExportSync::LocalBudget *budget) {
     using Catalog = OxiDayRegistry::ExportCatalog;
     using Lookup = Catalog::Lookup;
     using namespace OxiDayRegistry::V6;
     deadline = 0;
     if (pref.empty()) return true;
-    auto *mem = aircannect::Memory::alloc_large(sizeof(CatalogWork), false);
-    if (!mem) return false;
-    const auto destroy=[](CatalogWork *p) { p->~CatalogWork(); aircannect::Memory::free(p); };
-    std::unique_ptr<CatalogWork, decltype(destroy)> work(new(mem) CatalogWork{},destroy);
+    // Only a deferred remote operation needs a copy outside CatalogWork.
+    // Reserve it before the first upload can change the remote account.
+    if (resume && !count_only && !resume->checkpoint) {
+        auto *memory = aircannect::Memory::alloc_large(sizeof(Cursor::Checkpoint), false);
+        if (!memory) return false;
+        resume->checkpoint.reset(new (memory) Cursor::Checkpoint{});
+    }
+    std::unique_ptr<CatalogWork, Cursor::Free> work;
+    if (resume && resume->local && resume->archive == id.id &&
+        resume->version == id.version && resume->files == files)
+        work = std::move(resume->local);
+    if (resume) resume->local.reset();
+    const bool continuing = bool(work);
+    if (!work) {
+        auto *mem = aircannect::Memory::alloc_large(sizeof(CatalogWork), false);
+        if (!mem) return false;
+        work.reset(new(mem) CatalogWork{});
+    }
+    const auto suspend = [&] {
+        if (stale()) { budget->more = false; return false; }
+        // Leave room for the archive writer when retaining a receipt bank
+        // or expanding the list of changed dates across a handoff.
+        if (work->month.rows || work->progress.view || work->progress.days)
+            work->catalog.release_pages(work->utc);
+        resume->archive = id.id;
+        resume->version = id.version;
+        resume->files = files;
+        work->deadline = deadline;
+        resume->local = std::move(work);
+        return false;
+    };
+    deadline = work->deadline;
     auto &catalog = work->catalog;
     auto &progress=work->progress;
     auto policy=crc32_ieee_initial();
@@ -248,41 +314,63 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         policy = crc32_ieee_update(policy, &format, 1);
         policy = crc32_ieee_update(policy, reinterpret_cast<const uint8_t *>(&download_policy), sizeof(download_policy));
     }
-    progress.begin(sd,account,crc32_ieee_finish(policy));
-    if (!progress.full && !progress.count) return !stop();
-    if (!catalog.open(sd,id)) return false;
-    if (!progress.full) {
-        for (unsigned i=0; i<progress.view->changes.count && !progress.full; ++i) {
-            const auto &e=progress.view->changes.entries[i];
-            if (e.generation<=progress.checkpoint.generation || e.to<=e.from) continue;
-            UtcIndex::Cursor cursor{};
-            for (;;) {
-                if (stop()) return false;
-                Original other{}; uint32_t token;
-                const auto hit=catalog.overlap(sd,cursor,e.from,e.to,other,token);
-                if (hit==Lookup::Error) return false;
-                if (hit==Lookup::Missing) break;
-                OxiExport::Day d{}; strcpy(d.source,other.source);
-                d.date=strtoul(std::string(day(other)).c_str(),nullptr,10);
-                progress.add(d);
-                if (progress.full) break;
+    const auto policy_key = crc32_ieee_finish(policy);
+    if (continuing && progress.checkpoint.policy != policy_key) return false;
+    if (!continuing) {
+        // A date repair has no evidence about the rest of the account.
+        // Neither restrict it to the saved dates nor replace their checkpoint.
+        if (*from) progress.checkpoint.policy = policy_key;
+        else progress.begin(sd,account,policy_key);
+        if (!progress.full && !progress.count && !progress.pending_from) return !stop();
+        // A newly resolved source can select older recordings, too.
+        if (pref != "auto" && !*progress.checkpoint.device) progress.full = true;
+        if (!catalog.open(sd,id)) return false;
+        // A count during a network wait can replace the pending dates
+        // even for the same archive. The saved ordinal belongs to the
+        // original checkpoint, whose CRC stays intact until finish().
+        work->restore = resume && resume->archive == id.id && resume->version == id.version &&
+            resume->files == files && resume->generation == progress.generation &&
+            resume->checkpoint && resume->checkpoint->policy == policy_key &&
+            (progress.full || resume->checkpoint->crc == progress.checkpoint.crc);
+    }
+    if (progress.view) {
+        if (!progress.full) {
+            for (auto &i=work->change; i<progress.view->changes.count && !progress.full; ++i) {
+                const auto &e=progress.view->changes.entries[i];
+                if (e.generation<=progress.checkpoint.generation || e.to<=e.from) continue;
+                for (;;) {
+                    if (stop()) return false;
+                    if (resume && budget && !budget->take()) return suspend();
+                    Original other{}; uint32_t token;
+                    const auto hit=catalog.overlap(sd,work->utc,e.from,e.to,other,token);
+                    if (hit==Lookup::Error) return false;
+                    if (hit==Lookup::Missing) break;
+                    OxiExport::Day d{}; strcpy(d.source,other.source);
+                    d.date=strtoul(std::string(day(other)).c_str(),nullptr,10);
+                    progress.add(d);
+                    if (progress.full) break;
+                }
+                work->utc = {};
+            }
+            if (progress.count > 1) {
+                std::sort(progress.days,progress.days+progress.count,[](const auto &a,const auto &b) {
+                    const auto order=strcmp(a.source,b.source);
+                    return order ? order<0 : a.date>b.date;
+                });
             }
         }
-        std::sort(progress.days,progress.days+progress.count,[](const auto &a,const auto &b) {
-            const auto order=strcmp(a.source,b.source);
-            return order ? order<0 : a.date>b.date;
-        });
+        progress.release_changes();
     }
-    progress.release_changes();
-    char selected[sizeof(Original::device)]{};
-    if (pref != "auto" && !progress.full && *progress.checkpoint.device)
-        strlcpy(selected,progress.checkpoint.device,sizeof(selected));
-    else if (pref != "auto") {
-        bool ambiguous = false;
-        RecordingRow key{};
+    auto &selected = progress.checkpoint.device;
+    auto &key = work->key;
+    const bool restoring = !work->selected && work->restore && resume->full == progress.full;
+    if (!work->selected) work->restore = restoring;
+    if (!restoring && !work->selected && pref != "auto" && (continuing || progress.full || !*selected)) {
+        auto &ambiguous = work->ambiguous;
         for (;;) {
             Original o;
             if (stop()) return false;
+            if (resume && budget && !budget->take()) return suspend();
             const auto got = catalog.after(sd,key,o);
             if (got == Lookup::Error) return false;
             if (got == Lookup::Missing) break;
@@ -292,74 +380,160 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
             strlcpy(selected,o.device,sizeof(selected));
             if (exact) { ambiguous = false; break; }
         }
-        if (ambiguous || !*selected) return !stop();
+        if (ambiguous || !*selected) {
+            *selected = 0;
+            return !stop() && progress.finish(sd, account, false);
+        }
     }
-    strlcpy(progress.checkpoint.device,selected,sizeof(progress.checkpoint.device));
-    ExportRecords::Batch records(sd);
-    Receipts receipts{sd,account,progress,records,{},prefer_bin,downloads};
-    Receipts::Day folder;
-    bool complete = true;
+    if (!work->selected) key = {};
+    work->selected = true;
+    const auto available = CountBytes - sizeof(CatalogWork) - progress.count * sizeof(OxiExport::Day);
+    ExportRecords::Batch records(sd, count_only ? &work->month : nullptr, available);
+    Receipts receipts{sd,account,progress,records,{},prefer_bin,downloads,resume ? budget : nullptr};
+    auto check = [&](Candidate &item) {
+        if (item.reserved && !item.checked && !count_only && !records.finish()) return false;
+        return item.check_reservation(count_only, check_upload);
+    };
+    auto &folder = work->folder;
+    auto &complete = work->complete;
+    const auto pending = [&] {
+        OxiExport::Day d{};
+        strcpy(d.source,folder.f.source);
+        d.date=strtoul(folder.f.date,nullptr,10);
+        progress.pending(d);
+    };
     auto finish = [&] {
         if (!*folder.f.source) return true;
-        if (!complete) {
-            OxiExport::Day d{}; strcpy(d.source,folder.f.source); d.date=strtoul(folder.f.date,nullptr,10);
-            progress.pending(d);
-        }
         return (count_only || !complete || receipts.finish(folder)) && records.finish();
     };
-    unsigned date_index=0;
-    RecordingRow key{};
+    auto &date_index = work->date_index;
+    if (resume) resume->restored = continuing || restoring;
+    if (restoring) {
+        key = resume->before;
+        progress.checkpoint = *resume->checkpoint;
+        date_index = resume->date_index;
+        complete = resume->complete;
+    }
+    if (resume) resume->archive = 0;
     const uint32_t first = *from ? strtoul(from,nullptr,10) : 0;
     const uint32_t last = *from ? strtoul(to,nullptr,10) : UINT32_MAX;
+    auto &c = work->candidate;
+    auto &visiting = work->visiting;
+    auto &ordinal = work->ordinal;
+    const auto take = [&] { return !resume || !budget || budget->take(); };
     const bool ok = [&] {
-        for (;;) {
+        for (;; c = {}) {
             if (stop()) return false;
-            Candidate c{};
-            auto got=Lookup::Missing;
-            if (progress.full) got=catalog.after(sd,key,c,first,last);
-            else while (date_index<progress.count) {
-                const auto &d=progress.days[date_index];
-                if (d.date>=first && d.date<=last) got=catalog.in_day(sd,d,key,c);
-                if (got!=Lookup::Missing) break;
-                ++date_index; key={};
+            if (!*c.source) {
+                if (!take()) return false;
+                work->before = key;
+                work->before_index = date_index;
+                auto got = Lookup::Missing;
+                // Keep the full walk's overlap precedence. For each source,
+                // visit the recent range before its older individual dates.
+                const auto *older = date_index < progress.count ? &progress.days[date_index] : nullptr;
+                if (progress.full) got = catalog.after(sd,key,c,first,last);
+                else if (progress.pending_from)
+                    got = catalog.after(sd,key,c,progress.pending_from,UINT32_MAX,older ? older->source : nullptr);
+                if (got == Lookup::Missing && older) {
+                    got = catalog.in_day(sd,*older,key,c);
+                    if (got == Lookup::Missing) {
+                        ++date_index;
+                        continue;
+                    }
+                }
+                if (got == Lookup::Missing) return finish();
+                if (got != Lookup::Found) return false;
+                if (!folder.f.matches(c)) {
+                    if (!finish()) return false;
+                    if (*folder.f.source) complete = true;
+                    folder = {}; folder.f = Folder(c);
+                }
+                if (*selected && strcmp(selected,c.device)) { complete = false; continue; }
             }
-            if (got == Lookup::Missing) return finish();
-            if (got != Lookup::Found) return false;
-            if (!folder.f.matches(c)) {
-                if (!finish()) return false;
-                folder = {}; folder.f = Folder(c); complete = true;
+            if (c.format != Candidate::Format::Done) {
+                const auto *d = receipts.lookup(c);
+                if (!d || !receipts.inspect(c)) return false;
+                folder = *d;
+                c.format = Candidate::Format::Done;
+                work->utc = {};
+                work->peer = {};
+                work->charged = false;
+                ordinal = work->skip = 0;
+                visiting = false;
+                if (work->restore) {
+                    work->restore = false;
+                    visiting = resume->visiting;
+                    work->skip = resume->overlap;
+                    c.checked = resume->checked;
+                    if (c.checked) c.reserved = resume->reserved;
+                    c.counterpart = resume->counterpart;
+                    c.remember = resume->remember;
+                }
             }
-            if (*selected && strcmp(selected,c.device)) { complete = false; continue; }
-            const auto *d = receipts.lookup(c);
-            if (!d || !receipts.inspect(c)) return false;
-            folder = *d;
+            auto defer = [&](bool upload) {
+                if (resume && resume->checkpoint && !stale() && (!sd.valid() || records.finish())) {
+                    resume->before = work->before;
+                    resume->date_index = work->before_index;
+                    resume->complete = complete;
+                    *resume->checkpoint = progress.checkpoint;
+                    resume->full = progress.full;
+                    resume->generation = progress.generation;
+                    resume->archive = id.id;
+                    resume->version = id.version;
+                    resume->files = files;
+                    resume->overlap = ordinal;
+                    resume->checked = c.checked;
+                    resume->reserved = c.reserved;
+                    resume->counterpart = c.counterpart;
+                    resume->remember = c.remember;
+                    resume->visiting = upload;
+                }
+                return false;
+            };
             // A late BIN changes the registry, and disabling downloads changes the policy key.
             // Neither case needs a permanent pending entry for the live CSV.
-            if (prefer_bin && c.live && downloads(c.device)) {
-                if (!c.check_reservation(count_only, check_upload)) return false;
+            if (!visiting && prefer_bin && c.live && downloads(c.device)) {
+                if (!check(c)) return defer(false);
                 if (!c.reserved) continue;
             }
             if (c.pending()) {
-                UtcIndex::Cursor cursor{};
                 const auto own = key.refs.address / 3;
-                for (;;) {
+                auto &other = work->peer;
+                auto &token = other.index;
+                // Local handoffs retain the UTC page and its exact position.
+                // A network wait retains just the ordinal and reopens the archive.
+                for (; !visiting; other = {}, work->charged = false) {
                     if (stop()) return false;
-                    Candidate other{};
-                    uint32_t token;
-                    const auto hit = catalog.overlap(sd,cursor,c.start,c.end,other,token);
-                    if (hit == Lookup::Missing) break;
-                    if (hit != Lookup::Found) return false;
-                    if (token == own || !overlaps(c,other)) continue;
+                    if (!*other.source) {
+                        const auto hit = catalog.overlap(sd,work->utc,c.start,c.end,other,token);
+                        if (hit == Lookup::Missing) break;
+                        if (hit != Lookup::Found) return false;
+                    }
+                    if (token == own) continue;
+                    if (!work->charged && !take()) return false;
+                    work->charged = true;
+                    if (!overlaps(c,other)) continue;
+                    if (ordinal < work->skip) { ++ordinal; continue; }
                     bool simulated = false;
                     if (!receipts.inspect(other) ||
                         (count_only && !work->counted.mark(sd,token,false,simulated,stop))) return false;
                     if (other.pending() && !simulated &&
-                        (!c.check_reservation(count_only, check_upload) ||
-                         !other.check_reservation(count_only, check_upload))) return false;
-                    if (c.suppressed_by(other,simulated)) { c.blocked = true; break; }
+                        (!check(c) || !check(other))) return defer(false);
+                    if (c.suppressed_by(other,simulated)) {
+                        // A simulated or in-flight import can still fall through.
+                        // Permanent precedence changes with the archive or policy.
+                        if (simulated || other.reserved) pending();
+                        c.blocked = true;
+                        break;
+                    }
+                    ++ordinal;
                     c.remember |= other.published && !other.confirmed;
                 }
-                if (c.pending() && !c.reserved && !prefer_bin && c.wait_for_noon(downloads, now, deadline)) c.blocked = true;
+                if (!visiting && c.pending() && !c.reserved && !prefer_bin && c.wait_for_noon(downloads, now, deadline)) {
+                    pending();
+                    c.blocked = true;
+                }
                 if (c.pending()) {
                     auto f = receipts.file(c);
                     if (!count_only && strcmp(c.device, "udp")) {
@@ -368,29 +542,41 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                         if (c.clock_offset != INT64_MIN) f.csv_local_start = c.start / 1000 + c.clock_offset;
                     }
                     if (stop()) return false;
+                    if (!count_only && !records.finish()) return false;
                     const auto result = visit(f);
                     if (result == VisitResult::Error || stale()) return false;
+                    if (result == VisitResult::Deferred) return defer(true);
                     if (result == VisitResult::Rejected) {
+                        pending();
                         complete = false;
                         continue;
                     }
                     if (!count_only && !receipts.acknowledge(f)) return false;
+                    if (count_only) pending();
                     if (count_only && c.remember && !work->counted.mark(sd,own,true,c.confirmed,stop)) return false;
                     c.confirmed = true;
                 }
             }
+            if (!c.published) pending();
             complete &= c.confirmed;
         }
     }();
+    if (resume && budget && budget->more) {
+        if (records.finish()) return suspend();
+        budget->more = false;
+        return false;
+    }
     if (work->counted.spilled && !OxiDayRegistry::clear_count_scratch(sd)) return false;
-    return ok && !stop() && progress.finish(sd,account,count_only);
+    const bool unchanged = count_only && !progress.full && progress.checkpoint.generation == progress.generation;
+    return ok && !stop() && progress.finish(sd,account,unchanged);
 }
 }
 
 bool sync(const SdStorage::Session &sd, const std::string &account, std::string_view preference,
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
           const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin, uint32_t download_policy,
-          const CheckUpload &check_upload) {
+          const CheckUpload &check_upload, Cursor *resume, ExportSync::LocalBudget *budget) {
+    if (resume) resume->restored = false;
     const auto archive = ReportOximetry::export_identity();
     ready = archive.id != 0;
     if (!ready) return false;
@@ -402,7 +588,7 @@ bool sync(const SdStorage::Session &sd, const std::string &account, std::string_
     };
     const auto interrupted = [&] { return stop() || stale(); };
     return sync_catalog(sd,account,archive,preference,from,to,count_only,visit,interrupted,stale,
-                        downloads,now,deadline,prefer_bin,download_policy,check_upload);
+                        downloads,now,deadline,prefer_bin,download_policy,check_upload,resume,files,budget);
 }
 }
 #endif

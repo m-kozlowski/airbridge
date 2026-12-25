@@ -63,6 +63,7 @@ struct AirBridgeConfig {
 
     bool        smb_enabled;
     bool        smb_auto_after_therapy;
+    bool        smb_daily_verify;
     String      smb_endpoint;       // //host/share/optional/path
     String      smb_user;
     String      smb_password;
@@ -79,7 +80,7 @@ struct AirBridgeConfig {
 
 namespace Config {
     enum class Section : uint8_t {
-        All, Network, Access, Time, Oximetry, Uart, Smb, SleepHq, Updates, Logging, Vpn
+        All, Network, Access, Time, Oximetry, Uart, Smb, SleepHq, Updates, Logging, Vpn, Count
     };
 
     void init();
@@ -87,6 +88,7 @@ namespace Config {
     bool save(const char **error = nullptr);
     bool migrate_update_url(const char *from, const char *to);
     uint32_t revision(Section section = Section::All);
+    uint32_t selection_revision(Section section);
     void reset_defaults();
 
     bool onboarding_complete();

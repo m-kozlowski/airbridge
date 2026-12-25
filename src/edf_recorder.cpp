@@ -39,6 +39,7 @@
 #include "edf_catalog.h"
 #include "edf_source_observations.h"
 #include "export_sync.h"
+#include "local_work.h"
 #include "live_stream.h"
 #include "memory_manager.h"
 #include "oxi_arbiter.h"
@@ -180,11 +181,6 @@ static uint32_t synced_str_generation = 0;
 static uint32_t synced_files_revision = 0;
 static uint16_t synced_saved_day = 0;
 static bool have_synced_generation = false;
-// Only the recorder reads the entry. A routine STR update does not
-// reserve priority over history while the recorder checks other dates.
-enum class SummaryExport : uint8_t { None, Closed, Updated };
-static std::atomic<SummaryExport> summary_export{SummaryExport::None};
-static EdfCatalog::Entry summary_export_entry = {};
 static char pending_cursor[16] = {};
 static StreamSchema stream_schemas[STREAM_COUNT];
 static LiveStream::internal_handle_t stream_leases[STREAM_COUNT];
@@ -201,6 +197,8 @@ static uint8_t *header_buffer = nullptr;
 static size_t header_capacity = 0;
 
 static uint32_t segment_duration_ms = 0;
+// Recorder task only. The session still owns the UART leases and SD reservation.
+static bool waiting_for_day = false;
 static Air10Clock::Anchor session_clock;
 static WiFiSetup::WallTime session_esp_start{};
 static Air10Clock::PhaseAnchor session_phase;
@@ -247,8 +245,7 @@ struct PldRow {
 };
 static_assert(sizeof(PldRow) <= RAW_PAYLOAD_MAX, "PLD result fits the recorder queue");
 
-// The recorder publishes this axis before starting acquisition. Only the
-// sampler advances it across noon, even if closing the old files takes time.
+// The recorder sets a new axis before starting acquisition for each segment.
 static uint32_t pld_origin, pld_duration;
 static bool pld_running, pld_has_pbt;
 static TaskHandle_t pld_task_handle;
@@ -286,9 +283,14 @@ static void post_error(const char *message) {
               message ? message : "post-processing error");
 }
 
+static bool routine_str_paused() {
+    return TaskCoordination::runtime.snapshot().at(millis()).tasks.maintenance_paused() ||
+        Air10Clock::background_work_pending() || Air10Stream::requested_pending();
+}
+
 static bool post_processing_cancelled() {
     const bool cancelled = !SdStorage::local_access_allowed() || !AirSenseState::device_standby() ||
-           (routine_processing && (Air10Clock::background_work_pending() || Air10Stream::requested_pending())) ||
+           (routine_processing && routine_str_paused()) ||
            __atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) ||
            __atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE);
     post_processing_yielded |= cancelled;
@@ -2074,21 +2076,33 @@ static bool audit_catalog_entry(const char *day, const char *directory,
 static void check_closed_session(const EdfCatalog::Entry &entry) {
     const auto parent = audit.cursor.parent;
     uint16_t day;
-    if (!segment_state.audit && parent && !audit.days && parse_therapy_day(entry.therapy_day, day) &&
-        EdfCatalog::Sources::resume_append(entry, day) &&
-        push_item(audit.days, entry.therapy_day, 0, true)) {
-        audit.full_listing = false;
-        audit.sources_started = audit.root_done = true;
-        audit.listed = audit.sources_finished = false;
-        audit.summary = {};
-        audit.summary.found_days = 1;
-        audit.cursor.reset();
-        audit.cursor.parent = parent;
-        snprintf(audit.dir, sizeof(audit.dir), "/DATALOG/%.8s", entry.therapy_day);
-        segment_state.audit = true;
-    } else {
+    if (!parent || (segment_state.audit && audit.full_listing) || audit.partials || audit.sessions ||
+        audit.maintenance != CatalogAudit::Maintenance::None || !parse_therapy_day(entry.therapy_day, day) ||
+        !EdfCatalog::Sources::resume_append(entry, day)) {
         EdfCatalog::Sources::invalidate();
+        return;
     }
+    // A recording invalidates the FAT cursor, not the other pending days.
+    // Restart the interrupted directory with an empty observation batch.
+    if (!segment_state.audit) audit.summary = {};
+    auto **link = &audit.days;
+    while (*link && strcmp((*link)->name, entry.therapy_day)) link = &(*link)->next;
+    if (!*link) {
+        if (!push_item(*link, entry.therapy_day, 0, true)) {
+            EdfCatalog::Sources::invalidate();
+            return;
+        }
+        ++audit.summary.found_days;
+    }
+    audit.full_listing = false;
+    audit.sources_started = audit.root_done = true;
+    audit.listed = audit.sources_finished = audit.import_checked = audit.source_more = false;
+    audit.source_at = audit.observation_count = 0;
+    audit.source_after[0] = 0;
+    audit.cursor.reset();
+    audit.cursor.parent = parent;
+    snprintf(audit.dir, sizeof(audit.dir), "/DATALOG/%.8s", audit.days->name);
+    segment_state.audit = true;
 }
 
 static bool observe_source(const SdStorage::Reader::Entry &entry) {
@@ -2169,7 +2183,8 @@ static bool audit_item(const SdStorage::Reader::Entry &entry) {
 }
 
 static bool audit_can_continue() {
-    return !EdfCatalog::Sources::remainder_paused() && AirSenseState::local_background_allowed() && SdStorage::local_access_allowed() &&
+    return TaskCoordination::local_scan() == TaskCoordination::Scan::Ready &&
+        !EdfCatalog::Sources::remainder_paused() &&
         !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
         !uxQueueMessagesWaiting(raw_queue) && !uxQueueMessagesWaiting(control_queue);
@@ -2393,7 +2408,12 @@ static void reconcile_in_standby() {
         segment_state.audit = true;
     }
     if (!audit_can_continue()) {
-        if (audit.maintenance != CatalogAudit::Maintenance::None) SdStorage::cancel_acquire();
+        if (audit.maintenance != CatalogAudit::Maintenance::None) {
+            // Leave STR free to reserve the card after recording. The cursor
+            // still points at the observation or final commit to retry.
+            SdStorage::cancel_acquire();
+            audit.maintenance = CatalogAudit::Maintenance::None;
+        }
         end_audit_read();
         return;
     }
@@ -3022,13 +3042,8 @@ static void sample_pld() {
     if (!__atomic_load_n(&pld_running, __ATOMIC_ACQUIRE) ||
         !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)) return;
     const uint32_t started_ms = millis();
-    if (started_ms - pld_origin >= pld_duration) {
-        pld_origin += pld_duration;
-        pld_duration = 86400000;
-        pbt_sample_count = pbt_next_sample = 0;
-        last_pld_slot = UINT32_MAX;
-    }
     const uint32_t elapsed = started_ms - pld_origin;
+    if (elapsed >= pld_duration) return;
     // A short previous burst does not predict the next 40/80 ms response mix.
     // Use the full acquisition window without moving the EDF target.
     const uint32_t lead_ms = PLD_SAMPLE_WINDOW_MS;
@@ -3349,14 +3364,15 @@ static bool frame_sink(const qframe_t *frame, void *) {
 static void pld_task(void *) {
     for (;;) {
         sample_pld();
+        const uint32_t elapsed = millis() - pld_origin;
         const uint32_t next = last_pld_slot == UINT32_MAX ? 1 : last_pld_slot + 1;
         const uint32_t target = next * 2000;
-        const uint32_t due = pld_origin + (target >= pld_duration
-            ? pld_duration : target - PLD_SAMPLE_WINDOW_MS);
-        const int32_t wait = int32_t(due - millis());
-        const TickType_t ticks = wait > 0 ? pdMS_TO_TICKS(wait) : 1;
-        const TickType_t delay = __atomic_load_n(&pld_running, __ATOMIC_ACQUIRE)
-            ? std::max<TickType_t>(1, ticks) : portMAX_DELAY;
+        TickType_t delay = portMAX_DELAY;
+        if (target < pld_duration && elapsed < pld_duration &&
+            __atomic_load_n(&pld_running, __ATOMIC_ACQUIRE)) {
+            const uint32_t due = target - PLD_SAMPLE_WINDOW_MS;
+            delay = due > elapsed ? std::max<TickType_t>(1, pdMS_TO_TICKS(due - elapsed)) : 1;
+        }
         if (ulTaskNotifyTake(pdTRUE, delay)) break;
     }
     xSemaphoreGive(pld_done);
@@ -3371,7 +3387,7 @@ static void start_pld() {
     portENTER_CRITICAL(&pbt_mux);
     pbt_consumed = pbt_written;
     portEXIT_CRITICAL(&pbt_mux);
-    __atomic_store_n(&pld_has_pbt, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&pld_has_pbt, stream_leases[3] >= 0, __ATOMIC_RELEASE);
     if (!pld_done) pld_done = xSemaphoreCreateBinaryStatic(&pld_done_storage);
     for (const auto cap : {MALLOC_CAP_SPIRAM, MALLOC_CAP_INTERNAL}) {
         if (xTaskCreatePinnedToCoreWithCaps(pld_task, "edf_pld", 4096, nullptr, 3,
@@ -3632,14 +3648,14 @@ static bool begin_segment_files(const Air10Edf::Schema &brp_schema,
     return false;
 }
 
-static void reset_session_state(bool rollover = false) {
+static void reset_session_state() {
     segment_duration_ms = Air10Clock::milliseconds_to_noon(session_clock.native_start);
     wave_clock = {};
     brh_sample_count = 0;
     brh_next_sample = 0;
     mkp_count = mkp_next = 0;
     last_oxi_slot = UINT32_MAX;
-    if (!rollover) xQueueReset(raw_queue);
+    xQueueReset(raw_queue);
 }
 
 static EdfCatalog::SessionMetadata session_metadata(uint8_t finalized_mask = 0) {
@@ -3682,10 +3698,12 @@ static EdfCatalog::SessionMetadata session_metadata(uint8_t finalized_mask = 0) 
     return metadata;
 }
 
-static void start_session(const ControlEvent &event) {
+static void start_session(const ControlEvent &event, bool rollover = false) {
     __atomic_store_n(&therapy_start_pending, false, __ATOMIC_RELEASE);
+    if (rollover ? !waiting_for_day : status.active) return;
     next_start_ms = millis() + 5000;
-    if (!SdStorage::local_access_allowed() || status.active || !storage_ready || !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) ||
+    if (!SdStorage::local_access_allowed() || !storage_ready ||
+        !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) ||
         Arbiter::get_state() != SYS_THERAPY || AirSenseState::rop() != 1) return;
     portENTER_CRITICAL(&status_mux);
     const uint32_t mask_on_ms = therapy_on_capture_ms;
@@ -3697,7 +3715,15 @@ static void start_session(const ControlEvent &event) {
     status.last_error[0] = 0;
     portEXIT_CRITICAL(&status_mux);
     uint32_t started = millis();
-    if (!make_paths_and_metadata(event, mid, vid)) return;
+    if (rollover) {
+        // Keep the original civil/monotonic mapping. Start all channels at
+        // the second of the confirmed ZLE, even when it is several seconds late.
+        const uint32_t seconds = relative_ms(event.captured_ms) / 1000;
+        session_clock.captured_ms += seconds * 1000;
+        session_clock.native_start += seconds;
+        session_native_day = Air10Clock::therapy_day(session_clock.native_start);
+    }
+    if (!make_paths_and_metadata(event, mid, vid, rollover)) return;
     trace_recorder_step(started, "session_clock", false, SESSION_WARN_MS);
     const StreamSchema *tce_schema = find_schema("TCE");
     const bool tcv = tce_schema && schema_has_field(*tce_schema, "TCV");
@@ -3715,14 +3741,17 @@ static void start_session(const ControlEvent &event) {
     if (start_current) status.raw_dropped = status.decode_errors = 0;
     portEXIT_CRITICAL(&status_mux);
     if (!start_current) return;
+    // At noon the streams are already subscribed. Queue the new segment's
+    // frames while the SD worker creates its files.
+    if (rollover) capture_active = true;
     start_pld();
-    if (!SdStorage::acquire(session_native_day)) {
+    if (!rollover && !SdStorage::acquire(session_native_day)) {
         stop_pld();
         if (SdStorage::local_access_allowed()) status_error("storage busy at recording start");
         return;
     }
     recording_storage_owned = true;
-    if (!acquire_streams()) {
+    if (!rollover && !acquire_streams()) {
         release_streams();
         status_error("TCE subscription failed");
         recording_storage_owned = false;
@@ -3730,24 +3759,26 @@ static void start_session(const ControlEvent &event) {
         return;
     }
     trace_recorder_step(started, "card_and_streams", false, SESSION_WARN_MS);
-    if (!begin_segment_files(brp_layout, pld_layout)) {
-        status_error("session buffer or file initialization failed");
-        release_streams();
-        recording_storage_owned = false;
-        SdStorage::release();
-        return;
-    }
-
+    const bool opened = begin_segment_files(brp_layout, pld_layout);
+    if (!opened) status_error("session buffer or file initialization failed");
     trace_recorder_step(started, "segment_files", false, SESSION_WARN_MS);
     portENTER_CRITICAL(&status_mux);
     const bool same_therapy = mask_on_ms == therapy_on_capture_ms;
     portEXIT_CRITICAL(&status_mux);
-    if (!same_therapy || !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) ||
+    if (!opened || !same_therapy || !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE) ||
         Arbiter::get_state() != SYS_THERAPY || AirSenseState::rop() != 1) {
-        release_streams();
-        abandon_segment();
-        recording_storage_owned = false;
-        SdStorage::release();
+        capture_active = false;
+        if (rollover) {
+            // The session still owns both resources. Its stop releases them once.
+            request_stop();
+        } else {
+            release_streams();
+        }
+        if (opened) abandon_segment();
+        if (!rollover) {
+            recording_storage_owned = false;
+            SdStorage::release();
+        }
         return;
     }
 
@@ -3765,11 +3796,16 @@ static void start_session(const ControlEvent &event) {
     status.csl_records = 1;
     portEXIT_CRITICAL(&status_mux);
 
+    waiting_for_day = false;
+    if (!rollover) {
+        TaskCoordination::runtime.recording(true);
+        ExportSync::recording_started();
+    }
     capture_active = true;
     OxiLive::start_segment(session_clock.captured_ms, session_clock.native_start, session_esp_start);
     EdfCatalog::publish_session(session_metadata());
     Log::logf(CAT_EDF, LOG_INFO,
-              "recording %s/%s MID=%u VID=%u\n",
+              "%s %s/%s MID=%u VID=%u\n", rollover ? "noon rollover" : "recording",
               status.therapy_day, status.file_prefix, mid, vid);
 }
 
@@ -3820,9 +3856,8 @@ static void close_segment(uint32_t captured_ms) {
     if (!complete) published.end_seconds = 0;
     EdfCatalog::publish_session(published);
     if (complete) {
-        summary_export_entry = catalog_entry;
-        summary_export = SummaryExport::Closed;
         EdfReport::session_closed(session_native_day);
+        ExportSync::recording_closed(catalog_entry);
     } else storage_ready = false;
     const bool gaps = finished.raw_dropped || finished.decode_errors || finished.sequence_gaps;
     Log::logf(CAT_EDF, !complete ? LOG_ERROR : gaps ? LOG_WARN : LOG_INFO,
@@ -3836,53 +3871,37 @@ static void close_segment(uint32_t captured_ms) {
 }
 
 static bool advance_segment(uint32_t captured_ms) {
+    if (waiting_for_day) return false;
     if (int32_t(captured_ms - session_clock.captured_ms) < 0) return true;
     if (relative_ms(captured_ms) < segment_duration_ms) return true;
 
+    // A stop can arrive while the writer waits for a frame. Let stop_session
+    // close at the earlier of that timestamp and noon, also during its drain.
+    if (!capture_active || !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)) return false;
+    capture_active = false;
+    stop_pld();
     const uint32_t boundary = session_clock.captured_ms + segment_duration_ms;
-    const uint32_t seconds = segment_duration_ms / 1000;
     close_segment(boundary);
     OxiLive::end_segment(boundary);
-    session_clock.native_start += seconds;
-    session_clock.captured_ms = boundary;
-    session_native_day = Air10Clock::therapy_day(session_clock.native_start);
-    ControlEvent event = {ControlKind::Start, boundary};
-    uint16_t mid = recording_identity.mid, vid = recording_identity.vid;
-    const StreamSchema *schema = find_schema("TCE");
-    const bool tcv = schema && schema_has_field(*schema, "TCV");
-    const bool opened = !segment_state.prefix[0] && make_paths_and_metadata(event, mid, vid, true) &&
-        begin_segment_files(Air10Edf::brp_schema(tcv), pld_layout);
-    if (!opened) {
-        capture_active = false;
-        release_streams();
-        portENTER_CRITICAL(&status_mux);
-        status.active = false;
-        portEXIT_CRITICAL(&status_mux);
-        if (recording_storage_owned) SdStorage::release();
-        recording_storage_owned = false;
-        status_error("noon segment initialization failed");
-        return false;
-    }
-    reset_session_state(true);
-    OxiLive::start_segment(boundary, session_clock.native_start, session_esp_start);
-    EdfCatalog::publish_session(session_metadata());
-    Log::logf(CAT_EDF, LOG_INFO, "noon rollover %s/%s\n",
-              status.therapy_day, status.file_prefix);
-    return true;
+    waiting_for_day = true;
+    next_recording_state_ms = 0;
+    if (segment_state.prefix[0]) request_stop();  // Keep the failed close for recovery.
+    return false;
 }
 
 static void stop_session(const ControlEvent &event) {
     if (!status.active) return;
     uint32_t started = millis();
     capture_active = false;
-    release_streams(&event);
+    release_streams(waiting_for_day ? nullptr : &event);
     trace_recorder_step(started, "release_streams", true);
-    if (status.active) {
-        // Do not create an empty next-day segment for a stop exactly at noon.
-        if (relative_ms(event.captured_ms) > segment_duration_ms)
-            (void)advance_segment(event.captured_ms - 1);
-        if (status.active) close_segment(event.captured_ms);
+    if (!waiting_for_day) {
+        const uint32_t elapsed = min(relative_ms(event.captured_ms), segment_duration_ms);
+        const uint32_t end = session_clock.captured_ms + elapsed;
+        close_segment(end);
+        OxiLive::end_segment(end);
     }
+    waiting_for_day = false;
     trace_recorder_step(started, "close_segment", true, SESSION_WARN_MS);
 
     portENTER_CRITICAL(&status_mux);
@@ -3890,8 +3909,6 @@ static void stop_session(const ControlEvent &event) {
     // Keep clock synchronization out of the gap before the first STR check.
     status.post_processing = true;
     portEXIT_CRITICAL(&status_mux);
-    ExportSync::wake();
-    OxiLive::end_segment(event.captured_ms);
     if (recording_storage_owned) {
         SdStorage::record([] { SdStorage::refresh_usage(); return true; });
         SdStorage::release();
@@ -4189,11 +4206,8 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         }
         if (success && summary_ready && !required && !catalog_changed && !file_changed)
             str_collected.generation_checked = true;
-        if (success && summary_ready && (catalog_changed || file_changed) &&
-            (summary_export == SummaryExport::None || !summary_export_entry.file_prefix[0])) {
-            summary_export_entry = latest;
-            summary_export = SummaryExport::Updated;
-        }
+        if (success && summary_ready && (catalog_changed || file_changed))
+            ExportSync::str_changed(latest);
         aircannect::Memory::free(entries);
         str_collected.str_revision = SdStorage::files_revision(SdStorage::FileScope::Str);
         EdfCatalog::Status catalog;
@@ -4268,13 +4282,11 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
             } else if (!success) trace.result = "journal_failed";
 
         }
-        if (success && pending_resolved && count &&
-            (summary_export == SummaryExport::None || !summary_export_entry.file_prefix[0])) {
+        if (success && pending_resolved && count) {
             uint32_t latest = 0;
             for (uint32_t i = 1; i < count; ++i)
                 if (strcmp(entries[i].file_prefix, entries[latest].file_prefix) > 0) latest = i;
-            summary_export_entry = entries[latest];
-            summary_export = SummaryExport::Updated;
+            ExportSync::str_changed(entries[latest]);
         }
         aircannect::Memory::free(entries);
         SdStorage::release();
@@ -4316,15 +4328,17 @@ static bool scan_pending(EdfPending::Record *selected = nullptr) {
     return complete;
 }
 
-static void request_summary_export(bool str_failed = false) {
-    const auto pending = summary_export.load();
-    if (str_failed) {
-        if (pending != SummaryExport::Closed) return;
-    } else if (pending == SummaryExport::None || status.pending_str) return;
-    if (ExportSync::request_post_therapy(summary_export_entry)) {
-        summary_export = SummaryExport::None;
-        ExportSync::wake();
-    }
+static void finish_recording(bool have_storage) {
+    if (status.active) return;
+    auto &runtime = TaskCoordination::runtime;
+    const auto tasks = runtime.activity();
+    // Only a failed STR attempt sets a retry delay. A yield or ZEN change
+    // continues collection. Release the recorder after reserving the queues.
+    const bool collecting = status.pending_str && !pending_retry_delay_ms;
+    ExportSync::recording_progress(have_storage, collecting);
+    if (tasks.recording && (!have_storage || !collecting || !tasks.night_handoff ||
+                            !AirSenseState::device_standby()))
+        runtime.recording(false);
 }
 
 struct RoutineStrPass {
@@ -4411,8 +4425,6 @@ static PendingResult sync_pending() {
         return had_cursor || !pending_scan_error ? PendingResult::More : PendingResult::Failed;
     }
     // Journals above can supply STR to the fresh report. Older days cannot.
-    // Export joins the same preparation job before it starts either transfer.
-    if (summary_export == SummaryExport::Closed) request_summary_export();
     if (EdfReport::closed_session_pending()) {
         SdStorage::cancel_acquire();
         return PendingResult::Deferred;
@@ -4442,7 +4454,6 @@ static PendingResult sync_pending() {
     const bool same_device = have_synced_generation && device == synced_device_generation &&
         synced_files_revision == SdStorage::files_revision(SdStorage::FileScope::Recording);
     if (!routine_str.active && !routine_str.selected && same_device && generation == synced_str_generation) {
-        request_summary_export();
         return PendingResult::Idle;
     }
     if (!routine_str.active) {
@@ -4514,7 +4525,6 @@ static PendingResult sync_pending() {
         routine_str.log_summary();
         routine_str = {};
         clear_str_collection();
-        request_summary_export();
         return PendingResult::Idle;
     }
     if (after != generation || final_day != saved_day)
@@ -4552,15 +4562,13 @@ static void process_pending() {
     if (post_processing_cancelled() || post_processing_yielded) result = PendingResult::Deferred;
     SdStorage::finish_maintenance();
     routine_processing = false;
+    if (result == PendingResult::Idle) ExportSync::str_settled();
     if (result == PendingResult::Failed) {
         // A yield or ZEN change continues the attempt. Only an actual
         // failure releases the night while the journal backs off.
         EdfReport::str_attempt_finished(0);
         // A bad file/transfer must not repeatedly preempt every SD consumer.
         SdStorage::cancel_acquire();
-        // The exporters recheck recording readiness. Leave the failed
-        // STR intent on the card for a later attempt.
-        request_summary_export(true);
         if (str_collected.day && (str_collected.day != previous_day ||
             str_collected.cursor.signal > previous_signal || (str_collected.ready && !previous_ready)))
             pending_retry_delay_ms = 0;
@@ -4590,7 +4598,9 @@ static void cleanup_pending_import() {
         if (work) { work->~Cleanup(); aircannect::Memory::free(work); work = nullptr; }
         files = current_files; mount = current_mount; finished = false;
     }
-    if (finished || journals_deferred || !audit_can_continue() || !SdStorage::try_acquire_idle()) return;
+    if (finished || journals_deferred || !audit_can_continue() ||
+        TaskCoordination::runtime.snapshot().at(millis()).tasks.maintenance_paused() ||
+        !SdStorage::try_acquire_idle()) return;
     if (!work) {
         void *memory = aircannect::Memory::alloc_large(sizeof(EdfPending::Store::Cleanup));
         if (memory) work = new (memory) EdfPending::Store::Cleanup;
@@ -4677,7 +4687,6 @@ static bool prepare_storage() {
         }
     }
     SdStorage::release();
-    if (storage_ready) ExportSync::init();
     return storage_ready;
 }
 
@@ -4690,6 +4699,23 @@ static void retry_recording() {
     start_session(event);
 }
 
+static void request_stop_at(uint32_t captured_ms) {
+    ControlEvent event = {ControlKind::Stop, captured_ms};
+    portENTER_CRITICAL(&status_mux);
+    if (!__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)) {
+        portEXIT_CRITICAL(&status_mux);
+        return;
+    }
+    latest_stop = event;
+    __atomic_store_n(&pld_running, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&therapy_start_pending, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&therapy_wanted, false, __ATOMIC_RELEASE);
+    portEXIT_CRITICAL(&status_mux);
+    if (!status.ready || !control_queue) return;
+    if (xQueueSend(control_queue, &event, 0) != pdTRUE)
+        status_error("control queue full at therapy stop");
+}
+
 static void poll_recording_state() {
     const bool wanted = __atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE);
     if (Arbiter::get_state() != SYS_THERAPY || AirSenseState::rop() != 1) {
@@ -4699,6 +4725,7 @@ static void poll_recording_state() {
     }
     if (next_recording_state_ms && int32_t(millis() - next_recording_state_ms) < 0)
         return;
+    if (status.active && !wanted) return;  // A queued stop owns the boundary.
     // With independent sampling, an ordinary ZLE poll can now fall inside a burst.
     if (wanted && Arbiter::AcquisitionWindow::active()) return;
     next_recording_state_ms = millis() + RECORDING_STATE_POLL_MS;
@@ -4708,13 +4735,36 @@ static void poll_recording_state() {
         // Changing one channel's origin here would disagree with existing headers.
         Log::logf(CAT_EDF, LOG_WARN, "clock phase invalidated; keeping recording timeline\n");
     }
+    if (waiting_for_day) {
+        // Air10 resets ZLE before publishing the new DSD. Never reuse a
+        // pre-noon high or require seeing the short low between two polls.
+        uint32_t day = 0;
+        if (!read_u32_variable("DSD", day) || day != uint32_t(session_native_day) + 1 ||
+            day >= 0xffff || !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)) return;
+    }
     uint32_t zle = 0;
     if (!read_u32_variable("ZLE", zle) || zle > 1) return;
     // ROP may have changed while the queued read was in flight.
     if (Arbiter::get_state() != SYS_THERAPY || AirSenseState::rop() != 1)
         return;
-    if (zle && !wanted) therapy_started();
-    else if (!zle && wanted) request_stop();
+    if (waiting_for_day) {
+        if (zle) start_session({ControlKind::Start, millis()}, true);
+    } else if (zle && !wanted) {
+        therapy_started();
+    } else if (!zle && wanted) {
+        const uint32_t stop = millis();
+        if (status.active) {
+            // The read can straddle noon. With a whole-second clock anchor
+            // the device can also roll over just before our last poll.
+            const uint32_t elapsed = relative_ms(stop);
+            if (elapsed >= segment_duration_ms) return;
+            if (segment_duration_ms - elapsed <= RECORDING_STATE_POLL_MS) {
+                uint32_t day = 0;
+                if (!read_u32_variable("DSD", day) || day != session_native_day) return;
+            }
+        }
+        request_stop_at(stop);
+    }
 }
 
 static bool metadata_allowed() {
@@ -4722,8 +4772,7 @@ static bool metadata_allowed() {
     const bool idle = !status.active && !__atomic_load_n(&therapy_start_pending, __ATOMIC_ACQUIRE) &&
         !__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE);
     portEXIT_CRITICAL(&status_mux);
-    return idle && storage_ready && AirSenseState::local_background_allowed() &&
-        SdStorage::local_access_allowed() && SdStorage::mounted() &&
+    return idle && storage_ready && TaskCoordination::local_scan() == TaskCoordination::Scan::Ready &&
         !Air10Clock::background_work_pending() && !Air10Stream::requested_pending() &&
         (EdfCatalog::Sources::ready() || EdfCatalog::Sources::failed());
 }
@@ -4763,8 +4812,7 @@ static void metadata_task(void *) {
 
 static void recorder_task(void *) {
     while (true) {
-        if (post_processing_cancelled() || (!status.pending_str &&
-            (Air10Clock::background_work_pending() || Air10Stream::requested_pending())))
+        if (post_processing_cancelled() || (!status.pending_str && routine_str_paused()))
             SdStorage::cancel_acquire();
         if (!AirSenseState::device_standby()) {
             clear_str_collection();
@@ -4787,6 +4835,7 @@ static void recorder_task(void *) {
             portENTER_CRITICAL(&status_mux);
             status.post_processing = false;
             portEXIT_CRITICAL(&status_mux);
+            finish_recording(false);
             // No normal work or automatic remount while the host owns the card.
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
@@ -4824,8 +4873,9 @@ static void recorder_task(void *) {
         trace_recorder_step(step_started, "session_control", false, SESSION_WARN_MS);
         drain_raw_frames(pdMS_TO_TICKS(20));
         trace_recorder_step(step_started, "process_frames");
+        if (waiting_for_day) continue;
         if (uxQueueMessagesWaiting(raw_queue) == 0) {
-            if (status.active) (void)advance_segment(millis());
+            if (status.active && !advance_segment(millis())) continue;
             if (status.active && !pld_task_handle) sample_pld();
             sample_oximetry();
             trace_recorder_step(step_started, "advance_and_sample");
@@ -4838,7 +4888,9 @@ static void recorder_task(void *) {
             reconcile_in_standby();
             trace_recorder_step(step_started, "audit_turn", true);
             if (audit.maintenance == CatalogAudit::Maintenance::None) {
-                if (EdfCatalog::Sources::remainder_paused() && pending_scanned && !status.pending_str)
+                if (pending_scanned && !status.pending_str &&
+                    (TaskCoordination::runtime.activity().night_handoff ||
+                     EdfCatalog::Sources::remainder_paused() || routine_str_paused()))
                     SdStorage::cancel_acquire();
                 else process_pending();
             }
@@ -4846,6 +4898,7 @@ static void recorder_task(void *) {
             cleanup_pending_import();
             trace_recorder_step(step_started, "pending_cleanup", true);
         }
+        finish_recording(have_storage);
     }
 }
 
@@ -4964,20 +5017,7 @@ void therapy_started() {
 }
 
 void request_stop() {
-    ControlEvent event = {ControlKind::Stop, millis()};
-    portENTER_CRITICAL(&status_mux);
-    if (!__atomic_load_n(&therapy_wanted, __ATOMIC_ACQUIRE)) {
-        portEXIT_CRITICAL(&status_mux);
-        return;
-    }
-    latest_stop = event;
-    __atomic_store_n(&pld_running, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&therapy_start_pending, false, __ATOMIC_RELEASE);
-    __atomic_store_n(&therapy_wanted, false, __ATOMIC_RELEASE);
-    portEXIT_CRITICAL(&status_mux);
-    if (!status.ready || !control_queue) return;
-    if (xQueueSend(control_queue, &event, 0) != pdTRUE)
-        status_error("control queue full at therapy stop");
+    request_stop_at(millis());
 }
 
 bool begin_clock_write(const char **reason) {
@@ -5002,13 +5042,6 @@ void end_clock_write() {
     portEXIT_CRITICAL(&status_mux);
 }
 
-bool session_export_pending() {
-    portENTER_CRITICAL(&status_mux);
-    const bool active = status.active;
-    portEXIT_CRITICAL(&status_mux);
-    return active || summary_export == SummaryExport::Closed;
-}
-
 void get_status(Status &out) {
     portENTER_CRITICAL(&status_mux);
     out = status;
@@ -5023,7 +5056,6 @@ namespace EdfRecorder {
 
 void init() {}
 void tick_metadata() {}
-bool session_export_pending() { return false; }
 void therapy_started() {}
 void request_stop() {}
 bool begin_clock_write(const char **reason) {

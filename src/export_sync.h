@@ -1,14 +1,15 @@
 #pragma once
 
+#include <array>
 #include <stdint.h>
 
 #include "edf_catalog.h"
-#include "export_wake.h"
+#include "export_destination.h"
+#include "task_coordination.h"
 
 namespace ExportSync {
 
-enum class Engine : uint8_t { Smb, SleepHq, Count };
-enum class Action : uint8_t { Sync, Check, Repair };
+enum class Action : uint8_t { Sync, Check, Repair, Reconcile };
 
 enum class State : uint8_t {
     Unsupported,
@@ -36,6 +37,12 @@ struct Backlog {
     uint32_t catalog_generation;
     uint32_t files_revision;
     char error[48];
+    uint32_t selection_revision;
+
+    // Session markers can be durable before the final day confirmation.
+    bool outstanding(uint32_t supplements = 0) const {
+        return sessions || files > supplements;
+    }
 };
 
 struct Activity {
@@ -60,6 +67,7 @@ struct RunOutcome {
 struct Status {
     bool supported;
     State state;
+    bool maintenance;
     uint32_t files_seen;
     bool has_files;
     uint32_t files_uploaded;
@@ -67,27 +75,43 @@ struct Status {
     uint64_t bytes_uploaded;
     uint32_t last_sync_epoch;
     char current_day[9];
-    char last_error[64];
+    char last_error[96];
     Activity activity;
     RunOutcome last_run;
     CheckStatus check;
     Backlog backlog;
+    uint32_t result_revision;
+
+    bool occupied(bool manual = false) const {
+        return check.state == CheckState::Pending || check.state == CheckState::Working ||
+            ((state == State::Pending || state == State::Working) && !(manual && maintenance));
+    }
+
+    void start_transfer() {
+        files_seen = files_uploaded = files_skipped = 0;
+        bytes_uploaded = 0;
+        current_day[0] = 0;
+    }
+
+    bool bind_results(uint32_t revision) {
+        if (result_revision == revision) return false;
+        const bool changed = result_revision != 0;
+        result_revision = revision;
+        if (!changed) return false;
+        last_run = {};
+        start_transfer();
+        last_sync_epoch = 0;
+        last_error[0] = 0;
+        activity = {};
+        state = State::Idle;
+        return true;
+    }
 };
 
-struct SleepHqStatus {
-    bool supported;
-    State state;
-    uint32_t files_seen;
-    bool has_files;
-    uint32_t files_uploaded;
-    uint32_t files_skipped;
+struct ImportStatus {
     uint32_t files_attached;
-    uint64_t bytes_uploaded;
     uint32_t import_id;
-    uint32_t last_sync_epoch;
-    char current_day[9];
     char import_status[32];
-    char last_error[96];
     uint32_t failed_days;
     char first_failed_day[9];
     uint32_t invalid_journals;
@@ -96,10 +120,6 @@ struct SleepHqStatus {
     char first_failed_oximetry_day[9];
     bool retry_pending;
     uint32_t retry_at_epoch;
-    Activity activity;
-    RunOutcome last_run;
-    CheckStatus check;
-    Backlog backlog;
 
     const char *warning() const {
         if (invalid_journals) return "day_journal_invalid";
@@ -108,24 +128,33 @@ struct SleepHqStatus {
     }
 };
 
+struct SleepHqStatus : Status, ImportStatus {};
+
 struct PublicationStamp {
-    uint32_t exports, smb_config, shq_config, catalog, files, network;
+    uint32_t exports, catalog, files, network;
+    std::array<uint32_t, unsigned(Engine::Count)> config;
     int system, rop;
-    bool mounted, local, backlog_pending, check_pending;
+    bool mounted, local, backlog_pending, foreground;
 
     bool operator==(const PublicationStamp &other) const {
-        return exports == other.exports && smb_config == other.smb_config &&
-            shq_config == other.shq_config && catalog == other.catalog && files == other.files &&
+        return exports == other.exports && config == other.config &&
+            catalog == other.catalog && files == other.files &&
             network == other.network && system == other.system && rop == other.rop &&
             mounted == other.mounted && local == other.local &&
             backlog_pending == other.backlog_pending &&
-            check_pending == other.check_pending;
+            foreground == other.foreground;
     }
 };
 
 void init();
 void therapy_started();
-bool request_post_therapy(const EdfCatalog::Entry &entry);
+void therapy_ended();
+// Called in order by the recorder task. Only str_changed runs under SD.
+void recording_started();
+void recording_closed(const EdfCatalog::Entry &entry);
+void str_changed(const EdfCatalog::Entry &entry);
+void str_settled();
+void recording_progress(bool have_storage, bool collecting);
 // A repair range is inclusive; one date selects a day, empty selects all local days.
 // Engines reject operations they cannot implement, without enqueuing any work.
 bool request_manual(Engine engine, Action action = Action::Sync,
@@ -137,12 +166,9 @@ void request_backlog_refresh(bool files_changed = false);
 uint32_t revision();
 PublicationStamp publication_stamp();
 bool busy();             // Includes queued exports and connection tests.
-bool work_ready();       // Ready or active work takes priority over scheduled checks.
-bool transfer_active();  // Only a reserved transfer blocks manual ESP updates.
 void get_status(Status &out);
 void get_sleephq_status(SleepHqStatus &out);
 const char *action_blocked(Engine engine, Action action);
-const char *backlog_state(const Backlog &backlog, bool smb);
 const char *state_name(State state);
 const char *check_state_name(CheckState state);
 

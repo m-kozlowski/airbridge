@@ -1,0 +1,505 @@
+#pragma once
+
+#include <algorithm>
+#include <string.h>
+
+#include "export_sync.h"
+
+namespace ExportSync {
+
+enum class RequestKind : uint8_t {
+    PostTherapy,
+    Manual,
+    Startup,
+    IdleBackfill,
+    Supplement,
+    Retry,
+    Maintenance,
+};
+
+// Lower values run first. Recording keeps priority through finalization.
+enum class Priority : uint8_t { Interactive, Urgent, Normal, Idle, Maintenance };
+
+struct Operation {
+    Action action;
+    RequestKind reason;
+    Priority priority;
+    bool accepts_range = false;
+    bool preemptible = false;
+    bool exclusive = true;
+    uint32_t interval_ms = 0;
+    bool network_only = action == Action::Check;
+
+    // Only the startup schedule retries a connection check. A Retry
+    // request restores a transfer, never a check or maintenance run.
+    constexpr bool valid() const {
+        const bool maintenance = reason == RequestKind::Maintenance;
+        if (maintenance != (interval_ms != 0) || maintenance != (priority == Priority::Maintenance)) return false;
+        if (accepts_range && (action == Action::Check || action == Action::Reconcile ||
+                              (reason != RequestKind::Manual && reason != RequestKind::Retry))) return false;
+        switch (reason) {
+            case RequestKind::Startup:
+                return action == Action::Check && network_only;
+            case RequestKind::Manual:
+                return action == Action::Sync || action == Action::Repair || action == Action::Reconcile ||
+                       (action == Action::Check && network_only);
+            case RequestKind::Retry:
+                return action == Action::Sync || action == Action::Repair;
+            case RequestKind::Maintenance:
+                return preemptible && (action == Action::Sync || action == Action::Reconcile);
+            case RequestKind::PostTherapy:
+            case RequestKind::Supplement:
+            case RequestKind::IdleBackfill:
+                return action == Action::Sync;
+        }
+        return false;
+    }
+
+    // Both operations must allow sharing to alternate at equal priority.
+    // The active protocol can still veto a switch until its next checkpoint.
+    constexpr bool yields_to(const Operation &incoming) const {
+        return (preemptible && incoming.priority < priority) ||
+               (incoming.priority == priority && !exclusive && !incoming.exclusive);
+    }
+};
+
+struct Operations {
+    const Operation *rules;
+    size_t count;
+
+    template<size_t N>
+    constexpr Operations(const Operation (&entries)[N]) : rules(entries), count(N) {}
+
+    constexpr const Operation *find(Action action, RequestKind reason) const {
+        for (size_t i = 0; i < count; ++i)
+            if (rules[i].action == action && rules[i].reason == reason) return rules + i;
+        return nullptr;
+    }
+
+    // One interval per destination. The backend chooses the operation.
+    constexpr const Operation *maintenance() const {
+        for (size_t i = 0; i < count; ++i)
+            if (rules[i].reason == RequestKind::Maintenance) return rules + i;
+        return nullptr;
+    }
+};
+
+// Next commits a cursor advance. Paused repeats only the unfinished step.
+enum class Step : uint8_t { Next, Paused, Done, Failed };
+
+enum class SyncScope : uint8_t { Full, Recording, Range, Supplement };
+
+// Source-defined selection. The worker compares snapshots for equality
+// and hands the original one to the transfer, even if more files arrive.
+using SourceWindow = std::array<uint32_t, 3>;
+
+struct Request {
+    uint32_t mount;
+    RequestKind kind;
+    Priority priority;
+    Engine engine;
+    Action action;
+    EdfCatalog::Entry entry;
+    uint32_t generation;
+    uint32_t config_revision;
+    uint32_t queued_ms;
+    char from_day[9];
+    char to_day[9];
+    bool network_only;
+    bool retry_supplement;
+    SourceWindow window;
+
+    SyncScope scope() const {
+        if (kind == RequestKind::Supplement || (kind == RequestKind::Retry && retry_supplement))
+            return SyncScope::Supplement;
+        if (from_day[0] || to_day[0]) return SyncScope::Range;
+        if ((kind == RequestKind::PostTherapy && !network_only) || entry.therapy_day[0] || entry.file_prefix[0])
+            return SyncScope::Recording;
+        return SyncScope::Full;
+    }
+};
+
+// Compare both admitted and newly due operations before consuming any
+// request. A resumed transfer wins ties with new automatic work.
+struct Selection {
+    const Operation *active = nullptr;
+    const Request *ready = nullptr;
+    TaskCoordination::Conditions state = TaskCoordination::conditions();
+
+    const Request *network = nullptr;
+    bool pending = false;
+    bool off_card = false;
+    Engine verification = Engine::Count;
+    const Priority *round = nullptr;
+
+    void consider(const Request &candidate) {
+        if (!ready || candidate.priority < ready->priority) ready = &candidate;
+        if (candidate.network_only && (!network || candidate.priority < network->priority)) network = &candidate;
+    }
+
+    bool eligible(const Operation *incoming) const {
+        return incoming && (!off_card || incoming->network_only) && (!active || active->yields_to(*incoming));
+    }
+
+    bool accepts(const Operation *incoming) const {
+        return eligible(incoming) && (!round || *round == incoming->priority) &&
+            (!ready || incoming->priority < ready->priority);
+    }
+};
+
+enum class Grant { None, Storage, Network };
+
+// Only skip sources that need the unavailable resource. Apply the same
+// decision when counting a batch and when choosing it for transfer.
+struct InventoryPlan {
+    bool card = true;
+    bool catalog = true;
+    bool deferred = false;
+
+    template<class Destination>
+    bool includes(const Destination &engine) const {
+        return (card || !engine.card_inventory) && (catalog || engine.inventory_current);
+    }
+};
+
+inline uint32_t export_retry_delay(uint8_t attempt) {
+    constexpr uint32_t delays[] = {15 * 60 * 1000UL, 60 * 60 * 1000UL, 6 * 60 * 60 * 1000UL};
+    return delays[attempt < 3 ? attempt : 2];
+}
+
+// Only export_task mutates retry policy; published timing lives in its status.
+struct ExportRetry {
+    uint32_t config_revision;
+    uint32_t mount;
+    uint32_t due_ms;
+    Action action;
+    bool pending;
+    bool blocked;
+    bool deferred;
+    bool selecting;
+    uint32_t selection_revision;
+};
+
+// A server limit applies to every operation on this profile, including
+// checks. It survives replacing the retry or remounting the card.
+struct ServerDelay {
+    uint32_t revision = 0, since_ms = 0, delay_ms = 0;
+
+    uint32_t remaining(uint32_t config, uint32_t now) {
+        if (revision != config) return 0;
+        const uint32_t elapsed = now - since_ms;
+        if (elapsed >= delay_ms) delay_ms = 0;
+        return delay_ms ? delay_ms - elapsed : 0;
+    }
+};
+
+// A backend can retain a failed operation (including a repair range).
+// Backends without this capability only schedule a fresh backlog pass.
+struct RetryHooks {
+    ExportRetry &job;
+    void (*reset)(uint32_t revision);
+    // Build the retained operation, or publish a later due time and
+    // return the remaining delay when a local resource is unavailable.
+    uint32_t (*prepare)(Request &request) = nullptr;
+    uint32_t (*resource_wait)(const char *error) = nullptr;
+    void (*restore)() = nullptr;
+    ServerDelay *server = nullptr;
+};
+
+enum class PostScope : uint8_t { None, Session, SessionAndStr, Day, Therapy };
+
+// Loaded by the destination under its inventory's SD grant. A missing
+// receipt is due immediately. Disabled or unreadable schedules stay idle.
+struct MaintenanceStamp {
+    static constexpr uint32_t MinEpoch = 1609459200; // 2021-01-01 UTC
+    uint32_t revision = 0, mount = 0, epoch = 0;
+    bool loaded = false;
+
+    bool current(uint32_t config, uint32_t media) const {
+        return loaded && revision == config && mount == media;
+    }
+
+    bool due(int64_t now, uint32_t interval_ms, uint32_t &wait_ms) const {
+        if (now < MinEpoch) return false;
+        const int64_t left = (int64_t(epoch) - now) * 1000 + interval_ms;
+        if (!epoch || left <= 0) return true;
+        wait_ms = std::min<int64_t>(wait_ms, std::min<int64_t>(left, interval_ms));
+        return false;
+    }
+};
+
+struct Schedule {
+    PostScope post;
+    uint32_t (*retry_delay)(const char *error, uint8_t attempt);
+    const char *access_denied = nullptr;
+    const RetryHooks *retry = nullptr;
+    SourceWindow (*supplement)() = nullptr;
+    bool sync_confirms_readiness = false;
+    const MaintenanceStamp *verification = nullptr;
+
+    bool retry_pending() const { return retry && retry->job.pending; }
+    uint32_t server_wait(uint32_t config, uint32_t now) const {
+        return retry && retry->server ? retry->server->remaining(config, now) : 0;
+    }
+    bool server_ready(uint32_t config, uint32_t now, uint32_t *wait_ms = nullptr) const {
+        const auto delay = server_wait(config, now);
+        if (delay && wait_ms) *wait_ms = std::min(*wait_ms, delay);
+        return !delay;
+    }
+};
+
+struct RetryDelay {
+    uint32_t delay_ms = 0;
+    uint32_t since_ms = 0;
+    uint8_t attempts = 0;
+    bool blocked = false;
+
+    bool due(uint32_t now, uint32_t &wait_ms) const {
+        const uint32_t elapsed = now - since_ms;
+        if (elapsed >= delay_ms) return true;
+        wait_ms = std::min(wait_ms, delay_ms - elapsed);
+        return false;
+    }
+};
+
+// The check belongs to the connection profile. The transfer and its
+// retries belong to the current card.
+struct IdleBackfill {
+    struct Check : RetryDelay {
+        bool required = false;
+    } check;
+    RetryDelay transfer;
+    // The displayed backlog can be cleared or invalidated by receipt writes.
+    // Remember the inputs of the last successful count independently.
+    uint32_t catalog = 0, recordings = 0, observations = 0;
+    uint32_t revision = 0;
+    uint32_t maintained_ms = 0;
+    uint32_t maintenance_since = 0;
+    bool maintenance_idle = false;
+    bool pending = false;
+    bool retry_supplement = false;
+    bool maintained = false;
+    Step inventory = Step::Done;
+    bool recount = false;
+    bool counted = false;
+
+    bool counting() const { return inventory == Step::Next || inventory == Step::Paused; }
+
+    void observe(uint32_t generation, uint32_t files, uint32_t audit, bool outstanding) {
+        const bool changed = !counted || catalog != generation || recordings != files || observations != audit;
+        counted = true;
+        catalog = generation;
+        recordings = files;
+        observations = audit;
+        if (changed && outstanding) pending = true;
+    }
+
+    bool ready(uint32_t config) const {
+        return revision == config && !check.required && !transfer.blocked;
+    }
+
+    bool allows(const Schedule &policy, RequestKind kind, uint32_t config) const {
+        if (kind == RequestKind::Manual || kind == RequestKind::Retry) return true;
+        if (revision == config && (transfer.blocked || check.blocked)) return false;
+        if (!policy.retry || policy.retry->job.config_revision != config) return true;
+        const auto &job = policy.retry->job;
+        // A new recording supersedes a transient retry. Permanent failures
+        // need operator intervention or a change of destination.
+        return !job.blocked && (!job.pending || kind == RequestKind::PostTherapy);
+    }
+
+    void checked(const Schedule &policy, const Request &request, bool success,
+                 bool online, const char *error, uint32_t now) {
+        if (!check.required || revision != request.config_revision) return;
+        if (success) {
+            check = {};
+            return;
+        }
+        if (request.kind != RequestKind::Startup || !online) return;
+        const auto *retry = policy.retry;
+        const auto wait = retry && retry->resource_wait ? retry->resource_wait(error) : 0;
+        check.since_ms = now;
+        check.delay_ms = policy.server_wait(revision, now);
+        if (!check.delay_ms) check.delay_ms = wait ? wait : policy.retry_delay(error, check.attempts);
+        check.blocked = !check.delay_ms;
+        if (!wait && !check.blocked && check.attempts < 2) ++check.attempts;
+    }
+
+    void completed(const Schedule &policy, const Request &request, bool success,
+                   bool interrupted, const char *error, uint32_t now) {
+        const bool maintenance = request.kind == RequestKind::Maintenance;
+        if (maintenance && !policy.verification) {
+            if (!interrupted && revision == request.config_revision) {
+                maintained = true;
+                maintained_ms = now;
+            }
+            return;
+        }
+        if (!maintenance && request.action == Action::Reconcile) return;
+        const bool full = !maintenance && request.action == Action::Sync && request.scope() == SyncScope::Full;
+        const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
+        if (revision != request.config_revision) *this = {};
+        revision = request.config_revision;
+        const bool supplement = request.scope() == SyncScope::Supplement;
+        if (interrupted) {
+            if (post) pending = true;
+            if (supplement) retry_supplement = true;
+            return;
+        }
+        if (!success && policy.access_denied && !strcmp(error, policy.access_denied)) {
+            pending = transfer.blocked = true;
+            return;
+        }
+        if (!full && !post && !supplement) return;
+        if (success && full && policy.sync_confirms_readiness) check = {};
+        transfer.blocked = false;
+        // A terminal failure ends this pass. A new inventory change can
+        // schedule another one without spinning on the same local error.
+        if (!supplement) pending = !full || (!success && (!policy.retry || policy.retry_pending()));
+        // An unrelated command can replace a protocol retry. The source
+        // still owns its batch until a covering run has finished.
+        if (supplement && policy.supplement && request.window == policy.supplement())
+            retry_supplement = !success && policy.retry_pending();
+        else if (full && success) retry_supplement = false;
+        transfer.since_ms = now;
+        if (!success && !policy.retry) {
+            transfer.delay_ms = policy.retry_delay(error, transfer.attempts);
+            if (supplement) retry_supplement = transfer.delay_ms != 0;
+            else pending = transfer.delay_ms != 0;
+            if (transfer.delay_ms && transfer.attempts < UINT8_MAX) ++transfer.attempts;
+        } else {
+            transfer.delay_ms = transfer.attempts = 0;
+        }
+    }
+};
+
+// The worker owns these deadlines, independent of how often the board
+// wakes it or how many destinations are enabled.
+struct Coordinator {
+    IdleBackfill backfill[size_t(Engine::Count)]{};
+    uint32_t mount = 0;
+    uint32_t startup_until = 0;
+    uint32_t idle_since = 0;
+    bool idle = false;
+
+    void interrupt_maintenance() {
+        for (auto &work : backfill) work.maintenance_idle = false;
+    }
+
+    void start(uint32_t now) {
+        startup_until = now + TaskCoordination::ReportWaitMs;
+        if (!startup_until) startup_until = 1;
+    }
+
+    bool foreground_busy(const TaskCoordination::Activity &activity, uint32_t now,
+                         uint32_t *wait_ms = nullptr) const {
+        const auto &reports = activity.reports;
+        if (activity.foreground(false) || reports.reading) return true;
+        uint32_t delay = reports.quiet_ms;
+        if (reports.foreground_pending) {
+            // Startup has one deadline. Later requests inherit the age of
+            // the job they joined, even across SD and network handoffs.
+            const auto left = startup_until ? int32_t(startup_until - now) :
+                int32_t(TaskCoordination::ReportWaitMs) -
+                    int32_t(std::min(reports.pending_age_ms, TaskCoordination::ReportWaitMs));
+            if (left > 0) delay = std::max(delay, uint32_t(left));
+        }
+        if (delay && wait_ms) *wait_ms = std::min(*wait_ms, delay);
+        return delay != 0;
+    }
+
+    InventoryPlan inventory_plan(const TaskCoordination::Conditions &state, Grant waiting,
+                                 bool startup, bool catalog_deferred, uint32_t now, uint32_t &wait_ms) const {
+        const bool deferred = waiting == Grant::Network || state.tasks.background_paused() || startup ||
+            foreground_busy(state.tasks, now, &wait_ms);
+        return {waiting == Grant::None && state.local && state.mounted, !catalog_deferred, deferred};
+    }
+
+    // A queued report with no reader must not extend the recording's
+    // deadline. Keep real readers and recording ahead of it.
+    bool can_start(const Request &request, TaskCoordination::Conditions state,
+                   uint32_t now, uint32_t *wait_ms = nullptr) const {
+        auto &reports = state.tasks.reports;
+        if (request.kind == RequestKind::PostTherapy) {
+            const uint32_t elapsed = now - request.queued_ms;
+            if (reports.reading) return false;
+            if (reports.foreground_pending && elapsed < TaskCoordination::ReportSettleMs) {
+                if (wait_ms) *wait_ms = std::min(*wait_ms, TaskCoordination::ReportSettleMs - elapsed);
+                return false;
+            }
+            if (reports.quiet_ms) {
+                if (wait_ms) *wait_ms = std::min(*wait_ms, reports.quiet_ms);
+                return false;
+            }
+            reports.foreground_pending = false;
+        }
+        return can_start(request.priority, state, now, wait_ms, request.network_only);
+    }
+
+    // Test a new operation before it consumes a retry or replaces a peer.
+    bool can_start(const Operation &rule, const Schedule &schedule, uint32_t revision,
+                   const TaskCoordination::Conditions &state, uint32_t now, uint32_t *wait_ms = nullptr) const {
+        return schedule.server_ready(revision, now, wait_ms) &&
+            can_start(rule.priority, state, now, wait_ms, rule.network_only);
+    }
+
+    // Check at selection and again when the SD owner answers. An explicit
+    // request can share the card with report readers. Passive work gives
+    // way to OTA, whereas a ready command or retry can interrupt a check.
+    bool can_start(Priority priority, const TaskCoordination::Conditions &state,
+                   uint32_t now, uint32_t *wait_ms = nullptr, bool network_only = false) const {
+        if (!state.can_sync(network_only)) return false;
+        if (priority == Priority::Interactive) return true;
+        constexpr uint32_t settle_ms = 15000;
+        if (state.online_ms < settle_ms) {
+            if (wait_ms) *wait_ms = std::min(*wait_ms, settle_ms - state.online_ms);
+            return false;
+        }
+        if (foreground_busy(state.tasks, now, wait_ms)) return false;
+        if (priority == Priority::Urgent) return true;
+        if (state.tasks.updating) return false;
+        if (priority == Priority::Maintenance) {
+            const auto &reports = state.tasks.reports;
+            return (network_only || !state.readers) && !reports.background && !reports.recent_request;
+        }
+        return priority != Priority::Idle || network_only || !state.readers;
+    }
+
+    // A report can publish Ready between GC turns. Wait for actual work
+    // up to the original deadline, even when a foreground job stalls.
+    bool defer_inventory(const TaskCoordination::ReportActivity &reports,
+                         uint32_t now, uint32_t &wait_ms) {
+        if (!startup_until) return false;
+        const auto remaining = int32_t(startup_until - now);
+        if (remaining <= 0) {
+            if (!reports.foreground_pending) startup_until = 0;
+            return false;
+        }
+        if (!reports.background && !reports.foreground_pending) return false;
+        idle = false;
+        wait_ms = std::min(wait_ms, uint32_t(remaining));
+        return true;
+    }
+
+    template<class Destinations>
+    bool has_backfill(const Destinations &destinations) const {
+        for (const auto &engine : destinations) {
+            const auto &work = backfill[size_t(engine.id)];
+            if (work.pending && !work.counting() && work.ready(work.revision) &&
+                work.allows(engine.schedule, RequestKind::IdleBackfill, work.revision))
+                return true;
+        }
+        return false;
+    }
+
+    bool quiet(bool recent_reader, uint32_t now, uint32_t &wait_ms) {
+        if (!idle || recent_reader) idle_since = now;
+        idle = true;
+        const uint32_t elapsed = now - idle_since;
+        if (elapsed >= 3000) return true;
+        wait_ms = std::min(wait_ms, 3000 - elapsed);
+        return false;
+    }
+};
+
+}  // namespace ExportSync
