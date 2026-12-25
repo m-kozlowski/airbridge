@@ -91,7 +91,9 @@ public:
     bool pause_for_yield(const SdStorage::Session &storage);
     void release_buffers();
     void release_transport() { client_.disconnect(); }
-    bool visited(uint32_t ordinal) const;
+    // Drain staged dates before changing month or starting oximetry.
+    const char *closing_day(const char *next);
+    void finish_closing_day();
     bool refresh_pending() const { return refresh_pending_; }
     void clear_refresh() { refresh_pending_ = false; }
     bool resume(SdStorage::Session &storage,
@@ -102,7 +104,7 @@ public:
                       aircannect::BackgroundOperationControl &operation,
                       Progress &progress, ProgressCallback callback,
                       void *callback_context, char *error, size_t error_size,
-                      BacklogChanges *changes = nullptr);
+                      BacklogChanges *changes = nullptr, bool history = false);
     const char *last_request() const { return client_.last_request(); }
     uint32_t retry_after_ms() const { return client_.retry_after_ms(); }
     bool oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &journal, bool &found,
@@ -116,6 +118,14 @@ public:
 
 private:
     struct DayWork;
+    struct Month {
+        enum class Step : uint8_t { Upload, Submit, Check, Split };
+        Step step = Step::Upload;
+        uint8_t roots = 0;
+        uint32_t id = 0, days = 0, catalog = 0, files = 0;
+        char date[9]{};
+        char processed_at[sizeof(aircannect::SleepHqImportInfo::processed_at)]{};
+    } month_;
     const ExportSync::ReceiptAccount account_;
     aircannect::SleepHqClient client_;
     uint32_t team_id_ = 0;

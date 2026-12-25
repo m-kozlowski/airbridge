@@ -146,23 +146,20 @@ bool find(const char *file_prefix, Entry &entry);
 // Caller releases the matching entries with Memory::free, including on errors.
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count);
 
-// One catalog pass. Index only on the first requested day. A revision
-// invalidates both the date ranges and the visited ordinals.
+// Index the sorted date ranges lazily. Selection belongs to the caller.
 class DayIndex {
 public:
     DayIndex() = default;
     ~DayIndex();
     DayIndex(const DayIndex &) = delete;
     DayIndex &operator=(const DayIndex &) = delete;
-    bool visited(uint32_t ordinal) const;
 
 private:
     friend bool snapshot_day(const char *, Entry *&, uint32_t &, DayIndex *);
     bool prepare();
     uint32_t run_end(uint32_t first) const;
 
-    struct Block { uint32_t ends, visited; };
-    Block *blocks_ = nullptr;
+    uint32_t *ends_ = nullptr;
     uint32_t count_ = 0, revision_ = 0, first_end_ = 0;
 };
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index);

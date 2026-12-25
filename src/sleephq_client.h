@@ -101,14 +101,11 @@ public:
                      const BackgroundOperationControl *operation = nullptr);
     bool upload_file(const SleepHqUploadRequest &request,
                      SleepHqUploadResult &out);
-    bool list_processed_day_files(uint32_t team_id,
-                                  uint32_t page,
-                                  SleepHqRemoteFileCallback callback,
-                                  void *ctx,
-                                  size_t &count,
-                                  bool &has_more,
-                                  const BackgroundOperationControl *operation,
-                                  const char *day_path);
+    // A nonzero import scopes the date to its staged files, including unprocessed ones.
+    bool list_day_files(uint32_t team_id, uint32_t page, SleepHqRemoteFileCallback callback,
+                        void *ctx, size_t &count, bool &has_more,
+                        const BackgroundOperationControl *operation, const char *day_path,
+                        uint32_t import_id = 0);
     bool list_import_files(uint32_t import_id, uint32_t page,
                            SleepHqRemoteFileCallback callback, void *ctx,
                            size_t &count, bool &has_more,

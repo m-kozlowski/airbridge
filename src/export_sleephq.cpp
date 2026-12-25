@@ -297,6 +297,8 @@ struct SleepHqTransfer final : TransferSteps {
     SleepHqSync::Run sync;
     uint32_t remaining = catalog.entries;
     uint32_t selected_days = 0;
+    DateMasks pending;
+    uint16_t month_index = 0;
     WarningDates failed, invalid, oximetry;
     char date[9]{};
     char error[96]{};
@@ -363,10 +365,28 @@ struct SleepHqTransfer final : TransferSteps {
             if (!sync.resume_reply(storage, progress, error, sizeof(error))) return Step::Failed;
             return Step::Next;
         }
-        // Hold the date across yields. A resumed upload must not pass
-        // through visited() or the receipt check a second time.
-        if (phase == Phase::Catalog && !remaining) phase = Phase::Oximetry;
-        if (phase != Phase::Catalog) {
+        // Drain one month before starting the next. Keep the next date
+        // across yields while earlier journals are being confirmed.
+        const bool history = (scope == SyncScope::Full || scope == SyncScope::Range) &&
+            request.action == Action::Sync;
+        if (phase == Phase::Catalog && !remaining && month_index < pending.used) {
+            auto &month = pending.rows[month_index];
+            const auto d = 32 - __builtin_clz(month.mask);
+            snprintf(date, sizeof(date), "%08lu", (unsigned long)(month.base() + d));
+            month.mask &= ~(1u << (d - 1));
+            if (!month.mask) ++month_index;
+            ++selected_days;
+            run.progress_step += uint64_t(1) << 32;
+            phase = Phase::Day;
+        }
+        const bool end = phase == Phase::Catalog && !remaining;
+        const char *closing = history && (end || phase == Phase::Day) ?
+            sync.closing_day(end ? "" : date) : nullptr;
+        if (end && !closing) {
+            pending = {};
+            phase = Phase::Oximetry;
+        }
+        if (closing || phase != Phase::Catalog) {
             const bool ox = phase == Phase::Oximetry;
             SleepHqSync::BacklogChanges changes{};
             bool ok;
@@ -389,8 +409,8 @@ struct SleepHqTransfer final : TransferSteps {
                 ok = sync.resume(storage, run.operation, progress,
                     publish_sleephq_progress, &run, error, sizeof(error), &changes);
             } else {
-                ok = sync.sync_day(storage, date, request.action == Action::Repair,
-                    run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes);
+                ok = sync.sync_day(storage, closing ? closing : date, request.action == Action::Repair,
+                    run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes, history);
             }
             if (!ok) {
                 if (auto delay = sync.retry_after_ms())
@@ -413,6 +433,13 @@ struct SleepHqTransfer final : TransferSteps {
             }
             if (ox) return ok ? Step::Done : Step::Failed;
             if (!continue_after_date(ok)) return Step::Failed;
+            if (phase == Phase::Resume && !ok)
+                copy_text(date, sizeof(date), progress.current_day);
+            if (closing) {
+                sync.finish_closing_day();
+                run.progress_step += uint64_t(1) << 32;
+                return Step::Next;
+            }
             phase = Phase::Catalog;
             return scope == SyncScope::Recording ? Step::Done : Step::Next;
         }
@@ -431,7 +458,8 @@ struct SleepHqTransfer final : TransferSteps {
             ++waiting_sessions;
             return Step::Next;
         }
-        if (!includes(entry.therapy_day) || sync.visited(ordinal)) return Step::Next;
+        // A legacy import that just failed already contributed its warning.
+        if (!includes(entry.therapy_day) || !strcmp(date, entry.therapy_day)) return Step::Next;
         run.progress_step = uint64_t(catalog.entries - ordinal) << 32;
         progress.checkpoint_step = 0;
         progress.checkpoint_units = 0;
@@ -444,9 +472,11 @@ struct SleepHqTransfer final : TransferSteps {
                                                error, sizeof(error), &receipts)) return Step::Failed;
             if (!incomplete) return Step::Next;
         }
-        ++selected_days;
-        phase = Phase::Day;
-        copy_text(date, sizeof(date), entry.therapy_day);
+        pending.insert(entry.therapy_day, true);
+        if (pending.incomplete) {
+            copy_text(error, sizeof(error), "day_inventory_alloc");
+            return Step::Failed;
+        }
         return Step::Next;
     }
 
@@ -639,33 +669,24 @@ Receipt SleepHqInventory::inspect(const EdfCatalog::Entry &entry) {
 }
 
 void SleepHqInventory::release() {
-    if (std::holds_alternative<Rows>(work)) work.emplace<SleepHqOximetry::Cursor>();
+    if (std::holds_alternative<Rows>(work)) work.emplace<RootMonths>();
 }
 
-// Catalog ordinals can move when a session is retired. Group by the same
-// therapy date as sync_day, even if sessions are not adjacent in the catalog.
-bool SleepHqInventory::count_root_dates(LocalBudget &budget) {
+// Shared files accompany a pending therapy month once, regardless of
+// the number or catalog order of its dates. Reuse the receipt storage.
+bool SleepHqInventory::count_root_months(LocalBudget &budget) {
     if (uploads < 2) return true;
-    if (!dates) {
-        dates.reset(static_cast<DateKey *>(aircannect::Memory::alloc_large(
-            uploads * sizeof(DateKey), uploads <= 128)));
-        if (!dates) {
-            fail("backlog_alloc");
-            return false;
-        }
-    }
+    auto &months = std::get<RootMonths>(work);
     EdfCatalog::Status catalog;
     EdfCatalog::get_status(catalog);
-    auto *first = dates.get();
     const auto end = std::min(catalog.entries, date_index + budget.left);
     if (date_index < end && !EdfCatalog::visit_loaded(total.catalog_generation, [&](uint32_t i, const EdfCatalog::Entry &entry) {
             const auto receipt = at(i);
             if (receipt != Receipt::Recording && receipt != Receipt::Roots) return true;
-            const TherapyDate date(entry.therapy_day);
-            if (!date.valid() || collected == uploads) return false;
-            const auto key = date.month * 32 + date.day;
-            first[collected++] = {uint8_t(key >> 16), uint8_t(key >> 8), uint8_t(key)};
-            std::push_heap(first, first + collected);
+            const auto key = ExportRecords::ChangedMonths::index(entry.therapy_day);
+            if (key >= months.size()) return false;
+            months.set(key);
+            ++collected;
             return true;
         }, date_index, end)) {
         fail("catalog_read");
@@ -677,25 +698,20 @@ bool SleepHqInventory::count_root_dates(LocalBudget &budget) {
         budget.more = true;
         return false;
     }
-    if (!distinct && collected != uploads) {
+    if (collected != uploads) {
         fail("catalog_read");
         return false;
     }
-    // Drain in date order without a full-history sort on the last turn.
-    while (collected) {
-        if (!budget.take()) return false;
-        std::pop_heap(first, first + collected);
-        --collected;
-        if (collected + 1 == uploads || first[collected] != first[collected + 1]) ++distinct;
-    }
-    uploads = distinct;
-    dates.reset();
+    uploads = months.count();
     return true;
 }
 
 void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
+    if (std::holds_alternative<RootMonths>(work)) {
+        if (!count_root_months(run.budget)) return;
+        work.emplace<SleepHqOximetry::Cursor>();
+    }
     auto &cursor = std::get<SleepHqOximetry::Cursor>(work);
-    if (!cursor.local && !count_root_dates(run.budget)) return;
     if (uploads && identification_crc < 0) {
         SdStorage::Reader root;
         identification_crc = root.open(storage, RecordingFiles::Roots[RecordingFiles::IdentificationCrc]);

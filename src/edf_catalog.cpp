@@ -690,7 +690,7 @@ bool find(const char *file_prefix, Entry &entry) {
 }
 
 DayIndex::~DayIndex() {
-    aircannect::Memory::free(blocks_);
+    aircannect::Memory::free(ends_);
 }
 
 // Append order normally gives one sorted range. Removing a recording
@@ -700,15 +700,15 @@ DayIndex::~DayIndex() {
 bool DayIndex::prepare() {
     const auto n = status.entries;
     if (count_ == n && revision_ == revision()) return true;
-    const auto bytes = ((n + 31) / 32) * sizeof(Block);
+    const auto bytes = ((n + 31) / 32) * sizeof(*ends_);
     if (count_ != n) {
-        aircannect::Memory::free(blocks_);
+        aircannect::Memory::free(ends_);
         count_ = 0;
-        blocks_ = static_cast<Block *>(aircannect::Memory::alloc_large(bytes, n <= 128));
-        if (!blocks_) return false;
+        ends_ = static_cast<uint32_t *>(aircannect::Memory::alloc_large(bytes, n <= 128));
+        if (!ends_) return false;
         count_ = n;
     }
-    memset(blocks_, 0, bytes);
+    memset(ends_, 0, bytes);
     first_end_ = n;
     int direction = 0;
     for (uint32_t i = 1; i < n; ++i) {
@@ -718,7 +718,7 @@ bool DayIndex::prepare() {
         if (!direction) direction = cmp;
         if ((direction < 0) == (cmp < 0)) continue;
         if (first_end_ == n) first_end_ = i;
-        blocks_[(i - 1) / 32].ends |= 1u << ((i - 1) % 32);
+        ends_[(i - 1) / 32] |= 1u << ((i - 1) % 32);
         direction = 0;
     }
     revision_ = revision();
@@ -728,14 +728,9 @@ bool DayIndex::prepare() {
 uint32_t DayIndex::run_end(uint32_t first) const {
     if (!first) return first_end_;
     uint32_t i = first / 32;
-    auto ends = blocks_[i].ends & (UINT32_MAX << (first % 32));
-    while (!ends && ++i * 32 < count_) ends = blocks_[i].ends;
+    auto ends = ends_[i] & (UINT32_MAX << (first % 32));
+    while (!ends && ++i * 32 < count_) ends = ends_[i];
     return ends ? i * 32 + __builtin_ctz(ends) + 1 : count_;
-}
-
-bool DayIndex::visited(uint32_t ordinal) const {
-    return ordinal < count_ && revision_ == revision() &&
-        (blocks_[ordinal / 32].visited & (1u << (ordinal % 32)));
 }
 
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
@@ -748,7 +743,8 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index
     if (!mutex || !day || !valid_digits(day, 8) ||
         xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
 
-    const auto matches = [&](auto accept) {
+    uint32_t capacity = 0;
+    const auto collect = [&] {
         const auto row = [](uint32_t i) { return entries + size_t(i) * entry_stride; };
         for (uint32_t i = 0; i < status.entries;) {
             const auto end = index ? index->run_end(i) : status.entries;
@@ -768,35 +764,24 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index
                     if (index) break;
                     continue;
                 }
-                if (!accept(i, bytes)) return false;
+                Entry entry;
+                if (!decode_entry(bytes, entry_stride, entry)) return false;
+                if (count == capacity) {
+                    const uint32_t next = capacity ? capacity * 2 : 4;
+                    void *grown = aircannect::Memory::realloc_large(
+                        out, next * sizeof(Entry), next <= 32);
+                    if (!grown) return false;
+                    out = static_cast<Entry *>(grown);
+                    capacity = next;
+                }
+                out[count++] = entry;
             }
             i = end;
         }
         return true;
     };
 
-    uint32_t capacity = 0;
-    bool success = load_catalog() && (!index || !status.entries || index->prepare());
-    if (success) success = matches([&](uint32_t, const uint8_t *bytes) {
-        Entry entry;
-        if (!decode_entry(bytes, entry_stride, entry)) return false;
-        if (count == capacity) {
-            const uint32_t next = capacity ? capacity * 2 : 4;
-            // A typical day needs only a few entries; large days require PSRAM.
-            void *grown = aircannect::Memory::realloc_large(
-                out, next * sizeof(Entry), next <= 32);
-            if (!grown) return false;
-            out = static_cast<Entry *>(grown);
-            capacity = next;
-        }
-        out[count++] = entry;
-        return true;
-    });
-    // A failed decode or allocation must not mark any session visited.
-    if (success && count && index) matches([&](uint32_t i, const uint8_t *) {
-        index->blocks_[i / 32].visited |= 1u << (i % 32);
-        return true;
-    });
+    const bool success = load_catalog() && (!index || !status.entries || index->prepare()) && collect();
     xSemaphoreGive(mutex);
     if (!success) {
         aircannect::Memory::free(out);

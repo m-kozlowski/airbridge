@@ -5,13 +5,12 @@
 #include "sleephq_sync.h"
 #include "sleephq_oximetry.h"
 
-#include <array>
+#include <bitset>
 #include <variant>
 
 namespace ExportSync::Worker {
 
-// A four-digit year, month and day fit in 22 bits. Use the same calendar
-// key for grouping pending uploads and tracking rejected dates.
+// The therapy month can differ from the month in the session filename.
 struct TherapyDate {
     uint32_t month, day;
 
@@ -34,9 +33,9 @@ struct SleepHqRetry : ExportRetry {
     char therapy_day[9], from_day[9], to_day[9];
 };
 
-// A range repair replaces just those dates. Keep one bit per affected
-// date and another month mask for each extra rejected file on a date.
-struct WarningDates {
+// A history pass needs each date once even if a retirement has moved the
+// last session into another month. Warnings can count several files per day.
+struct DateMasks {
     struct __attribute__((packed)) Month {
         uint16_t key;
         uint32_t mask;
@@ -44,23 +43,22 @@ struct WarningDates {
     };
     static_assert(sizeof(Month) == 6);
     std::unique_ptr<Month[], void (*)(void *)> rows{nullptr, nullptr};
-    uint32_t count = 0;
-    char first[9]{};
-    uint8_t used = 0;
+    uint16_t used = 0;
     bool incomplete = false;
 
-    void append(Month next) {
+    void append(Month next, bool unique = false) {
         if (incomplete) return;
         for (unsigned i = used; i; --i) {
             auto &row = rows[i - 1];
-            if (row.key == next.key && !(row.mask & next.mask)) {
+            if (row.key == next.key && (unique || !(row.mask & next.mask))) {
                 row.mask |= next.mask;
                 return;
             }
         }
-        // 768 B per category, allocated only on a warning.
+        // 768 B per warning category. The history plan has at most one
+        // six-byte row per calendar month in the recorder's epoch range.
         if (used % 8 == 0) {
-            auto *p = used == 128 ? nullptr :
+            auto *p = !unique && used == 128 ? nullptr :
                 aircannect::Memory::realloc_large(rows.get(), (used + 8) * sizeof(Month), false);
             if (!p) {
                 incomplete = true;
@@ -72,13 +70,22 @@ struct WarningDates {
         rows[used++] = next;
     }
 
+    void insert(const char *day, bool unique) {
+        const TherapyDate date(day);
+        if (date.valid() && date.month <= UINT16_MAX)
+            append({uint16_t(date.month), 1u << (date.day - 1)}, unique);
+        else incomplete = true;
+    }
+};
+
+struct WarningDates : DateMasks {
+    uint32_t count = 0;
+    char first[9]{};
+
     void add(const char *day) {
         if (!count) memcpy(first, day, sizeof(first));
         ++count;
-        const TherapyDate date(day);
-        if (date.valid() && date.month <= UINT16_MAX)
-            append({uint16_t(date.month), 1u << (date.day - 1)});
-        else incomplete = true;
+        insert(day, false);
     }
 
     void replace(WarningDates &pass, const Request &request) {
@@ -141,12 +148,11 @@ struct SleepHqProfile {
 struct SleepHqInventory : MonthlyTarget {
     const SleepHqProfile &profile;
     using Rows = ExportRecords::SessionReceipts;
-    std::variant<Rows, SleepHqOximetry::Cursor> work;
+    using RootMonths = std::bitset<ExportRecords::ChangedMonths::Count>;
+    std::variant<Rows, RootMonths, SleepHqOximetry::Cursor> work;
     char source[sizeof(SleepHqSync::Config::oximetry_source)]{};
     bool prefer_bin = false;
-    using DateKey = std::array<uint8_t, 3>;
-    std::unique_ptr<DateKey, decltype(&aircannect::Memory::free)> dates{nullptr, aircannect::Memory::free};
-    uint32_t date_index = 0, collected = 0, distinct = 0;
+    uint32_t date_index = 0, collected = 0;
     uint32_t deadline_epoch = 0;
     uint32_t next_supplement() const override { return deadline_epoch; }
 
@@ -158,7 +164,7 @@ struct SleepHqInventory : MonthlyTarget {
 
     Receipt inspect(const EdfCatalog::Entry &entry) override;
 
-    bool count_root_dates(LocalBudget &budget);
+    bool count_root_months(LocalBudget &budget);
     void finish(RunContext &run, int &identification_crc) override;
 };
 

@@ -1083,14 +1083,10 @@ bool SleepHqClient::upload_file(const SleepHqUploadRequest &request,
     }, &request);
 }
 
-bool SleepHqClient::list_processed_day_files(uint32_t team_id,
-                                             uint32_t page,
-                                             SleepHqRemoteFileCallback callback,
-                                             void *ctx,
-                                             size_t &count,
-                                             bool &has_more,
-                                             const BackgroundOperationControl *operation,
-                                             const char *day_path) {
+bool SleepHqClient::list_day_files(uint32_t team_id, uint32_t page, SleepHqRemoteFileCallback callback,
+                                  void *ctx, size_t &count, bool &has_more,
+                                  const BackgroundOperationControl *operation,
+                                  const char *day_path, uint32_t import_id) {
     count = 0;
     has_more = false;
     if (!day_path || !*day_path || !team_id || !callback) {
@@ -1098,10 +1094,10 @@ bool SleepHqClient::list_processed_day_files(uint32_t team_id,
         return false;
     }
     char path[96];
-    snprintf(path, sizeof(path),
-             "/api/v1/teams/%lu/files?page=%lu&per_page=100&processed=true",
-             static_cast<unsigned long>(team_id),
-             static_cast<unsigned long>(page ? page : 1));
+    char filter[32] = "processed=true";
+    if (import_id) snprintf(filter, sizeof(filter), "import_id=%lu", (unsigned long)import_id);
+    snprintf(path, sizeof(path), "/api/v1/teams/%lu/files?page=%lu&per_page=100&%s",
+             (unsigned long)team_id, (unsigned long)(page ? page : 1), filter);
     SleepHqRemoteFileListStreamParser parser;
     if (!parser.begin(100, callback, ctx)) {
         set_error("bad_file_list_request");
@@ -1199,9 +1195,10 @@ bool SleepHqClient::process_import(uint32_t import_id,
     snprintf(path, sizeof(path), "/api/v1/imports/%lu/process_files",
              static_cast<unsigned long>(import_id));
     SleepHqHttpResponse response;
-    // Acceptance is not an import snapshot; get_import owns the result check.
+    // A month of file IDs can exceed the buffered response limit. Drain
+    // the acknowledgement on this connection. get_import checks the result.
     return request("POST", path, nullptr, nullptr, true, response,
-                   nullptr, nullptr, operation);
+                   [](void *, const uint8_t *, size_t) { return true; }, nullptr, operation);
 }
 
 bool SleepHqClient::get_import(
