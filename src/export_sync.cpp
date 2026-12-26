@@ -129,11 +129,13 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
 static void check_waiting_exports(const TaskCoordination::Conditions &conditions) {
     for (auto &progress : export_progress) {
         if (!progress.active || !progress.queued) continue;
-        if (progress.config_revision != Config::revision(engine_adapter(progress.engine)->section)) {
+        const auto &engine = *engine_adapter(progress.engine);
+        if (progress.config_revision != Config::revision(engine.section)) {
             progress.active = false;
             continue;
         }
-        const char *wait = conditions.wait(progress.network_only);
+        const bool backoff = !engine.schedule.server_ready(progress.config_revision, millis());
+        const char *wait = conditions.wait(progress.network_only, nullptr, backoff);
         note_export_progress(progress, "admission", wait ? wait : "export_queue", wait != nullptr);
     }
 }
@@ -1261,7 +1263,8 @@ static void refresh_retries() {
                 engine.set_state(State::Idle, nullptr);
         }
         if (!progress.active || !job.pending) continue;
-        const bool backoff = int32_t(job.due_ms - millis()) > 0;
+        const uint32_t now = millis();
+        const bool backoff = int32_t(job.due_ms - now) > 0 || !engine.schedule.server_ready(revision, now);
         const char *wait = TaskCoordination::conditions().wait(network_only, nullptr, backoff);
         note_export_progress(progress, progress.phase, wait ? wait : "queued", wait != nullptr);
     }
