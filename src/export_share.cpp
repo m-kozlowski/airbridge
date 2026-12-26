@@ -942,8 +942,9 @@ struct ShareCheck final : ConnectionCheck {
         if (checked) return connection.disconnect(run);
         if (connection.phase != ShareConnection::Phase::Ready)
             return connection.connect(config, run, error, sizeof(error));
+        const bool startup = run.request->kind == RequestKind::Startup;
         const auto result = share_request(run, [&] {
-            return connection.client().step_check(error, sizeof(error), &run.operation);
+            return connection.client().step_check(startup, error, sizeof(error), &run.operation);
         });
         if (result == StorageRemoteResult::Waiting) return Step::Next;
         if (result == StorageRemoteResult::Error) return Step::Failed;

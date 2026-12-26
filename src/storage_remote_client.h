@@ -47,7 +47,8 @@ public:
     virtual StorageRemoteResult resolve_host(char *error, size_t size) = 0;
     virtual StorageRemoteResult step_connect(char *error, size_t size,
                                              const BackgroundOperationControl *control) = 0;
-    virtual StorageRemoteResult step_check(char *error, size_t size,
+    // Automatic checks can prepare the destination inside an existing share.
+    virtual StorageRemoteResult step_check(bool create_directory, char *error, size_t size,
                                            const BackgroundOperationControl *control) = 0;
     virtual StorageRemoteResult step_disconnect(const BackgroundOperationControl *control) = 0;
     virtual void abort_connection() = 0;

@@ -595,8 +595,10 @@ StorageRemoteResult StorageSmbClient::step_disconnect(
     return StorageRemoteResult::Ready;
 }
 
-StorageRemoteResult StorageSmbClient::step_check(char *error, size_t size,
+StorageRemoteResult StorageSmbClient::step_check(bool create_directory, char *error, size_t size,
                                                   const BackgroundOperationControl *control) {
+    if (create_directory) return step_ensure_directory(base_path_, error, size, control);
+
     StorageRemoteStat stat{};
     const auto result = step_stat(base_path_, stat, error, size, control);
     if (result != StorageRemoteResult::Ready) return result;

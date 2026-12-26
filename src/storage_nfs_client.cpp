@@ -625,11 +625,11 @@ Result StorageNfsClient::step_close_writer(bool publish, char *error, size_t siz
     return result;
 }
 
-Result StorageNfsClient::step_check(char *error, size_t size,
+Result StorageNfsClient::step_check(bool create_directory, char *error, size_t size,
                                       const BackgroundOperationControl *control) {
     auto &s = *session_;
     const Step step{error, size, control};
-    const auto dir = s.directory(base_path_, false, step);
+    const auto dir = s.directory(base_path_, create_directory, step);
     if (dir != Result::Ready) return dir;
     if (s.missing_parent) return step.fail("nfs_directory_missing");
 

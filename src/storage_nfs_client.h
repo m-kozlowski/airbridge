@@ -21,7 +21,7 @@ public:
     StorageRemoteResult resolve_host(char *error, size_t size) override;
     StorageRemoteResult step_connect(char *error, size_t size,
                                      const BackgroundOperationControl *control) override;
-    StorageRemoteResult step_check(char *error, size_t size,
+    StorageRemoteResult step_check(bool create_directory, char *error, size_t size,
                                    const BackgroundOperationControl *control) override;
     StorageRemoteResult step_disconnect(const BackgroundOperationControl *control) override;
     void abort_connection() override;

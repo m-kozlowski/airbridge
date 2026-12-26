@@ -34,7 +34,7 @@ public:
         const BackgroundOperationControl *operation = nullptr) override;
     bool connected() const { return connected_; }
 
-    StorageRemoteResult step_check(char *error, size_t size,
+    StorageRemoteResult step_check(bool create_directory, char *error, size_t size,
                                    const BackgroundOperationControl *control) override;
     StorageRemoteResult step_stat(
         const char *remote_path,
