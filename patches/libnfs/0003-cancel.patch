@@ -1,0 +1,33 @@
+--- a/lib/socket.c
++++ b/lib/socket.c
+@@ -1600,6 +1600,8 @@
+ 	rpc->connect_data = private_data;
+ 
+ 	if (rpc_connect_sockaddr_async(rpc) != 0) {
++		/* The caller owns private_data again on synchronous failure. */
++		rpc->connect_cb = NULL;
+ 		return -1;
+ 	}
+ 
+--- a/lib/init.c
++++ b/lib/init.c
+@@ -526,6 +526,19 @@
+ {
+ 	assert(rpc->magic == RPC_CONTEXT_MAGIC);
+ 
++	/* Program discovery owns state while connect is in progress. */
++	if (rpc->connect_cb) {
++		rpc->connect_cb(rpc, RPC_STATUS_CANCEL, NULL, rpc->connect_data);
++	}
++	/* A partial TCP reply has already left the wait queue. */
++	if (rpc->pdu && !rpc->is_udp) {
++		struct rpc_pdu *pdu = rpc->pdu;
++		rpc->pdu = NULL;
++		if (pdu->cb) {
++			pdu->cb(rpc, RPC_STATUS_CANCEL, NULL, pdu->private_data);
++		}
++		rpc_free_pdu(rpc, pdu);
++	}
+ 	rpc_purge_all_pdus(rpc, RPC_STATUS_CANCEL, NULL);
+ 
+ 	rpc_free_all_fragments(rpc);

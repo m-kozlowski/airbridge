@@ -143,7 +143,7 @@ inline bool inspect(const Session &sd, const std::string &source, const std::str
 // or damaging this checkpoint costs a full inventory, never a lost upload.
 struct Progress {
     static constexpr unsigned Pending = 16, Days = 32;
-    static constexpr uint32_t SmbPolicy = 1;
+    static constexpr uint32_t SharePolicy = 1;
     struct Checkpoint {
         uint32_t magic = 0, policy = 0;
         uint64_t archive = 0;
@@ -233,7 +233,7 @@ struct Progress {
     }
 };
 
-struct SmbListings {
+struct ShareListings {
     OxiArchive::SavedNames<3,33> sources;
     OxiArchive::CalendarCursor calendar;
     OxiArchive::SavedNames<3,41> files;
@@ -241,7 +241,7 @@ struct SmbListings {
 
 // A deferred visitor leaves its day uncommitted. Resume with fresh
 // file stamps and receipts on that day, without retaining an SD reader.
-struct SmbCursor {
+struct ShareCursor {
     struct Work : Progress {
         ExportRecords::Batch::Month month;
         size_t file = 0;
@@ -257,26 +257,26 @@ struct SmbCursor {
 };
 
 template<class Visit, class Stop>
-bool walk_smb(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop,
-              SmbCursor *resume = nullptr, ExportSync::LocalBudget *budget = nullptr,
-              SmbListings *saved = nullptr, bool verify_remote = false) {
+bool walk_share(const Session &sd, const std::string &account, bool check_only, Visit visit, Stop stop,
+              ShareCursor *resume = nullptr, ExportSync::LocalBudget *budget = nullptr,
+              ShareListings *saved = nullptr, bool verify_remote = false) {
     using namespace OxiArchive;
-    SmbCursor local;
+    ShareCursor local;
     auto &cursor = resume ? *resume : local;
     auto &progress = cursor.progress;
     if (!progress) {
-        using Work = SmbCursor::Work;
+        using Work = ShareCursor::Work;
         auto *mem=aircannect::Memory::alloc_large(sizeof(Work),sizeof(Work)<=4096);
         if (!mem) return false;
         progress.reset(new(mem) Work{});
         if (!verify_remote) {
-            progress->begin(sd,account,Progress::SmbPolicy);
+            progress->begin(sd,account,Progress::SharePolicy);
             progress->release_changes();
         }
     }
     constexpr auto bytes = ExportSync::LocalBudget::InventoryBytes;
-    static_assert(sizeof(SmbCursor::Work) + Progress::Days * sizeof(Day) < bytes);
-    const auto available = bytes - sizeof(SmbCursor::Work) - progress->count * sizeof(Day);
+    static_assert(sizeof(ShareCursor::Work) + Progress::Days * sizeof(Day) < bytes);
+    const auto available = bytes - sizeof(ShareCursor::Work) - progress->count * sizeof(Day);
     ExportRecords::Batch receipts(sd, check_only ? &progress->month : nullptr, available);
     auto walk_day=[&](const Day &day) {
         if (budget && !budget->left) {

@@ -2,7 +2,7 @@
 
 #if AB_STORAGE_HAS_SDCARD
 
-#include "export_smb.h"
+#include "export_share.h"
 
 #include <algorithm>
 #include <esp_heap_caps.h>
@@ -14,24 +14,22 @@
 
 namespace ExportSync::Worker {
 
-SourceWindow smb_recordings() {
+SourceWindow share_recordings() {
     return {SdStorage::files_revision(SdStorage::FileScope::OximetryExport)};
 }
 
-using aircannect::StorageSmbClient;
-using aircannect::StorageSmbOperationResult;
-using aircannect::StorageSmbRemoteStat;
+using aircannect::StorageRemoteClient;
+using aircannect::StorageRemoteResult;
+using aircannect::StorageRemoteStat;
 
 constexpr size_t UPLOAD_BUFFER_PSRAM = 16 * 1024;
 constexpr size_t UPLOAD_BUFFER_FALLBACK = 4 * 1024;
 
-constexpr uint32_t DNS_TIMEOUT_MS = 15000;
-
 // Waiting keeps the client's outstanding command and its buffer, but
 // never the SD grant. The dispatcher owns the wait between client steps.
 template<class Issue>
-static StorageSmbOperationResult smb_request(RunContext &run, Issue issue) {
-    using Result = StorageSmbOperationResult;
+static StorageRemoteResult share_request(RunContext &run, Issue issue) {
+    using Result = StorageRemoteResult;
     if (run.reply_ready) return Result::Ready;
     if (!run.off_card && !export_storage_access(&run, false)) return Result::Error;
     const auto result = issue();
@@ -41,7 +39,7 @@ static StorageSmbOperationResult smb_request(RunContext &run, Issue issue) {
     return result;
 }
 
-struct SmbSource {
+struct ShareSource {
     const char *path;
     bool root;
     SdStorage::FileScope scope = SdStorage::FileScope::Export;
@@ -75,68 +73,72 @@ struct SmbSource {
     }
 };
 
-struct SmbConnection {
+struct ShareConnection {
     enum class Phase { Start, Resolve, Connect, Ready, Disconnect };
     Phase phase = Phase::Start;
     uint32_t started = 0;
 
-    Step connect(StorageSmbClient &client, const SmbConfig &config, RunContext &run,
-                 char *error, size_t capacity) {
-        using Result = StorageSmbOperationResult;
+    std::variant<aircannect::StorageSmbClient, aircannect::StorageNfsClient> protocol;
+
+    StorageRemoteClient &client() {
+        return std::visit([](auto &value) -> StorageRemoteClient & { return value; }, protocol);
+    }
+
+    Step connect(const ShareConfig &config, RunContext &run, char *error, size_t capacity) {
+        using Result = StorageRemoteResult;
         if (phase == Phase::Start) {
-            if (!client.configure(config.endpoint, config.user, config.password, error, capacity))
+            if (const auto *s = std::get_if<ShareConfig::Smb>(&config.settings)) {
+                if (!protocol.emplace<aircannect::StorageSmbClient>().configure(
+                        s->endpoint, s->user, s->password, error, capacity)) return Step::Failed;
+            } else if (!protocol.emplace<aircannect::StorageNfsClient>().configure(
+                           std::get<aircannect::NfsExportConfig>(config.settings), error, capacity)) {
                 return Step::Failed;
+            }
             advance_export(run, 0, "resolve");
             phase = Phase::Resolve;
-            started = millis();
         }
         const bool resolve = phase == Phase::Resolve;
-        const auto result = smb_request(run, [&] {
-            return resolve ? client.resolve_host(error, capacity) :
-                client.step_connect(error, capacity, &run.operation);
+        const auto result = share_request(run, [&] {
+            return resolve ? client().resolve_host(error, capacity) :
+                client().step_connect(error, capacity, &run.operation);
         });
         if (result == Result::Error) return Step::Failed;
-        if (result == Result::Waiting) {
-            if (run.awaiting_sd || !resolve || uint32_t(millis() - started) < DNS_TIMEOUT_MS) return Step::Next;
-            export_storage_access(&run, true);
-            copy_text(error, capacity, "dns_timeout");
-            return Step::Failed;
-        }
+        if (result == Result::Waiting) return Step::Next;
         run.operation.note_progress(millis());
         phase = resolve ? Phase::Connect : Phase::Ready;
         if (resolve) advance_export(run, 0, "connect");
         return Step::Next;
     }
 
-    Step disconnect(StorageSmbClient &client, RunContext &run) {
+    Step disconnect(RunContext &run) {
         if (phase != Phase::Disconnect) {
             phase = Phase::Disconnect;
             started = millis();
         }
-        const auto result = smb_request(run, [&] { return client.step_disconnect(&run.operation); });
-        if (result != StorageSmbOperationResult::Waiting) return Step::Done;
+        const auto result = share_request(run, [&] { return client().step_disconnect(&run.operation); });
+        if (result != StorageRemoteResult::Waiting) return Step::Done;
         if (run.awaiting_sd || uint32_t(millis() - started) < 2000) return Step::Next;
-        client.abort_connection();
+        client().abort_connection();
         export_storage_access(&run, true);
         return Step::Done;
     }
 };
 
-static void note_seen(const SmbProfile &profile) {
+static void note_seen(const ShareProfile &profile) {
     portENTER_CRITICAL(&profile.state.mux);
     profile.state.status.files_seen++;
     portEXIT_CRITICAL(&profile.state.mux);
     publish_change();
 }
 
-static void note_skipped(const SmbProfile &profile) {
+static void note_skipped(const ShareProfile &profile) {
     portENTER_CRITICAL(&profile.state.mux);
     profile.state.status.files_skipped++;
     portEXIT_CRITICAL(&profile.state.mux);
     publish_change();
 }
 
-static void note_uploaded(const SmbProfile &profile, uint64_t bytes) {
+static void note_uploaded(const ShareProfile &profile, uint64_t bytes) {
     portENTER_CRITICAL(&profile.state.mux);
     profile.state.status.files_uploaded++;
     profile.state.status.bytes_uploaded += bytes;
@@ -144,19 +146,31 @@ static void note_uploaded(const SmbProfile &profile, uint64_t bytes) {
     publish_change();
 }
 
-static uint32_t endpoint_hash(const SmbConfig &config) {
+static uint32_t endpoint_hash(const ShareConfig &config) {
     uint32_t crc = crc32_ieee_initial();
-    crc = crc32_ieee_update(crc,
-        reinterpret_cast<const uint8_t *>(config.endpoint),
-        strlen(config.endpoint));
-    const uint8_t newline = '\n';
-    crc = crc32_ieee_update(crc, &newline, 1);
-    crc = crc32_ieee_update(crc,
-        reinterpret_cast<const uint8_t *>(config.user), strlen(config.user));
+    const auto add = [&](const char *text) {
+        crc = crc32_ieee_update(crc, reinterpret_cast<const uint8_t *>(text), strlen(text));
+    };
+    if (const auto *s = std::get_if<ShareConfig::Smb>(&config.settings)) {
+        // Preserve the deployed SMB receipt key, including its single separator.
+        add(s->endpoint);
+        add("\n");
+        add(s->user);
+    } else {
+        const auto &n = std::get<aircannect::NfsExportConfig>(config.settings);
+        // Mounting /volume/path and using path inside /volume need not refer to the same files.
+        char ids[32];
+        snprintf(ids, sizeof(ids), "%lu:%lu", (unsigned long)n.uid, (unsigned long)n.gid);
+        for (const auto *part : {n.host, n.export_path, n.directory}) {
+            add(part);
+            add("\n");
+        }
+        add(ids);
+    }
     return crc32_ieee_finish(crc);
 }
 
-static ReceiptAccount smb_account(const SmbConfig &config) {
+static ReceiptAccount share_account(const ShareConfig &config) {
     return {config.destination, endpoint_hash(config)};
 }
 
@@ -170,23 +184,23 @@ static bool state_marker_path(ReceiptAccount account,
     return path_len > 0 && static_cast<size_t>(path_len) < path_size;
 }
 
-static bool write_smb_marker(const char *, const char *path,
+static bool write_share_marker(const char *, const char *path,
                              const uint8_t *marker, size_t marker_size) {
     return ExportRecords::write(storage, path, marker, marker_size);
 }
 
 // Keep the successful walk in the account's banked root table. A
 // verification never substitutes for the individual upload receipts.
-static bool verification_stamp(MaintenanceStamp &stamp, const SmbConfig &config, uint32_t revision, uint32_t completed = 0) {
+static bool verification_stamp(MaintenanceStamp &stamp, const ShareConfig &config, uint32_t revision, uint32_t completed = 0) {
     const auto mount = SdStorage::mount_revision();
     if (!completed && stamp.current(revision, mount)) return true;
     char directory[48], path[80];
-    if (!state_marker_path(smb_account(config), "verify", directory, sizeof(directory), path, sizeof(path))) return false;
+    if (!state_marker_path(share_account(config), "verify", directory, sizeof(directory), path, sizeof(path))) return false;
     uint8_t marker[8] = {'A','B','S','V'};
     if (completed) {
         if (completed < MaintenanceStamp::MinEpoch || completed == UINT32_MAX) return false;
         SdStorage::put_le32(marker + 4, completed);
-        if (!write_smb_marker(directory, path, marker, sizeof(marker))) return false;
+        if (!write_share_marker(directory, path, marker, sizeof(marker))) return false;
     } else {
         size_t size = 0;
         const auto result = ExportRecords::read(storage, path, marker, sizeof(marker), size);
@@ -206,7 +220,7 @@ static bool write_state_marker(ReceiptAccount account,
                            path, sizeof(path))) return false;
     uint8_t marker[12] = {'A', 'B', 'S', 'M', 1, entry.flags, 0, 0};
     SdStorage::put_le32(marker + 8, entry.finalized_epoch);
-    return write_smb_marker(directory, path, marker, sizeof(marker));
+    return write_share_marker(directory, path, marker, sizeof(marker));
 }
 
 static bool state_marker_exists(ReceiptAccount account,
@@ -235,7 +249,7 @@ static bool read_root_state(ReceiptAccount account, const char *path,
                              RootFileState &out, char *error, size_t error_size,
                              RunContext &run) {
     advance_export(run, 0, "root_inventory", path);
-    SmbSource source{path, true};
+    ShareSource source{path, true};
     if (run_aborted(&run)) return false;
     out.confirmed = false;
     out.reading = true;
@@ -291,26 +305,26 @@ static bool read_root_state(ReceiptAccount account, const char *path,
     return source.token.valid();
 }
 
-struct SmbFile {
+struct ShareFile {
     enum class Phase { Inspect, Stat, Directory, Open, Write, Close, Verify };
     Phase phase = Phase::Inspect;
-    SmbSource source{nullptr, false};
-    char remote[aircannect::AC_STORAGE_SMB_REMOTE_PATH_MAX]{};
-    bool counted = false, rewrite = false;
+    ShareSource source{nullptr, false};
+    char remote[aircannect::AC_STORAGE_REMOTE_PATH_MAX]{};
+    bool counted = false, rewrite = false, publish = false;
     size_t pending = 0, written = 0;
-    StorageSmbRemoteStat stat{};
+    StorageRemoteStat stat{};
 
-    // A disconnected writer can only be restarted by truncating the file.
+    // Do not infer success from the size of an interrupted write.
     void restart() {
         rewrite |= phase == Phase::Write || phase == Phase::Close || phase == Phase::Verify;
         phase = Phase::Inspect;
         pending = 0;
     }
 
-    Step step(const SmbProfile &profile, StorageSmbClient &client, const char *path, RootFileState *root,
+    Step step(const ShareProfile &profile, StorageRemoteClient &client, const char *path, RootFileState *root,
               uint8_t *buffer, size_t capacity, RunContext &run, char *error, size_t n,
-              const SmbConfig *config = nullptr, const char *archive = nullptr, bool optional = false) {
-        using Result = StorageSmbOperationResult;
+              const ShareConfig *config = nullptr, const char *archive = nullptr, bool optional = false) {
+        using Result = StorageRemoteResult;
         bool changed = false;
         if (phase == Phase::Inspect) {
             if (root && !root->source.valid()) {
@@ -319,11 +333,11 @@ struct SmbFile {
             }
             if (root && (root->reading || root->files_revision != SdStorage::files_revision(SdStorage::FileScope::Export) ||
                          root->catalog_revision != EdfCatalog::revision())) {
-                if (!config || !read_root_state(smb_account(*config), path, buffer, capacity, *root, error, n, run))
+                if (!config || !read_root_state(share_account(*config), path, buffer, capacity, *root, error, n, run))
                     return run.budget.more ? Step::Next : Step::Failed;
                 if (!root->exists) return Step::Done;
             }
-            source = SmbSource{path, root != nullptr, archive ? SdStorage::FileScope::OximetryExport :
+            source = ShareSource{path, root != nullptr, archive ? SdStorage::FileScope::OximetryExport :
                                                            SdStorage::FileScope::Export};
             advance_export(run, 0, "file_inventory", path);
             SdStorage::Reader input;
@@ -343,7 +357,7 @@ struct SmbFile {
         }
         if (phase == Phase::Stat || phase == Phase::Verify) {
             if (!run.reply_ready) stat = {};
-            const auto result = smb_request(run, [&] { return client.step_stat(remote, stat, error, n, &run.operation); });
+            const auto result = share_request(run, [&] { return client.step_stat(remote, stat, error, n, &run.operation); });
             if (result == Result::Waiting) return Step::Next;
             if (result == Result::Error || !source.checkpoint(run, nullptr, changed, error, n)) return Step::Failed;
             if (changed) {
@@ -357,19 +371,19 @@ struct SmbFile {
                     return Step::Failed;
                 }
                 note_uploaded(profile, source.offset);
-                if (root && !write_smb_marker(root->directory, root->path, root->marker, sizeof(root->marker))) {
+                if (root && !write_share_marker(root->directory, root->path, root->marker, sizeof(root->marker))) {
                     copy_text(error, n, "state_marker_write");
                     return Step::Failed;
                 }
                 if (strlen(path) <= 84) {
-                    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] uploaded %s bytes=%llu\n", path,
+                    Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] uploaded %s bytes=%llu\n", profile.tag(), path,
                               static_cast<unsigned long long>(source.offset));
                 } else {
-                    aircannect::log_smb_field(LOG_DEBUG, "uploaded", path);
-                    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] bytes=%llu\n", (unsigned long long)source.offset);
+                    aircannect::log_remote_field(LOG_DEBUG, profile.tag(), "uploaded", path);
+                    Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] bytes=%llu\n", profile.tag(), (unsigned long long)source.offset);
                 }
-            } else if (!rewrite && match && ((run.request && run.request->action == Action::Reconcile) ||
-                                             (!archive && (!root || root->confirmed)))) {
+            } else if (!rewrite && match && (!root || root->confirmed) &&
+                       (!archive || (run.request && run.request->action == Action::Reconcile))) {
                 note_skipped(profile);
             } else {
                 phase = Phase::Directory;
@@ -384,7 +398,7 @@ struct SmbFile {
             char *slash = strrchr(parent, '/');
             if (slash && slash != parent) {
                 *slash = 0;
-                const auto result = smb_request(run, [&] {
+                const auto result = share_request(run, [&] {
                     return client.step_ensure_directory(parent, error, n, &run.operation);
                 });
                 if (result == Result::Waiting) return Step::Next;
@@ -401,7 +415,7 @@ struct SmbFile {
             return Step::Next;
         }
         if (phase == Phase::Open) {
-            const auto result = smb_request(run, [&] { return client.step_open_writer(remote, error, n, &run.operation); });
+            const auto result = share_request(run, [&] { return client.step_open_writer(remote, error, n, &run.operation); });
             if (result == Result::Error) return Step::Failed;
             if (result == Result::Ready) phase = Phase::Write;
             return Step::Next;
@@ -420,7 +434,7 @@ struct SmbFile {
             }
             if (pending) {
                 if (!run.reply_ready) written = 0;
-                const auto result = smb_request(run, [&] {
+                const auto result = share_request(run, [&] {
                     return client.step_write(buffer, pending, written, error, n, &run.operation);
                 });
                 if (result == Result::Waiting) return Step::Next;
@@ -432,43 +446,80 @@ struct SmbFile {
                 return Step::Next;
             }
         }
-        phase = Phase::Close;
-        const auto result = smb_request(run, [&] { return client.step_close_writer(error, n, &run.operation); });
+        if (phase != Phase::Close) {
+            // The final write may have released SD. Keep this decision stable
+            // while a multi-step remote close is in flight.
+            if (!source.checkpoint(run, nullptr, changed, error, n)) return Step::Failed;
+            publish = !changed && source.offset == source.size;
+            phase = Phase::Close;
+        }
+        const auto result = share_request(run, [&] {
+            return client.step_close_writer(publish, error, n, &run.operation);
+        });
         if (result == Result::Error) return Step::Failed;
         if (result == Result::Ready) {
-            if (source.offset == source.size) phase = Phase::Verify;
+            if (publish) phase = Phase::Verify;
             else restart();
         }
         return Step::Next;
     }
 };
 
-static bool snapshot_smb_config(const SmbProfile &profile, SmbConfig &out,
+String ShareProfile::address(const AirBridgeConfig &cfg) const {
+    if (const auto *s = std::get_if<Smb>(&fields)) return cfg.*s->endpoint;
+    if (!configured(cfg)) return {};
+    const auto &n = std::get<Nfs>(fields);
+    const auto &host = cfg.*n.host;
+    const bool ipv6 = strchr(host.c_str(), ':') != nullptr;
+    String out = ipv6 ? "[" : "";
+    out += host;
+    out += ipv6 ? "]:" : ":";
+    out += cfg.*n.volume;
+    if (!(cfg.*n.directory).isEmpty()) {
+        if ((cfg.*n.volume) != "/") out += "/";
+        out += cfg.*n.directory;
+    }
+    return out;
+}
+
+static bool snapshot_share_config(const ShareProfile &profile, ShareConfig &out,
                                 uint32_t revision, char *error, size_t error_size, bool require_enabled = true) {
     Config::Guard guard;
     if (!profile_current(profile, out, revision, error, error_size, require_enabled)) return false;
     const AirBridgeConfig &config = Config::get();
-    if ((config.*profile.endpoint).isEmpty()) {
+    if (!profile.configured(config)) {
         copy_text(error, error_size, "endpoint_missing");
         return false;
     }
-    if ((config.*profile.endpoint).length() >= sizeof(out.endpoint) ||
-        (config.*profile.user).length() >= sizeof(out.user) ||
-        (config.*profile.password).length() >= sizeof(out.password)) {
-        copy_text(error, error_size, "configuration_too_long");
-        return false;
+    const auto field = [&](auto &dest, EndpointStatus::Field key) {
+        const auto &value = config.*key;
+        if (value.length() >= sizeof(dest)) {
+            copy_text(error, error_size, "configuration_too_long");
+            return false;
+        }
+        copy_text(dest, sizeof(dest), value.c_str());
+        return true;
+    };
+    if (const auto *s = std::get_if<ShareProfile::Smb>(&profile.fields)) {
+        auto &target = out.settings.emplace<ShareConfig::Smb>();
+        if (!field(target.endpoint, s->endpoint) || !field(target.user, s->user) ||
+            !field(target.password, s->password)) return false;
+    } else {
+        const auto &n = std::get<ShareProfile::Nfs>(profile.fields);
+        auto &target = out.settings.emplace<aircannect::NfsExportConfig>();
+        if (!field(target.host, n.host) || !field(target.export_path, n.volume) ||
+            !field(target.directory, n.directory)) return false;
+        target.uid = config.*n.uid;
+        target.gid = config.*n.gid;
     }
-    copy_text(out.endpoint, sizeof(out.endpoint), (config.*profile.endpoint).c_str());
-    copy_text(out.user, sizeof(out.user), (config.*profile.user).c_str());
-    copy_text(out.password, sizeof(out.password), (config.*profile.password).c_str());
     out.daily_verify = (config.*profile.enabled) && (config.*profile.automatic) && (config.*profile.daily_verify);
     return true;
 }
 
 template<class Visit>
-static bool walk_smb_recordings(Engine id, uint32_t endpoint, bool count_only, Visit visit, RunContext &run,
+static bool walk_share_recordings(Engine id, uint32_t endpoint, bool count_only, Visit visit, RunContext &run,
                                 char *error, size_t error_size, uint32_t &pending,
-                                OxiExport::SmbCursor *cursor = nullptr, OxiExport::SmbListings *saved = nullptr) {
+                                OxiExport::ShareCursor *cursor = nullptr, OxiExport::ShareListings *saved = nullptr) {
     const auto account = ox_account(id, endpoint);
     const auto scope = SdStorage::FileScope::OximetryExport;
     const uint32_t files = SdStorage::files_revision(scope);
@@ -479,7 +530,7 @@ static bool walk_smb_recordings(Engine id, uint32_t endpoint, bool count_only, V
     };
     const auto stop = [&] { return run_aborted(&run) || !current(); };
     if (!count_only || !cursor || !cursor->progress) pending = 0;
-    if (OxiExport::walk_smb(storage, account, count_only, [&](const OxiExport::File &file) {
+    if (OxiExport::walk_share(storage, account, count_only, [&](const OxiExport::File &file) {
         if (!visit(file) || !current()) return false;
         ++pending;
         return true;
@@ -492,8 +543,8 @@ static bool walk_smb_recordings(Engine id, uint32_t endpoint, bool count_only, V
     return false;
 }
 
-struct SmbRecordings {
-    OxiExport::SmbCursor cursor;
+struct ShareRecordings {
+    OxiExport::ShareCursor cursor;
     OxiExport::File selected{};
     uint32_t files = 0;
 
@@ -506,7 +557,7 @@ struct SmbRecordings {
         }
         uint32_t pending = 0;
         bool picked = false;
-        const auto done = walk_smb_recordings(run.request->engine, account, false, [&](const OxiExport::File &file) {
+        const auto done = walk_share_recordings(run.request->engine, account, false, [&](const OxiExport::File &file) {
             if (selected.local == file.local && selected.stamp == file.stamp) {
                 selected = {};
                 return true;
@@ -519,8 +570,8 @@ struct SmbRecordings {
     }
 };
 
-struct SmbTransfer final : TransferSteps {
-    const SmbProfile &profile;
+struct ShareTransfer final : TransferSteps {
+    const ShareProfile &profile;
 
     const Request &request;
     RunContext &run;
@@ -528,9 +579,8 @@ struct SmbTransfer final : TransferSteps {
     const uint32_t files_revision;
     ExportRecords::SessionReceipts receipts;
     uint32_t first = catalog.entries, waiting_sessions = 0;
-    SmbConfig config;
+    ShareConfig config;
     char error[64]{};
-    StorageSmbClient client;
     size_t buffer_size = 0;
     uint8_t *buffer = nullptr;
     const bool single = request.scope() == SyncScope::Recording;
@@ -539,14 +589,14 @@ struct SmbTransfer final : TransferSteps {
     uint32_t remaining = !roots ? 0 : single ? unsigned(request.entry.file_prefix[0] != 0) : catalog.entries;
     const uint32_t account = endpoint_hash(config);
 
-    SmbTransfer(const SmbProfile &owner, TransferSlot &slot, const EdfCatalog::Status &index, uint32_t revision,
-                     const SmbConfig &settings)
+    ShareTransfer(const ShareProfile &owner, TransferSlot &slot, const EdfCatalog::Status &index, uint32_t revision,
+                     const ShareConfig &settings)
         : profile(owner), request(slot.request), run(slot.context), catalog(index), files_revision(revision),
           config(settings) { run.sd_phase = "sessions"; }
 
-    SmbConnection connection;
-    SmbFile file;
-    SmbRecordings recordings;
+    ShareConnection connection;
+    ShareFile file;
+    ShareRecordings recordings;
     EdfCatalog::Entry entry{};
     RootFileState root;
     char path[128]{};
@@ -565,7 +615,8 @@ struct SmbTransfer final : TransferSteps {
         std::unique_ptr<Month, decltype(&heap_caps_free)> months{nullptr, heap_caps_free};
         uint32_t capacity, count = 0, next = 0, sessions = 0;
 
-        explicit DayLog(uint32_t entries) : capacity(std::min(entries, MaxMonths)) {}
+        const char *tag;
+        DayLog(uint32_t entries, const char *label) : capacity(std::min(entries, MaxMonths)), tag(label) {}
 
         Month *month(const char *date) {
             if (!capacity) return nullptr;
@@ -597,7 +648,7 @@ struct SmbTransfer final : TransferSteps {
             if (m) {
                 (ready ? m->confirmed : m->incomplete) |= 1u << (day - 1);
             } else if (ready) {
-                Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] DATALOG session complete day=%s session=%s\n",
+                Log::logf(CAT_EXPORT, LOG_INFO, "[%s] DATALOG session complete day=%s session=%s\n", tag,
                           date, row.file_prefix);
             }
         }
@@ -616,30 +667,30 @@ struct SmbTransfer final : TransferSteps {
                 if (!now.ready || now.generation != generation) break;
                 const unsigned day = 32 - __builtin_clz(complete);
                 m.confirmed &= ~(1u << (day - 1));
-                Log::logf(CAT_EXPORT, LOG_INFO, "[SMB] DATALOG day complete day=%.6s%02u\n", m.key, day);
+                Log::logf(CAT_EXPORT, LOG_INFO, "[%s] DATALOG day complete day=%.6s%02u\n", tag, m.key, day);
                 return true;
             }
             months.reset();
             return false;
         }
-    } days{single ? 0u : catalog.entries};
+    } days{single ? 0u : catalog.entries, profile.tag()};
 
-    ~SmbTransfer() override { release_transport(); }
+    ~ShareTransfer() override { release_transport(); }
 
     bool durable_state_pending() const override {
         return (session && files.done(1)) || (!uploading && !recordings.selected.local.empty());
     }
 
     bool between_operations() const override {
-        return !closing && file.phase == SmbFile::Phase::Inspect;
+        return !closing && file.phase == ShareFile::Phase::Inspect;
     }
 
     void release_transport() override {
         receipts.clear();
-        client.abort_connection();
+        connection.client().abort_connection();
         heap_caps_free(buffer);
         buffer = nullptr;
-        connection = {};
+        connection.phase = ShareConnection::Phase::Start;
         run.off_card = false;
     }
 
@@ -650,7 +701,7 @@ struct SmbTransfer final : TransferSteps {
 
     Step step() override {
         error[0] = 0;
-        if (closing) return buffer ? connection.disconnect(client, run) : Step::Done;
+        if (closing) return buffer ? connection.disconnect(run) : Step::Done;
         if (!buffer) {
             buffer_size = UPLOAD_BUFFER_PSRAM;
             buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(buffer_size, false));
@@ -663,8 +714,8 @@ struct SmbTransfer final : TransferSteps {
                 return Step::Failed;
             }
         }
-        if (connection.phase != SmbConnection::Phase::Ready)
-            return connection.connect(client, config, run, error, sizeof(error));
+        if (connection.phase != ShareConnection::Phase::Ready)
+            return connection.connect(config, run, error, sizeof(error));
 
         if (session) {
             if (!files.done(1)) {
@@ -674,7 +725,7 @@ struct SmbTransfer final : TransferSteps {
                     return Step::Failed;
                 }
                 RecordingFiles::path(entry.therapy_day, false, name, path, sizeof(path));
-                const auto result = file.step(profile, client, path, nullptr, buffer, buffer_size, run,
+                const auto result = file.step(profile, connection.client(), path, nullptr, buffer, buffer_size, run,
                                               error, sizeof(error), nullptr, nullptr, files.optional_crc());
                 if (result != Step::Done) return result;
                 ++files.index;
@@ -686,7 +737,7 @@ struct SmbTransfer final : TransferSteps {
                 copy_text(error, sizeof(error), "source_changed");
                 return Step::Failed;
             }
-            if (!verifying && !write_state_marker(smb_account(config), entry)) {
+            if (!verifying && !write_state_marker(share_account(config), entry)) {
                 copy_text(error, sizeof(error), "state_marker_write");
                 return Step::Failed;
             }
@@ -699,14 +750,14 @@ struct SmbTransfer final : TransferSteps {
             if (days.report_next(catalog.generation)) return Step::Next;
             if (roots && files.root()) {
                 receipts.clear();
-                run.sd_phase = "smb_roots";
+                run.sd_phase = "share_roots";
                 run.progress_step = (uint64_t(catalog.entries + 1) << 32) + files.index;
                 const auto *name = files.root_path();
-                if (file.phase == SmbFile::Phase::Inspect &&
-                    !read_root_state(smb_account(config), name, buffer, buffer_size, root, error, sizeof(error), run))
+                if (file.phase == ShareFile::Phase::Inspect &&
+                    !read_root_state(share_account(config), name, buffer, buffer_size, root, error, sizeof(error), run))
                     return run.budget.more ? Step::Next : Step::Failed;
                 if (root.exists) {
-                    const auto result = file.step(profile, client, name, &root, buffer, buffer_size, run,
+                    const auto result = file.step(profile, connection.client(), name, &root, buffer, buffer_size, run,
                                                   error, sizeof(error), &config);
                     if (result != Step::Done) return result;
                 }
@@ -715,12 +766,12 @@ struct SmbTransfer final : TransferSteps {
                 return Step::Next;
             }
             if (!single) {
-                if (strcmp(run.sd_phase, "smb_oximetry")) advance_export(run, 0, "oximetry");
-                run.sd_phase = "smb_oximetry";
+                if (strcmp(run.sd_phase, "share_oximetry")) advance_export(run, 0, "oximetry");
+                run.sd_phase = "share_oximetry";
                 if (uploading) {
                     const auto &f = recordings.selected;
                     const auto remote = "/Oximetry/" + f.relative;
-                    const auto result = file.step(profile, client, f.local.c_str(), nullptr, buffer, buffer_size,
+                    const auto result = file.step(profile, connection.client(), f.local.c_str(), nullptr, buffer, buffer_size,
                                                   run, error, sizeof(error), nullptr, remote.c_str());
                     if (result != Step::Done) return result;
                     uploading = false;
@@ -757,7 +808,7 @@ struct SmbTransfer final : TransferSteps {
             return Step::Next;
         }
         if (!verifying) {
-            if (state_marker_exists(smb_account(config), entry, single ? nullptr : &receipts))
+            if (state_marker_exists(share_account(config), entry, single ? nullptr : &receipts))
                 return Step::Next;
             invalidate_backlog_entry(ordinal, request.engine);
         }
@@ -774,12 +825,12 @@ struct SmbTransfer final : TransferSteps {
     void log_partial(uint32_t elapsed, bool interrupted) const override {
         const auto level = interrupted ? LOG_INFO : LOG_ERROR;
         const auto &status = profile.state.status;
-        Log::logf(CAT_EXPORT, level, "[SMB] phase=%s elapsed=%lums seen=%u\n",
+        Log::logf(CAT_EXPORT, level, "[%s] phase=%s elapsed=%lums seen=%u\n", profile.tag(),
                   status.activity.phase, (unsigned long)elapsed, status.files_seen);
-        aircannect::log_smb_field(level, "local", status.activity.file);
-        if (!interrupted && file.phase != SmbFile::Phase::Inspect)
-            aircannect::log_smb_field(level, "remote", file.remote);
-        Log::logf(CAT_EXPORT, level, "[SMB] Partial sessions=%u uploaded=%u skipped=%u bytes=%llu\n",
+        aircannect::log_remote_field(level, profile.tag(), "local", status.activity.file);
+        if (!interrupted && file.phase != ShareFile::Phase::Inspect)
+            aircannect::log_remote_field(level, profile.tag(), "remote", file.remote);
+        Log::logf(CAT_EXPORT, level, "[%s] Partial sessions=%u uploaded=%u skipped=%u bytes=%llu\n", profile.tag(),
                   days.sessions, status.files_uploaded, status.files_skipped,
                   (unsigned long long)status.bytes_uploaded);
     }
@@ -787,10 +838,10 @@ struct SmbTransfer final : TransferSteps {
     bool finish(bool success) override {
         auto &status = profile.state.status;
         const auto &engine = *engine_adapter(request.engine);
-        if (!success) client.abort_connection();
+        if (!success) connection.client().abort_connection();
         if (!success || run_interrupted(run)) {
             if (run_interrupted(run)) engine.set_state(State::Idle);
-            else engine.set_state(State::Error, error[0] ? error : "smb_sync_failed");
+            else engine.set_state(State::Error, error[0] ? error : "share_sync_failed");
             return false;
         }
 
@@ -835,7 +886,7 @@ struct SmbTransfer final : TransferSteps {
     }
 };
 
-bool start_smb(const SmbProfile &profile, TransferSlot &slot) {
+bool start_share(const ShareProfile &profile, TransferSlot &slot) {
     auto &status = profile.state.status;
     const auto &request = slot.request;
     auto &run = slot.context;
@@ -848,8 +899,8 @@ bool start_smb(const SmbProfile &profile, TransferSlot &slot) {
     publish_change();
 
     char error[64] = {};
-    SmbConfig config = {};
-    if (!snapshot_smb_config(profile, config, run.config_revision, error, sizeof(error))) {
+    ShareConfig config = {};
+    if (!snapshot_share_config(profile, config, run.config_revision, error, sizeof(error))) {
         engine.set_state(error[0] ? State::Error : State::Disabled, error[0] ? error : nullptr);
         return !error[0];
     }
@@ -871,83 +922,78 @@ bool start_smb(const SmbProfile &profile, TransferSlot &slot) {
     run.operation.should_abort = run_aborted;
     run.operation.ctx = &run;
 
-    slot.cursor.reset(new (std::nothrow) SmbTransfer(profile, slot, catalog, files_revision, config));
+    slot.cursor.reset(new (std::nothrow) ShareTransfer(profile, slot, catalog, files_revision, config));
     if (slot.cursor) return true;
     engine.set_state(State::Error, "upload_buffer_alloc");
     return false;
 }
 
-struct SmbCheck final : ConnectionCheck {
-    const SmbProfile &profile;
-    SmbCheck(const SmbProfile &owner, RunContext &ctx) : ConnectionCheck(ctx), profile(owner) {}
+struct ShareCheck final : ConnectionCheck {
+    const ShareProfile &profile;
+    ShareCheck(const ShareProfile &owner, RunContext &ctx) : ConnectionCheck(ctx), profile(owner) {}
 
-    SmbConfig config{};
-    StorageSmbClient client;
-    SmbConnection connection;
+    ShareConfig config{};
+    ShareConnection connection;
     bool checked = false;
 
     Step step() override {
-        if (connection.phase == SmbConnection::Phase::Start &&
-            !snapshot_smb_config(profile, config, run.config_revision, error, sizeof(error), false)) return Step::Failed;
-        if (checked) return connection.disconnect(client, run);
-        if (connection.phase != SmbConnection::Phase::Ready)
-            return connection.connect(client, config, run, error, sizeof(error));
-        char remote[aircannect::AC_STORAGE_SMB_REMOTE_PATH_MAX];
-        StorageSmbRemoteStat stat{};
-        if (!client.make_remote_path("/", remote, sizeof(remote))) return Step::Failed;
-        const auto result = smb_request(run, [&] {
-            return client.step_stat(remote, stat, error, sizeof(error), &run.operation);
+        if (connection.phase == ShareConnection::Phase::Start &&
+            !snapshot_share_config(profile, config, run.config_revision, error, sizeof(error), false)) return Step::Failed;
+        if (checked) return connection.disconnect(run);
+        if (connection.phase != ShareConnection::Phase::Ready)
+            return connection.connect(config, run, error, sizeof(error));
+        const auto result = share_request(run, [&] {
+            return connection.client().step_check(error, sizeof(error), &run.operation);
         });
-        if (result == StorageSmbOperationResult::Waiting) return Step::Next;
-        if (result == StorageSmbOperationResult::Error) return Step::Failed;
-        if (!stat.exists || !stat.directory) {
-            copy_text(error, sizeof(error), "directory_missing");
-            return Step::Failed;
-        }
+        if (result == StorageRemoteResult::Waiting) return Step::Next;
+        if (result == StorageRemoteResult::Error) return Step::Failed;
         checked = true;
         return Step::Next;
     }
 };
 
-ConnectionCheck *check_smb(const SmbProfile &profile, RunContext &run) {
-    return new (std::nothrow) SmbCheck(profile, run);
+ConnectionCheck *check_share(const ShareProfile &profile, RunContext &run) {
+    return new (std::nothrow) ShareCheck(profile, run);
 }
 
-static bool smb_transport_failure(const char *error) {
+static bool share_transport_failure(const char *error) {
     for (const char *prefix : {"dns_", "connect:", "poll:", "service:", "socket_"})
         if (!strncmp(error, prefix, strlen(prefix))) return true;
-    return !strcmp(error, "smb_transport") || !strcmp(error, "operation_timeout") || !strcmp(error, "not_connected") ||
+    return !strcmp(error, "smb_transport") || !strcmp(error, "nfs_transport") ||
+           !strcmp(error, "nfs_disconnected") || !strcmp(error, "nfs_poll_failed") ||
+           !strcmp(error, "write:verifier_changed") || !strcmp(error, "commit:verifier_changed") ||
+           !strcmp(error, "operation_timeout") || !strcmp(error, "not_connected") ||
            !strcmp(error, "host_not_resolved");
 }
 
-uint32_t smb_retry_delay(const char *error, uint8_t attempt) {
-    return smb_transport_failure(error) ? export_retry_delay(attempt) : 0;
+uint32_t share_retry_delay(const char *error, uint8_t attempt) {
+    return share_transport_failure(error) ? export_retry_delay(attempt) : 0;
 }
 
-void SmbInventory::invalidate_files() {
+void ShareInventory::invalidate_files() {
     profile.state.roots_cached = false;
     profile.state.verification = {};
 }
 
-bool SmbInventory::configure() {
-    SmbConfig config{};
-    if (!snapshot_smb_config(profile, config, total.config_revision, total.error, sizeof(total.error), false)) return false;
+bool ShareInventory::configure() {
+    ShareConfig config{};
+    if (!snapshot_share_config(profile, config, total.config_revision, total.error, sizeof(total.error), false)) return false;
     account = endpoint_hash(config);
     if (!recordings_ready || !config.daily_verify) profile.state.verification = {};
     else if (!verification_stamp(profile.state.verification, config, total.config_revision))
-        Log::logf(CAT_EXPORT, LOG_WARN, "[SMB] Could not read last verification time\n");
+        Log::logf(CAT_EXPORT, LOG_WARN, "[%s] Could not read last verification time\n", profile.tag());
     return true;
 }
 
-Receipt SmbInventory::inspect(const EdfCatalog::Entry &entry) {
+Receipt ShareInventory::inspect(const EdfCatalog::Entry &entry) {
     return state_marker_exists({engine.id, account}, entry, &monthly_rows()) ? Receipt::Complete : Receipt::Recording;
 }
 
-bool SmbInventory::roots(RunContext &run, int &identification_crc) {
+bool ShareInventory::roots(RunContext &run, int &identification_crc) {
     auto &state = profile.state;
     if (state.roots_cached && state.roots_endpoint == account && state.roots_catalog_generation == total.catalog_generation)
         return true;
-    run.sd_phase = "smb_roots";
+    run.sd_phase = "share_roots";
     auto &root = std::get<RootFileState>(work);
     auto *buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES));
     if (!buffer) {
@@ -975,15 +1021,15 @@ bool SmbInventory::roots(RunContext &run, int &identification_crc) {
     return state.roots_cached;
 }
 
-void SmbInventory::finish(RunContext &run, int &identification_crc) {
+void ShareInventory::finish(RunContext &run, int &identification_crc) {
     if (std::holds_alternative<RootFileState>(work)) {
         if (recordings_ready && !roots(run, identification_crc)) return;
-        work.emplace<OxiExport::SmbListings>();
+        work.emplace<OxiExport::ShareListings>();
     }
-    run.sd_phase = "smb_oximetry";
-    auto &listings = std::get<OxiExport::SmbListings>(work);
+    run.sd_phase = "share_oximetry";
+    auto &listings = std::get<OxiExport::ShareListings>(work);
     if (!reuse_supplement &&
-        !walk_smb_recordings(engine.id, account, true, [](const OxiExport::File &) { return true; },
+        !walk_share_recordings(engine.id, account, true, [](const OxiExport::File &) { return true; },
                              run, total.error, sizeof(total.error), supplement_files, &cursor, &listings)) {
         if (!run.budget.more && !run.storage_yielded) fail("oximetry_inventory");
         return;

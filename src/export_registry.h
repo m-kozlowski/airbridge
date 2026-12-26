@@ -3,7 +3,7 @@
 #include <tuple>
 #include <utility>
 
-#include "export_smb.h"
+#include "export_share.h"
 #include "export_sleephq.h"
 
 // Include only in the worker translation unit. Protocols depend on the
@@ -23,7 +23,7 @@ constexpr Operation catch_up{Action::Sync, RequestKind::IdleBackfill, Priority::
 constexpr Operation sync_supplement{Action::Sync, RequestKind::Supplement, Priority::Normal, false, true};
 constexpr Operation retry_sync{Action::Sync, RequestKind::Retry, Priority::Urgent, false, true};
 
-constexpr Operation smb_operations[] = {
+constexpr Operation share_operations[] = {
     manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_supplement,
     {Action::Reconcile, RequestKind::Maintenance, Priority::Maintenance, false, true, true, 86400000UL},
 };
@@ -64,17 +64,19 @@ struct BoundTarget final : Target {
     BoundTarget() : Target(profile) {}
 };
 
-template<const SmbProfile &profile>
-constexpr auto smb_destination() {
-    return Destination<BoundTarget<SmbInventory, profile>>{{
-        profile.id, profile.section, smb_operations, profile.enabled, profile.automatic,
-        [](const auto &cfg) { return !(cfg.*profile.endpoint).isEmpty(); },
-        {profile.state.status, profile.state.mux, nullptr, profile.endpoint},
-        [](RunContext &run) { return check_smb(profile, run); },
+template<const ShareProfile &profile>
+constexpr auto share_destination() {
+    return Destination<BoundTarget<ShareInventory, profile>>{{
+        profile.id, profile.section, share_operations, profile.enabled, profile.automatic,
+        [](const auto &cfg) { return profile.configured(cfg); },
+        {profile.state.status, profile.state.mux, nullptr, [](const auto &cfg) { return profile.address(cfg); }},
+        [](RunContext &run) { return check_share(profile, run); },
         [](TransferSlot &slot) {
-            return run_logged(slot, [](TransferSlot &s) { return start_smb(profile, s); }, profile.state.status);
+            return run_logged(slot, [](TransferSlot &s) { return start_share(profile, s); }, profile.state.status);
         },
-        {PostScope::SessionAndStr, smb_retry_delay, "smb_access_denied", nullptr, smb_recordings,
+        {PostScope::SessionAndStr, share_retry_delay,
+         std::holds_alternative<ShareProfile::Nfs>(profile.fields) ? "nfs_access_denied" : "smb_access_denied",
+         nullptr, share_recordings,
          true, &profile.state.verification}}};
 }
 
@@ -99,12 +101,18 @@ constexpr auto sleephq_destination() {
         {PostScope::Day, sleephq_retry_delay, nullptr, &sleephq_hooks<profile>, sleephq_recordings}}};
 }
 
-inline SmbState smb_state{};
+inline ShareState smb_state{};
 inline SleepHqState sleephq_state{};
-inline constexpr SmbProfile smb_profile{
+inline constexpr ShareProfile smb_profile{
     Engine::Smb, Config::Section::Smb, smb_state,
     &AirBridgeConfig::smb_enabled, &AirBridgeConfig::smb_auto_after_therapy, &AirBridgeConfig::smb_daily_verify,
-    &AirBridgeConfig::smb_endpoint, &AirBridgeConfig::smb_user, &AirBridgeConfig::smb_password};
+    ShareProfile::Smb{&AirBridgeConfig::smb_endpoint, &AirBridgeConfig::smb_user, &AirBridgeConfig::smb_password}};
+inline ShareState nfs_state{};
+inline constexpr ShareProfile nfs_profile{
+    Engine::Nfs, Config::Section::Nfs, nfs_state,
+    &AirBridgeConfig::nfs_enabled, &AirBridgeConfig::nfs_auto_after_therapy, &AirBridgeConfig::nfs_daily_verify,
+    ShareProfile::Nfs{&AirBridgeConfig::nfs_host, &AirBridgeConfig::nfs_export, &AirBridgeConfig::nfs_dir,
+                      &AirBridgeConfig::nfs_uid, &AirBridgeConfig::nfs_gid}};
 inline constexpr SleepHqProfile sleephq_profile{
     Engine::SleepHq, Config::Section::SleepHq, sleephq_state,
     &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy, &AirBridgeConfig::sleephq_prefer_bin,
@@ -112,8 +120,9 @@ inline constexpr SleepHqProfile sleephq_profile{
     &AirBridgeConfig::sleephq_device_id, &AirBridgeConfig::sleephq_oximetry_source, "SleepHQ"};
 
 constexpr Registry registry{
-    smb_destination<smb_profile>(),
+    share_destination<smb_profile>(),
     sleephq_destination<sleephq_profile>(),
+    share_destination<nfs_profile>(),
 };
 constexpr decltype(registry.adapters) engines = registry.adapters;
 static_assert(registry.valid, "Choose one catalog target or both independent inventory callbacks");

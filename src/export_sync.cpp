@@ -2551,12 +2551,10 @@ static void read_status(const EngineAdapter &engine, Status &out, ImportStatus *
     validate_backlog(out.backlog, engine.section, engine.inventory_current);
 }
 
-void get_status(Status &out) {
-    read_status(*engine_adapter(Engine::Smb), out);
-}
-
-void get_sleephq_status(SleepHqStatus &out) {
-    read_status(*engine_adapter(Engine::SleepHq), out, &out);
+void get_status(Engine id, Status &out, ImportStatus *imports) {
+    if (imports) *imports = {};
+    if (const auto *engine = engine_adapter(id)) read_status(*engine, out, imports);
+    else out = {};
 }
 
 static const char *action_reason(const EngineAdapter &engine, Action action,
@@ -2581,34 +2579,6 @@ static const char *backlog_state(const Backlog &backlog, bool configured) {
     if (!configured) return "unconfigured";
     if (!backlog.known) return backlog.error[0] ? "error" : "unknown";
     return !backlog.files && backlog.sessions ? "confirming" : "ready";
-}
-
-void Snapshot::capture() {
-    Config::Guard guard;
-    const auto &cfg = Config::get();
-    const auto conditions = TaskCoordination::conditions();
-    mounted = conditions.mounted;
-    idle = conditions.standby;
-    online = conditions.online;
-    config_revision = Config::revision();
-    for (const auto &engine : engines) {
-        auto &target = destinations[size_t(engine.id)];
-        const auto &fields = engine.published;
-        target.name = fields.name ? fields.name : engine_name(engine.id);
-        target.has_endpoint = fields.endpoint != nullptr;
-        target.has_imports = fields.imports != nullptr;
-        if (fields.endpoint) target.endpoint = cfg.*fields.endpoint;
-        if (fields.team) target.team = cfg.*fields.team;
-        if (fields.device) target.device = cfg.*fields.device;
-        read_status(engine, target.status, &target.imports);
-        target.enabled = cfg.*engine.enabled;
-        target.automatic = cfg.*engine.automatic;
-        target.configured = engine.configured(cfg);
-        const bool taken = target.status.occupied(true);
-        target.sync_blocked = action_reason(engine, Action::Sync, conditions, target.enabled, target.configured, taken);
-        target.check_blocked = action_reason(engine, Action::Check, conditions, target.enabled, target.configured, taken);
-        target.backlog_state = backlog_state(target.status.backlog, target.configured);
-    }
 }
 
 static uint8_t status_changes(const Status &a, const Status &b) {
@@ -2647,25 +2617,55 @@ static bool import_changes(const ImportStatus &a, const ImportStatus &b) {
         a.retry_at_epoch != b.retry_at_epoch;
 }
 
+void Snapshot::capture(Fields *delta) {
+    Config::Guard guard;
+    const auto &cfg = Config::get();
+    const auto conditions = TaskCoordination::conditions();
+    mounted = conditions.mounted;
+    idle = conditions.standby;
+    online = conditions.online;
+    config_revision = Config::revision();
+    for (const auto &engine : engines) {
+        ExportSync::Destination target;
+        const auto &fields = engine.published;
+        target.name = fields.name ? fields.name : engine_name(engine.id);
+        target.has_endpoint = fields.endpoint != nullptr;
+        target.has_imports = fields.imports != nullptr;
+        if (fields.endpoint) target.endpoint = fields.endpoint(cfg);
+        if (fields.team) target.team = cfg.*fields.team;
+        if (fields.device) target.device = cfg.*fields.device;
+        read_status(engine, target.status, &target.imports);
+        target.enabled = cfg.*engine.enabled;
+        target.automatic = cfg.*engine.automatic;
+        target.configured = engine.configured(cfg);
+        const bool taken = target.status.occupied(true);
+        target.sync_blocked = action_reason(engine, Action::Sync, conditions, target.enabled, target.configured, taken);
+        target.check_blocked = action_reason(engine, Action::Check, conditions, target.enabled, target.configured, taken);
+        target.backlog_state = backlog_state(target.status.backlog, target.configured);
+
+        // Keep only one new destination on the stack, regardless of account count.
+        const auto i = size_t(engine.id);
+        auto &previous = destinations[i];
+        if (delta) {
+            auto &mask = (*delta)[i];
+            mask = status_changes(target.status, previous.status);
+            if (target.endpoint != previous.endpoint || target.team != previous.team ||
+                target.device != previous.device) mask |= EXPORT_META;
+            if (target.has_imports && import_changes(target.imports, previous.imports)) mask |= EXPORT_RUN;
+            if (target.sync_blocked != previous.sync_blocked || target.check_blocked != previous.check_blocked)
+                mask |= EXPORT_ACTIONS;
+            if (target.backlog_state != previous.backlog_state) mask |= EXPORT_BACKLOG;
+        }
+        previous = std::move(target);
+    }
+}
+
 void Publication::refresh() {
     const auto current = publication_stamp();
     if (observed && current == stamp) return;
-    Snapshot next;
-    next.capture();
     Fields delta{};
-    bool changed = false;
-    for (size_t i = 0; i < delta.size(); ++i) {
-        const auto &a = next.destinations[i];
-        const auto &b = snapshot.destinations[i];
-        delta[i] = status_changes(a.status, b.status);
-        if (a.endpoint != b.endpoint || a.team != b.team || a.device != b.device) delta[i] |= EXPORT_META;
-        if (a.has_imports && import_changes(a.imports, b.imports)) delta[i] |= EXPORT_RUN;
-        if (a.sync_blocked != b.sync_blocked || a.check_blocked != b.check_blocked) delta[i] |= EXPORT_ACTIONS;
-        if (a.backlog_state != b.backlog_state) delta[i] |= EXPORT_BACKLOG;
-        changed |= delta[i] != 0;
-    }
-    if (changed || !observed) {
-        snapshot = std::move(next);
+    snapshot.capture(&delta);
+    if (!observed || std::any_of(delta.begin(), delta.end(), [](uint8_t mask) { return mask != 0; })) {
         fields = delta;
         if (!++revision) ++revision;
     }
@@ -2699,12 +2699,8 @@ bool request_manual(Engine, Action, const char *, const char *, const char **err
 }
 void request_backlog_refresh(bool) {}
 
-void get_status(Status &out) {
-    out = {};
-    out.state = State::Unsupported;
-}
-
-void get_sleephq_status(SleepHqStatus &out) {
+void get_status(Engine, Status &out, ImportStatus *imports) {
+    if (imports) *imports = {};
     out = {};
     out.state = State::Unsupported;
 }

@@ -22,17 +22,18 @@ struct Destination {
 };
 
 struct Snapshot {
+    using Fields = std::array<uint8_t, size_t(Engine::Count)>;
     std::array<Destination, size_t(Engine::Count)> destinations;
     uint32_t config_revision = 0;
     bool mounted = false, idle = false, online = false;
 
-    void capture();
+    void capture(Fields *delta = nullptr);
 };
 
 // Compare and deliver the exact same values even if the worker completes
 // another transfer between choosing an SSE delta and serializing its body.
 struct Publication {
-    using Fields = std::array<uint8_t, size_t(Engine::Count)>;
+    using Fields = Snapshot::Fields;
     Snapshot snapshot;
     Fields fields{};
     uint32_t revision = 1;

@@ -1591,7 +1591,6 @@ function updateOxiChart(d) {
 let setupStep = 'network';
 let setupBusy = false;
 let setupWifiRead = null;
-const SETUP_STEPS = ['network', 'airsense', 'time', 'smb', 'sleephq', 'access'];
 
 function setupActive() {
   return document.getElementById('p-setup').classList.contains('active');
@@ -1602,7 +1601,8 @@ function rememberSetup(step) {
 }
 
 function setupSteps() {
-  return SETUP_STEPS.filter(id => configStorageSupported || (id !== 'smb' && id !== 'sleephq'));
+  const shares = configStorageSupported ? STORAGE_SECTIONS : [];
+  return ['network', 'airsense', 'time', ...shares, 'access'];
 }
 
 function setupLock(busy) {
@@ -6198,6 +6198,7 @@ function wifiRemove(idx) {
 
 const CFG_SECTIONS = /* CONFIG_SECTIONS */ [];
 
+const STORAGE_SECTIONS = ['smb', 'sleephq', 'nfs'];
 let configStorageSupported = false;
 let configSection = 'network';
 
@@ -6213,7 +6214,7 @@ function renderConfigFields(root, d, oxiSources = []) {
     // Setup completion accepts only credentials; advanced access stays in Config.
     if (root.id === 'setup-access' && !['http_user','http_pass'].includes(k)) continue;
     const categoryInfo = CFG_SECTIONS[category(k)];
-    if (!configStorageSupported && ['smb','sleephq'].includes(categoryInfo?.id)) continue;
+    if (!configStorageSupported && STORAGE_SECTIONS.includes(categoryInfo?.id)) continue;
     const group = categoryInfo?.id || 'other';
     if (group !== lastGroup) {
       lastGroup = group;
@@ -6533,7 +6534,7 @@ async function loadConfig(selected = configSection) {
   const container = document.getElementById('configFields');
   if (!categories.children.length) {
     for (const section of CFG_SECTIONS) {
-      if (!configStorageSupported && ['smb','sleephq'].includes(section.id)) continue;
+      if (!configStorageSupported && STORAGE_SECTIONS.includes(section.id)) continue;
       if (section.id === 'vpn' && lastStatus.vpn_mode === undefined) continue;
       const button = document.createElement('button');
       uiText(button, uiMessage('config.section.' + section.id, {}, section.label));
@@ -6726,7 +6727,7 @@ function createSyncCards() {
       <div class="btn-row sync-actions">
         <button class="btn btn-accent" data-sync="start" data-i18n="sync.start"></button>
         <button class="btn" data-sync="edit" data-i18n="common.edit"></button>
-        <button class="btn" data-sync="check" data-i18n="${id === 'smb' ? 'sync.checkShare' : 'sync.checkAccount'}" aria-describedby="${id}CheckResult"></button>
+        <button class="btn" data-sync="check" data-i18n="${state.import_id === undefined ? 'sync.checkShare' : 'sync.checkAccount'}" aria-describedby="${id}CheckResult"></button>
         <span id="${id}CheckResult" data-sync="check-result" role="status" aria-live="polite" aria-atomic="true" tabindex="0"></span>
       </div>
       <details class="sync-details" data-sync="details"><summary data-i18n="sync.details"></summary>

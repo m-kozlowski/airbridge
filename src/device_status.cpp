@@ -120,23 +120,19 @@ void read(Storage &out) {
         out.edf_catalog_entries = catalog.entries;
         out.edf_catalog_generation = catalog.generation;
     }
-    {
+    for (const auto &key : ExportSync::destination_keys) {
         ExportSync::Status status;
-        ExportSync::get_status(status);
-        out.smb_sync = ExportSync::state_name(status.state);
-        out.smb_files_uploaded = status.files_uploaded;
-        out.smb_files_skipped = status.files_skipped;
-        strlcpy(out.smb_error, status.last_error, sizeof(out.smb_error));
-    }
-    {
-        ExportSync::SleepHqStatus status;
-        ExportSync::get_sleephq_status(status);
-        out.sleephq_sync = ExportSync::state_name(status.state);
-        out.sleephq_files_uploaded = status.files_uploaded;
-        out.sleephq_files_skipped = status.files_skipped;
-        out.sleephq_import_id = status.import_id;
-        strlcpy(out.sleephq_import_status, status.import_status, sizeof(out.sleephq_import_status));
-        strlcpy(out.sleephq_error, status.last_error, sizeof(out.sleephq_error));
+        ExportSync::ImportStatus imports;
+        ExportSync::get_status(key.id, status, &imports);
+        auto &target = out.exports[unsigned(key.id)];
+        target.sync = ExportSync::state_name(status.state);
+        target.files_uploaded = status.files_uploaded;
+        target.files_skipped = status.files_skipped;
+        strlcpy(target.error, status.last_error, sizeof(target.error));
+        if (key.id == ExportSync::Engine::SleepHq) {
+            out.sleephq_import_id = imports.import_id;
+            strlcpy(out.sleephq_import_status, imports.import_status, sizeof(out.sleephq_import_status));
+        }
     }
 #endif
 }

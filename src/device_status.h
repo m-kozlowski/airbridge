@@ -7,6 +7,7 @@
 #include "sleep_report.h"
 #include "clinical_jobs.h"
 #include "sd_storage.h"
+#include "export_destination.h"
 #include "wifi_setup.h"
 #include "app_config.h"
 #include "resmed_firmware_repository.h"
@@ -74,15 +75,19 @@ struct Firmware {
 struct Storage {
     SdStorage::Status storage = {};
 #if AB_STORAGE_HAS_SDCARD
-    const char *edf = "unsupported", *smb_sync = "unsupported", *sleephq_sync = "unsupported";
-    char edf_prefix[16] = {}, smb_error[64] = {}, sleephq_error[96] = {};
+    struct Export {
+        const char *sync = "unsupported";
+        char error[96] = {};
+        uint32_t files_uploaded = 0, files_skipped = 0;
+    } exports[unsigned(ExportSync::Engine::Count)];
+    const char *edf = "unsupported";
+    char edf_prefix[16] = {};
     char sleephq_import_status[32] = {};
     uint32_t edf_dropped = 0, edf_errors = 0, edf_post_errors = 0;
     uint32_t edf_str_records = 0, edf_pending_str = 0;
     bool edf_identification = false;
     uint32_t edf_catalog_entries = 0, edf_catalog_generation = 0;
-    uint32_t smb_files_uploaded = 0, smb_files_skipped = 0;
-    uint32_t sleephq_files_uploaded = 0, sleephq_files_skipped = 0, sleephq_import_id = 0;
+    uint32_t sleephq_import_id = 0;
 #endif
 };
 

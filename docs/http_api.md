@@ -83,6 +83,7 @@ your snapshot with the new one. Events missed while disconnected are not replaye
 | `report_available`, `report_state`, `report_error` | Whether EDF reporting is available, its current state (`ready`, `building`, `waiting_storage`, `blocked`, `error`), and the reported error. A `ready` state does not identify a particular completed job. |
 | `sd_total_mb`, `sd_used_mb`, `sd_error` | Card capacity and used space in whole MiB (1,048,576 bytes), and the reported storage error. On SD builds, check `sd` before using the sizes. |
 | `smb_sync`, `smb_error`, `smb_files_uploaded` | SMB sync state, error and uploaded file count in `GET /api/status`. For push updates use the `exports` event. |
+| `nfs_sync`, `nfs_error`, `nfs_files_uploaded` | Corresponding NFS fields in `GET /api/status`. |
 | `sleephq_sync`, `sleephq_error`, `sleephq_files_uploaded` | Corresponding SleepHQ fields in `GET /api/status`. |
 | `edf_prefix`, `edf_errors` | Recording prefix and error count in `GET /api/status` on SD builds. |
 | `oxi`, `oxi_addr`, `feeding` | Oximeter state, source address and whether readings are being sent to AirSense (`"yes"` or `"no"`). |
@@ -331,7 +332,7 @@ returns a string-valued `ok` and a `result`.
 
 ## Export
 
-`GET /api/export` returns `smb` and `sleephq` status objects on SD builds
+`GET /api/export` returns `smb`, `nfs` and `sleephq` status objects on SD builds
 and `{"supported":false}` on builds without SD. On SD builds, the `exports` event on
 `/events` gives the initial export state and then patches to each destination. Each destination reports `name`, `state`, `last_sync_epoch`,
 `backlog_state`, `backlog_sessions`, `backlog_files` and `error`. Read backlog
@@ -350,14 +351,17 @@ REPAIR also skips dates with damaged import progress.
 Read `activity.phase`, `activity.wait` and `activity.file` for progress,
 `last_run` and `sync_blocked` for sync status, and `check_state` and
 `check_error` for the outcome of a destination check. A nonempty
-`check_blocked` gives the reason a check cannot start. SMB and SleepHQ
+`check_blocked` gives the reason a check cannot start. SMB, NFS and SleepHQ
 connection checks work when the SD card is absent or in use by USB.
 File transfers require local access to the card.
 
-Use `POST /api/export/smb` or `POST /api/export/sleephq` with no body.
+Use `POST /api/export/smb`, `POST /api/export/nfs` or `POST /api/export/sleephq`
+with no body.
 `action=sync` (the default) starts a sync and `action=check` checks the
-destination. Acceptance returns `202 {"ok":true,"state":"pending"}`. A refused operation returns `409` with
-an `error`.
+destination. An NFS check creates and removes a test file in the configured
+directory. A missing directory gives `check_error: "nfs_directory_missing"`.
+Acceptance returns `202 {"ok":true,"state":"pending"}`. A refused operation
+returns `409` with an `error`.
 
 <a id="events-and-live-data"></a>
 

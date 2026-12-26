@@ -8,8 +8,8 @@
 #include <memory>
 #include <string_view>
 
-// ExportSync owns these records. Existing marker/journal codecs remain with
-// SMB and SleepHQ; this adapter only groups their opaque records by month.
+// ExportSync groups records by month. Share exporters and SleepHQ each
+// encode their own receipts and journals.
 namespace ExportRecords {
 using State = StorageMonths::State;
 using Table = StorageMonths::Table<80, 64, StorageBanks::SessionIo, SdStorage::FileScope::ReceiptBanks>;

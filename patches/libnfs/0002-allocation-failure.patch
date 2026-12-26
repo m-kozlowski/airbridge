@@ -1,0 +1,44 @@
+--- a/lib/libnfs-zdr.c
++++ b/lib/libnfs-zdr.c
+@@ -112,8 +112,12 @@
+ {
+ 	struct zdr_mem *mem;
+-	int mem_size;
+-
+-	mem_size = offsetof(struct zdr_mem, buf) + size;
++	size_t mem_size = offsetof(struct zdr_mem, buf) + size;
++	if (mem_size < size) {
++		return NULL;
++	}
+ 	mem = malloc(mem_size);
++	if (mem == NULL) {
++		return NULL;
++	}
+ 
+ 	mem->next = zdrs->mem;
+@@ -670,7 +674,14 @@
+ 	size = 4 + 4 + ((strlen(host) + 3) & ~3) + 4 + 4 + 4 + len * 4;
+ 	auth = calloc(1, sizeof(struct AUTH));
++	if (auth == NULL) {
++		return NULL;
++	}
+ 	auth->ah_cred.oa_flavor = AUTH_UNIX;
+ 	auth->ah_cred.oa_length = size;
+ 	auth->ah_cred.oa_base = calloc(1, size);
++	if (auth->ah_cred.oa_base == NULL) {
++		free(auth);
++		return NULL;
++	}
+ 
+ 	buf = (uint32_t *)(void *)auth->ah_cred.oa_base;
+--- a/lib/libnfs.c
++++ b/lib/libnfs.c
+@@ -1155,4 +1155,8 @@
+ 	}
+ 	data->server       = strdup(server);
++	if (data->server == NULL) {
++		free(data);
++		return -1;
++	}
+ 	data->program      = program;
+ 	data->version      = version;

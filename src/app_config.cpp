@@ -6,15 +6,15 @@
 #include "o2ring_import.h"
 #include "network_hints.h"
 #include "debug_log.h"
+#include "sd_storage.h"
+#include "storage_path.h"
+#include "string_util.h"
 #include <Preferences.h>
 #include <nvs.h>
 #include <initializer_list>
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
 #include <freertos/semphr.h>
-#if AB_WIREGUARD_ENABLED
-#include "string_util.h"
-#endif
 
 #define CFG_DEFAULT_TCP_PORT    23
 
@@ -41,6 +41,7 @@ static const struct {
     {Config::Section::Uart, "uart", "UART"},
     {Config::Section::Smb, "smb", "SMB"},
     {Config::Section::SleepHq, "sleephq", "SleepHQ"},
+    {Config::Section::Nfs, "nfs", "NFS"},
     {Config::Section::Updates, "updates", "Firmware updates"},
     {Config::Section::Logging, "logging", "Logging"},
 #if AB_WIREGUARD_ENABLED
@@ -51,7 +52,7 @@ static const struct {
 struct KVEntry {
     const char *key;
     const char *nvs_key;
-    enum { STR, U8, U16, BOOL
+    enum { STR, U8, U16, U32, BOOL
 #if AB_WIREGUARD_ENABLED
         , WG_MODE
 #endif
@@ -72,6 +73,7 @@ struct KVEntry {
 #define KV_SECRET(k, n, f, d, s) {k, n, KVEntry::STR, &cfg.f, {d}, true, Config::Section::s}
 #define KV_U8(k, n, f, d, s) {k, n, KVEntry::U8, &cfg.f, {uint32_t(d)}, false, Config::Section::s}
 #define KV_U16(k, n, f, d, s) {k, n, KVEntry::U16, &cfg.f, {uint32_t(d)}, false, Config::Section::s}
+#define KV_U32(k, n, f, d, s) {k, n, KVEntry::U32, &cfg.f, {uint32_t(d)}, false, Config::Section::s}
 // Choice labels are used at build time, not retained in firmware RAM.
 #define KV_ENUM(k, n, f, d, s, ...) KV_U8(k, n, f, d, s)
 #define KV_LANGUAGE(k, n, f, d, s) KV_STR(k, n, f, d, s)
@@ -115,6 +117,14 @@ static const KVEntry kv_table[] = {
     KV_STR("smb_endpoint", "smb_ep", smb_endpoint, "", Smb),
     KV_STR("smb_user", "smb_user", smb_user, "", Smb),
     KV_SECRET("smb_password", "smb_pass", smb_password, "", Smb),
+    KV_BOOL("nfs_enabled", "nfs_enable", nfs_enabled, false, Nfs),
+    KV_BOOL("nfs_auto_after_therapy", "nfs_auto", nfs_auto_after_therapy, true, Nfs, "0=Manual", "1=Automatic"),
+    KV_BOOL("nfs_daily_verify", "nfs_verify", nfs_daily_verify, false, Nfs),
+    KV_STR("nfs_host", "nfs_host", nfs_host, "", Nfs),
+    KV_STR("nfs_export", "nfs_export", nfs_export, "", Nfs),
+    KV_STR("nfs_dir", "nfs_dir", nfs_dir, "", Nfs),
+    KV_U32("nfs_uid", "nfs_uid", nfs_uid, 65534, Nfs),
+    KV_U32("nfs_gid", "nfs_gid", nfs_gid, 65534, Nfs),
     KV_BOOL("sleephq_enabled", "shq_enable", sleephq_enabled, false, SleepHq),
     KV_BOOL("sleephq_auto_after_therapy", "shq_auto", sleephq_auto_after_therapy, true, SleepHq, "0=Manual", "1=Automatic"),
     KV_STR("sleephq_client_id", "shq_id", sleephq_client_id, "", SleepHq),
@@ -184,6 +194,7 @@ static void reset_value(const KVEntry &entry) {
         case KVEntry::STR:  *(String *)entry.ptr = entry.initial.text; break;
         case KVEntry::U8:   *(uint8_t *)entry.ptr = entry.initial.number; break;
         case KVEntry::U16:  *(uint16_t *)entry.ptr = entry.initial.number; break;
+        case KVEntry::U32:  *(uint32_t *)entry.ptr = entry.initial.number; break;
         case KVEntry::BOOL: *(bool *)entry.ptr = entry.initial.number; break;
 #if AB_WIREGUARD_ENABLED
         case KVEntry::WG_MODE: *(aircannect::WireguardMode *)entry.ptr = aircannect::WireguardMode(entry.initial.number); break;
@@ -324,6 +335,11 @@ static bool load_values() {
                 value = prefs.getUShort(entry.nvs_key, value);
                 break;
             }
+            case KVEntry::U32: {
+                auto &value = *(uint32_t *)entry.ptr;
+                value = prefs.getULong(entry.nvs_key, value);
+                break;
+            }
             case KVEntry::BOOL: {
                 auto &value = *(bool *)entry.ptr;
                 value = prefs.getBool(entry.nvs_key, value);
@@ -377,6 +393,7 @@ static esp_err_t store_value(nvs_handle_t handle, const KVEntry &entry) {
         case KVEntry::STR: return nvs_set_str(handle, entry.nvs_key, ((String *)entry.ptr)->c_str());
         case KVEntry::U8: return nvs_set_u8(handle, entry.nvs_key, *(uint8_t *)entry.ptr);
         case KVEntry::U16: return nvs_set_u16(handle, entry.nvs_key, *(uint16_t *)entry.ptr);
+        case KVEntry::U32: return nvs_set_u32(handle, entry.nvs_key, *(uint32_t *)entry.ptr);
         case KVEntry::BOOL: return nvs_set_u8(handle, entry.nvs_key, *(bool *)entry.ptr);
 #if AB_WIREGUARD_ENABLED
         case KVEntry::WG_MODE: return nvs_set_u8(handle, entry.nvs_key, uint8_t(*(aircannect::WireguardMode *)entry.ptr));
@@ -525,6 +542,7 @@ static void format_value(const KVEntry &entry, String &out) {
         case KVEntry::STR:  out = *(String *)entry.ptr; break;
         case KVEntry::U8:   out = String(*(uint8_t *)entry.ptr); break;
         case KVEntry::U16:  out = String(*(uint16_t *)entry.ptr); break;
+        case KVEntry::U32:  out = String(*(uint32_t *)entry.ptr); break;
         case KVEntry::BOOL: out = *(bool *)entry.ptr ? "1" : "0"; break;
 #if AB_WIREGUARD_ENABLED
         case KVEntry::WG_MODE: out = aircannect::wireguard_mode_name(*(aircannect::WireguardMode *)entry.ptr); break;
@@ -559,6 +577,24 @@ const char *Config::ui_theme() {
     for (const char *id : UI_THEME_IDS)
         if (cfg.ui_theme == id) return id;
     return "auto";
+}
+
+static bool valid_nfs_host(const char *host) {
+    if (strlen(host) >= aircannect::AC_STORAGE_REMOTE_HOST_MAX) return false;
+    in6_addr ip{};
+    if (inet_pton(AF_INET, host, &ip) == 1 || inet_pton(AF_INET6, host, &ip) == 1) return true;
+    bool numeric = true;
+    const char *label = host;
+    for (const char *p = host;; ++p) {
+        if (!*p || *p == '.') {
+            if (p == label || p - label > 63 || *label == '-' || p[-1] == '-') return false;
+            if (!*p) return !numeric;
+            label = p + 1;
+        } else if (*p < '0' || *p > '9') {
+            if (*p != '-' && !(*p >= 'a' && *p <= 'z') && !(*p >= 'A' && *p <= 'Z')) return false;
+            numeric = false;
+        }
+    }
 }
 
 bool Config::set_value(const char *key, const char *value) {
@@ -599,7 +635,24 @@ bool Config::set_value(const char *key, const char *value) {
         if (strcasecmp(key, entry.key) == 0) {
             bool changed = false;
             switch (entry.type) {
-            case KVEntry::STR:
+            case KVEntry::STR: {
+                char path[aircannect::AC_STORAGE_NFS_EXPORT_MAX + 1];
+                if (entry.section == Section::Nfs && *value) {
+                    if (entry.ptr == &cfg.nfs_host) {
+                        if (!valid_nfs_host(value)) return false;
+                    } else {
+                        const bool relative = entry.ptr == &cfg.nfs_dir;
+                        auto length = strlen(value);
+                        if (length > 1 && value[length - 1] == '/') --length;
+                        if (length >= (relative ? aircannect::AC_STORAGE_REMOTE_BASE_MAX :
+                                                 aircannect::AC_STORAGE_NFS_EXPORT_MAX)) return false;
+                        path[0] = '/';
+                        memcpy(path + relative, value, length);
+                        path[length + relative] = 0;
+                        if (!SdStorage::valid_path(path)) return false;
+                        value = path + relative;
+                    }
+                }
                 if (entry.selection && *value) {
                     std::string_view id(value);
                     if (id.substr(0, 5) == "ring:") id.remove_prefix(5);
@@ -608,6 +661,7 @@ bool Config::set_value(const char *key, const char *value) {
                 changed = *(String*)entry.ptr != value;
                 *(String*)entry.ptr = value;
                 break;
+            }
             case KVEntry::U8:
                 changed = *(uint8_t*)entry.ptr != static_cast<uint8_t>(atoi(value));
                 *(uint8_t*)entry.ptr = atoi(value);
@@ -616,6 +670,13 @@ bool Config::set_value(const char *key, const char *value) {
                 changed = *(uint16_t*)entry.ptr != static_cast<uint16_t>(atoi(value));
                 *(uint16_t*)entry.ptr = atoi(value);
                 break;
+            case KVEntry::U32: {
+                uint32_t number;
+                if (!aircannect::parse_uint32_decimal(value, number)) return false;
+                changed = *(uint32_t*)entry.ptr != number;
+                *(uint32_t*)entry.ptr = number;
+                break;
+            }
             case KVEntry::BOOL:
                 changed = *(bool*)entry.ptr != (atoi(value) != 0);
                 *(bool*)entry.ptr = (atoi(value) != 0);

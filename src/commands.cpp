@@ -407,54 +407,43 @@ static void __attribute__((noinline)) command_export(
     sub.trim();
     sub.toUpperCase();
     if (sub.length() == 0 || sub == "STATUS") {
-        ExportSync::Status export_status;
-        ExportSync::get_status(export_status);
-        response = "smb state=" + String(ExportSync::state_name(
-            export_status.state));
-        response += " files=" + String(export_status.files_uploaded);
-        response += "/" + String(export_status.files_seen);
-        response += " skipped=" + String(export_status.files_skipped);
-        response += " bytes=" + String(
-            static_cast<unsigned long long>(export_status.bytes_uploaded));
-        if (export_status.current_day[0])
-            response += " day=" + String(export_status.current_day);
-        if (export_status.last_error[0])
-            response += " error=" + String(export_status.last_error);
-        response += "\n";
-        ExportSync::SleepHqStatus sleephq_status;
-        ExportSync::get_sleephq_status(sleephq_status);
-        response += "sleephq state=" + String(ExportSync::state_name(
-            sleephq_status.state));
-        response += " files=" + String(sleephq_status.files_uploaded);
-        response += "/" + String(sleephq_status.files_seen);
-        response += " skipped=" + String(sleephq_status.files_skipped);
-        response += " attached=" + String(sleephq_status.files_attached);
-        response += " bytes=" + String(static_cast<unsigned long long>(
-            sleephq_status.bytes_uploaded));
-        if (sleephq_status.import_id)
-            response += " import=" + String(sleephq_status.import_id);
-        if (sleephq_status.import_status[0])
-            response += " import_status=" +
-                        String(sleephq_status.import_status);
-        if (sleephq_status.current_day[0])
-            response += " day=" + String(sleephq_status.current_day);
-        if (*sleephq_status.warning())
-            response += " warning=" + String(sleephq_status.warning());
-        if (sleephq_status.invalid_journals) {
-            response += " first_invalid_day=" + String(sleephq_status.first_invalid_day);
-            response += " invalid_journals=" + String(sleephq_status.invalid_journals);
+        response = "";
+        for (const auto &key : ExportSync::destination_keys) {
+            ExportSync::Status status;
+            ExportSync::ImportStatus imports;
+            ExportSync::get_status(key.id, status, &imports);
+            String name = key.name;
+            name.toLowerCase();
+            response += name + " state=" + ExportSync::state_name(status.state);
+            response += " files=" + String(status.files_uploaded);
+            response += "/" + String(status.files_seen);
+            response += " skipped=" + String(status.files_skipped);
+            if (key.id == ExportSync::Engine::SleepHq) response += " attached=" + String(imports.files_attached);
+            response += " bytes=" + String(static_cast<unsigned long long>(status.bytes_uploaded));
+            if (imports.import_id)
+                response += " import=" + String(imports.import_id);
+            if (imports.import_status[0])
+                response += " import_status=" +
+                            String(imports.import_status);
+            if (status.current_day[0])
+                response += " day=" + String(status.current_day);
+            if (*imports.warning())
+                response += " warning=" + String(imports.warning());
+            if (imports.invalid_journals) {
+                response += " first_invalid_day=" + String(imports.first_invalid_day);
+                response += " invalid_journals=" + String(imports.invalid_journals);
+            }
+            if (imports.failed_days) {
+                response += " first=" + String(imports.first_failed_day);
+                response += " failed_days=" + String(imports.failed_days);
+            }
+            if (imports.failed_oximetry_files) {
+                response += " first_failed_oximetry_day=" + String(imports.first_failed_oximetry_day);
+                response += " failed_oximetry_files=" + String(imports.failed_oximetry_files);
+            }
+            if (status.last_error[0]) response += " error=" + String(status.last_error);
+            response += "\n";
         }
-        if (sleephq_status.failed_days) {
-            response += " first=" + String(sleephq_status.first_failed_day);
-            response += " failed_days=" + String(sleephq_status.failed_days);
-        }
-        if (sleephq_status.failed_oximetry_files) {
-            response += " first_failed_oximetry_day=" + String(sleephq_status.first_failed_oximetry_day);
-            response += " failed_oximetry_files=" + String(sleephq_status.failed_oximetry_files);
-        }
-        if (sleephq_status.last_error[0])
-            response += " error=" + String(sleephq_status.last_error);
-        response += "\n";
     } else {
         int position = 0;
         const String name = parse_quoted_token(sub, &position);

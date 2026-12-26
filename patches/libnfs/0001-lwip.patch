@@ -1,0 +1,36 @@
+--- a/lib/socket.c
++++ b/lib/socket.c
+@@ -1411,7 +1411,7 @@
+ #endif
+ 
+ 	if (rpc->old_fd) {
+-#if !defined(WIN32) && !defined(PS3_PPU) && !defined(PS2_EE)
++#if !defined(ESP_PLATFORM) && !defined(WIN32) && !defined(PS3_PPU) && !defined(PS2_EE)
+ 		if (dup2(rpc->fd, rpc->old_fd) == -1) {
+ 			rpc_set_error(rpc, "dup2() failed: %s", strerror(errno));
+ 			return -1;
+@@ -1504,7 +1504,11 @@
+ 		} while (rc != 0 && portOfs != startOfs);
+ 	}
+ 
+-	rpc->is_nonblocking = !set_nonblocking(rpc->fd);
++	if (set_nonblocking(rpc->fd) != 0) {
++		rpc_set_error(rpc, "Cannot set nonblocking mode");
++		return -1;
++	}
++	rpc->is_nonblocking = 1;
+ 	set_nolinger(rpc->fd);
+ 
+ #ifdef HAVE_NETINET_TCP_H
+--- a/lib/pdu.c
++++ b/lib/pdu.c
+@@ -539,7 +539,8 @@
+          * timeout, depending on the value of rpc->retrans.
+          */
+ 	if (pdu->major_timeout == 0) {
+-		pdu->major_timeout = now_msecs + (rpc->timeout * rpc->retrans);
++		/* Without retransmits the first deadline is also the last. */
++		pdu->major_timeout = now_msecs + rpc->timeout * (rpc->retrans ? rpc->retrans : 1);
+ 		pdu->timeout = now_msecs + rpc->timeout;
+ #ifndef HAVE_CLOCK_GETTIME
+ 		pdu->major_timeout += 1000;

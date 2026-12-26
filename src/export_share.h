@@ -2,16 +2,20 @@
 
 #include "export_inventory.h"
 #include "oxi_export.h"
+#include "storage_nfs_client.h"
 #include "storage_smb_client.h"
 
 #include <variant>
 
 namespace ExportSync::Worker {
 
-struct SmbConfig {
-    char endpoint[161];
-    char user[aircannect::AC_STORAGE_SMB_USER_MAX];
-    char password[aircannect::AC_STORAGE_SMB_PASSWORD_MAX];
+struct ShareConfig {
+    struct Smb {
+        char endpoint[161];
+        char user[aircannect::AC_STORAGE_SMB_USER_MAX];
+        char password[aircannect::AC_STORAGE_SMB_PASSWORD_MAX];
+    };
+    std::variant<Smb, aircannect::NfsExportConfig> settings;
     bool daily_verify;
     Engine destination;
 };
@@ -28,7 +32,7 @@ struct RootFileState {
     uint32_t crc = 0;
 };
 
-struct SmbState {
+struct ShareState {
     Status status{true, State::Disabled};
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     MaintenanceStamp verification;
@@ -36,23 +40,38 @@ struct SmbState {
     uint32_t roots_pending = 0, roots_endpoint = 0, roots_catalog_generation = 0;
 };
 
-struct SmbProfile {
+struct ShareProfile {
     Engine id;
     Config::Section section;
-    SmbState &state;
+    ShareState &state;
     bool AirBridgeConfig::*enabled, AirBridgeConfig::*automatic, AirBridgeConfig::*daily_verify;
-    EndpointStatus::Field endpoint, user, password;
+    struct Smb {
+        EndpointStatus::Field endpoint, user, password;
+    };
+    struct Nfs {
+        EndpointStatus::Field host, volume, directory;
+        uint32_t AirBridgeConfig::*uid, AirBridgeConfig::*gid;
+    };
+    std::variant<Smb, Nfs> fields;
+
+    bool configured(const AirBridgeConfig &cfg) const {
+        if (const auto *s = std::get_if<Smb>(&fields)) return !(cfg.*s->endpoint).isEmpty();
+        const auto &n = std::get<Nfs>(fields);
+        return !(cfg.*n.host).isEmpty() && !(cfg.*n.volume).isEmpty();
+    }
+    String address(const AirBridgeConfig &cfg) const;
+    const char *tag() const { return engine_name(id); }
 };
 
-struct SmbInventory : MonthlyTarget {
-    const SmbProfile &profile;
+struct ShareInventory : MonthlyTarget {
+    const ShareProfile &profile;
     // Catalog receipts, root checks and recording listings never overlap.
     using Rows = ExportRecords::SessionReceipts;
-    std::variant<Rows, RootFileState, OxiExport::SmbListings> work;
-    OxiExport::SmbCursor cursor;
+    std::variant<Rows, RootFileState, OxiExport::ShareListings> work;
+    OxiExport::ShareCursor cursor;
     RecordingFiles files;
     unsigned pending = 0;
-    explicit SmbInventory(const SmbProfile &owner) : MonthlyTarget(owner.id), profile(owner) {}
+    explicit ShareInventory(const ShareProfile &owner) : MonthlyTarget(owner.id), profile(owner) {}
 
     Rows &monthly_rows() override { return std::get<Rows>(work); }
     void release() override {
@@ -69,9 +88,9 @@ struct SmbInventory : MonthlyTarget {
     void finish(RunContext &run, int &identification_crc) override;
 };
 
-SourceWindow smb_recordings();
-ConnectionCheck *check_smb(const SmbProfile &, RunContext &);
-bool start_smb(const SmbProfile &, TransferSlot &);
-uint32_t smb_retry_delay(const char *, uint8_t);
+SourceWindow share_recordings();
+ConnectionCheck *check_share(const ShareProfile &, RunContext &);
+bool start_share(const ShareProfile &, TransferSlot &);
+uint32_t share_retry_delay(const char *, uint8_t);
 
 }  // namespace ExportSync::Worker

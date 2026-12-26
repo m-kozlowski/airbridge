@@ -166,8 +166,7 @@ void request_backlog_refresh(bool files_changed = false);
 uint32_t revision();
 PublicationStamp publication_stamp();
 bool busy();             // Includes queued exports and connection tests.
-void get_status(Status &out);
-void get_sleephq_status(SleepHqStatus &out);
+void get_status(Engine id, Status &out, ImportStatus *imports = nullptr);
 const char *action_blocked(Engine engine, Action action);
 const char *state_name(State state);
 const char *check_state_name(CheckState state);

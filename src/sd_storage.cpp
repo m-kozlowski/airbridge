@@ -1,6 +1,7 @@
 #include "sd_storage.h"
 #include "task_coordination.h"
 #include "oxi_export_path.h"
+#include "export_destination.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "fatfs_cursor.h"
 #endif
@@ -146,8 +147,7 @@ uint32_t file_scope_mask(const char *path) {
             mask |= 1u << unsigned(FileScope::LiveOximetry);
     }
     // Receipt directories are account-specific; the roots above cover ancestors.
-    if (!strncasecmp(path, "/airbridge/smb_", 15) ||
-        !strncasecmp(path, "/airbridge/shq_", 15)) mask |= receipts;
+    if (!strncasecmp(path, "/airbridge/", 11) && ExportSync::account_key(path + 11)) mask |= receipts;
     return mask;
 }
 }  // namespace

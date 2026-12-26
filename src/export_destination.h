@@ -4,10 +4,11 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 namespace ExportSync {
 
-enum class Engine : uint8_t { Smb, SleepHq, Count };
+enum class Engine : uint8_t { Smb, SleepHq, Nfs, Count };
 enum class LegacyReceipts : uint8_t { None, FileMarkers, ImportJournals };
 
 // The three-character prefixes are persistent. Changing registration order
@@ -24,6 +25,7 @@ struct DestinationKey {
 inline constexpr DestinationKey destination_keys[] = {
     {Engine::Smb, "SMB", "smb", false, LegacyReceipts::FileMarkers},
     {Engine::SleepHq, "SLEEPHQ", "shq", true, LegacyReceipts::ImportJournals},
+    {Engine::Nfs, "NFS", "nfs"},
 };
 
 static_assert([] {
@@ -79,7 +81,7 @@ inline bool account_directory(Engine id, uint32_t hash, char *out, size_t capaci
 
 inline const DestinationKey *account_key(const char *name) {
     for (const auto &key : destination_keys)
-        if (key.prefix[0] && !strncmp(name, key.prefix, 3) && name[3] == '_') return &key;
+        if (key.prefix[0] && !strncasecmp(name, key.prefix, 3) && name[3] == '_') return &key;
     return nullptr;
 }
 

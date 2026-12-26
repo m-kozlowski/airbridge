@@ -518,20 +518,22 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Storage &status,
         jsonAddString(json, "edf_identification", status.edf_identification ? "ready" : "missing");
         jsonAddInt(json, "edf_catalog_entries", status.edf_catalog_entries);
         jsonAddInt(json, "edf_catalog_generation", status.edf_catalog_generation);
-        jsonAddString(json, "smb_sync", status.smb_sync);
-        jsonAddInt(json, "smb_files_uploaded", status.smb_files_uploaded);
-        jsonAddInt(json, "smb_files_skipped", status.smb_files_skipped);
-        jsonAddString(json, "smb_error", status.smb_error);
-        jsonAddString(json, "sleephq_sync", status.sleephq_sync);
-        jsonAddInt(json, "sleephq_files_uploaded", status.sleephq_files_uploaded);
-        jsonAddInt(json, "sleephq_files_skipped", status.sleephq_files_skipped);
+        for (const auto &key : ExportSync::destination_keys) {
+            const auto &target = status.exports[unsigned(key.id)];
+            String prefix = key.name;
+            prefix.toLowerCase();
+            jsonAddString(json, (prefix + "_sync").c_str(), target.sync);
+            jsonAddInt(json, (prefix + "_files_uploaded").c_str(), target.files_uploaded);
+            jsonAddInt(json, (prefix + "_files_skipped").c_str(), target.files_skipped);
+            jsonAddString(json, (prefix + "_error").c_str(), target.error);
+        }
         jsonAddInt(json, "sleephq_import_id", status.sleephq_import_id);
         jsonAddString(json, "sleephq_import_status", status.sleephq_import_status);
-        jsonAddString(json, "sleephq_error", status.sleephq_error);
 #else
         jsonAddString(json, "edf", "unsupported");
         jsonAddString(json, "smb_sync", "unsupported");
         jsonAddString(json, "sleephq_sync", "unsupported");
+        jsonAddString(json, "nfs_sync", "unsupported");
 #endif
     }
 }
@@ -702,8 +704,8 @@ static size_t buildStatusJson(char *out, size_t cap) {
 
 static const uint32_t STATUS_CACHE_TTL_MS = 500;
 // Includes bounded owner strings at the WebUI escape worst case (two bytes)
-// and uint32 owner revisions/SPI diagnostics.
-static const size_t STATUS_JSON_MAX = AB_STORAGE_HAS_SDCARD ? 6400 : 4096;
+// and three export errors, uint32 owner revisions and SPI diagnostics.
+static const size_t STATUS_JSON_MAX = AB_STORAGE_HAS_SDCARD ? 6784 : 4096;
 static String status_cache;
 static uint32_t status_cache_built_at = 0;
 static uint32_t status_cache_config_revision = 0;
@@ -1515,9 +1517,15 @@ static String exportsJson(const ExportSync::Snapshot &snapshot, bool full,
 
 static String buildExportsJson(bool full = true) {
 #if AB_STORAGE_HAS_SDCARD
-    ExportSync::Snapshot snapshot;
-    snapshot.capture();
-    return exportsJson(snapshot, full);
+    using ExportSync::Snapshot;
+    void *memory = aircannect::Memory::alloc_large(sizeof(Snapshot), sizeof(Snapshot) <= 4096);
+    if (!memory) return {};
+    auto *snapshot = new (memory) Snapshot;
+    snapshot->capture();
+    auto json = exportsJson(*snapshot, full);
+    snapshot->~Snapshot();
+    aircannect::Memory::free(memory);
+    return json;
 #else
     return "{\"supported\":false}";
 #endif
@@ -1542,6 +1550,10 @@ static void handleExportStatus(AsyncWebServerRequest *request) {
     } else
 #endif
         json = buildExportsJson();
+    if (!json.length()) {
+        request->send(503, "application/json", "{\"error\":\"out_of_memory\"}");
+        return;
+    }
     auto *response = request->beginResponse(200, "application/json", json);
     response->addHeader("Cache-Control", "no-store");
     request->send(response);

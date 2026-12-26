@@ -112,7 +112,7 @@ AirBridge, independently of `resmed_time`.
 
 ### Storage export
 
-SMB and SleepHQ export require SD support and a mounted card.
+SMB, NFS and SleepHQ exports require SD support and a mounted card.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -122,6 +122,14 @@ SMB and SleepHQ export require SD support and a mounted card.
 | `smb_endpoint` | *(empty)* | Destination in `//host/share/optional/path` form |
 | `smb_user` | *(empty)* | SMB username |
 | `smb_password` | *(empty)* | SMB password |
+| `nfs_enabled` | false | Enable NFSv3 export over TCP |
+| `nfs_auto_after_therapy` | true | Automatic export when enabled, manual when disabled |
+| `nfs_daily_verify` | false | In automatic mode, check the share daily and restore missing files |
+| `nfs_host` | *(empty)* | Server hostname or IP address |
+| `nfs_export` | *(empty)* | Absolute path exported by the server, e.g. `/volume1/cpap` |
+| `nfs_dir` | *(empty)* | Optional subdirectory relative to the export, e.g. `airbridge` |
+| `nfs_uid` | 65534 | Numeric user ID sent to the server |
+| `nfs_gid` | 65534 | Numeric group ID sent to the server |
 | `sleephq_enabled` | false | Enable SleepHQ export |
 | `sleephq_auto_after_therapy` | true | Export mode: `true` for automatic, `false` for manual |
 | `sleephq_client_id` | *(empty)* | SleepHQ API client ID |
@@ -187,8 +195,9 @@ All commands are prefixed with `$`. Anything without `$` is sent to the AirSense
 | `$CONFIG key value` | Set value (not saved until SAVE) |
 | `$CONFIG SAVE` | Persist to NVS |
 | `$CONFIG RESET` | Reset all to defaults |
-| `$EXPORT STATUS` | Show SMB and SleepHQ state, progress, and last error |
+| `$EXPORT STATUS` | Show export state, progress and last error for each destination |
 | `$EXPORT SMB` | Sync pending recordings to SMB |
+| `$EXPORT NFS` | Sync pending recordings to NFS |
 | `$EXPORT SLEEPHQ` | Sync pending recordings to SleepHQ |
 | `$WIFI` / `$WIFI STATUS` | Connection state, RSSI, roaming flag |
 | `$WIFI LIST` | List configured networks |
