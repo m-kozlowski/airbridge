@@ -11,6 +11,7 @@ struct RecordingFiles {
     static constexpr const char *Roots[] = {"/Identification.tgt", "/Identification.crc", "/STR.edf"};
     static constexpr unsigned RootCount = sizeof(Roots) / sizeof(*Roots);
     static constexpr unsigned IdentificationCrc = 1;
+    static constexpr unsigned Str = 2;
     static constexpr unsigned PerSession = 2 * EdfCatalog::SESSION_FILE_COUNT;
     static constexpr size_t NameSize = sizeof("YYYYMMDD_HHMMSS_BRP.edf");
 

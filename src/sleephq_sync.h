@@ -123,7 +123,9 @@ private:
     struct DayWork;
     struct Month {
         enum class Step : uint8_t { Upload, Submit, Waiting, Check, Split };
+        enum class Str : uint8_t { Pending, Attached, Recheck };
         Step step = Step::Upload;
+        Str str = Str::Pending;
         uint8_t roots = 0;
         uint32_t id = 0, days = 0, catalog = 0, files = 0;
         char date[9]{};
