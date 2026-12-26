@@ -74,8 +74,12 @@ private:
         Stat,
         Mkdir,
         Open,
+        RemovePartial,
+        Reopen,
         Write,
+        Flush,
         Close,
+        Publish,
         Disconnect,
     };
 
@@ -110,6 +114,10 @@ private:
     bool advance_ensure_directory(char *error_out,
                                   size_t error_out_size);
     void reset_ensure_directory();
+    bool temporary_path(char *path, size_t capacity, char *error, size_t size) const;
+    StorageRemoteResult step_file_action(
+        OperationKind kind, char *error, size_t size,
+        const BackgroundOperationControl *control);
     void set_error(char *error_out,
                    size_t error_out_size,
                    const char *error) const;
@@ -118,7 +126,8 @@ private:
     void set_smb_error(char *error_out,
                        size_t error_out_size,
                        const char *operation,
-                       int status_hint = 0) const;
+                       int status_hint = 0,
+                       uint32_t raw_status = 0) const;
     bool configure_socket_options(int fd, char *error_out, size_t error_out_size);
 
     char server_[AC_STORAGE_REMOTE_HOST_MAX] = {};
@@ -130,14 +139,14 @@ private:
 
     smb2_context *ctx_ = nullptr;
     struct smb2fh *writer_ = nullptr;
-    struct smb2fh *closing_writer_ = nullptr;
     StorageSmbPendingOperation *operation_ = nullptr;
     OperationKind operation_kind_ = OperationKind::None;
     int configured_socket_ = -1;
     bool connected_ = false;
 
     char ensure_target_[AC_STORAGE_REMOTE_PATH_MAX] = {};
-    char ensure_current_[AC_STORAGE_REMOTE_PATH_MAX] = {};
+    // A directory walk and an open writer never overlap on this client.
+    char active_path_[AC_STORAGE_REMOTE_PATH_MAX] = {};
     char ensure_mkdir_error_[AC_STORAGE_ERROR_MAX] = {};
     size_t ensure_cursor_ = 0;
     EnsureDirectoryPhase ensure_phase_ = EnsureDirectoryPhase::Idle;
