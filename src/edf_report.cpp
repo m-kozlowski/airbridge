@@ -1273,10 +1273,9 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
         else if (!session.run([&](fs::FS &) { return EdfCatalog::read(i, next.entry); })) return false;
         index_error = "catalog_day";
         if (!catalog_day(next.entry.therapy_day, next.day)) return false;
-        // STR/Identification readiness is not a detail-data revision.
+        // STR readiness is not a detail-data revision.
         const bool summary_update = index[i].entry.str_digest != next.entry.str_digest ||
-            ((index[i].entry.flags ^ next.entry.flags) &
-                (EdfCatalog::ENTRY_STR_READY | EdfCatalog::ENTRY_IDENTIFICATION_READY));
+            ((index[i].entry.flags ^ next.entry.flags) & EdfCatalog::ENTRY_STR_READY);
         index_scan.summary_changed |= summary_update;
         const bool changed = strcmp(index[i].entry.file_prefix, next.entry.file_prefix) ||
             strcmp(index[i].entry.therapy_day, next.entry.therapy_day) ||

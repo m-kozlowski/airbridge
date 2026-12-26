@@ -98,13 +98,14 @@ uint32_t file_scope_mask(const char *path) {
     constexpr uint32_t sessions = 1u << unsigned(FileScope::SessionFiles);
     constexpr uint32_t str = 1u << unsigned(FileScope::Str);
     constexpr uint32_t sources = recording | reports | exports;
+    constexpr uint32_t identification = sources | (1u << unsigned(FileScope::Identification));
     static constexpr struct { const char *path; uint32_t scopes; } roots[] = {
         {"/DATALOG", sources | sessions},
         {"/STR.edf", sources | str}, {"/STR.edf.part", sources | str},
         {"/STR.edf.bak", sources | str},
-        {"/Identification.tgt", sources}, {"/Identification.crc", sources},
-        {"/Identification.tgt.part", sources}, {"/Identification.crc.part", sources},
-        {"/Identification.tgt.bak", sources}, {"/Identification.crc.bak", sources},
+        {"/Identification.tgt", identification}, {"/Identification.crc", identification},
+        {"/Identification.tgt.part", identification}, {"/Identification.crc.part", identification},
+        {"/Identification.tgt.bak", identification}, {"/Identification.crc.bak", identification},
         {"/airbridge/catalog", catalog | sources},
         {"/airbridge/catalog.bin", catalog | sources},
         {"/airbridge/catalog.bin.part", catalog | sources},

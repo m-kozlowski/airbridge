@@ -36,6 +36,8 @@ void request_stop();
 // Reserve the native clock until end_clock_write(); defer new STR collection.
 bool begin_clock_write(const char **reason = nullptr);
 void end_clock_write();
+// The recorder has observed /Identification.tgt on the current mount.
+bool identification_ready();
 void get_status(Status &out);
 
 }  // namespace EdfRecorder

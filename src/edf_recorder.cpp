@@ -208,6 +208,7 @@ static char start_date[9] = {};
 static char start_time[9] = {};
 static char session_directory[40] = {};
 static AirSenseState::Identity recording_identity;
+static uint32_t identification_revision = UINT32_MAX;
 static bool identification_verified = false;
 static uint32_t identification_device = 0;
 static uint64_t identification_epoch = 0;
@@ -608,6 +609,18 @@ static bool recover_pending() {
     return EdfPending::Store::import(*storage);
 }
 
+// Every mount and every external edit of the pair advances this revision.
+// Only the recorder publishes it, while it has access to the card.
+static void publish_identification(bool ready) {
+    const auto revision = SdStorage::files_revision(SdStorage::FileScope::Identification);
+    portENTER_CRITICAL(&status_mux);
+    const bool changed = identification_revision != revision || status.identification_ready != ready;
+    identification_revision = revision;
+    status.identification_ready = ready;
+    portEXIT_CRITICAL(&status_mux);
+    if (changed) ExportSync::request_backlog_refresh();
+}
+
 static void recover_identification_files() {
     constexpr const char *TARGET = "/Identification.tgt";
     constexpr const char *CRC = "/Identification.crc";
@@ -641,11 +654,8 @@ static void recover_identification_files() {
         if (storage->exists(CRC_PART)) SdStorage::remove_file(CRC_PART);
     }
 
-    // SD lookups may wait for an interrupt; publish only the result under lock.
-    const bool identification_ready = recovered && storage->exists(TARGET);
-    portENTER_CRITICAL(&status_mux);
-    status.identification_ready = identification_ready;
-    portEXIT_CRITICAL(&status_mux);
+    identification_verified = false;
+    publish_identification(recovered && storage->exists(TARGET));
 }
 
 static void recover_str_file() {
@@ -785,9 +795,7 @@ static bool write_identification(const uint8_t *content, size_t content_len) {
     if (old_crc) old_crc.close();
     if (old_target) old_target.close();
     if (unchanged) {
-        portENTER_CRITICAL(&status_mux);
-        status.identification_ready = true;
-        portEXIT_CRITICAL(&status_mux);
+        publish_identification(true);
         return true;
     }
 
@@ -815,9 +823,8 @@ static bool write_identification(const uint8_t *content, size_t content_len) {
         return false;
     }
 
-    portENTER_CRITICAL(&status_mux);
-    status.identification_ready = true;
-    portEXIT_CRITICAL(&status_mux);
+    SdStorage::notify_files_changed("/Identification.tgt");
+    publish_identification(true);
     return true;
 }
 
@@ -837,11 +844,11 @@ struct StrReadTrace {
     uint16_t probes = 0;
     bool generation_read = false;
     // A committed change survives a yield before journal cleanup.
-    bool identification_changed = false, ready_changed = false;
+    bool ready_changed = false;
     bool content_changed = false, file_changed = false;
 
     bool changed() const {
-        return identification_changed || ready_changed || content_changed || file_changed;
+        return ready_changed || content_changed || file_changed;
     }
 
     bool check_generation(uint32_t expected, bool required) {
@@ -1657,9 +1664,7 @@ static bool session_files_complete() {
 
 static void check_closed_session(const EdfCatalog::Entry &entry);
 
-static bool commit_session_catalog(bool identification_ready,
-                                   bool str_ready,
-                                   EdfCatalog::Entry &entry) {
+static bool commit_session_catalog(EdfCatalog::Entry &entry) {
     if (!session_files_complete()) {
         post_error("session file set is incomplete");
         return false;
@@ -1670,10 +1675,6 @@ static bool commit_session_catalog(bool identification_ready,
     strncpy(entry.file_prefix, status.file_prefix,
             sizeof(entry.file_prefix) - 1);
     entry.flags = EdfCatalog::ENTRY_LIVE_COMPLETE;
-    if (identification_ready)
-        entry.flags |= EdfCatalog::ENTRY_IDENTIFICATION_READY;
-    if (str_ready)
-        entry.flags |= EdfCatalog::ENTRY_STR_READY;
     entry.finalized_epoch = static_cast<uint32_t>(time(nullptr));
     entry.esp_start = session_esp_start;
     if (!EdfCatalog::commit(entry)) {
@@ -1905,7 +1906,6 @@ static CatalogRecovery recover_catalog_entry(const char *day, const char *prefix
     strncpy(entry.therapy_day, day, sizeof(entry.therapy_day) - 1);
     strncpy(entry.file_prefix, prefix, sizeof(entry.file_prefix) - 1);
     entry.flags = EdfCatalog::ENTRY_LIVE_COMPLETE;
-    if (status.identification_ready) entry.flags |= EdfCatalog::ENTRY_IDENTIFICATION_READY;
     EdfPending::Record intent;
     const auto pending = read_pending(path, intent);
     const bool have_intent = pending == PendingRead::Ready && !strcmp(intent.prefix, prefix) && !strcmp(intent.day, day);
@@ -3851,7 +3851,7 @@ static void close_segment(uint32_t captured_ms) {
 
     EdfCatalog::Entry catalog_entry;
     complete = complete && SdStorage::record([&] {
-        return commit_session_catalog(false, false, catalog_entry) &&
+        return commit_session_catalog(catalog_entry) &&
             save_segment_state("", "", segment_state.audit);
     });
     auto published = metadata;
@@ -3930,7 +3930,7 @@ struct StrCollected {
     uint8_t *record = nullptr;
     StrReadTrace trace;
     StrReadCursor cursor;
-    bool ready = false, identification_checked = false, identification_ready = false;
+    bool ready = false;
     bool cache_checked = false, cache_hit = false, force_full_read = false;
     bool published = false, generation_checked = false, metadata_pending = false;
     uint64_t epoch = 0;
@@ -3962,13 +3962,8 @@ static bool ensure_identification(const AirSenseState::Identity &identity) {
     if (identification_verified && identification_device == identity.generation &&
         identification_epoch == SdStorage::card_epoch() &&
         identification_mount == SdStorage::mount_revision() &&
-        identification_files == SdStorage::files_revision(SdStorage::FileScope::Recording)) {
-        collected.identification_ready = true;
-        return true;
-    }
-    if (collected.identification_ready)
-        collected.identification_ready = collected.identification_checked = false;
-    if (!collected.identification_checked) {
+        identification_files == SdStorage::files_revision(SdStorage::FileScope::Recording)) return true;
+    if (!collected.identification) {
         if (!SdStorage::try_acquire(true)) { post_processing_yielded = true; return false; }
         const bool current = identification_verified && identification_device == identity.generation &&
             storage->exists("/Identification.tgt") && storage->exists("/Identification.crc");
@@ -3979,14 +3974,12 @@ static bool ensure_identification(const AirSenseState::Identity &identity) {
         }
         SdStorage::release();
         SdStorage::finish_maintenance();
-        collected.identification_checked = true;
-        if (current) { collected.identification_ready = true; return true; }
-    }
-    if (!collected.identification &&
-        !collect_identification(identity, collected.identification, collected.identification_size)) {
-        aircannect::Memory::free(collected.identification);
-        collected.identification = nullptr;
-        return false;
+        if (current) return true;
+        if (!collect_identification(identity, collected.identification, collected.identification_size)) {
+            aircannect::Memory::free(collected.identification);
+            collected.identification = nullptr;
+            return false;
+        }
     }
     if (post_processing_cancelled() || !collected.current(identity)) return false;
     if (!SdStorage::try_acquire(true)) { post_processing_yielded = true; return false; }
@@ -3996,22 +3989,18 @@ static bool ensure_identification(const AirSenseState::Identity &identity) {
         identification_epoch = SdStorage::card_epoch();
         identification_mount = SdStorage::mount_revision();
         identification_files = SdStorage::files_revision(SdStorage::FileScope::Recording);
+        collected.files = identification_files;
     }
     SdStorage::release();
     SdStorage::finish_maintenance();
     if (success) {
         identification_device = identity.generation;
         identification_crc = crc32_ieee(collected.identification, collected.identification_size);
-        identification_verified = collected.identification_ready = true;
-        aircannect::Memory::free(collected.identification);
-        collected.identification = nullptr;
-        collected.identification_size = 0;
-    } else {
-        aircannect::Memory::free(collected.identification);
-        collected.identification = nullptr;
-        collected.identification_size = 0;
-        collected.identification_checked = false;
+        identification_verified = true;
     }
+    aircannect::Memory::free(collected.identification);
+    collected.identification = nullptr;
+    collected.identification_size = 0;
     return success;
 }
 
@@ -4184,7 +4173,6 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
             EdfCatalog::Entry &entry = entries[i];
             const uint8_t old_flags = entry.flags;
             const uint32_t old_digest = entry.str_digest;
-            entry.flags |= EdfCatalog::ENTRY_IDENTIFICATION_READY;
             if (summary_ready && record) {
                 entry.flags |= EdfCatalog::ENTRY_STR_READY;
                 // An old token may include older Identification metadata.
@@ -4198,7 +4186,6 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
                 if (success) {
                     EdfCatalog::Sources::str_committed(day);
                     catalog_changed = true;
-                    trace.identification_changed |= !(old_flags & EdfCatalog::ENTRY_IDENTIFICATION_READY);
                     trace.ready_changed |= !(old_flags & EdfCatalog::ENTRY_STR_READY) &&
                         (entry.flags & EdfCatalog::ENTRY_STR_READY);
                     trace.content_changed |= old_digest != entry.str_digest;
@@ -4298,10 +4285,10 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
     }
     if (AB_EDF_PROFILE_ENABLED || required || !success || trace.changed())
         Log::logf(CAT_EDF, LOG_DEBUG,
-            "STR refresh %s %s %s ZEN=%lu->%lu read=%lums sd=%lums%s%s%s%s\n",
+            "STR refresh %s %s %s ZEN=%lu->%lu read=%lums sd=%lums%s%s%s\n",
             day_text, reason, success ? trace.result : "journal_failed",
             (unsigned long)generation, (unsigned long)trace.generation,
-            (unsigned long)read_ms, (unsigned long)sd_ms, trace.identification_changed ? " id+" : "",
+            (unsigned long)read_ms, (unsigned long)sd_ms,
             trace.ready_changed ? " ready+" : "", trace.content_changed ? " rev+" : "", trace.file_changed ? " file" : "");
     if (success && summary_ready && str_results.current(identity.generation, generation))
         str_results.remember(day, record, Air10Edf::record_size(Air10Edf::str_schema()));
@@ -4622,6 +4609,13 @@ static bool prepare_storage() {
     if (!SdStorage::mounted() || segment_state.epoch != SdStorage::card_epoch())
         storage_ready = false;
     if (storage_ready) {
+        if (identification_revision != SdStorage::files_revision(SdStorage::FileScope::Identification)) {
+            identification_verified = false;
+            if (!status.active && SdStorage::try_acquire()) {
+                publish_identification(storage->exists("/Identification.tgt"));
+                SdStorage::release();
+            }
+        }
         EdfCatalog::Status catalog;
         EdfCatalog::get_status(catalog);
         if (catalog.ready) {
@@ -5048,7 +5042,16 @@ void end_clock_write() {
 void get_status(Status &out) {
     portENTER_CRITICAL(&status_mux);
     out = status;
+    const auto revision = identification_revision;
     portEXIT_CRITICAL(&status_mux);
+    out.identification_ready &= SdStorage::mounted() &&
+        revision == SdStorage::files_revision(SdStorage::FileScope::Identification);
+}
+
+bool identification_ready() {
+    Status current;
+    get_status(current);
+    return current.identification_ready;
 }
 
 }  // namespace EdfRecorder
@@ -5066,6 +5069,7 @@ bool begin_clock_write(const char **reason) {
     return true;
 }
 void end_clock_write() {}
+bool identification_ready() { return false; }
 
 void get_status(Status &out) {
     out = {};

@@ -107,10 +107,11 @@ struct Request {
     char to_day[9];
     bool network_only;
     bool retry_supplement;
+    bool recordings_deferred;
     SourceWindow window;
 
     SyncScope scope() const {
-        if (kind == RequestKind::Supplement || (kind == RequestKind::Retry && retry_supplement))
+        if (recordings_deferred || kind == RequestKind::Supplement || (kind == RequestKind::Retry && retry_supplement))
             return SyncScope::Supplement;
         if (from_day[0] || to_day[0]) return SyncScope::Range;
         if ((kind == RequestKind::PostTherapy && !network_only) || entry.therapy_day[0] || entry.file_prefix[0])

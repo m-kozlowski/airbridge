@@ -499,6 +499,12 @@ struct SleepHqTransfer final : TransferSteps {
             publish_change();
         }
 
+        if (success && request.recordings_deferred && !progress.files_seen && !pending_dates) {
+            engine.set_state(State::Idle);
+            reset_sleephq_retry(profile, run.config_revision);
+            run.transfer_progress = nullptr;
+            return true;
+        }
         if (success && request.action == Action::Repair && !selected_days && !progress.files_seen) {
             copy_text(error, sizeof(error), "day_not_found");
             success = false;

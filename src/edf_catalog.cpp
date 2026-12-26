@@ -611,8 +611,7 @@ bool read(uint32_t index, Entry &entry) {
 // Both receipt formats require a ready recording. SleepHQ additionally
 // consults a day journal whose bank follows therapy_day, not file_prefix.
 static bool receipt_in_month(const uint8_t *row, bool day_journal) {
-    constexpr uint8_t required = ENTRY_LIVE_COMPLETE | ENTRY_IDENTIFICATION_READY;
-    return (row[23] & required) == required && (!day_journal || !memcmp(row, row + 8, 6));
+    return (row[23] & ENTRY_LIVE_COMPLETE) && (!day_journal || !memcmp(row, row + 8, 6));
 }
 
 bool month_span(uint32_t ordinal, uint32_t catalog_generation, bool day_journal, MonthSpan &out) {

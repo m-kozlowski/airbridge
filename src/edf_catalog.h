@@ -13,7 +13,7 @@ namespace EdfCatalog {
 
 enum EntryFlags : uint8_t {
     ENTRY_LIVE_COMPLETE = 1u << 0,
-    ENTRY_IDENTIFICATION_READY = 1u << 1,
+    // Keep the former Identification bit untouched in existing receipt keys.
     ENTRY_STR_READY = 1u << 2,
 };
 
@@ -25,11 +25,7 @@ struct Entry {
     uint32_t str_digest;
     WiFiSetup::WallTime esp_start;
 
-    bool recording_ready() const {
-        constexpr uint8_t required = ENTRY_LIVE_COMPLETE |
-            ENTRY_IDENTIFICATION_READY;
-        return (flags & required) == required;
-    }
+    bool recording_ready() const { return (flags & ENTRY_LIVE_COMPLETE) != 0; }
 };
 
 struct Status {

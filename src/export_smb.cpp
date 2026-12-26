@@ -245,7 +245,8 @@ static bool read_root_state(ReceiptAccount account, const char *path,
     out.exists = input.open(storage, path);
     if (!out.exists) {
         out.offset = 0;
-        if (input.missing() && source.token.valid()) return true;
+        // The target may have disappeared after this transfer started.
+        if (input.missing() && source.token.valid() && strcmp(path, RecordingFiles::Roots[0])) return true;
         snprintf(error, error_size, "local_open:%s", path);
         return false;
     }
@@ -793,6 +794,10 @@ struct SmbTransfer final : TransferSteps {
             return false;
         }
 
+        if (request.recordings_deferred && !status.files_seen) {
+            engine.set_state(State::Idle);
+            return true;
+        }
         const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
         if (verifying) {
             EdfCatalog::Status current;
@@ -928,7 +933,7 @@ bool SmbInventory::configure() {
     SmbConfig config{};
     if (!snapshot_smb_config(profile, config, total.config_revision, total.error, sizeof(total.error), false)) return false;
     account = endpoint_hash(config);
-    if (!config.daily_verify) profile.state.verification = {};
+    if (!recordings_ready || !config.daily_verify) profile.state.verification = {};
     else if (!verification_stamp(profile.state.verification, config, total.config_revision))
         Log::logf(CAT_EXPORT, LOG_WARN, "[SMB] Could not read last verification time\n");
     return true;
@@ -972,7 +977,7 @@ bool SmbInventory::roots(RunContext &run, int &identification_crc) {
 
 void SmbInventory::finish(RunContext &run, int &identification_crc) {
     if (std::holds_alternative<RootFileState>(work)) {
-        if (!roots(run, identification_crc)) return;
+        if (recordings_ready && !roots(run, identification_crc)) return;
         work.emplace<OxiExport::SmbListings>();
     }
     run.sd_phase = "smb_oximetry";
@@ -984,7 +989,7 @@ void SmbInventory::finish(RunContext &run, int &identification_crc) {
         return;
     }
     cursor = {};
-    total.files += profile.state.roots_pending + supplement_files;
+    total.files += (recordings_ready ? profile.state.roots_pending : 0) + supplement_files;
 }
 
 }  // namespace ExportSync::Worker

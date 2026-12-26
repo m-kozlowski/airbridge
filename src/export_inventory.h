@@ -23,6 +23,7 @@ struct CatalogTarget {
     ExportRecords::ChangedMonths &changes;
     const bool journal_dates;
     bool invalidate = false, requested = false, reuse_supplement = false;
+    bool recordings_ready = false;
 
     explicit CatalogTarget(Engine id)
         : engine(*engine_adapter(id)), changes(ExportRecords::changes_for(id)),

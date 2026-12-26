@@ -32,7 +32,8 @@ struct MonthProof {
                 !Table::certain(*work.value)) return false;
             const auto &engine = work.value->engine;
             const auto &bank = engine.banks[engine.newest];
-            const uint32_t versions[] = {3, span.generation, bank.generation};
+            // Version 3 could skip closed sessions without an Identification bit.
+            const uint32_t versions[] = {4, span.generation, bank.generation};
             StorageBanks::Digest hash;
             if (!hash.add(reinterpret_cast<const uint8_t *>(month), strlen(month)) ||
                 !hash.add(cid, sizeof(cid)) ||

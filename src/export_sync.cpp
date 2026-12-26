@@ -24,6 +24,7 @@
 #include "air10_clock.h"
 #include "airsense_state.h"
 #include "debug_log.h"
+#include "edf_recorder.h"
 #include "edf_source_observations.h"
 #include "export_cleanup.h"
 #include "memory_manager.h"
@@ -752,6 +753,9 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
 void CatalogTarget::publish() {
     const auto deadline = reuse_supplement ? supplements.deadline[size_t(engine.id)] : next_supplement();
     publish_inventory(engine, total, supplement_files, deadline);
+    // The recorder can finish checking this mount after the first count.
+    // A ready file must then rearm history even with the same catalog.
+    if (!recordings_ready) coordinator.backfill[size_t(engine.id)].counted = false;
 }
 
 void MonthlyTarget::restore(uint32_t index) {
@@ -833,7 +837,8 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
         if (!target->total.known) continue;
         if (target->at(index) == Receipt::Unknown) target->restore(index);
         const auto receipt = target->at(index);
-        read |= receipt == Receipt::Unknown || (receipt == Receipt::Recording && !row.files());
+        read |= receipt == Receipt::Unknown ||
+            (target->recordings_ready && receipt == Receipt::Recording && !row.files());
     }
     EdfCatalog::Entry entry{};
     if (read && !storage.run([&](fs::FS &) { return EdfCatalog::read(index, entry); })) {
@@ -850,6 +855,10 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
             receipt = entry.recording_ready() ? target->inspect(entry) : Receipt::Waiting;
             target->set(index, receipt);
         }
+        // Keep the actual receipt so the shared file can return without
+        // changing any session or invalidating a confirmed recording.
+        if (!target->recordings_ready && receipt != Receipt::Complete && receipt != Receipt::Unknown)
+            receipt = Receipt::Waiting;
         switch (receipt) {
             case Receipt::Unknown:
             case Receipt::Complete: continue;
@@ -941,8 +950,10 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             for (auto *target : targets) target->invalidate_files();
         }
 
+        const bool recordings_ready = EdfRecorder::identification_ready();
         for (auto *target : targets) {
             auto &total = target->total;
+            target->recordings_ready = recordings_ready;
             total.catalog_generation = catalog.generation;
             total.files_revision = files_revision;
             target->requested |= shared_change;
@@ -1112,6 +1123,16 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     const auto *retry = engine.schedule.retry;
     if (request_aborted(request)) return RunResult::Finished;
     if (!slot.cursor) {
+        if (destination_keys[size_t(request.engine)].catalog && request.scope() != SyncScope::Supplement &&
+            !EdfRecorder::identification_ready()) {
+            request_target_count(request.engine);
+            if (request.scope() == SyncScope::Recording || request.action == Action::Reconcile ||
+                !engine.schedule.supplement) {
+                if (retry && request.kind == RequestKind::Retry) retry->reset(config_revision);
+                return RunResult::Finished;
+            }
+            slot.request.recordings_deferred = true;
+        }
         slot.started = millis();
         Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync started reason=%s wait=%lums\n", name,
                   request.action == Action::Repair ? "repair" : request.kind == RequestKind::Retry ? "retry" :
