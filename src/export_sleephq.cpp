@@ -322,7 +322,7 @@ struct SleepHqTransfer final : TransferSteps {
     }
 
     void release_buffers() override { sync.release_buffers(); }
-    bool durable_state_pending() const override { return progress.waiting_sd; }
+    bool durable_state_pending() const override { return progress.waiting_sd || sync.confirming(); }
     bool between_operations() const override { return !sync.upload_active(); }
     const char *wait_reason() const override { return "import_status"; }
 

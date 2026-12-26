@@ -281,10 +281,11 @@ public:
         commit(next);
     }
 
-    bool try_export(bool ready, bool network_only = false) {
+    bool try_export(bool ready, bool network_only = false, bool returning = false) {
         Guard guard(*this);
         const uint32_t current = state;
-        if (current & (Transfer | LivePriority | Recording)) return false;
+        if (current & (Transfer | LivePriority | Recording) ||
+            (!returning && (current & FirmwareWait))) return false;
         uint32_t next = current & ~Demand;
         if (ready) next |= Demand;
         if (!(current & Update)) next |= Transfer | (network_only ? 0u : ExportStorage);
@@ -309,7 +310,7 @@ public:
     }
 
     bool try_update(Operation operation) {
-        const uint32_t blocked = Update | Transfer | Recording | Receipt |
+        const uint32_t blocked = Update | Transfer | Recording | Receipt | FirmwareWait |
             (operation == Operation::ScheduledCheck ? ExportDemand | LivePriority | PostTherapy : 0u);
         Guard guard(*this);
         if (state & blocked) return false;
@@ -317,10 +318,31 @@ public:
         return true;
     }
 
+    // Transfer can be clear while the export worker holds a reply for SD.
+    // Let that worker finish the operation before granting exclusive access.
+    bool request_firmware() {
+        if (!subscribers[unsigned(Worker::Exports)].load()) return try_update(Operation::Firmware);
+        {
+            Guard guard(*this);
+            if (state & (Update | Recording | FirmwareWait)) return false;
+            commit(state | FirmwareWait);
+        }
+        wake(Worker::Exports);
+        return true;
+    }
+
+    bool firmware_waiting() const { return state.load() & FirmwareWait; }
+
+    void exports_quiet() {
+        Guard guard(*this);
+        if (!(state & FirmwareWait) || (state & (Transfer | Receipt | Recording))) return;
+        commit((state & ~FirmwareWait) | Update);
+    }
+
     void reboot_pending() { flag(Update, true); }
 
     void end_update() {
-        if (flag(Update | Check, false) & Update) changed(Change::Released);
+        if (flag(Update | Check | FirmwareWait, false) & (Update | FirmwareWait)) changed(Change::Released);
     }
 
 private:
@@ -349,6 +371,7 @@ private:
     // slot after the recorder has released the card and the network.
     static constexpr uint32_t QueuedPost = 256, NightHandoff = 512, QueuedManual = 1024;
     static constexpr uint32_t Receipt = 2048, ExportStorage = 4096, ClockWait = 8192;
+    static constexpr uint32_t FirmwareWait = 16384;
     static constexpr uint32_t PostTherapy = NightHandoff | PostSlots | QueuedPost;
     static constexpr uint32_t ExportDemand = Transfer | Demand | ManualSlots | QueuedManual;
 

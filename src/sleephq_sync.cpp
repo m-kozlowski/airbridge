@@ -1237,6 +1237,12 @@ void Run::finish_closing_day() {
     }
 }
 
+bool Run::confirming() const {
+    // One completed import may still need receipts for several dates.
+    return month_.step == Month::Step::Check ||
+           (day_ && !day_->finished && day_->phase == DayWork::Phase::Confirm);
+}
+
 void Run::release_buffers() {
     if (day_ && !client_.upload_active()) day_->release_buffers();
 }

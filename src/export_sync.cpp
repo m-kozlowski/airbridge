@@ -314,7 +314,7 @@ void TransferSteps::operator delete(void *ptr) noexcept {
     aircannect::Memory::free(ptr);
 }
 
-bool resume_export_storage(const Request *request, RunContext &run) {
+static bool resume_export_storage(const Request *request, RunContext &run, bool committing = false) {
     const auto cancelled = [&] {
         if (request) return request_aborted(*request);
         return TaskCoordination::runtime.activity().background_paused() || commands_waiting() ||
@@ -335,6 +335,7 @@ bool resume_export_storage(const Request *request, RunContext &run) {
     // Only the dispatcher can decide whether a queued command may interrupt
     // this transfer. A routine SD handoff must preserve its writer.
     if (current() && (run.off_card || !request ||
+        (committing && !TaskCoordination::runtime.activity().foreground(false)) ||
         coordinator.can_start(*request, TaskCoordination::conditions(), millis()))) {
         check_export_progress(run);
         if (!storage.valid() && !storage.begin()) {
@@ -534,14 +535,23 @@ static Step advance_transfer(TransferSlot &slot) {
     auto &run = slot.context;
     if (request_aborted(slot.request) || (!run.network_only && !run.off_card && !storage.valid()))
         return Step::Failed;
-    if (!run.reply_ready && run_aborted(&run)) return run.storage_yielded ? Step::Paused : Step::Failed;
+    const bool proceed = run.reply_ready || !run_aborted(&run);
+    if (!proceed && !run.storage_yielded) return Step::Failed;
     run.budget = {};
-    const auto result = slot.cursor->step();
-    if (!slot.cursor->durable_state_pending()) run.release_receipt();
-    if (run.storage_yielded && run.awaiting_sd) return Step::Next;
-    if (result == Step::Next && run.storage_yielded && !run.network_only && !run.off_card &&
-        !resume_export_storage(run.request, run) && !run.awaiting_sd) return Step::Paused;
-    return result == Step::Failed && run.storage_yielded ? Step::Paused : result;
+    const auto result = proceed ? slot.cursor->step() : Step::Paused;
+    const bool committing = slot.cursor->durable_state_pending();
+    if (!committing) run.release_receipt();
+    if (!run.storage_yielded) return result;
+    if (run.awaiting_sd) return Step::Next;
+    // A routine SD handoff must not turn a pending receipt or an open
+    // upload into a checkpoint for a firmware request.
+    const bool finish = committing ||
+        (TaskCoordination::runtime.firmware_waiting() && !slot.cursor->between_operations());
+    if (!run.network_only && !run.off_card && (result == Step::Next || (finish && result != Step::Done))) {
+        const bool resumed = resume_export_storage(run.request, run, committing);
+        return resumed || run.awaiting_sd ? Step::Next : Step::Paused;
+    }
+    return result == Step::Failed ? Step::Paused : result;
 }
 
 static bool take_supplement(Request &request, uint32_t &wait_ms, InventoryPlan plan = InventoryPlan(),
@@ -1808,7 +1818,7 @@ struct Dispatcher {
             const bool reply = run.off_card;
             // Complete the reply on its original medium before switching
             // destinations. The session keeps its place in the SD FIFO.
-            if (!resume_export_storage(&slot.request, run)) {
+            if (!resume_export_storage(&slot.request, run, slot.cursor->durable_state_pending())) {
                 if (!run.awaiting_sd) {
                     if (!reply && current(slot)) return park(slot, "storage_busy");
                     return discard(slot);
@@ -1867,7 +1877,7 @@ struct Dispatcher {
         check_export_progress(slot.context);
         waiting = Grant::Storage;
         if (!storage.begin()) return false;
-        if (!TaskCoordination::runtime.try_export(false)) {
+        if (!TaskCoordination::runtime.try_export(false, false, true)) {
             storage.end();
             return false;
         }
@@ -1973,6 +1983,28 @@ struct Dispatcher {
         return nullptr;
     }
 
+    void yield_to_firmware() {
+        if (running != Engine::Count) {
+            auto &slot = transfers[size_t(running)];
+            if (!slot.cursor) return release();
+            if (!checkpoint(slot)) return advance();
+            return park(slot, "firmware");
+        }
+        // A reply keeps its SD ticket until resume_reply can commit it.
+        if (returning == Engine::Count) {
+            storage.end();
+            waiting = Grant::None;
+            discard_inventory();
+            for (auto &slot : transfers) {
+                if (!slot.cursor) continue;
+                slot.cursor->release_transport();
+                slot.cursor->release_buffers();
+            }
+            TaskCoordination::runtime.exports_quiet();
+        }
+        wait_for_work();
+    }
+
     void turn() {
         const auto releasing = [] {
             return TaskCoordination::media_release.load() && !TaskCoordination::runtime.receipt_reserved();
@@ -1982,6 +2014,7 @@ struct Dispatcher {
             if (releasing()) release_media();
             return;
         }
+        if (TaskCoordination::runtime.firmware_waiting()) return yield_to_firmware();
         const Operation *active = nullptr;
         if (running != Engine::Count) {
             active = checkpoint(transfers[size_t(running)]);

@@ -25,6 +25,7 @@ namespace OtaManager {
         Upload upload;
         bool upload_preparing;
         bool upload_prepared;
+        bool waiting_for_export;
         State state;
         const char *blocked;
         const char *check_blocked;

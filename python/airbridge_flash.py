@@ -379,15 +379,23 @@ def flash_target(target, data, args, auth, encoding='plain', metadata=None):
         # Older firmware publishes neither preparation field. A failed prepare
         # on newer firmware must never select the legacy upload sequence.
         if any(key in (metadata or {}) for key in ('upload_preparing', 'upload_prepared')):
-            emit(target, 'preparing OTA partition...')
+            emit(target, 'requesting OTA preparation...')
             prepared = request_json(target, 'POST', '/api/esp32/prepare', auth, args.timeout,
                                     payload={'wire_size': len(wire_data), 'image_size': len(data),
                                              'encoding': encoding})
             accepted = prepared
-            deadline = time.monotonic() + 65
+            waiting = prepared.get('waiting_for_export', False)
+            if waiting:
+                emit(target, 'waiting for the current export operation and its receipts...')
+            # The export handoff and partition erase each have their own
+            # 60 s budget. Both belong to the same preparation request.
+            deadline = time.monotonic() + (125 if waiting else 65)
             while not prepared.get('upload_prepared'):
                 if prepared.get('error') or not prepared.get('upload_preparing'):
                     raise FlashError('prepare failed: ' + str(prepared.get('error') or prepared))
+                if waiting and not prepared.get('waiting_for_export'):
+                    waiting = False
+                    emit(target, 'preparing OTA partition...')
                 if time.monotonic() >= deadline:
                     raise FlashError('prepare timed out; no image sent')
                 time.sleep(0.25)

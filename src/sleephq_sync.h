@@ -87,6 +87,7 @@ public:
     bool resume_reply(SdStorage::Session &storage, Progress &progress, char *error, size_t error_size);
     bool take_client_step() { return client_.take_next_step(); }
     bool upload_active() const { return client_.upload_active(); }
+    bool confirming() const;
     // Call only after I/O unwinds, before ending a still-valid yielded lease.
     bool pause_for_yield(const SdStorage::Session &storage);
     void release_buffers();

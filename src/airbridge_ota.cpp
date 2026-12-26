@@ -49,7 +49,7 @@ enum Operation : uint8_t {
     OP_MANUAL,
     OP_RESMED,
 };
-enum class UpdateTarget { Bridge, ResmedStaging, ResmedFlash };
+enum class UpdateTarget { Bridge, UploadedImage, ResmedStaging, ResmedFlash };
 
 struct RuntimeStatus {
     bool initialized = false;
@@ -65,6 +65,7 @@ struct RuntimeStatus {
     uint32_t next_check_ms = 0;
     uint32_t report_wait_since_ms = 0;
     uint32_t manual_since_ms = 0;
+    uint32_t firmware_deadline_ms = 0;
     bool therapy_active = false;
     uint32_t resume_checks_ms = 0;
     uint32_t reboot_at_ms = 0;
@@ -652,35 +653,31 @@ bool start_worker(TaskFunction_t function, const char *name, void *argument = nu
     return result == pdPASS;
 }
 
-const char *update_blocked_locked(UpdateTarget target = UpdateTarget::Bridge, bool from_upload = false,
-                                  const TaskCoordination::Conditions &state = TaskCoordination::conditions(),
-                                  const char **check_reason = nullptr) {
+const char *update_blocked_locked(UpdateTarget target = UpdateTarget::Bridge, Operation expected = OP_NONE,
+                                  const TaskCoordination::Conditions &state = TaskCoordination::conditions()) {
     const bool flash = target == UpdateTarget::ResmedFlash;
+    const bool resmed = flash || target == UpdateTarget::ResmedStaging;
     const TaskCoordination::UpdateConditions inputs{
         runtime.initialized && (!flash || mutex),
-        runtime.operation != (from_upload ? OP_MANUAL : OP_NONE) || runtime.reboot_pending,
+        runtime.operation != expected || runtime.reboot_pending != (target == UpdateTarget::UploadedImage),
         flash ? AirSenseState::system_idle() : AirSenseState::esp_update_allowed(),
-        ResmedOta::is_active(), OxiArbiter::is_feeding(), target != UpdateTarget::Bridge && ExportSync::busy()
+        ResmedOta::is_active(), OxiArbiter::is_feeding(), resmed && ExportSync::busy()
     };
-    if (check_reason) {
-        *check_reason = inputs.blocked(state, true);
-        if (!*check_reason && !state.online) *check_reason = "network_unavailable";
-    }
-    return inputs.blocked(state);
+    return inputs.blocked(state, !resmed);
 }
 
-const char *start_blocked(const char **upload_reason = nullptr, const char **check_reason = nullptr) {
+const char *start_blocked(const char **upload_reason = nullptr, Operation expected = OP_NONE) {
     const auto state = TaskCoordination::conditions();
-    const auto *upload = update_blocked_locked(UpdateTarget::Bridge, false, state, check_reason);
+    const auto *upload = update_blocked_locked(UpdateTarget::Bridge, expected, state);
     if (upload_reason) *upload_reason = upload;
     if (upload) return upload;
     return state.online ? nullptr : "network_unavailable";
 }
 
 const char *cached_start_blocked() {
-    const char *upload, *manual;
-    const auto *blocked = start_blocked(&upload, &manual);
-    if (runtime.manual_since_ms) manual = "ota_busy";
+    const char *upload;
+    const auto *blocked = start_blocked(&upload);
+    const auto *manual = runtime.manual_since_ms ? "ota_busy" : blocked;
     if (blocked != last_blocked || upload != last_upload_blocked || manual != last_check_blocked) {
         last_check_blocked = manual;
         status_revision.fetch_add(1);
@@ -688,6 +685,39 @@ const char *cached_start_blocked() {
         last_blocked = blocked;
     }
     return blocked;
+}
+
+// Pending requests own the OTA slot, not the UART, flash or network.
+// Recheck the device before starting a writer or booting an uploaded image.
+const char *dispatch_firmware_locked() {
+    // Installing supersedes a queued check, including on failure.
+    runtime.manual_since_ms = 0;
+    const bool install = runtime.operation == OP_INSTALL;
+    const bool reboot = runtime.operation == OP_NONE;
+    const char *error = reboot ? update_blocked_locked(UpdateTarget::UploadedImage) :
+        install ? start_blocked(nullptr, OP_INSTALL) : update_blocked_locked(UpdateTarget::Bridge, OP_MANUAL);
+    if (!error && install && !work_url[0] && !available_artifact.size) error = "update_not_available";
+    if (!error && TaskCoordination::runtime.firmware_waiting()) {
+        if (!runtime.firmware_deadline_ms)
+            runtime.firmware_deadline_ms = std::max<uint32_t>(1, millis() + UploadIdleSeconds * 1000);
+        if (!deadline_due(millis(), runtime.firmware_deadline_ms)) return nullptr;
+        error = "background_work_active";
+    }
+    runtime.firmware_deadline_ms = 0;
+    if (reboot) {
+        if (!error) return nullptr;
+        runtime.reboot_pending = false;
+    } else if (!error) {
+        Arbiter::set_state(SYS_OTA_ESP);
+        if (start_worker(install ? install_task : prepare_upload_task,
+                         install ? "ota_install" : "ota_prepare")) return nullptr;
+        Arbiter::set_state(SYS_IDLE);
+        error = install ? "install_task_alloc_failed" : "prepare_task_alloc_failed";
+    }
+    runtime.upload_preparing = false;
+    runtime.operation = OP_NONE;
+    set_error_locked(error);
+    return error;
 }
 
 }  // namespace
@@ -734,6 +764,11 @@ bool request_reboot(bool (*prepare)()) {
         else if (runtime.reboot_pending) rejected = "reboot_pending";
         else rejected = reboot_image_blocked();
     }
+    // A client may stage the file without rebooting. An export can resume
+    // between upload confirmation and the separate activation request.
+    const bool activate = !prepare && !runtime.reboot_pending && runtime.operation == OP_NONE && runtime.upload.ready;
+    if (!rejected && activate && !TaskCoordination::runtime.request_firmware())
+        rejected = "background_work_active";
     if (rejected) {
         unlock();
         Log::logf(CAT_OTA, LOG_WARN, "Prepared reboot refused: %s\n", rejected);
@@ -741,13 +776,14 @@ bool request_reboot(bool (*prepare)()) {
     }
     const bool changed = !runtime.reboot_pending;
     if (changed) {
-        TaskCoordination::runtime.reboot_pending();
         runtime.reboot_pending = true;
         runtime.reboot_at_ms = millis() + REBOOT_DELAY_MS;
         runtime.reboot_prepare = prepare;
+        if (activate) rejected = dispatch_firmware_locked();
+        else TaskCoordination::runtime.reboot_pending();
     }
     unlock(changed);
-    return true;
+    return !rejected;
 }
 
 void expire_upload_locked() {
@@ -768,8 +804,9 @@ void expire_upload_locked() {
 }
 
 static bool manual_report_wait(uint32_t since) {
-    const auto reports = TaskCoordination::conditions().tasks.reports;
-    return reports.delay(!since || uint32_t(millis() - since) < TaskCoordination::ReportWaitMs, false);
+    const auto tasks = TaskCoordination::conditions().tasks;
+    return tasks.exporting ||
+        tasks.reports.delay(!since || uint32_t(millis() - since) < TaskCoordination::ReportWaitMs, false);
 }
 
 static bool start_check(bool manual, const char **error, bool resume = false) {
@@ -780,16 +817,14 @@ static bool start_check(bool manual, const char **error, bool resume = false) {
         if (error) *error = "ota_unavailable";
         return false;
     }
-    const char *manual_blocked;
-    const char *blocked = start_blocked(nullptr, &manual_blocked);
-    const char *rejected = manual ? manual_blocked : blocked;
+    const char *rejected = start_blocked();
     if (resume != bool(runtime.manual_since_ms)) rejected = "ota_busy";
     if (!runtime.enabled) rejected = "update_check_disabled";
     else if (cfg.update_url.length() >= sizeof(work_url) ||
              !OtaUrl::supported(cfg.update_url.c_str()))
         rejected = "update_url_invalid";
     if (!rejected) {
-        const bool wait = manual && (blocked || manual_report_wait(runtime.manual_since_ms));
+        const bool wait = manual && manual_report_wait(runtime.manual_since_ms);
         if (!wait) {
             runtime.operation = OP_CHECK;
             snprintf(work_url, sizeof(work_url), "%s", cfg.update_url.c_str());
@@ -830,8 +865,12 @@ void handle() {
     bool auto_check = false, manual_check = false;
     if (lock(pdMS_TO_TICKS(10))) {
         expire_upload_locked();
+        if (runtime.firmware_deadline_ms) {
+            dispatch_firmware_locked();
+            if (!runtime.firmware_deadline_ms) status_revision.fetch_add(1);
+        }
         initialized = runtime.initialized;
-        reboot = runtime.operation == OP_NONE && runtime.reboot_pending &&
+        reboot = runtime.operation == OP_NONE && runtime.reboot_pending && !runtime.firmware_deadline_ms &&
                  deadline_due(millis(), runtime.reboot_at_ms);
         if (reboot) prepare = runtime.reboot_prepare;
         const auto *blocked = cached_start_blocked();
@@ -885,7 +924,7 @@ bool request_install(const char **error, const char *url) {
     if (!rejected && !url && ((runtime.result != State::Available && runtime.result != State::Current) ||
                      !available_artifact.size))
         rejected = "update_not_available";
-    if (!rejected && !TaskCoordination::runtime.try_update(TaskCoordination::Runtime::Operation::Firmware))
+    if (!rejected && !TaskCoordination::runtime.request_firmware())
         rejected = "background_work_active";
     if (!rejected) {
         snprintf(work_url, sizeof(work_url), "%s", url ? url : "");
@@ -894,17 +933,10 @@ bool request_install(const char **error, const char *url) {
         runtime.bytes = 0;
         runtime.total_size = url ? 0 : available_artifact.size;
         runtime.error[0] = '\0';
-        Arbiter::set_state(SYS_OTA_ESP);
+        rejected = dispatch_firmware_locked();
         unlock(true);
-        if (start_worker(install_task, "ota_install")) return true;
-        if (lock()) {
-            runtime.operation = OP_NONE;
-            set_error_locked("install_task_alloc_failed");
-            unlock(true);
-        }
-        Arbiter::set_state(SYS_IDLE);
-        if (error) *error = "install_task_alloc_failed";
-        return false;
+        if (error) *error = rejected;
+        return !rejected;
     }
     unlock();
     if (error) *error = rejected;
@@ -960,6 +992,7 @@ bool get_status(Status &status) {
     status.upload = runtime.upload;
     status.upload_preparing = runtime.upload_preparing;
     status.upload_prepared = runtime.upload_prepared;
+    status.waiting_for_export = runtime.firmware_deadline_ms != 0;
     status.state = runtime.reboot_pending ? State::Rebooting :
         runtime.operation == OP_CHECK ? State::Checking :
         runtime.operation == OP_INSTALL ? State::Installing :
@@ -998,18 +1031,10 @@ bool request_upload_prepare(size_t wire_size, size_t image_size,
     runtime.upload_prepared = false;
     runtime.error[0] = 0;
     runtime.result = State::Idle;
-    Arbiter::set_state(SYS_OTA_ESP);
-    if (!start_worker(prepare_upload_task, "ota_prepare")) {
-        runtime.upload_preparing = false;
-        runtime.operation = OP_NONE;
-        Arbiter::set_state(SYS_IDLE);
-        set_error_locked("prepare_task_alloc_failed");
-        if (error) *error = "prepare_task_alloc_failed";
-        unlock(true);
-        return false;
-    }
+    const auto *rejected = dispatch_firmware_locked();
     unlock(true);
-    return true;
+    if (error) *error = rejected;
+    return !rejected;
 }
 
 bool owns_upload(uint32_t lease) {
@@ -1048,8 +1073,7 @@ bool begin_manual_upload(const char **error, bool resmed_staging) {
     if (error) *error = "ota_unavailable";
     if (!lock()) return false;
     const char *blocked = update_blocked_locked(resmed_staging ? UpdateTarget::ResmedStaging : UpdateTarget::Bridge);
-    if (!blocked && !resmed_staging &&
-        !TaskCoordination::runtime.try_update(TaskCoordination::Runtime::Operation::Firmware))
+    if (!blocked && !resmed_staging && !TaskCoordination::runtime.request_firmware())
         blocked = "background_work_active";
     const bool allowed = !blocked;
     if (allowed) {
@@ -1080,6 +1104,7 @@ void end_manual_upload(bool success, const char *error) {
     if (ended && !success) set_error_locked(image.error ? image.error : error);
     if (ended) {
         image_writer.abort();
+        runtime.firmware_deadline_ms = 0;
         runtime.upload_prepared = runtime.upload_preparing = false;
         runtime.manual_image_started = false;
         runtime.operation = OP_NONE;
@@ -1127,7 +1152,7 @@ const OtaImage::Status &image_status() { return image_writer.status(); }
 
 const char *resmed_flash_blocked(bool from_manual_upload) {
     if (!lock(pdMS_TO_TICKS(20))) return "ota_busy";
-    const auto *blocked = update_blocked_locked(UpdateTarget::ResmedFlash, from_manual_upload);
+    const auto *blocked = update_blocked_locked(UpdateTarget::ResmedFlash, from_manual_upload ? OP_MANUAL : OP_NONE);
     unlock();
     return blocked;
 }
