@@ -95,7 +95,8 @@ public:
     // One upload can use the processing wait across a month boundary.
     const char *closing_day(const char *next);
     bool overlap_month(const char *next, Progress &progress);
-    void finish_closing_day();
+    // True once the last date of the import has been settled locally.
+    bool finish_closing_day();
     bool refresh_pending() const { return refresh_pending_; }
     void clear_refresh() { refresh_pending_ = false; }
     bool resume(SdStorage::Session &storage,

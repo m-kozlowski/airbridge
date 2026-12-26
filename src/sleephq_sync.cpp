@@ -1229,12 +1229,12 @@ bool Run::overlap_month(const char *next, Progress &progress) {
     return true;
 }
 
-void Run::finish_closing_day() {
+bool Run::finish_closing_day() {
     month_.days &= ~(1u << (31 - __builtin_clz(month_.days)));
-    if (!month_.days) {
-        month_ = parked_;
-        parked_ = {};
-    }
+    if (month_.days) return false;
+    month_ = parked_;
+    parked_ = {};
+    return true;
 }
 
 bool Run::confirming() const {

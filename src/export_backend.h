@@ -83,6 +83,8 @@ struct TransferSteps {
     virtual void release_transport() {}
     virtual void log_partial(uint32_t, bool) const {}
     uint32_t wait_ms = 0;
+    bool wait_for_count = false;
+    bool deferred() const { return wait_ms || wait_for_count; }
     virtual const char *wait_reason() const { return "deferred"; }
     virtual bool finish(bool success) = 0;
 

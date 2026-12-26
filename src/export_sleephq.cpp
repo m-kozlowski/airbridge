@@ -324,7 +324,7 @@ struct SleepHqTransfer final : TransferSteps {
     void release_buffers() override { sync.release_buffers(); }
     bool durable_state_pending() const override { return progress.waiting_sd || sync.confirming(); }
     bool between_operations() const override { return !sync.upload_active(); }
-    const char *wait_reason() const override { return "import_status"; }
+    const char *wait_reason() const override { return wait_for_count ? "backlog" : "import_status"; }
 
     bool pause() override {
         receipts.clear();
@@ -436,9 +436,9 @@ struct SleepHqTransfer final : TransferSteps {
             if (phase == Phase::Resume && !ok)
                 copy_text(date, sizeof(date), progress.current_day);
             if (closing) {
-                sync.finish_closing_day();
                 run.progress_step += uint64_t(1) << 32;
-                return Step::Next;
+                wait_for_count = sync.finish_closing_day();
+                return wait_for_count ? Step::Paused : Step::Next;
             }
             phase = Phase::Catalog;
             return scope == SyncScope::Recording ? Step::Done : Step::Next;

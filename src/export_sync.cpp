@@ -1224,8 +1224,10 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan p
         // own work, but gives other ready sources another selection.
         const auto record = [&](Engine id) {
             auto &work = coordinator.backfill[size_t(id)];
+            const auto &cursor = transfers[size_t(id)].cursor;
             work.inventory = step;
-            if (work.recount && step != Step::Next) {
+            if (work.recount && step != Step::Next &&
+                (step != Step::Paused || !cursor || !cursor->wait_for_count)) {
                 work.recount = false;
                 wait_ms = 0;
             }
@@ -1702,11 +1704,12 @@ struct Dispatcher {
         if (slot.request.kind == RequestKind::Maintenance &&
             (wait || !coordinator.can_start(slot.request, TaskCoordination::conditions(), millis())) &&
             (!slot.cursor || !slot.cursor->durable_state_pending())) return discard(slot);
-        const bool deferred = slot.cursor->wait_ms != 0;
+        const bool deferred = slot.cursor->deferred();
         slot.paused_at = millis();
         run.storage_yielded = !deferred;
         const bool saved = current(slot) && slot.cursor->pause();
         if (!saved) return discard(slot);
+        if (slot.cursor->wait_for_count) coordinator.backfill[size_t(slot.request.engine)].recount = true;
         release();
         if (!deferred) slot.cursor->release_transport();
         if (deferred || wait) {
@@ -1754,7 +1757,7 @@ struct Dispatcher {
             return true;
         };
         for (auto &peer : transfers) {
-            if (peer.cursor && peer.cursor->wait_ms && &peer != &slot) peer.cursor->release_transport();
+            if (peer.cursor && peer.cursor->deferred() && &peer != &slot) peer.cursor->release_transport();
         }
         if (request.action == Action::Check) {
             if (returning == Engine::Count) storage.end();
@@ -1787,7 +1790,7 @@ struct Dispatcher {
         if (!run.network_only) {
             // A status poll can yield again without changing a single receipt.
             // The inventory already checks writes and source revisions on resume.
-            if (!slot.cursor || !slot.cursor->wait_ms) discard_inventory();
+            if (!slot.cursor || !slot.cursor->deferred()) discard_inventory();
             slot.epoch = SdStorage::card_epoch();
         }
         if (slot.cursor && run.network_generation != admitted.network_generation)
@@ -1795,6 +1798,7 @@ struct Dispatcher {
         run.network_generation = admitted.network_generation;
         if (slot.cursor) {
             slot.cursor->wait_ms = 0;
+            slot.cursor->wait_for_count = false;
             run.awaiting_sd = run.storage_yielded = false;
             run.yield_reason = {};
             run.yield_phase = nullptr;
@@ -1963,8 +1967,10 @@ struct Dispatcher {
             }
             choice.pending = true;
             if (!ready && slot.cursor) slot.cursor->release_buffers();
-            if (slot.cursor && slot.cursor->wait_ms) {
+            if (slot.cursor && slot.cursor->deferred()) {
                 if (!ready || state.tasks.updating) slot.cursor->release_transport();
+                if (slot.cursor->wait_for_count && coordinator.backfill[size_t(request.engine)].recount)
+                    continue;
                 const uint32_t elapsed = millis() - slot.paused_at;
                 if (elapsed < slot.cursor->wait_ms) {
                     wait_ms = std::min(wait_ms, slot.cursor->wait_ms - elapsed);
