@@ -2128,32 +2128,34 @@ function reportMissingRanges(ranges, parts) {
   return missing;
 }
 
-async function reportCachedArtifactParts(prefix, bytes, ranges) {
+// Both byte ranges and sample windows can cover only part of the current view.
+async function reportCachedParts(prefix, extent, missing, decode) {
   const parts = [];
-  const extent = key => {
-    if (!key.startsWith(prefix)) return null;
-    const suffix = key.slice(prefix.length), match = /^(\d+)-(\d+)$/.exec(suffix);
-    const range = match ? {first:Number(match[1]),last:Number(match[2])} : null;
-    return range && Number.isSafeInteger(range.first) && Number.isSafeInteger(range.last)
-      && range.first >= 0 && range.last >= range.first && range.last < bytes ? range : null;
+  const needed = key => {
+    const range = key.startsWith(prefix) && extent(key.slice(prefix.length));
+    return range && cache.gaps.some(gap => gap.first <= range.last && gap.last >= range.first &&
+      (!gap.mask || gap.mask & range.mask)) ? range : null;
   };
-  const needed = range => range && reportMissingRanges(ranges,parts)
-    .some(gap => gap.first <= range.last && gap.last >= range.first);
   const add = (range, buffer) => {
-    if (buffer instanceof ArrayBuffer && buffer.byteLength === range.last-range.first+1)
-      parts.push({...range,buffer});
+    const data = buffer instanceof ArrayBuffer && decode(range,buffer);
+    if (data) {
+      parts.push({...range,...data});
+      cache.gaps = missing(parts);
+    }
   };
   const cache = {parts, refresh() {
+    cache.gaps = missing(parts);
     for (const [key,entry] of reportBinary.ram) {
-      const range = extent(key);
-      if (needed(range)) add(range,entry.value);
+      if (!cache.gaps.length) break;
+      const range = needed(key);
+      if (range) add(range,entry.value);
     }
   }};
   cache.refresh();
-  if (!reportMissingRanges(ranges,parts).length) return cache;
+  if (!cache.gaps.length) return cache;
   const db = await reportDatabase();
   if (!db) return cache;
-  // Discover cached extents by key, without loading unrelated tiles.
+  // Discover cached extents by key, without loading unrelated bodies.
   const keys = await new Promise(resolve => {
     const found = [];
     try {
@@ -2168,10 +2170,22 @@ async function reportCachedArtifactParts(prefix, bytes, ranges) {
     } catch { resolve(found); }
   });
   for (const key of keys) {
-    const range = extent(key);
-    if (needed(range)) add(range,await reportCachedBinary(key));
+    if (!cache.gaps.length) break;
+    const range = needed(key);
+    if (range) add(range,await reportCachedBinary(key));
   }
   return cache;
+}
+
+function reportCachedArtifactParts(prefix, bytes, ranges) {
+  const extent = suffix => {
+    const match = /^(\d+)-(\d+)$/.exec(suffix);
+    const range = match ? {first:Number(match[1]),last:Number(match[2])} : null;
+    return range && Number.isSafeInteger(range.first) && Number.isSafeInteger(range.last)
+      && range.first >= 0 && range.last >= range.first && range.last < bytes ? range : null;
+  };
+  return reportCachedParts(prefix,extent,parts=>reportMissingRanges(ranges,parts),
+    (range,buffer)=>buffer.byteLength===range.last-range.first+1 ? {buffer} : null);
 }
 
 function decodeReportRanges(response, buffer, ranges, bytes, full) {
@@ -2229,14 +2243,23 @@ function reportRangeTransfer(owner, needed, batch) {
     }};
 }
 
-async function reportFetchArtifact(dataset,artifact,document,owner,needed,prefix,batch,level=0) {
-  const full = !!level || batch.length === 1 && batch[0].first === 0 && batch[0].last === artifact.bytes-1;
+async function reportRangeRead(prefix,batch,owner,needed,read) {
   const key = prefix+batch.map(range => range.first+'-'+range.last).join(',');
   const prior = reportBinary.flights.get(key);
   if (prior && !prior.signal?.aborted) return prior.promise;
   const transfer = reportRangeTransfer(owner,needed,batch);
-  const signal = transfer.signal;
-  const flight = (async () => {
+  const flight = read(transfer.signal,key);
+  reportBinary.flights.set(key,{prefix,ranges:batch,promise:flight,...transfer});
+  try { return await flight; }
+  finally {
+    transfer.release?.();
+    if (reportBinary.flights.get(key)?.promise === flight) reportBinary.flights.delete(key);
+  }
+}
+
+function reportFetchArtifact(dataset,artifact,document,owner,needed,prefix,batch,level=0) {
+  const full = !!level || batch.length === 1 && batch[0].first === 0 && batch[0].last === artifact.bytes-1;
+  return reportRangeRead(prefix,batch,owner,needed,async (signal,key)=>{
     const headers = full ? {} : {Range:'bytes='+batch.map(range => range.first+'-'+range.last).join(',')};
     const url='/api/report/artifact?day='+encodeURIComponent(artifact.day)
       +'&hash='+artifact.digest+'&kind='+(document ? 'document' : 'tiles')+(level ? '&level='+level : '');
@@ -2262,13 +2285,7 @@ async function reportFetchArtifact(dataset,artifact,document,owner,needed,prefix
     // A malformed/truncated multipart response publishes none of its parts.
     for (const part of fetched) await reportStoreBinary(prefix+part.first+'-'+part.last,part.buffer);
     return fetched;
-  })();
-  reportBinary.flights.set(key,{prefix,ranges:batch,promise:flight,...transfer});
-  try { return await flight; }
-  finally {
-    transfer.release?.();
-    if (reportBinary.flights.get(key)?.promise === flight) reportBinary.flights.delete(key);
-  }
+  });
 }
 
 async function reportArtifactRanges(dataset, artifact, document, owner, requested, needed) {
@@ -2283,7 +2300,7 @@ async function reportArtifactRanges(dataset, artifact, document, owner, requeste
   while (true) {
     // Another read may have completed while IndexedDB was being inspected.
     cache.refresh();
-    const missing = reportMissingRanges(ranges,parts);
+    const missing = cache.gaps;
     if (!missing.length) break;
     if (owner?.aborted) throw new DOMException('Aborted','AbortError');
     if (lastStatus.report_available === false) throw new Error('report_range_not_cached');
@@ -2516,99 +2533,182 @@ function reportExactTrack(track, view, px) {
     && view[1]>track.origin && view[0]<track.origin+track.samples*track.step;
 }
 
+function decodeReportWindow(raw, manifest, channels, exact) {
+  if (!(raw instanceof ArrayBuffer) || raw.byteLength<48) return null;
+  const bytes=new Uint8Array(raw), view=new DataView(raw), limit=bytes.length-4;
+  const identity=Array.from(bytes.subarray(12,44),b=>b.toString(16).padStart(2,'0')).join('');
+  if (new TextDecoder().decode(bytes.subarray(0,8))!=='ABWIN001' || view.getUint16(8,true)!==manifest.day ||
+      view.getUint16(10,true)!==channels || identity!==manifest.identity) return null;
+  const blocks=[];
+  let total=0;
+  for (let pos=44; pos<limit;) {
+    if (limit-pos<8) return null;
+    const session=view.getUint16(pos,true), id=bytes[pos+2], count=bytes[pos+3], first=view.getUint32(pos+4,true);
+    const bitmap=pos+8, payload=bitmap+Math.ceil(count/8);
+    pos=payload+count*2;
+    total+=count;
+    if (!count || id>=16 || !(channels & (1<<id)) || pos>limit || total>32768) return null;
+    const key=session+':'+id, track=exact.get(key);
+    if (!track) continue;
+    if (first+count>track.samples) return null;
+    blocks.push({key,track,first,count,bitmap,payload});
+  }
+  return total===view.getUint32(limit,true) ? {blocks,view,bytes} : null;
+}
+
+async function reportWindowPlan(prefix, mask, bounds, signals, decode) {
+  const extent = suffix => {
+    const match=/^(\d+):(\d+):(\d+)$/.exec(suffix);
+    if (!match) return null;
+    const [,channels,from,to]=match.map(Number);
+    if (!(channels & mask) || channels>65535 || !Number.isSafeInteger(from) ||
+        !Number.isSafeInteger(to) || to<=from || to-from>86400000) return null;
+    return {mask:channels,first:from,last:to-1};
+  };
+  const needed = (signal,first,last) => signal.visible.some(r=>r.first<=last && r.last>=first);
+  // A previous zoom can have a different channel selection. Combine signals
+  // with identical gaps into one GET, without fetching cached signals again.
+  const missing = parts => {
+    const gaps=new Map();
+    for (const signal of signals.values()) {
+      const {bit}=signal;
+      for (const gap of reportMissingRanges([bounds],parts.filter(p=>p.mask & bit))) {
+        // No samples are missing in the padding or between recordings.
+        if (!needed(signal,gap.first,gap.last)) continue;
+        const key=gap.first+':'+gap.last;
+        if (!gaps.has(key)) gaps.set(key,{...gap,mask:0});
+        gaps.get(key).mask|=bit;
+      }
+    }
+    return [...gaps.values()];
+  };
+  const cache=await reportCachedParts(prefix,extent,missing,decode);
+  if (cache.gaps.length) cache.refresh();
+  const plan=[...cache.parts];
+  for (const gap of cache.gaps) {
+    const ids=[...signals.keys()].filter(id=>signals.get(id).bit & gap.mask);
+    const samples=ids.reduce((sum,id)=>sum+signals.get(id).samples,0);
+    const rate=ids.reduce((sum,id)=>sum+signals.get(id).rate,0);
+    // Short sessions can be hours apart. Reserve one boundary sample per signal.
+    let span=samples<=32768 ? 86400000 : Math.min(86400000,Math.floor((32768-ids.length)/rate));
+    const block=ids.includes('Flow') && signals.get('Flow').block;
+    if (Number.isSafeInteger(block) && block>0 && span>=block) span-=span%block;
+    for (let first=gap.first; first<=gap.last; first+=span) {
+      const last=Math.min(gap.last,first+span-1);
+      const active=ids.filter(id=>needed(signals.get(id),first,last));
+      if (active.length) plan.push({first,last,parallel:active.some(reportPldChannel),
+        mask:active.reduce((bits,id)=>bits|signals.get(id).bit,0)});
+    }
+  }
+  return plan.sort((a,b)=>a.first-b.first);
+}
+
 // RAW windows share the device's 32768-sample budget across signals and sessions.
 async function reportRawSegments(manifest, exact, mask, request, signal) {
-  const segments = new Map(), rates = new Map(), tails = new Map();
-  let samples=0;
+  const segments = new Map(), signals = new Map(), tails = new Map();
+  const visible=[Math.max(0,Math.floor(request.view[0])),Math.ceil(request.view[1])];
+  const bounds={first:Infinity,last:-Infinity};
   for (const track of exact.values()) {
-    samples+=track.samples;
     segments.set(track.id,[]);
-    rates.set(track.id,Math.max(rates.get(track.id)||0,1/track.step));
+    if (!signals.has(track.id))
+      signals.set(track.id,{bit:1<<reportSignalIds.indexOf(track.id),samples:0,rate:0,visible:[]});
+    const channel=signals.get(track.id);
+    channel.samples+=track.samples;
+    channel.rate=Math.max(channel.rate,1/track.step);
+    channel.visible.push({first:Math.max(track.origin,visible[0]),
+      last:Math.min(Math.ceil(track.origin+track.samples*track.step),visible[1])-1});
+    // Anchor pairs of EDF records to the session, not to the moving viewport.
+    const block=2*track.recordMs;
+    const first=Math.max(0,Math.floor((visible[0]-track.origin)/block)*block);
+    const end=Math.min(track.samples*track.step,Math.ceil((visible[1]-track.origin)/block)*block);
+    bounds.first=Math.min(bounds.first,Math.floor(track.origin+first));
+    bounds.last=Math.max(bounds.last,Math.ceil(track.origin+end)-1);
+    if (track.id==='Flow') channel.block=block;
   }
-  const rate = [...rates.values()].reduce((sum,r)=>sum+r,0);
-  // Short sessions can be hours apart. Reserve one boundary sample per signal.
-  let span = samples<=32768 ? 86400000 : Math.max(1,Math.min(86400000,Math.floor((32768-rates.size)/rate)));
-  const end = Math.ceil(request.view[1]);
+  const prefix='edf-window1:'+manifest.dataset+':'+manifest.identity+':';
+  const plan=await reportWindowPlan(prefix,mask,bounds,signals,
+    (range,raw)=>decodeReportWindow(raw,manifest,range.mask,exact));
+  if (signal.aborted) throw new DOMException('Aborted','AbortError');
 
-  async function load(from,to,slot,owner) {
-    const query='action=window&day='+manifest.day+'&channels='+mask+'&from_ms='+from+'&to_ms='+to;
-    const cacheKey='edf-window1:'+manifest.dataset+':'+manifest.identity+':'+mask+':'+from+':'+to;
-    const cached=await reportCachedBinary(cacheKey);
-    if (owner.aborted) throw new DOMException('Aborted','AbortError');
-    if (cached) return {raw:cached};
-    if (lastStatus.report_available===false || reportPlot.summary.stale) throw new Error('report_range_not_cached');
-    const revision=reportPlot.summary.data_revision ?? lastStatus.report_data_revision;
-    const raw=await edfReportRequest(slot,query+(revision ? '&revision='+revision : ''),request.generation,owner);
-    return {raw,cacheKey};
-  }
-
-  function append(raw) {
-    const invalid=()=>{throw new Error('Invalid EDF window');};
-    if (!(raw instanceof ArrayBuffer) || raw.byteLength<48) invalid();
-    const bytes=new Uint8Array(raw), view=new DataView(raw), limit=bytes.length-4;
-    const identity=Array.from(bytes.subarray(12,44),b=>b.toString(16).padStart(2,'0')).join('');
-    if (new TextDecoder().decode(bytes.subarray(0,8))!=='ABWIN001' || view.getUint16(8,true)!==manifest.day ||
-        view.getUint16(10,true)!==mask || identity!==manifest.identity) invalid();
-    let total=0;
-    for (let pos=44; pos<limit;) {
-      if (limit-pos<8) invalid();
-      const session=view.getUint16(pos,true), id=bytes[pos+2], count=bytes[pos+3], first=view.getUint32(pos+4,true);
-      const bitmap=pos+8, payload=bitmap+Math.ceil(count/8);
-      pos=payload+count*2;
-      total+=count;
-      if (!count || id>=16 || !(mask & (1<<id)) || pos>limit || total>32768) invalid();
-      const key=session+':'+id, track=exact.get(key);
-      if (!track) continue;
-      if (first+count>track.samples) invalid();
+  function append({blocks,view,bytes}) {
+    for (const {key,track,first,count,bitmap,payload} of blocks) {
       let tail = tails.get(key);
-      if (!tail || tail.next !== first) {
-        const segment = {from_ms:track.origin+first*track.step, step_ms:track.step, raw:true, points:[]};
+      // Old windows can overlap. Clip by native index before joining the runs.
+      const start=Math.max(first,tail?.next ?? 0,Math.ceil((visible[0]-track.origin)/track.step));
+      const end=Math.min(first+count,Math.ceil((visible[1]-track.origin)/track.step));
+      if (end<=start) continue;
+      if (!tail || tail.next !== start) {
+        const segment = {from_ms:track.origin+start*track.step, step_ms:track.step, raw:true, points:[]};
         segments.get(track.id).push(segment);
-        tail = {segment, next:first};
+        tail = {segment, next:start};
         tails.set(key,tail);
       }
-      for (let i=0; i<count; ++i) {
+      for (let i=start-first; i<end-first; ++i) {
         const valid=bytes[bitmap+(i>>3)] & (1<<(i&7));
         const scaled=view.getInt16(payload+2*i,true)*track.scale+track.bias;
         tail.segment.points.push(valid ? [scaled,scaled,1,1] : null);
       }
-      tail.next = first+count;
+      tail.next = end;
       tail.segment.end_ms = track.origin+tail.next*track.step;
     }
-    if (total!==view.getUint32(limit,true)) invalid();
   }
 
   let slot='window';
-  function start(from,to) {
+  function start({first:from,last,mask:channels}) {
+    const to=last+1;
     const controller=new AbortController();
     const detach=forwardAbort(signal,controller);
+    const needed=view=>{
+      if (view[0]>=to || view[1]<=from || reportPlot.summary?.artifact_manifest!==manifest) return false;
+      for (const track of exact.values()) {
+        if ((channels & signals.get(track.id).bit) && reportTrackVisible(track) &&
+            view[1]>track.origin && view[0]<track.origin+track.samples*track.step &&
+            (reportPldChannel(track.id) || reportExactTrack(track,view,request.px))) return true;
+      }
+      return false;
+    };
+    const query='action=window&day='+manifest.day+'&channels='+channels+'&from_ms='+from+'&to_ms='+to;
+    const revision=reportPlot.summary.data_revision ?? lastStatus.report_data_revision;
+    const flight=reportRangeRead(prefix+channels+':',[{first:from,last}],controller.signal,needed,async owner=>{
+      if (lastStatus.report_available===false || reportPlot.summary.stale) throw new Error('report_range_not_cached');
+      const raw=await edfReportRequest(slot,query+(revision ? '&revision='+revision : ''),request.generation,owner);
+      const data=decodeReportWindow(raw,manifest,channels,exact);
+      if (!data) throw new Error('Invalid EDF window');
+      await reportStoreBinary(prefix+channels+':'+from+':'+to,raw);
+      return data;
+    });
     // The later window may fail before we finish reading the earlier one.
-    const result=load(from,to,slot,controller.signal).catch(error=>({error})).finally(detach);
+    const result=flight.catch(error=>({error})).finally(detach);
     slot=slot==='window' ? 'windowNext' : 'window';
     return {controller,result};
   }
 
-  const parallel=[...rates.keys()].some(reportPldChannel);
   let next;
   try {
-    for (let from=Math.max(0,Math.floor(request.view[0])); from<end;) {
-      if (signal.aborted) throw new DOMException('Aborted','AbortError');
-      const to=Math.min(end,from+span);
-      const current=next || start(from,to);
-      next=parallel && to<end ? start(to,Math.min(end,to+span)) : null;
-      const {raw,cacheKey,error}=await current.result;
-      if (signal.aborted) throw new DOMException('Aborted','AbortError');
-      if (error) {
-        if (error.message!=='window_too_large' || to-from<=1) throw error;
-        // Overlapping sessions can exceed the budget. Replan from the rejected boundary.
-        next?.controller.abort();
-        next=null;
-        span=Math.floor((to-from)/2);
-        continue;
+    for (let i=0; i<plan.length; ++i) {
+      const part=plan[i];
+      if (part.blocks) { append(part); continue; }
+      const current=next || start(part);
+      next=part.parallel && plan[i+1]?.parallel ? start(plan[i+1]) : null;
+      const data=await current.result;
+      if (signal.aborted) {
+        // Let retained GETs finish before the next view computes its gaps.
+        await next?.result;
+        throw new DOMException('Aborted','AbortError');
       }
-      append(raw);
-      if (cacheKey) await reportStoreBinary(cacheKey,raw);
-      from=to;
+      if (!data.error) { append(data); continue; }
+      if (data.error.message!=='window_too_large' || part.first===part.last) throw data.error;
+      // Overlapping sessions can exceed the budget. Split only the rejected
+      // range, keeping a lookahead that finished before the rejection.
+      if (next) {
+        next.controller.abort();
+        const later=await next.result;
+        if (!later.error) plan[i+1]=later;
+        next=null;
+      }
+      const mid=part.first+Math.floor((part.last-part.first+1)/2);
+      plan.splice(i,1,{...part,last:mid-1},{...part,first:mid});
+      --i;
     }
   } finally {
     next?.controller.abort();
@@ -2701,7 +2801,10 @@ async function reportArtifactSeries(request, px, signal, publish) {
         data.events.push(...events.events);
       }
     } catch(e) {
-      if (signal.aborted || e.name === 'AbortError') throw e;
+      if (signal.aborted || e.name === 'AbortError') {
+        await raw;
+        throw e;
+      }
       data.eventError=e;
     }
   }
