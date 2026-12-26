@@ -589,6 +589,7 @@ StorageRemoteResult StorageSmbClient::step_disconnect(
     }
 
     clear_operation();
+    reset_ensure_directory();
     smb2_destroy_context(ctx_);
     ctx_ = nullptr;
     connected_ = false;
@@ -721,24 +722,31 @@ StorageRemoteResult StorageSmbClient::step_mkdir(
 bool StorageSmbClient::begin_ensure_directory(const char *remote_path,
                                               char *error_out,
                                               size_t error_out_size) {
+    // A matching target resumes a walk, or hits the last completed one.
+    if (!strcmp(ensure_target_, remote_path)) return true;
     if (ensure_phase_ != EnsureDirectoryPhase::Idle) {
-        if (strcmp(ensure_target_, remote_path) == 0) return true;
         set_error(error_out, error_out_size, "operation_busy");
+        return false;
+    }
+    if (strlen(remote_path) >= sizeof(ensure_target_)) {
+        set_error(error_out, error_out_size, "remote_path_too_long");
         return false;
     }
 
     copy_cstr(ensure_target_, sizeof(ensure_target_), remote_path);
-    active_path_[0] = '\0';
-    ensure_mkdir_error_[0] = '\0';
-    ensure_cursor_ = 0;
     return advance_ensure_directory(error_out, error_out_size);
 }
 
 bool StorageSmbClient::advance_ensure_directory(char *error_out,
                                                 size_t error_out_size) {
+    if (ensure_phase_ == EnsureDirectoryPhase::Idle) {
+        active_path_[0] = '\0';
+        ensure_mkdir_error_[0] = '\0';
+        ensure_cursor_ = 0;
+    }
     while (ensure_target_[ensure_cursor_] == '/') ensure_cursor_++;
     if (ensure_target_[ensure_cursor_] == '\0') {
-        reset_ensure_directory();
+        ensure_phase_ = EnsureDirectoryPhase::Idle;
         return true;
     }
 
@@ -761,9 +769,6 @@ bool StorageSmbClient::advance_ensure_directory(char *error_out,
 
 void StorageSmbClient::reset_ensure_directory() {
     ensure_target_[0] = '\0';
-    active_path_[0] = '\0';
-    ensure_mkdir_error_[0] = '\0';
-    ensure_cursor_ = 0;
     ensure_phase_ = EnsureDirectoryPhase::Idle;
 }
 
@@ -798,6 +803,7 @@ StorageRemoteResult StorageSmbClient::step_ensure_directory(
         case EnsureDirectoryPhase::Stat:
             result = step_stat(active_path_, remote,
                                error_out, error_out_size, control);
+            if (result == StorageRemoteResult::Error) reset_ensure_directory();
             if (result != StorageRemoteResult::Ready) return result;
             if (remote.exists && !remote.directory) {
                 set_error(error_out, error_out_size,
@@ -963,7 +969,7 @@ StorageRemoteResult StorageSmbClient::step_open_writer(
         set_error(error_out, error_out_size, "not_connected");
         return StorageRemoteResult::Error;
     }
-    if (writer_ || ensure_phase_ != EnsureDirectoryPhase::Idle) {
+    if (writer_) {
         set_error(error_out, error_out_size, "writer_busy");
         return StorageRemoteResult::Error;
     }
@@ -973,11 +979,24 @@ StorageRemoteResult StorageSmbClient::step_open_writer(
     }
 
     using Result = StorageRemoteResult;
-    const bool retry = operation_kind_ == OperationKind::RemovePartial ||
+    const auto same_parent = [&] {
+        const char *slash = strrchr(remote_path, '/');
+        return slash && slash != remote_path && size_t(slash - remote_path) == strlen(ensure_target_) &&
+               !strncmp(remote_path, ensure_target_, slash - remote_path);
+    };
+    const bool walking = ensure_phase_ != EnsureDirectoryPhase::Idle;
+    const bool retry = walking || operation_kind_ == OperationKind::RemovePartial ||
                        operation_kind_ == OperationKind::Reopen;
     const auto kind = retry ? OperationKind::Reopen : OperationKind::Open;
 
-    if (operation_kind_ == OperationKind::RemovePartial) {
+    if (walking) {
+        if (!same_parent()) {
+            set_error(error_out, error_out_size, "operation_busy");
+            return Result::Error;
+        }
+        const auto result = step_ensure_directory(ensure_target_, error_out, error_out_size, control);
+        if (result != Result::Ready) return result;
+    } else if (operation_kind_ == OperationKind::RemovePartial) {
         const auto result = step_file_action(operation_kind_, error_out, error_out_size, control);
         if (result != Result::Ready) return result;
     }
@@ -1015,9 +1034,17 @@ StorageRemoteResult StorageSmbClient::step_open_writer(
         return step_file_action(OperationKind::RemovePartial, error_out, error_out_size, control);
     }
 
+    // A folder may disappear between uploads. Recheck that exact parent
+    // once, using the same directory walk as the first upload.
+    if (!retry && status == -ENOENT && same_parent()) {
+        clear_operation();
+        return advance_ensure_directory(error_out, error_out_size) ? Result::Waiting : Result::Error;
+    }
+
     struct smb2fh *opened = static_cast<struct smb2fh *>(
         operation_->callback.result);
     if (status < 0 || !opened) {
+        reset_ensure_directory();
         set_smb_error(error_out, error_out_size, "open", status);
         clear_operation();
         return StorageRemoteResult::Error;
