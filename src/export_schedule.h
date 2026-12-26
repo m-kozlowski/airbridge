@@ -438,6 +438,15 @@ struct Coordinator {
                          request.kind == RequestKind::Startup);
     }
 
+    // A receipt download can defer a new pass. Once a transfer has started,
+    // SdStorage holds its next grant until the protected file closes. Keep
+    // the network operation and the cursor across that wait.
+    bool can_continue(const Request &request, TaskCoordination::Conditions state,
+                      uint32_t now, uint32_t *wait_ms = nullptr) const {
+        state.readers = false;
+        return can_start(request, state, now, wait_ms);
+    }
+
     // Test a new operation before it consumes a retry or replaces a peer.
     bool can_start(const Operation &rule, const Schedule &schedule, uint32_t revision,
                    const TaskCoordination::Conditions &state, uint32_t now, uint32_t *wait_ms = nullptr) const {

@@ -278,7 +278,7 @@ bool run_aborted(void *context) {
         const auto state = TaskCoordination::conditions();
         const bool changed = !state.online || state.network_generation != run->network_generation;
         const bool interruptible = !network_request || run->transfer_progress->lookup;
-        if (changed || (interruptible && !coordinator.can_start(*run->request, state, millis()))) {
+        if (changed || (interruptible && !coordinator.can_continue(*run->request, state, millis()))) {
             run->storage_yielded = true;
             run->yield_phase = changed ? "network" : "foreground";
         }
@@ -339,7 +339,7 @@ static bool resume_export_storage(const Request *request, RunContext &run, bool 
     // this transfer. A routine SD handoff must preserve its writer.
     if (current() && (run.off_card || !request ||
         (committing && !TaskCoordination::runtime.activity().foreground(false)) ||
-        coordinator.can_start(*request, TaskCoordination::conditions(), millis()))) {
+        coordinator.can_continue(*request, TaskCoordination::conditions(), millis()))) {
         check_export_progress(run);
         if (!storage.valid() && !storage.begin()) {
             run.awaiting_sd = true;
@@ -1723,7 +1723,7 @@ struct Dispatcher {
         // A voluntary SD handoff is part of the same walk. Foreground
         // work or a higher priority destination ends the quiet interval.
         if (slot.request.kind == RequestKind::Maintenance &&
-            (wait || !coordinator.can_start(slot.request, TaskCoordination::conditions(), millis())) &&
+            (wait || !coordinator.can_continue(slot.request, TaskCoordination::conditions(), millis())) &&
             (!slot.cursor || !slot.cursor->durable_state_pending())) return discard(slot);
         const bool deferred = slot.cursor->deferred();
         slot.paused_at = millis();
@@ -1765,6 +1765,11 @@ struct Dispatcher {
         return false;
     }
 
+    bool can_run(const TransferSlot &slot, const TaskCoordination::Conditions &state, uint32_t &wait_ms) const {
+        return slot.cursor ? coordinator.can_continue(slot.request, state, millis(), &wait_ms)
+                           : coordinator.can_start(slot.request, state, millis(), &wait_ms);
+    }
+
     // Re-evaluate the grants after SD answers. A denied ticket stays in
     // the SD queue, without reserving the network or waiting on this stack.
     Grant start(TransferSlot &slot, uint32_t &wait_ms) {
@@ -1800,7 +1805,7 @@ struct Dispatcher {
             }
         }
         const auto admitted = TaskCoordination::conditions();
-        if (!current(slot) || !coordinator.can_start(request, admitted, millis(), &wait_ms)) {
+        if (!current(slot) || !can_run(slot, admitted, wait_ms)) {
             if (!run.network_only) storage.end();
             return Grant::None;
         }
@@ -1860,7 +1865,7 @@ struct Dispatcher {
         } else if (slot.cursor && !slot.cursor->durable_state_pending()) {
             const auto state = TaskCoordination::conditions();
             if (run.network_generation != state.network_generation) return park(slot, "network");
-            if (!coordinator.can_start(slot.request, state, millis())) {
+            if (!coordinator.can_continue(slot.request, state, millis())) {
                 const auto *reason = state.wait(run.network_only,
                     state.tasks.reports.foreground_pending ? "foreground" : nullptr);
                 return park(slot, reason ? reason : "queued");
@@ -1979,7 +1984,7 @@ struct Dispatcher {
                 continue;
             const auto &policy = engine_adapter(request.engine)->schedule;
             if (!policy.server_ready(request.config_revision, millis(), &wait_ms)) continue;
-            bool ready = coordinator.can_start(request, state, millis(), &wait_ms);
+            bool ready = can_run(slot, state, wait_ms);
             if (!active && request.action == Action::Check && request.kind == RequestKind::Manual)
                 ready = !state.tasks.foreground(false);
             if (!active && !ready && (request.kind == RequestKind::Maintenance ||

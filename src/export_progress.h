@@ -30,7 +30,7 @@ struct TransferProgress {
     // Attempt-local traversal cursor; the export owner retains its high-water.
     uint32_t checkpoint_step = 0;
     uint64_t checkpoint_units = 0;
-    // A reader may interrupt a lookup. Preserve replies that identify
+    // A foreground report may interrupt a lookup. Preserve replies that identify
     // newly created imports or acknowledge writes.
     bool network_request = false, lookup = false;
     bool needs_receipt = false;
