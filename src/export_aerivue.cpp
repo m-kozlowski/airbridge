@@ -320,7 +320,7 @@ struct Transfer final : TransferSteps {
     unsigned index = 0;
     uint32_t poll_started = 0;
     char error[96]{};
-    bool hashing = false, recovering = false, changed = false, retry = false;
+    bool hashing = false, recovering = false, changed = false, incomplete = false;
     bool stored = false, lost_reply = false, throttled = false;
     bool refused_batch = false, unrelated = false;
     bool root_only = false, sent_day = false;
@@ -862,7 +862,7 @@ struct Transfer final : TransferSteps {
             if (!refusal.save(storage, account, batch, item)) return fail("receipt_write");
             refused_batch |= !item;
             warn(refusal.reason, !item);
-        } else if (outcome == Outcome::Retry) retry = true;
+        } else if (outcome == Outcome::Retry) incomplete = true;
         else if (outcome == Outcome::Confirmed) {
             if (batch.oximetry()) {
                 const auto path = account.directory() + "/ox/" + batch.header.source + "/" + batch.header.day +
@@ -895,6 +895,9 @@ struct Transfer final : TransferSteps {
                 break;
             }
         }
+        // Finish the receipts and close the journal before stopping. A
+        // recovery must not submit the same selection again in this run.
+        if (incomplete) return fail("import_result_incomplete");
         batch = {};
         index = 0;
         poll_started = 0;
@@ -982,7 +985,7 @@ struct Transfer final : TransferSteps {
             engine.set_state(State::Idle);
             return false;
         }
-        if (!success || retry) {
+        if (!success) {
             failed(*error ? error : "import_result_incomplete", lost_reply);
             return false;
         }
