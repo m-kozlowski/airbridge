@@ -410,6 +410,8 @@ struct Job {
     OximetryInputs oxi_inputs{};
     std::atomic<uint16_t> readers{0};
     std::atomic<uint16_t> consumers{0}, deliveries{0};
+    // The single GC worker pins a body without claiming HTTP priority.
+    std::atomic<bool> gc_pin{false};
     bool cancelled = false, shared = false;
     bool background = false;
     bool card_invalidated = false;
@@ -451,6 +453,8 @@ struct Job {
     std::unique_ptr<HistoryWork> history;
     std::unique_ptr<PrepareWork> preparation;
     std::unique_ptr<WindowWork> window;
+
+    bool pinned() const { return readers || gc_pin; }
 };
 
 void observe_report_jobs(bool force = false, bool retained = false,
@@ -905,14 +909,14 @@ void unlock_jobs() {
 
 bool reusable(const Job &job) {
     return job.state == JobState::Free || (job.state == JobState::Complete &&
-        !job.readers && (job.cancelled || uint32_t(millis() - job.completed_ms) >=
+        !job.pinned() && (job.cancelled || uint32_t(millis() - job.completed_ms) >=
             (job.code == 200 && !job.issue ? RETAIN_MS : DELIVERY_MS)));
 }
 bool reset_job(Job &job) {
     const size_t slot = &job - jobs.data;
     portENTER_CRITICAL(&status_mux);
     // A result GET can pin a candidate after the worker chose it for eviction.
-    if (job.readers) { portEXIT_CRITICAL(&status_mux); return false; }
+    if (job.pinned()) { portEXIT_CRITICAL(&status_mux); return false; }
     status.jobs.ids[slot] = 0;
     status.jobs.ready &= ~(uint32_t(1) << slot);
     status.jobs.stale &= ~(uint32_t(1) << slot);
@@ -1012,7 +1016,7 @@ uint32_t remaining_delivery_ms(const Job &job, uint32_t now) {
 }
 
 bool evictable(const Job &job) {
-    return job.state == JobState::Complete && !job.readers && !remaining_delivery_ms(job, millis());
+    return job.state == JobState::Complete && !job.pinned() && !remaining_delivery_ms(job, millis());
 }
 bool reclaim_result() {
     if (ReportArtifact::DayTables::reclaim_downloads()) return true;
@@ -4889,14 +4893,11 @@ struct DayCleanup {
                 job.request.action == action && (!day || last_day(job.request) == day) &&
                 job.data_revision == artifact_cleanup.data &&
                 !artifact_cleanup.rescan && job.files_revision == artifact_cleanup.files;
-            if (use) ++job.readers;
+            if (use) job.gc_pin = true;
             unlock_jobs();
             if (!use) continue;
-            update_demand();
             const bool ok = visit(job.body);
-            const bool last = !--job.readers;
-            update_demand();
-            if (last) TaskCoordination::changed(TaskCoordination::Change::Reports);
+            job.gc_pin = false;
             if (!ok) return false;
         }
         return true;
@@ -6796,7 +6797,7 @@ void cancel(uint32_t id) {
     for (auto &job : jobs) {
         if (job.id != id) continue;
         portENTER_CRITICAL(&status_mux);
-        const bool sole = !job.shared && !job.readers;
+        const bool sole = !job.shared && !job.pinned();
         if (sole) __atomic_store_n(&job.cancelled, true, __ATOMIC_RELEASE);
         portEXIT_CRITICAL(&status_mux);
         if (!sole) break;
