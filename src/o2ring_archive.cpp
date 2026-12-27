@@ -82,16 +82,19 @@ bool observe(Items<Bin> &bins, const char *source, SourceIdentity &identity, con
     if (file.size() > 8192) return true;
     aircannect::JsonAllocator alloc;
     JsonDocument doc(&alloc);
-    size_t n = file.size();
-    auto *p = static_cast<uint8_t *>(aircannect::Memory::alloc_large(n, n <= 4096));
+    const size_t n = file.size();
+    auto *clocks = fold ? &fold->index : index;
+    auto *page = clocks ? clocks->json_buffer(n) : nullptr;
+    auto *p = page ? page : static_cast<uint8_t *>(aircannect::Memory::alloc_large(n, n <= 4096));
     if (!p) return no_capacity(capacity_failed);
     bool ok = file.read_at(0, p, n > READ_CHUNK_BYTES ? READ_CHUNK_BYTES : n);
     if (ok && n > READ_CHUNK_BYTES)
         ok = file.read_at(READ_CHUNK_BYTES, p + READ_CHUNK_BYTES, n - READ_CHUNK_BYTES);
     file.close();
-    auto err =
-        ok ? deserializeJson(doc, p, n) : DeserializationError(DeserializationError::IncompleteInput);
-    aircannect::Memory::free(p);
+    // The following clock edits can reuse the page. The document owns its strings.
+    const uint8_t *input = p;
+    auto err = ok ? deserializeJson(doc, input, n) : DeserializationError(DeserializationError::IncompleteInput);
+    if (!page) aircannect::Memory::free(p);
     if (!ok) return false;
     if (err == DeserializationError::NoMemory) return no_capacity(capacity_failed);
     if (err || !doc["utc_ms"].is<int64_t>() || !doc["ring_minus_utc_s"].is<int64_t>()) return true;

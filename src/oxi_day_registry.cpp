@@ -940,6 +940,12 @@ bool update_candidate(ClockTree &t,const char *source,const char *id,int64_t loc
 }
 }
 
+uint8_t *RingClocks::json_buffer(size_t length) {
+    // Link and block edits use leaf only inside their SD operation. The
+    // cursors that survive it use node, split and the two sweep pages.
+    return length <= sizeof(tx.leaf.bytes) ? tx.leaf.bytes : nullptr;
+}
+
 bool RingClocks::source(const char *name, ClockSource &value, bool &found, bool write) {
     found = false;
     if (!write && (!tx.next.clocks.generation || tx.intent_full || !tx.verified_epoch)) return true;
@@ -1304,10 +1310,11 @@ bool Append::start(const Session &sd, Identity expected, bool *capacity_failed, 
         if (seal.root.generation) {
             if ((expected.id && (expected.id != seal.archive || expected.sequence != seal.root.generation)) ||
                 !with_file(fs, PageRoot, O_RDONLY, [&](int fd) {
-                    return read_root(fd, seal, published_root) && published_root.get(0, &current, sizeof(current)) &&
-                        published_root.get(Root::ExportChangesOffset, &export_changes, sizeof(export_changes)) &&
+                    return read_root(fd, seal, node) && node.get(0, &current, sizeof(current)) &&
+                        node.get(Root::ExportChangesOffset, &published_changes, sizeof(published_changes)) &&
                         (!older.root.generation || (read_root(fd, older, node) && node.get(0, &previous, sizeof(previous))));
                 })) return false;
+            memcpy(&export_changes, &published_changes, sizeof(export_changes));
         } else if (expected.id) return false;
         const auto epoch = card_epoch();
         verified_epoch = seal.epoch == epoch;
@@ -1825,11 +1832,12 @@ bool Append::rebind_ring(const Session &sd, const V6::RecordingRow &prior, const
                 if (!leaf.get(slot*sizeof(link), &link, sizeof(link)) || !link.block_id || link.reserved) return false;
                 if (link.block_id == last) continue;
                 unsigned date;
-                const auto month = month_of(link.day, &date);
+                const auto *month = current.month(month_of(link.day, &date));
                 access.day = link.day;
                 BlockRow row;
                 Part part;
-                if (reader.find(published_root, month, date, link.day, link.block_id, row) != DayReader::Lookup::Found ||
+                if (!month || reader.find({seal.root.generation, *month}, date, link.day,
+                                          link.block_id, row) != DayReader::Lookup::Found ||
                     row.identity_key != prior.identity_key || !restore_block(row, &bindings.p[prior.identity_key-1], part) ||
                     strcmp(part.path, clock.path)) return false;
                 strlcpy(part.peer, clock.peer, sizeof(part.peer));
@@ -1969,11 +1977,12 @@ bool Append::add(const Session &sd, Parts &parts, uint32_t binding, bool changed
                     const auto day = block_days(b).first;
                     access.day = day;
                     unsigned date;
-                    const auto month = month_of(day, &date);
+                    const auto *month = current.month(month_of(day, &date));
+                    if (!month) { equal = false; break; }
                     bool wrap = checked_day.started && checked_day.date == day;
                     for (;;) {
                         BlockRow old;
-                        const auto got = reader.next(published_root, month, date, day, checked_day, old);
+                        const auto got = reader.next({seal.root.generation, *month}, date, day, checked_day, old);
                         if (got == DayReader::Lookup::Error) return false;
                         if (got == DayReader::Lookup::Missing) {
                             if (!wrap) { equal = false; break; }
@@ -2000,10 +2009,11 @@ bool Append::add(const Session &sd, Parts &parts, uint32_t binding, bool changed
                 RecordingRow old{}, stored{};
                 auto prior = [&](RecordingRef link, BlockRow &row) {
                     unsigned date;
-                    const auto month = month_of(link.day, &date);
+                    const auto *month = current.month(month_of(link.day, &date));
                     DayAccess access{fs,link.day,damage};
                     DayReader reader{node, split, read_month_page, &access};
-                    return reader.find(published_root, month, date, link.day, link.block_id, row) == DayReader::Lookup::Found;
+                    return month && reader.find({seal.root.generation, *month}, date, link.day,
+                                                link.block_id, row) == DayReader::Lookup::Found;
                 };
                 return stage_recording_index(index, fd, current, gen, next, parts, binding, changed, leaf,
                     [](void *ctx, RecordingRef link, BlockRow &row) {
@@ -2148,8 +2158,7 @@ bool Append::commit(const Session &sd, uint32_t ring_files, uint32_t live_files,
         current.inventory_format == next.inventory_format && current.edf_generation == next.edf_generation &&
         current.zone_crc == next.zone_crc && current.csv_rules == next.csv_rules &&
         !memcmp(&current.export_days,&next.export_days,sizeof(next.export_days)) &&
-        !memcmp(published_root.bytes + sizeof(Envelope) + Root::ExportChangesOffset,
-                &export_changes,sizeof(export_changes)) &&
+        !memcmp(&published_changes,&export_changes,sizeof(export_changes)) &&
         current.edf_windows.generation == next.edf_windows.generation &&
         !memcmp(&current.clock_files,&next.clock_files,sizeof(next.clock_files)) &&
         !memcmp(&current.clocks,&next.clocks,sizeof(next.clocks)) &&

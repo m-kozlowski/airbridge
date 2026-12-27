@@ -701,15 +701,10 @@ DayIndex::~DayIndex() {
 bool DayIndex::prepare() {
     const auto n = status.entries;
     if (count_ == n && revision_ == revision()) return true;
-    const auto bytes = ((n + 31) / 32) * sizeof(*ends_);
-    if (count_ != n) {
-        aircannect::Memory::free(ends_);
-        count_ = 0;
-        ends_ = static_cast<uint32_t *>(aircannect::Memory::alloc_large(bytes, n <= 128));
-        if (!ends_) return false;
-        count_ = n;
-    }
-    memset(ends_, 0, bytes);
+    // The usual single run needs only first_end_, even for a long history.
+    aircannect::Memory::free(ends_);
+    ends_ = nullptr;
+    count_ = 0;
     first_end_ = n;
     int direction = 0;
     for (uint32_t i = 1; i < n; ++i) {
@@ -718,10 +713,17 @@ bool DayIndex::prepare() {
         if (!cmp) continue;
         if (!direction) direction = cmp;
         if ((direction < 0) == (cmp < 0)) continue;
-        if (first_end_ == n) first_end_ = i;
+        if (!ends_) {
+            const auto bytes = ((n + 31) / 32) * sizeof(*ends_);
+            ends_ = static_cast<uint32_t *>(aircannect::Memory::alloc_large(bytes, n <= 128));
+            if (!ends_) return false;
+            memset(ends_, 0, bytes);
+            first_end_ = i;
+        }
         ends_[(i - 1) / 32] |= 1u << ((i - 1) % 32);
         direction = 0;
     }
+    count_ = n;
     revision_ = revision();
     return true;
 }
