@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "aerivue_client.h"
+#include "breathing_room_client.h"
 #include "export_import.h"
 #include "export_share.h"
 #include "export_sleephq.h"
@@ -155,11 +156,19 @@ inline constexpr TokenProfile aerivue_profile{
     &AirBridgeConfig::aerivue_key, &AirBridgeConfig::aerivue_oximetry_source,
     &AirBridgeConfig::aerivue_prefer_bin, start_aerivue};
 
+inline TokenState breathing_room{};
+inline constexpr TokenProfile breathing_room_profile{
+    Engine::BreathingRoom, Config::Section::BreathingRoom, breathing_room, "Breathing Room",
+    &AirBridgeConfig::breathingroom_enabled, &AirBridgeConfig::breathingroom_auto_after_therapy,
+    &AirBridgeConfig::breathingroom_token, &AirBridgeConfig::breathingroom_oximetry_source,
+    &AirBridgeConfig::breathingroom_prefer_bin, start_breathing_room, true};
+
 constexpr Registry registry{
     share_destination<smb_profile>(),
     sleephq_destination<sleephq_profile>(),
     share_destination<nfs_profile>(),
     token_destination<aerivue_profile, aircannect::AerivueClient>(),
+    token_destination<breathing_room_profile, aircannect::BreathingRoomClient>(),
 };
 constexpr decltype(registry.adapters) engines = registry.adapters;
 static_assert(registry.valid, "Choose one catalog target or both independent inventory callbacks");

@@ -78,7 +78,9 @@ struct TransferSteps {
     virtual bool durable_state_pending() const { return false; }
     virtual bool between_operations() const { return false; }
     bool can_yield_to_peer() const { return !durable_state_pending() && between_operations(); }
-    virtual bool pause() = 0;
+    // A suspended job can give its working set to another client.
+    // A routine SD handoff continues the same local operation.
+    virtual bool pause(bool suspended) = 0;
     virtual void release_buffers() {}
     // Variable file lists that cannot yet be reconstructed from receipts.
     virtual size_t retained_file_bytes() const { return 0; }
@@ -98,7 +100,7 @@ struct ConnectionCheck : TransferSteps {
     RunContext &run;
     char error[96]{};
     explicit ConnectionCheck(RunContext &context) : run(context) {}
-    bool pause() final { return false; }
+    bool pause(bool) final { return false; }
     bool finish(bool success) final { return success; }
 };
 

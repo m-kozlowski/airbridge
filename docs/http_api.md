@@ -86,6 +86,7 @@ your snapshot with the new one. Events missed while disconnected are not replaye
 | `nfs_sync`, `nfs_error`, `nfs_files_uploaded` | Corresponding NFS fields in `GET /api/status`. |
 | `sleephq_sync`, `sleephq_error`, `sleephq_files_uploaded` | Corresponding SleepHQ fields in `GET /api/status`. |
 | `aerivue_sync`, `aerivue_error`, `aerivue_files_uploaded` | Corresponding Aerivue fields in `GET /api/status`. |
+| `breathingroom_sync`, `breathingroom_error`, `breathingroom_files_uploaded` | Corresponding Breathing Room fields in `GET /api/status`. |
 | `edf_prefix`, `edf_errors` | Recording prefix and error count in `GET /api/status` on SD builds. |
 | `oxi`, `oxi_addr`, `feeding` | Oximeter state, source address and whether readings are being sent to AirSense (`"yes"` or `"no"`). |
 | `built`, `heap`, `psram_free` | Build timestamp and free memory in bytes (−1 when PSRAM is absent). |
@@ -333,38 +334,43 @@ returns a string-valued `ok` and a `result`.
 
 ## Export
 
-`GET /api/export` returns `smb`, `nfs`, `sleephq` and `aerivue` status objects on SD builds
-and `{"supported":false}` on builds without SD. On SD builds, the `exports` event on
+`GET /api/export` returns `smb`, `nfs`, `sleephq`, `aerivue` and `breathingroom`
+status objects on SD builds and `{"supported":false}` on builds without SD. On SD builds, the `exports` event on
 `/events` gives the initial export state and then patches to each destination. Each destination reports `name`, `state`, `last_sync_epoch`,
 `backlog_state`, `backlog_sessions`, `backlog_files` and `error`. Read backlog
-counts when `backlog_state` is `"ready"`. SleepHQ and Aerivue can finish with dates pending.
+counts when `backlog_state` is `"ready"`. SleepHQ, Aerivue and Breathing Room can finish with dates pending.
 
-| `warning` | Count | First affected date (`YYYYMMDD`) or filename |
+| `warning` | Detail | First affected date (`YYYYMMDD`) or filename |
 |---|---|---|
 | `day_journal_invalid` | `invalid_journals` dates skipped because saved SleepHQ import progress is damaged | `first_invalid_day` |
 | `import_failed` | `failed_days` rejected CPAP dates | `first_failed_day` |
-| `root_file_failed` | `failed_root_files` rejected shared files (Aerivue) | `first_failed_root` |
+| `root_file_failed` | `failed_root_files` rejected shared files (Aerivue or Breathing Room) | `first_failed_root` |
+| `oximetry_requires_premium` | `oximetry_requires_premium: true` suspends Breathing Room oximetry uploads. CPAP uploads continue. | — |
 | `oximetry_import_failed` | `failed_oximetry_files` rejected oximetry files | `first_failed_oximetry_day` |
 
-When several counts are positive, `warning` reports the first match in table order.
+When several warnings apply, `warning` reports the first match in table order.
 Rejected oximetry files remain in `backlog_files` while other uploads continue.
 SleepHQ REPAIR also skips dates with damaged import progress.
 
-Aerivue reports `import_id` as a UUID string (empty when unavailable).
-SleepHQ uses a numeric ID. Aerivue reports the first refusal of each kind in
-`failed_reason`, `failed_root_reason` and `failed_oximetry_reason`.
-It counts a shared file such as `STR.edf` once, independently of `failed_days`.
-Its `files_uploaded` and `bytes_uploaded` totals include only confirmed files.
+SleepHQ uses a numeric `import_id`. Aerivue and Breathing Room use a UUID
+string (empty when unavailable). For Breathing Room this is the first
+session ID in the upload. Both services report the first refusal of each
+kind in `failed_reason`, `failed_root_reason` and `failed_oximetry_reason`.
+They count a rejected shared file such as `STR.edf` once, independently of
+`failed_days`. Their `files_uploaded` and `bytes_uploaded` totals include
+only confirmed files.
+
+The export error fields in `GET /api/status` contain up to 47 bytes each.
+Use `error` in `GET /api/export` for the full message.
 
 Read `activity.phase`, `activity.wait` and `activity.file` for progress,
 `last_run` and `sync_blocked` for sync status, and `check_state` and
 `check_error` for the outcome of a destination check. A nonempty
-`check_blocked` gives the reason a check cannot start. SMB, NFS, SleepHQ and Aerivue
-connection checks work when the SD card is absent or in use by USB.
+`check_blocked` gives the reason a check cannot start. Connection checks work when the SD card is absent or in use by USB.
 File transfers require local access to the card.
 
-Use `POST /api/export/smb`, `POST /api/export/nfs`, `POST /api/export/sleephq`
-or `POST /api/export/aerivue` with no body.
+Use `POST /api/export/{destination}` with no body. The destination is
+`smb`, `nfs`, `sleephq`, `aerivue` or `breathingroom`.
 `action=sync` (the default) starts a sync and `action=check` checks the
 destination. An NFS check creates and removes a test file in the configured
 directory. A missing directory gives `check_error: "nfs_directory_missing"`.

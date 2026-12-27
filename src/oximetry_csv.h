@@ -3,6 +3,8 @@
 #include "air10_clock.h"
 #include <charconv>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <cctype>
 #include <ctime>
 #include <string_view>
@@ -20,6 +22,28 @@ inline std::string source_day(std::string_view source, std::string_view day) {
 }
 inline constexpr char Columns[] =
     "Time,Oxygen Level,Pulse Rate,Motion,O2 Reminder,PR Reminder,UTC,PI\r\n";
+
+// Split the eight archive fields in place. The UTC column, including
+// milliseconds, is independent of the human-readable local time.
+inline bool split_row(char *line, char *(&field)[8], int64_t &utc) {
+    field[0] = line;
+    for (unsigned i = 1; i < 8; ++i) {
+        auto *comma = strchr(field[i - 1], ',');
+        if (!comma) return false;
+        *comma = 0;
+        field[i] = comma + 1;
+    }
+    const char *p = field[6];
+    if (strlen(p) != 24 || p[4] != '-' || p[7] != '-' || p[10] != 'T' || p[13] != ':' || p[16] != ':' ||
+        p[19] != '.' || p[23] != 'Z' || strspn(p + 20, "0123456789") != 3)
+        return false;
+    const char dac[] = {p[8], p[9], p[5], p[6], p[0], p[1], p[2], p[3], 0};
+    const char tic[] = {p[11], p[12], p[14], p[15], p[17], p[18], 0};
+    Air10Clock::Calendar cal;
+    if (!Air10Clock::parse_calendar(dac, tic, cal)) return false;
+    utc = Air10Clock::civil_seconds(cal) * 1000 + atoi(p + 20);
+    return true;
+}
 
 inline bool clock_offset(std::string_view header, int64_t &offset) {
     constexpr std::string_view tag = " OffsetSeconds=";

@@ -9,7 +9,7 @@ namespace ExportSync {
 struct LocalBudget {
     static constexpr unsigned Limit = 32;
     // Cache space left at an SD handoff with the archive writer, the
-    // report reader and up to four paused transfers (3,650 sessions).
+    // report reader and up to five paused transfers (3,650 sessions).
     static constexpr unsigned InventoryBytes = 11520, MinInventoryBytes = 5120;
     unsigned left = Limit;
     bool more = false;

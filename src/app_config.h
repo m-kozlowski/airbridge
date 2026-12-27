@@ -91,12 +91,19 @@ struct AirBridgeConfig {
     String      aerivue_key;
     String      aerivue_oximetry_source;
     bool        aerivue_prefer_bin;
+
+    bool        breathingroom_enabled;
+    bool        breathingroom_auto_after_therapy;
+    String      breathingroom_token;
+    String      breathingroom_oximetry_source;
+    bool        breathingroom_prefer_bin;
 };
 
 namespace Config {
     constexpr size_t ImportKeyMax = 192;
     enum class Section : uint8_t {
-        All, Network, Access, Time, Oximetry, Uart, Smb, SleepHq, Nfs, Updates, Logging, Vpn, Aerivue, Count
+        All, Network, Access, Time, Oximetry, Uart, Smb, SleepHq, Nfs, Updates, Logging, Vpn, Aerivue,
+        BreathingRoom, Count
     };
 
     void init();

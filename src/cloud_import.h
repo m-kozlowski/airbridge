@@ -21,6 +21,7 @@ struct Binding {
 
 struct Account : Binding {
     ExportSync::Engine destination;
+    bool bundled = false;
     uint32_t key() const { return SdStorage::get_le32(owner.fingerprint.data()); }
     std::string directory() const;
     const char *bind(const Session &sd);
@@ -31,6 +32,8 @@ enum class Outcome : uint8_t { Pending, Stored, Confirmed, Refused, Failed, Retr
 
 struct File {
     struct Version {
+        // Raw FAT time for comparison with the DATALOG audit.
+        // Oximetry uses the archive's Unix modification time.
         int64_t modified;
         Digest hash;
         uint32_t size;
@@ -40,10 +43,9 @@ struct File {
         uint8_t index;
         Outcome outcome;
         uint8_t reason; // One-based index into this import's refusal messages.
+        uint8_t continuation;
     } version;
     char name[41];
-    // Recomputed during the terminal read, including after a restart.
-    uint32_t stamp;
 
     bool root() const { return version.index < RecordingFiles::RootCount; }
     uint32_t length() const { return version.size - version.offset; }
@@ -51,8 +53,7 @@ struct File {
 };
 
 struct Batch {
-    // Until the first journal save a paused hash owns its file list.
-    // Split on session boundaries so even that pause fits in 4 KiB.
+    // Split on session boundaries to bound the active list to 4 KiB.
     static constexpr unsigned Sessions = 4, Recordings = 24;
     static constexpr unsigned Limit = RecordingFiles::RootCount + Sessions * RecordingFiles::PerSession;
     // CPAP can report file_too_large, http_413, not_stored and one
@@ -62,7 +63,12 @@ struct Batch {
     static_assert(Limit * sizeof(File) + CpapReasons * sizeof(Reason) <= 4096);
     static_assert(Recordings * (sizeof(File) + sizeof(Reason)) <= 4096);
 
-    enum class Phase : uint8_t { Planned, Receiving, Processing, Terminal };
+    // Air10 BRP, PLD, EVE and CSL. The ResMed importer has no SAD part.
+    static constexpr uint16_t BundleMask = (1u << 0) | (1u << 2) | (1u << 6) | (1u << 8);
+    static constexpr unsigned MinBrp = 4096;
+    static constexpr unsigned BundleFiles = __builtin_popcount(BundleMask);
+    static constexpr unsigned BundleSessions = (Limit - 2) / BundleFiles;
+    enum class Phase : uint8_t { Planned, Receiving, Processing, Terminal, Verifying, Preparing };
     struct Header {
         uint32_t firmware, policy;
         uint16_t count;
@@ -76,9 +82,19 @@ struct Batch {
     std::unique_ptr<Reason[], Free> reasons{nullptr, aircannect::Memory::free};
     unsigned capacity = 0;
 
+    // A single POST can create several sessions. Preserve every UUID
+    // until the service reports the result of the entire group.
+    struct Group {
+        uint32_t csv_bytes = 0; // Converted ViHealth payload, including the header.
+        uint8_t count = 0, deferred = 0;
+    } group;
+    std::unique_ptr<aircannect::ExportUuid[], Free> sessions{nullptr, aircannect::Memory::free};
+
     bool oximetry() const { return header.source[0]; }
     bool terminal() const { return header.phase == Phase::Terminal; }
-    uint32_t file_limit() const { return (oximetry() ? 4u : 50u) * 1024 * 1024; }
+    uint32_t file_limit(const Account &account) const {
+        return (!oximetry() ? 50u : account.bundled ? 8u : 4u) * 1024 * 1024;
+    }
     File *add(const char *name);
     void path(const File &file, char (&out)[128]) const;
     void folder(const File &file, char (&out)[24]) const;

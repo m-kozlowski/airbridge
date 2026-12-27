@@ -97,10 +97,11 @@ struct WarningDates : DateMasks {
         insert(day, false);
     }
 
-    void replace(WarningDates &pass, const Request &request) {
+    void replace(WarningDates &pass, const Request &request, const char *group_day = nullptr) {
         const auto scope = request.scope();
         if (count && (scope == SyncScope::Range || scope == SyncScope::Recording)) {
-            const char *one = scope == SyncScope::Recording ? request.entry.therapy_day : nullptr;
+            const char *one = scope == SyncScope::Recording ?
+                (group_day ? group_day : request.entry.therapy_day) : nullptr;
             const auto from = strtoul(one ? one : request.from_day, nullptr, 10);
             const auto to = strtoul(one ? one : request.to_day, nullptr, 10);
             // Without all dates, keep the last proven total until a full

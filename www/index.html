@@ -6198,7 +6198,7 @@ function wifiRemove(idx) {
 
 const CFG_SECTIONS = /* CONFIG_SECTIONS */ [];
 
-const STORAGE_SECTIONS = ['smb', 'sleephq', 'nfs', 'aerivue'];
+const STORAGE_SECTIONS = ['smb', 'sleephq', 'nfs', 'aerivue', 'breathingroom'];
 let configStorageSupported = false;
 let configSection = 'network';
 
@@ -6701,6 +6701,7 @@ function syncCardStatus(id, state, fresh, requestError) {
       warnings.push(result('sync.failedRoots', '', {count:state.failed_root_files, file:state.first_failed_root}));
     if (state.failed_oximetry_files)
       warnings.push(result('sync.failedOximetry', '', {count:state.failed_oximetry_files, date:state.first_failed_oximetry_day}));
+    if (state.oximetry_requires_premium) warnings.push(result('sync.oximetryPremium'));
     if (warnings.length === 1) return warnings[0];
     if (warnings.length) return result('common.value', '', {value:{items:warnings.map(w => w.message), separator:' '}});
   }

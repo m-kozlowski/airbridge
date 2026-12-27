@@ -12,10 +12,12 @@ namespace {
 using Result = aircannect::AerivueImportResult;
 using CloudImport::Outcome;
 
-struct AerivueTransfer final : TokenTransfer {
-    aircannect::AerivueClient client;
-    AerivueTransfer(const TokenProfile &profile, TransferSlot &slot)
-        : TokenTransfer(profile, slot, client) {}
+struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
+    using TokenClientTransfer::TokenClientTransfer;
+
+    Step resume_request() override {
+        return next(batch.id.text[0] ? Work::Upload : Work::Create);
+    }
 
     Step remote() override {
         switch (work) {

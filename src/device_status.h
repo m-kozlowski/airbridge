@@ -77,9 +77,9 @@ struct Storage {
 #if AB_STORAGE_HAS_SDCARD
     struct Export {
         const char *sync = "unsupported";
-        // Keep the four summaries within the bounded status response.
+        // Leave room for all five escaped summaries in /api/status.
         // The export endpoint retains the full error, including paths.
-        char error[80] = {};
+        char error[48] = {};
         uint32_t files_uploaded = 0, files_skipped = 0;
     } exports[unsigned(ExportSync::Engine::Count)];
     const char *edf = "unsupported";

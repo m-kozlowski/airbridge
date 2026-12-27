@@ -68,22 +68,8 @@ struct Row {
 };
 
 bool csv_row(char *line, Row &r) {
-    char *field[8] = {line};
-    for (unsigned i = 1; i < 8; ++i) {
-        auto *comma = strchr(field[i - 1], ',');
-        if (!comma) return false;
-        *comma = 0;
-        field[i] = comma + 1;
-    }
-    const char *p = field[6];
-    if (strlen(p) != 24 || p[4] != '-' || p[7] != '-' || p[10] != 'T' || p[13] != ':' || p[16] != ':' ||
-        p[19] != '.' || p[23] != 'Z' || !digits({p + 20, 3}, 3))
-        return false;
-    const char dac[] = {p[8], p[9], p[5], p[6], p[0], p[1], p[2], p[3], 0};
-    const char tic[] = {p[11], p[12], p[14], p[15], p[17], p[18], 0};
-    Air10Clock::Calendar cal;
-    if (!Air10Clock::parse_calendar(dac, tic, cal)) return false;
-    r.utc = Air10Clock::civil_seconds(cal) * 1000 + atoi(p + 20);
+    char *field[8];
+    if (!OximetryCsv::split_row(line, field, r.utc)) return false;
     constexpr unsigned columns[] = {1, 2, 3, 7};
     for (unsigned c = 0; c < 4; ++c) {
         auto *v = field[columns[c]];

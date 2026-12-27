@@ -703,7 +703,7 @@ struct ShareTransfer final : TransferSteps {
         run.off_card = false;
     }
 
-    bool pause() override {
+    bool pause(bool) override {
         file.restart();
         return true;
     }

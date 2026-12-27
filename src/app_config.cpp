@@ -44,6 +44,7 @@ static const struct {
     {Config::Section::SleepHq, "sleephq", "SleepHQ"},
     {Config::Section::Nfs, "nfs", "NFS"},
     {Config::Section::Aerivue, "aerivue", "Aerivue"},
+    {Config::Section::BreathingRoom, "breathingroom", "Breathing Room"},
     {Config::Section::Updates, "updates", "Firmware updates"},
     {Config::Section::Logging, "logging", "Logging"},
 #if AB_WIREGUARD_ENABLED
@@ -140,6 +141,11 @@ static const KVEntry kv_table[] = {
     KV_SECRET("aerivue_key", "aer_key", aerivue_key, "", Aerivue),
     KV_OXI_BOOL("aerivue_prefer_bin", "aer_bin", aerivue_prefer_bin, false, Aerivue, "0=CSV", "1=BIN"),
     KV_OXI_STR("aerivue_oximetry_source", "aer_oxi", aerivue_oximetry_source, "", Aerivue),
+    KV_BOOL("breathingroom_enabled", "br_en", breathingroom_enabled, false, BreathingRoom),
+    KV_BOOL("breathingroom_auto_after_therapy", "br_auto", breathingroom_auto_after_therapy, true, BreathingRoom, "0=Manual", "1=Automatic"),
+    KV_SECRET("breathingroom_token", "br_token", breathingroom_token, "", BreathingRoom),
+    KV_OXI_BOOL("breathingroom_prefer_bin", "br_bin", breathingroom_prefer_bin, false, BreathingRoom, "0=CSV", "1=BIN"),
+    KV_OXI_STR("breathingroom_oximetry_source", "br_oxi", breathingroom_oximetry_source, "", BreathingRoom),
 #if AB_WIREGUARD_ENABLED
     KV_WG_MODE("wg_mode", "wg_mode", wireguard.mode, 0, Vpn, "off=Off", "away=Away from home Wi-Fi", "always=Always"),
     KV_STR("wg_home", "wg_home", wireguard.home_ssids, "", Vpn),
@@ -644,7 +650,7 @@ bool Config::set_value(const char *key, const char *value) {
             switch (entry.type) {
             case KVEntry::STR: {
                 char path[std::max(aircannect::AC_STORAGE_NFS_EXPORT_MAX, ImportKeyMax) + 1];
-                if (entry.ptr == &cfg.aerivue_key) {
+                if (entry.ptr == &cfg.aerivue_key || entry.ptr == &cfg.breathingroom_token) {
                     const char *last = value + strlen(value);
                     while (value < last && isspace(static_cast<unsigned char>(*value))) ++value;
                     while (last > value && isspace(static_cast<unsigned char>(last[-1]))) --last;

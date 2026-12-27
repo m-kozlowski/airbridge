@@ -854,7 +854,7 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
         if (!total.known) continue;
         auto receipt = target->at(index);
         // A partial import needs the destination's per-file mask again.
-        // The shared four-bit file count describes all files on the card.
+        // The shared file count describes all files on the card.
         if (receipt == Receipt::Unknown || receipt == Receipt::Partial) {
             receipt = entry.recording_ready() ? target->inspect(entry, observations) : Receipt::Waiting;
             target->set(index, receipt);
@@ -1743,7 +1743,7 @@ struct Dispatcher {
         const bool deferred = slot.cursor->deferred();
         slot.paused_at = millis();
         run.storage_yielded = !deferred;
-        const bool saved = current(slot) && slot.cursor->pause();
+        const bool saved = current(slot) && slot.cursor->pause(deferred || wait);
         if (!saved) return discard(slot);
         if (slot.cursor->wait_for_count) coordinator.backfill[size_t(slot.request.engine)].recount = true;
         release();
@@ -2629,6 +2629,7 @@ static bool import_changes(const ImportStatus &a, const ImportStatus &b) {
         strcmp(a.failed_oximetry_reason, b.failed_oximetry_reason) ||
         a.failed_days != b.failed_days || strcmp(a.first_failed_day, b.first_failed_day) ||
         a.invalid_journals != b.invalid_journals || strcmp(a.first_invalid_day, b.first_invalid_day) ||
+        a.oximetry_requires_premium != b.oximetry_requires_premium ||
         a.failed_oximetry_files != b.failed_oximetry_files ||
         strcmp(a.first_failed_oximetry_day, b.first_failed_oximetry_day) ||
         a.files_attached != b.files_attached || a.import_id != b.import_id ||

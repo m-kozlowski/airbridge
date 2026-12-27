@@ -535,6 +535,7 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Storage &status,
         jsonAddString(json, "sleephq_sync", "unsupported");
         jsonAddString(json, "nfs_sync", "unsupported");
         jsonAddString(json, "aerivue_sync", "unsupported");
+        jsonAddString(json, "breathingroom_sync", "unsupported");
 #endif
     }
 }
@@ -705,7 +706,7 @@ static size_t buildStatusJson(char *out, size_t cap) {
 
 static const uint32_t STATUS_CACHE_TTL_MS = 500;
 // Includes bounded owner strings at the WebUI escape worst case (two bytes)
-// and four export errors, uint32 owner revisions and SPI diagnostics.
+// and five export errors, uint32 owner revisions and SPI diagnostics.
 static const size_t STATUS_JSON_MAX = AB_STORAGE_HAS_SDCARD ? 6784 : 4096;
 static String status_cache;
 static uint32_t status_cache_built_at = 0;
@@ -1492,6 +1493,7 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
             jsonAddString(json, "first_failed_root", imports.first_failed_root);
             jsonAddString(json, "failed_root_reason", imports.failed_root_reason);
             jsonAddString(json, "failed_oximetry_reason", imports.failed_oximetry_reason);
+            jsonAddBool(json, "oximetry_requires_premium", imports.oximetry_requires_premium);
         }
         jsonAddString(json, "import_status", imports.import_status);
         jsonAddBool(json, "retry_pending", imports.retry_pending);

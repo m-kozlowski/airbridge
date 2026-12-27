@@ -13,6 +13,8 @@ struct TokenState : ImportState {
     CloudImport::Account account{};
     uint32_t verified_revision = 0;
     bool verified = false;
+    uint32_t limited_selection = 0;
+    void premium(uint32_t selection, bool required);
 
     // The test, sync and recovery requests all use the same API key.
     uint32_t last_call_ms = 0, debt_ms = 0;
@@ -28,6 +30,11 @@ struct TokenProfile {
     String AirBridgeConfig::*key, AirBridgeConfig::*source;
     bool AirBridgeConfig::*prefer_bin;
     bool (*start)(const TokenProfile &, TransferSlot &);
+    bool bundled = false;
+
+    unsigned sessions() const { return bundled ? CloudImport::Batch::BundleSessions : CloudImport::Batch::Sessions; }
+    bool include_root(unsigned i) const { return !bundled || i != RecordingFiles::IdentificationCrc; }
+    bool day(const EdfCatalog::Entry &entry, char (&date)[9]) const;
 };
 
 struct TokenCheck : ConnectionCheck {
@@ -65,7 +72,7 @@ struct TokenInventory : ReceiptTarget {
     };
     struct Batches : MonthRows<Month> {
         uint32_t count = 0;
-        bool add(const char *day);
+        bool add(const char *day, unsigned limit);
     };
     struct Roots {
         PayloadHash hash{};
@@ -92,6 +99,7 @@ private:
 uint32_t token_retry_delay(const char *error, uint8_t attempt);
 void reset_token_retry(TokenState &state, uint32_t revision);
 bool start_aerivue(const TokenProfile &profile, TransferSlot &slot);
+bool start_breathing_room(const TokenProfile &profile, TransferSlot &slot);
 
 struct TokenTransfer : TransferSteps {
     using Key = char[Config::ImportKeyMax + 1];
@@ -107,7 +115,6 @@ struct TokenTransfer : TransferSteps {
     const SyncScope scope;
     Key key{};
     const TokenProfile &profile;
-    aircannect::CloudImportClient &api;
     CloudImport::Account account{};
     struct Progress : TransferProgress {
         TokenTransfer *transfer;
@@ -130,7 +137,16 @@ struct TokenTransfer : TransferSteps {
     std::unique_ptr<EdfCatalog::Entry, decltype(&aircannect::Memory::free)> entries{nullptr, aircannect::Memory::free};
     uint32_t count = 0, session = 0, remaining = 0;
     unsigned selected = 0;
-    ExportRecords::SessionReceipts rows;
+    bool needs_upload = false;
+    using Rows = ExportRecords::SessionReceipts;
+    struct FreeRows {
+        void operator()(Rows *rows) const {
+            rows->~Rows();
+            aircannect::Memory::free(rows);
+        }
+    };
+    std::unique_ptr<Rows, FreeRows> rows;
+    bool need_rows();
     DateMasks pending;
     uint16_t month = 0;
     char date[9]{};
@@ -141,17 +157,16 @@ struct TokenTransfer : TransferSteps {
     uint8_t refused_roots = 0, first_root = 0;
     char root_reason[48]{};
 
-    TokenTransfer(const TokenProfile &p, TransferSlot &slot, aircannect::CloudImportClient &client)
-        : request(slot.request), run(slot.context), scope(request.scope()), profile(p), api(client), progress(*this) {
+    TokenTransfer(const TokenProfile &p, TransferSlot &slot)
+        : request(slot.request), run(slot.context), scope(request.scope()), profile(p), progress(*this) {
         run.transfer_progress = &progress;
     }
 
     bool storage_access(bool acquire, bool = false) { return export_storage_access(&run, acquire); }
     bool durable_state_pending() const override { return progress.waiting_sd || work == Work::Save; }
-    bool between_operations() const override { return !api.upload_active(); }
     const char *wait_reason() const override { return throttled ? "rate_limit" : "import_status"; }
-    void release_transport() override { api.disconnect(); }
-    bool pause() override;
+    void release_transport() override { api().disconnect(); }
+    bool pause(bool suspended) override;
     size_t retained_file_bytes() const override;
     void release_buffers() override;
     Step next(Work phase) { work = phase; return Step::Next; }
@@ -161,9 +176,13 @@ struct TokenTransfer : TransferSteps {
     Step checkpoint(Work phase);
     Step start_plan();
     Step recover();
+    virtual aircannect::CloudImportClient &api() = 0;
     virtual Step remote() = 0;
+    virtual Step resume_request() = 0;
+    virtual void clear_request() {}
     Step inventory();
     bool roots();
+    bool snapshot_day();
     Step plan_day();
     bool select_recordings();
     Step recordings();
@@ -180,13 +199,15 @@ struct TokenTransfer : TransferSteps {
     template<class Send>
     bool send(Send operation, bool lookup = false) {
         bool resumed;
-        progress.needs_receipt = work == Work::Create;
+        // Only a new Aerivue import needs an irreplaceable server ID.
+        // Multipart uploads can yield SD access and recover by precheck.
+        progress.needs_receipt = work == Work::Create && !profile.bundled;
         const bool ok = with_network(progress, run.operation, operation, lookup, resumed);
         progress.needs_receipt = false;
-        if (!ok && !api.upload_active()) {
+        if (!ok && !api().upload_active()) {
             backoff();
-            lost_reply = api.dropped();
-            copy_text(error, sizeof(error), resumed && *api.last_error() ? api.last_error() : "storage_unavailable");
+            lost_reply = api().dropped();
+            copy_text(error, sizeof(error), resumed && *api().last_error() ? api().last_error() : "storage_unavailable");
         }
         return ok;
     }
@@ -198,6 +219,14 @@ struct TokenTransfer : TransferSteps {
     Step step() override;
     void warnings(bool ox);
     bool finish(bool success) override;
+};
+
+template<class Service>
+struct TokenClientTransfer : TokenTransfer {
+    using TokenTransfer::TokenTransfer;
+    Service client;
+    Service &api() override { return client; }
+    bool between_operations() const override { return !client.upload_active(); }
 };
 
 bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, TokenTransfer *transfer);

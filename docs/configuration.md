@@ -112,7 +112,7 @@ AirBridge, independently of `resmed_time`.
 
 ### Storage export
 
-SMB, NFS, SleepHQ and Aerivue exports require SD support and a mounted card.
+Exporting recordings requires SD support and a mounted card.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -143,6 +143,11 @@ SMB, NFS, SleepHQ and Aerivue exports require SD support and a mounted card.
 | `aerivue_key` | *(empty)* | Aerivue upload key, up to 192 printable ASCII characters without spaces |
 | `aerivue_oximetry_source` | *(empty)* | Leave empty for CPAP only. Choose `auto` for all oximeters, `udp` or a device ID for one source. |
 | `aerivue_prefer_bin` | false | Send CSV by default. Enable to wait for original BIN recordings from devices with history downloads. Other sources still send CSV. |
+| `breathingroom_enabled` | false | Enable Breathing Room export |
+| `breathingroom_auto_after_therapy` | true | Automatic export when enabled, manual when disabled |
+| `breathingroom_token` | *(empty)* | Personal access token with write access, up to 192 printable ASCII characters without spaces. Changing the token starts a separate sync history. |
+| `breathingroom_oximetry_source` | *(empty)* | Leave empty for CPAP only. With Premium, choose `auto` for all oximeters, `udp` or a device ID for one source. |
+| `breathingroom_prefer_bin` | false | Send ViHealth CSV by default. Enable to wait for original BIN recordings from devices with history downloads. Other sources still send CSV. |
 
 ### Oximetry
 
@@ -205,6 +210,7 @@ All commands are prefixed with `$`. Anything without `$` is sent to the AirSense
 | `$EXPORT NFS` | Sync pending recordings to NFS |
 | `$EXPORT SLEEPHQ` | Sync pending recordings to SleepHQ |
 | `$EXPORT AERIVUE` | Sync pending recordings to Aerivue |
+| `$EXPORT BREATHINGROOM` | Sync pending recordings to Breathing Room |
 | `$WIFI` / `$WIFI STATUS` | Connection state, RSSI, roaming flag |
 | `$WIFI LIST` | List configured networks |
 | `$WIFI ADD ssid pass` | Add a network (max 4) |

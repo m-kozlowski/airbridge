@@ -29,6 +29,7 @@ Requires SD:
 - NFS export
 - SleepHQ export
 - Aerivue export
+- Breathing Room export
 - Storage browser (list, download, ZIP, rename, delete)
 
 Works without SD:

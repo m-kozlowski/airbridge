@@ -8,7 +8,7 @@
 
 namespace ExportSync {
 
-enum class Engine : uint8_t { Smb, SleepHq, Nfs, Aerivue, Count };
+enum class Engine : uint8_t { Smb, SleepHq, Nfs, Aerivue, BreathingRoom, Count };
 enum class LegacyReceipts : uint8_t { None, FileMarkers, ImportJournals };
 
 // The three-character prefixes are persistent. Changing registration order
@@ -30,6 +30,7 @@ inline constexpr DestinationKey destination_keys[] = {
     {Engine::SleepHq, "SLEEPHQ", "shq", true, LegacyReceipts::ImportJournals},
     {Engine::Nfs, "NFS", "nfs", false, LegacyReceipts::None, true},
     {Engine::Aerivue, "AERIVUE", "aer"},
+    {Engine::BreathingRoom, "BREATHINGROOM", "brr"},
 };
 
 static_assert([] {

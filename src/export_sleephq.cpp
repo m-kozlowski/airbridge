@@ -280,7 +280,7 @@ struct SleepHqTransfer final : TransferSteps {
     bool between_operations() const override { return !sync.upload_active(); }
     const char *wait_reason() const override { return wait_for_count ? "backlog" : "import_status"; }
 
-    bool pause() override {
+    bool pause(bool) override {
         receipts.clear();
         return sync.pause_for_yield(storage);
     }
