@@ -3,7 +3,8 @@
 #include <tuple>
 #include <utility>
 
-#include "export_aerivue.h"
+#include "aerivue_client.h"
+#include "export_import.h"
 #include "export_share.h"
 #include "export_sleephq.h"
 
@@ -120,28 +121,45 @@ inline constexpr SleepHqProfile sleephq_profile{
     &AirBridgeConfig::sleephq_client_id, &AirBridgeConfig::sleephq_client_secret, &AirBridgeConfig::sleephq_team_id,
     &AirBridgeConfig::sleephq_device_id, &AirBridgeConfig::sleephq_oximetry_source, "SleepHQ"};
 
-constexpr Operation aerivue_operations[] = {
+constexpr Operation token_operations[] = {
     manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_supplement, retry_sync,
 };
 
-constexpr auto aerivue_destination() {
-    EndpointStatus fields{aerivue.status, aerivue.mux, "Aerivue"};
+template<const TokenProfile &profile>
+inline constexpr RetryHooks token_hooks{
+    profile.state.retry,
+    [](uint32_t revision) { reset_token_retry(profile.state, revision); },
+    [](Request &request) { return prepare_import_retry(profile.state, request); },
+    cloud_resource_wait, nullptr, &profile.state.server};
+
+template<const TokenProfile &profile, class Client>
+constexpr auto token_destination() {
+    EndpointStatus fields{profile.state.status, profile.state.mux, profile.name};
     fields.uuid_imports = true;
-    return Destination<AerivueInventory>{{
-        Engine::Aerivue, Config::Section::Aerivue, aerivue_operations,
-        &AirBridgeConfig::aerivue_enabled, &AirBridgeConfig::aerivue_auto_after_therapy,
-        [](const auto &cfg) { return !cfg.aerivue_key.isEmpty(); },
+    return Destination<BoundTarget<TokenInventory, profile>>{{
+        profile.id, profile.section, token_operations, profile.enabled, profile.automatic,
+        [](const auto &cfg) { return !(cfg.*profile.key).isEmpty(); },
         fields,
-        check_aerivue,
-        [](TransferSlot &slot) { return run_logged(slot, start_aerivue, aerivue.status, false); },
-        {PostScope::Day, aerivue_retry_delay, nullptr, &aerivue_hooks, cloud_recordings}}};
+        [](RunContext &run) -> ConnectionCheck * { return new (std::nothrow) CheckToken<Client>(profile, run); },
+        [](TransferSlot &slot) {
+            return run_logged(slot, [](TransferSlot &s) { return profile.start(profile, s); },
+                              profile.state.status, false);
+        },
+        {PostScope::Day, token_retry_delay, nullptr, &token_hooks<profile>, cloud_recordings}}};
 }
+
+inline TokenState aerivue{};
+inline constexpr TokenProfile aerivue_profile{
+    Engine::Aerivue, Config::Section::Aerivue, aerivue, "Aerivue",
+    &AirBridgeConfig::aerivue_enabled, &AirBridgeConfig::aerivue_auto_after_therapy,
+    &AirBridgeConfig::aerivue_key, &AirBridgeConfig::aerivue_oximetry_source,
+    &AirBridgeConfig::aerivue_prefer_bin, start_aerivue};
 
 constexpr Registry registry{
     share_destination<smb_profile>(),
     sleephq_destination<sleephq_profile>(),
     share_destination<nfs_profile>(),
-    aerivue_destination(),
+    token_destination<aerivue_profile, aircannect::AerivueClient>(),
 };
 constexpr decltype(registry.adapters) engines = registry.adapters;
 static_assert(registry.valid, "Choose one catalog target or both independent inventory callbacks");

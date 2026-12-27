@@ -94,7 +94,7 @@ struct AirBridgeConfig {
 };
 
 namespace Config {
-    constexpr size_t AerivueKeyMax = 192;
+    constexpr size_t ImportKeyMax = 192;
     enum class Section : uint8_t {
         All, Network, Access, Time, Oximetry, Uart, Smb, SleepHq, Nfs, Updates, Logging, Vpn, Aerivue, Count
     };

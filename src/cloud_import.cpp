@@ -2,26 +2,26 @@
 
 #if AB_STORAGE_HAS_SDCARD
 
-#include "aerivue_import.h"
+#include "cloud_import.h"
 #include "crc.h"
 #include "edf_source_observations.h"
 #include "oxi_export.h"
 
-namespace Aerivue {
+namespace CloudImport {
 
 std::string Account::directory() const {
     char path[32];
-    ExportSync::account_directory(ExportSync::Engine::Aerivue, key(), path, sizeof(path));
+    ExportSync::account_directory(destination, key(), path, sizeof(path));
     return path;
 }
 
 const char *Account::bind(const Session &sd) {
-    Account previous{};
+    Binding previous{};
     const auto path = directory() + "/owner";
     const auto state = OxiExport::read(sd, path, previous);
     if (state == OxiExport::Read::Missing) {
         declined = 0;
-        return OxiExport::save(sd, path, *this) ? nullptr : "receipt_write";
+        return OxiExport::save(sd, path, static_cast<const Binding &>(*this)) ? nullptr : "receipt_write";
     }
     if (state != OxiExport::Read::Ok) return "receipt_read";
     if (previous.owner.fingerprint != owner.fingerprint) return "account_changed";
@@ -31,7 +31,7 @@ const char *Account::bind(const Session &sd) {
 
 bool Account::mark_refusals(const Session &sd, uint32_t firmware) {
     if (declined == firmware) return true;
-    if (!OxiExport::save(sd, directory() + "/owner", Account{owner, firmware})) return false;
+    if (!OxiExport::save(sd, directory() + "/owner", Binding{owner, firmware})) return false;
     declined = firmware;
     return true;
 }
@@ -117,29 +117,6 @@ bool Batch::reject(File &file, Outcome outcome, const char *message, const char 
     }
     file.version.reason = index + 1;
     file.version.outcome = outcome;
-    return true;
-}
-
-bool Batch::finish(const aircannect::AerivueImportResult &result, const char *key) {
-    using Verdict = aircannect::AerivueImportResult::Verdict;
-    for (unsigned i = 0; i < header.count; ++i) {
-        auto &file = files[i];
-        auto &outcome = file.version.outcome;
-        if (outcome != Outcome::Stored && outcome != Outcome::Pending) continue;
-        const char *why = nullptr;
-        switch (result.verdict(outcome == Outcome::Stored,
-                               oximetry() ? file.remote_name().c_str() : nullptr, why)) {
-        case Verdict::Confirmed: outcome = Outcome::Confirmed; break;
-        case Verdict::Retry: outcome = Outcome::Retry; break;
-        case Verdict::Refused:
-            if (!reject(file, Outcome::Refused, why, key)) return false;
-            break;
-        case Verdict::Failed:
-            if (!reject(file, Outcome::Failed, why, key)) return false;
-            break;
-        }
-    }
-    header.phase = Phase::Terminal;
     return true;
 }
 
@@ -260,7 +237,8 @@ bool Batch::load(const Session &sd, const Account &account) {
         snprintf(suffix, sizeof(suffix), "-%lu-%lu", (unsigned long)time(nullptr), (unsigned long)millis());
         bad += suffix;
     }
-    Log::logf(CAT_EXPORT, LOG_WARN, "[AERIVUE] Damaged import journal\n");
+    Log::logf(CAT_EXPORT, LOG_WARN, "[%s] Damaged import journal\n",
+              ExportSync::destination_keys[unsigned(account.destination)].name);
     return sd.mutate(path.c_str(), bad.c_str(), [&](fs::FS &fs) {
         return fs.rename(path.c_str(), bad.c_str());
     });
@@ -379,6 +357,6 @@ bool Refusal::save(const Session &sd, Account &account, const Batch &batch, cons
            OxiExport::save(sd, path(account, batch, file), *this);
 }
 
-}  // namespace Aerivue
+}  // namespace CloudImport
 
 #endif

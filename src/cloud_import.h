@@ -2,21 +2,25 @@
 
 #include <memory>
 
-#include "aerivue_client.h"
+#include "cloud_import_client.h"
 #include "export_files.h"
 #include "export_records.h"
 
-namespace Aerivue {
+namespace CloudImport {
 
 using Digest = std::array<uint8_t, 16>;
 using Session = SdStorage::Session;
 using RecordingFiles = ExportSync::RecordingFiles;
 
-struct Account {
+struct Binding {
     // All destinations use an eight-hex-digit directory. Check the full
     // account fingerprint before consulting anything in that directory.
     aircannect::ExportAccount owner;
     uint32_t declined = 0;
+};
+
+struct Account : Binding {
+    ExportSync::Engine destination;
     uint32_t key() const { return SdStorage::get_le32(owner.fingerprint.data()); }
     std::string directory() const;
     const char *bind(const Session &sd);
@@ -83,7 +87,6 @@ struct Batch {
     bool reserve_reasons();
     size_t retained_bytes() const;
     bool reject(File &file, Outcome outcome, const char *message, const char *key);
-    bool finish(const aircannect::AerivueImportResult &result, const char *key);
 
     bool load(const Session &sd, const Account &account);
     bool save(const Session &sd, const Account &account) const;
@@ -120,4 +123,4 @@ struct Refusal {
     bool save(const Session &sd, Account &account, const Batch &batch, const File *file);
 };
 
-}  // namespace Aerivue
+}  // namespace CloudImport

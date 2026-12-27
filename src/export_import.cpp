@@ -1,0 +1,954 @@
+#include "board.h"
+
+#if AB_STORAGE_HAS_SDCARD
+
+#include "export_import.h"
+
+#include "build_info.h"
+#include "oxi_ble.h"
+
+namespace ExportSync::Worker {
+namespace {
+using CloudImport::Batch;
+using CloudImport::File;
+using CloudImport::Outcome;
+using CloudImport::Refusal;
+using Key = TokenTransfer::Key;
+
+const char *snapshot_key(const TokenProfile &profile, Key &out, uint32_t revision) {
+    Config::Guard guard;
+    const auto &key = Config::get().*profile.key;
+    if (revision != Config::revision(profile.section)) return "configuration_changed";
+    if (key.isEmpty()) return "credentials_missing";
+    if (key.length() >= sizeof(out)) return "configuration_too_long";
+    copy_text(out, sizeof(out), key.c_str());
+    return nullptr;
+}
+
+void verified(const TokenProfile &profile, const aircannect::ExportAccount &account, uint32_t revision) {
+    auto &state = profile.state;
+    if (!state.verified || state.account.owner.fingerprint != account.fingerprint ||
+        state.verified_revision != revision) {
+        state.account = {{account}, profile.id};
+        state.verified_revision = revision;
+        state.verified = true;
+        auto &changes = ExportRecords::changes_for(profile.id);
+        changes.months.set();
+        changes.mark_supplement();
+    }
+}
+
+void record_backoff(const TokenProfile &profile, aircannect::CloudImportClient &client, uint32_t revision) {
+    if (const auto wait = client.retry_after_ms()) profile.state.server = {revision, millis(), wait};
+    if (!strcmp(client.last_error(), "http_401") || !strcmp(client.last_error(), "http_403"))
+        profile.state.verified = false;
+}
+
+bool root_changed(const CloudImport::Account &account, const char *name, const CloudImport::Digest &hash, bool &changed) {
+    CloudImport::Digest prior{};
+    const auto path = account.directory() + "/" + name + ".done";
+    const auto result = OxiExport::read(storage, path, prior);
+    if (result == OxiExport::Read::Error) return false;
+    changed |= result == OxiExport::Read::Missing || prior != hash;
+    return true;
+}
+
+}  // namespace
+
+uint32_t TokenState::request_wait(uint32_t now) {
+    // At most 120 requests in a burst, then 4800 per hour.
+    constexpr uint32_t interval = 750, burst = 120 * interval;
+    debt_ms -= std::min(debt_ms, uint32_t(now - last_call_ms));
+    last_call_ms = now;
+    if (debt_ms >= burst) return debt_ms - burst + 1;
+    debt_ms += interval;
+    return 0;
+}
+
+Step TokenCheck::check(aircannect::CloudImportClient &client) {
+    Key key;
+    auto *failure = snapshot_key(profile, key, run.config_revision);
+    if (!failure && profile.state.request_wait(millis())) failure = "rate_limited";
+    if (!failure && !aircannect::TlsMemory::status().installed) failure = "tls_allocator_install";
+    if (failure) {
+        copy_text(error, sizeof(error), failure);
+        return Step::Failed;
+    }
+    aircannect::ExportAccount account;
+    if (!client.check_account(key, account, &run.operation)) {
+        record_backoff(profile, client, run.config_revision);
+        copy_text(error, sizeof(error), client.last_error());
+        return Step::Failed;
+    }
+    if (run_aborted(&run)) return Step::Failed;
+    verified(profile, account, run.config_revision);
+    if (profile.state.retry.blocked) reset_token_retry(profile.state, run.config_revision);
+    return Step::Done;
+}
+
+uint32_t token_retry_delay(const char *error, uint8_t attempt) {
+    if (!strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
+        !strcmp(error, "http_401") || !strcmp(error, "http_403") ||
+        !strcmp(error, "account_changed") || !strcmp(error, "configuration_too_long")) return 0;
+    return export_retry_delay(attempt);
+}
+
+void reset_token_retry(TokenState &state, uint32_t revision) {
+    auto &retry = state.retry;
+    const auto mount = SdStorage::mount_revision();
+    if (retry.config_revision != revision || retry.mount != mount) {
+        state.failed = {};
+        state.oximetry = {};
+        portENTER_CRITICAL(&state.mux);
+        static_cast<ImportStatus &>(state.status) = {};
+        portEXIT_CRITICAL(&state.mux);
+    }
+    retry = {};
+    retry.config_revision = revision;
+    retry.mount = mount;
+    set_import_retry(state);
+}
+
+bool RecordingSelection::load(const TokenProfile &profile) {
+    Config::Guard guard;
+    const auto &cfg = Config::get();
+    prefer_bin = cfg.*profile.prefer_bin;
+    const auto &selected = cfg.*profile.source;
+    if (selected.length() >= sizeof(source)) return false;
+    copy_text(source, sizeof(source), selected.c_str());
+    return true;
+}
+
+uint32_t RecordingSelection::policy() const {
+    return OxiExport::Plan::selection_key(source, "", "", prefer_bin, OxiBle::recordings_revision());
+}
+
+bool RecordingSelection::walk(const CloudImport::Account &account, RunContext &run, bool count,
+                            OxiExport::Plan::Cursor &cursor, const OxiExport::Plan::Visit &visit,
+                            uint32_t &next, bool &ready, const OxiExport::Plan::Staged &staged) const {
+    if (!*source) return true;
+    time_t due = 0;
+    const auto policy = OxiBle::recordings_revision();
+    const auto ok = OxiExport::Plan::walk(storage, account.directory(), source, "", "", count, visit,
+        [&] { return stop_recording_walk(run, policy); }, OxiBle::recordings_enabled,
+        time(nullptr), due, ready, prefer_bin, policy, nullptr, &cursor, &run.budget, staged);
+    if (ok) next = static_cast<uint32_t>(due);
+    return ok;
+}
+
+bool TokenInventory::configure() {
+    if (!profile.state.verified || profile.state.verified_revision != total.config_revision) return false;
+    if (const auto *error = profile.state.account.bind(storage)) {
+        fail(error);
+        return false;
+    }
+    account = profile.state.account.key();
+    return selection.load(profile);
+}
+
+Receipt TokenInventory::inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &observations) {
+    CloudImport::Receipt saved{};
+    if (const auto *why = saved.read(storage, profile.state.account, entry, monthly_rows(), observations)) {
+        fail(strcmp(why, "catalog_not_ready") ? why : nullptr);
+        return Receipt::Unknown;
+    }
+    if (saved.complete()) return Receipt::Complete;
+    if (!saved.present) return Receipt::Recording;
+    if (recordings_ready) total.files += __builtin_popcount(saved.present & ~saved.sent);
+    return Receipt::Partial;
+}
+
+void TokenInventory::release() {
+    if (std::holds_alternative<Rows>(work)) work.emplace<Batches>();
+}
+
+// Each submission carries its own common files, even when the
+// recording count requires splitting an unusually fragmented date.
+bool TokenInventory::Batches::add(const char *day) {
+    const TherapyDate date(day);
+    if (!date.valid() || date.month > UINT16_MAX) return false;
+    auto i = used;
+    while (i && rows[i - 1].key != date.month) --i;
+    if (!i) {
+        if (!push({uint16_t(date.month), {}})) return false;
+        i = used;
+    }
+    auto &n = rows[i - 1].sessions[date.day - 1];
+    if (!n) ++count;
+    if (++n == Batch::Sessions) n = 0;
+    return true;
+}
+
+bool TokenInventory::count_days(LocalBudget &budget) {
+    if (uploads < 2) return true;
+    auto &batches = std::get<Batches>(work);
+    EdfCatalog::Status catalog;
+    EdfCatalog::get_status(catalog);
+    const auto end = std::min(catalog.entries, date_index + budget.left);
+    const auto include = [&](uint32_t i, const EdfCatalog::Entry &entry) {
+        const auto receipt = at(i);
+        return (receipt != Receipt::Recording && receipt != Receipt::Partial) || batches.add(entry.therapy_day);
+    };
+    if (date_index < end && !EdfCatalog::visit_loaded(total.catalog_generation, include, date_index, end)) {
+        fail("catalog_read");
+        return false;
+    }
+    budget.left -= end - date_index;
+    date_index = end;
+    if (date_index < catalog.entries) {
+        budget.more = true;
+        return false;
+    }
+    uploads = batches.count;
+    return true;
+}
+
+bool TokenInventory::count_roots(RunContext &run, Roots &roots) {
+    // STR can be rewritten at the same size within one FAT timestamp.
+    // With pending dates all present roots already travel with each import.
+    for (; roots.index < RecordingFiles::RootCount; ++roots.index) {
+        if (!run.budget.take()) return false;
+        const auto *path = RecordingFiles::Roots[roots.index];
+        SdStorage::Reader reader;
+        if (!reader.open(storage, path)) {
+            if (reader.missing()) continue;
+            fail("local_open");
+            return false;
+        }
+        if (!uploads && !roots.changed) {
+            if (!roots.hash.offset) roots.hash.start();
+            uint8_t digest[16];
+            TransferProgress progress{};
+            const auto *error = roots.hash.read(reader, path + 1, run.operation, progress, &run.budget, digest);
+            if (error) {
+                if (*error) fail(error);
+                return false;
+            }
+            roots.hash.offset = 0;
+            CloudImport::Digest hash;
+            memcpy(hash.data(), digest, sizeof(digest));
+            if (!root_changed(profile.state.account, path + 1, hash, roots.changed)) {
+                fail("receipt_read");
+                return false;
+            }
+        }
+        ++roots.present;
+    }
+    total.files += (uploads ? uploads : unsigned(roots.changed)) * roots.present;
+    return true;
+}
+
+void TokenInventory::finish(RunContext &run, int &) {
+    if (std::holds_alternative<Batches>(work)) {
+        if (!count_days(run.budget)) return;
+        work.emplace<Roots>();
+    }
+    if (auto *roots = std::get_if<Roots>(&work)) {
+        if (recordings_ready && !count_roots(run, *roots)) return;
+        work.emplace<OxiExport::Plan::Cursor>();
+    }
+    run.sd_phase = "oximetry";
+    bool ready = true;
+    auto pending = [&](const auto &) {
+        ++supplement_files;
+        return OxiExport::Plan::VisitResult::Confirmed;
+    };
+    if (!reuse_supplement && !selection.walk(profile.state.account, run, true,
+            std::get<OxiExport::Plan::Cursor>(work), pending, deadline, ready)) {
+        if (!run.budget.more) fail(ready ? "oximetry_inventory" : "catalog_not_ready");
+        return;
+    }
+    total.files += supplement_files;
+}
+
+namespace {
+
+uint32_t firmware_id() {
+    const auto *version = airbridge_version();
+    const auto id = crc32_ieee(reinterpret_cast<const uint8_t *>(version), strlen(version));
+    return id ? id : 1;
+}
+
+constexpr uint32_t PollMs = 2000;
+
+void failed(const TokenProfile &profile, const char *error, bool lost_reply = false) {
+    auto &retry = profile.state.retry;
+    const auto wait = cloud_resource_wait(error);
+    const auto server = profile.state.server.remaining(retry.config_revision, millis());
+    const bool retry_soon = !retry.attempt && (lost_reply || !strcmp(error, "response_header_failed") ||
+        !strcmp(error, "response_incomplete") || !strcmp(error, "http_404"));
+    const uint32_t delay = server ? server : wait ? wait :
+        retry_soon ? PollMs : token_retry_delay(error, retry.attempt);
+    retry.deferred = wait != 0;
+    retry.blocked = delay == 0;
+    if (delay && !retry.deferred && retry.attempt < UINT8_MAX) ++retry.attempt;
+    engine_adapter(profile.id)->set_state(State::Error, error);
+    set_import_retry(profile.state, delay);
+    Log::logf(CAT_EXPORT, LOG_WARN, "[%s] %s retry_ms=%lu\n", profile.name, error, (unsigned long)delay);
+}
+
+}  // namespace
+
+void TokenTransfer::backoff() {
+    record_backoff(profile, api, run.config_revision);
+}
+
+bool TokenTransfer::pause() {
+    rows.clear();
+    entries.reset();
+    return true;
+}
+
+size_t TokenTransfer::retained_file_bytes() const {
+    return batch.retained_bytes();
+}
+
+void TokenTransfer::release_buffers() {
+    rows.clear();
+    cursor.park();
+    // A server wait only needs the cursor. The exact files and
+    // previous replies are already in the journal at these boundaries.
+    if (work == Work::Status || work == Work::Create || work == Work::Process ||
+        (work == Work::Upload && !api.upload_active())) {
+        batch.files.reset();
+        batch.reasons.reset();
+    }
+}
+
+Step TokenTransfer::fail(const char *why) {
+    copy_text(error, sizeof(error), why);
+    return Step::Failed;
+}
+
+void TokenTransfer::phase(const char *name, const char *file) {
+    progress.phase = name;
+    copy_text(progress.file, sizeof(progress.file), file);
+    advance_export(run, progress.checkpoint_units, name, file);
+}
+
+void TokenTransfer::publish(const char *state) {
+    auto &status = profile.state.status;
+    portENTER_CRITICAL(&profile.state.mux);
+    copy_text(status.current_day, sizeof(status.current_day), batch.header.day);
+    copy_text(status.import_uuid, sizeof(status.import_uuid), batch.id.text);
+    copy_text(status.import_status, sizeof(status.import_status), state);
+    portEXIT_CRITICAL(&profile.state.mux);
+    publish_change();
+}
+
+Step TokenTransfer::checkpoint(Work phase) {
+    after_save = phase;
+    return next(Work::Save);
+}
+
+Step TokenTransfer::start_plan() {
+    if (scope == SyncScope::Supplement) return next(Work::Oximetry);
+    if (scope == SyncScope::Recording) {
+        copy_text(date, sizeof(date), request.entry.therapy_day);
+        return next(Work::Day);
+    }
+    remaining = catalog.entries;
+    return next(Work::Catalog);
+}
+
+Step TokenTransfer::recover() {
+    phase("existing_import");
+    if (const auto *error = account.bind(storage)) return fail(error);
+    if (!batch.load(storage, account)) return fail("journal_read");
+    if (!batch.header.count) return start_plan();
+    // Only idle or explicit sync can resume an unrelated import.
+    unrelated = (scope == SyncScope::Recording &&
+                 (batch.oximetry() || strcmp(batch.header.day, request.entry.therapy_day))) ||
+                (scope == SyncScope::Supplement && !batch.oximetry());
+    if (unrelated) return Step::Done;
+
+    after_batch = Work::Recover;
+    Log::logf(CAT_EXPORT, LOG_INFO, "[%s] resume id=%s day=%s\n", profile.name, batch.id.text, batch.header.day);
+    publish("resuming");
+    if (batch.terminal() || !batch.id.text[0]) return check_files(true);
+    return next(Work::Status);
+}
+
+Step TokenTransfer::inventory() {
+    phase("day_inventory");
+    if (!remaining) {
+        rows.clear();
+        if (month < pending.used) {
+            pending.take(month, date);
+            return next(Work::Day);
+        }
+        pending = {};
+        if (sent_day) return next(Work::Oximetry);
+        root_only = true;
+        return next(Work::Day);
+    }
+    SdStorage::Reader observations;
+    while (remaining && run.budget.take() && !run_aborted(&run)) {
+        EdfCatalog::Entry entry{};
+        const auto ordinal = --remaining;
+        if (!storage.run([&](fs::FS &) { return EdfCatalog::read(ordinal, entry); })) return fail("catalog_read");
+        if (!entry.recording_ready()) continue;
+        CloudImport::Receipt saved{};
+        if (const auto *why = saved.read(storage, account, entry, rows, observations)) return fail(why);
+        if (!saved.complete()) pending.insert(entry.therapy_day, true);
+        if (pending.incomplete) return fail("day_inventory_alloc");
+    }
+    return Step::Next;
+}
+
+bool TokenTransfer::roots() {
+    // The first fresh selection replaces the recovered import's
+    // warnings. The recorder may already have rewritten STR.
+    if (!sent_day) {
+        refused_roots = 0;
+        root_reason[0] = 0;
+    }
+    for (unsigned i = 0; i < RecordingFiles::RootCount; ++i) {
+        auto *file = batch.add(RecordingFiles::Roots[i] + 1);
+        if (!file) return false;
+        file->version.index = i;
+    }
+    return true;
+}
+
+Step TokenTransfer::plan_day() {
+    phase("day_inventory");
+    if (root_only) {
+        if (!roots()) return fail("day_inventory_alloc");
+        after_batch = Work::Oximetry;
+        return check_files(false);
+    }
+    if (!entries) {
+        EdfCatalog::Entry *snapshot = nullptr;
+        if (!storage.run([&](fs::FS &) { return EdfCatalog::snapshot_day(date, snapshot, count, &days); }))
+            return fail("catalog_read");
+        entries.reset(snapshot);
+    }
+    SdStorage::Reader observations;
+    for (; session < count && selected < Batch::Sessions; ++session) {
+        if (!run.budget.take()) return Step::Next;
+        const auto &entry = entries.get()[session];
+        if (!entry.recording_ready()) continue;
+        CloudImport::Receipt saved{};
+        if (const auto *why = saved.read(storage, account, entry, rows, observations)) {
+            // A fresh close can precede its audit. Send new sessions now.
+            // The next inventory rechecks previously acknowledged files.
+            if (scope == SyncScope::Recording && !strcmp(why, "catalog_not_ready")) continue;
+            return fail(why);
+        }
+        if (saved.complete()) continue;
+        if (!selected++ && !roots()) return fail("day_inventory_alloc");
+        for (auto item = RecordingFiles::details(); !item.done(1); ++item.index) {
+            if (saved.sent & (1u << (item.index - RecordingFiles::RootCount))) continue;
+            char name[RecordingFiles::NameSize];
+            if (!item.name(entry, name)) return fail("invalid_filename");
+            auto *file = batch.add(name);
+            if (!file) return fail("day_inventory_alloc");
+            file->version.index = item.index;
+            file->version.identity = saved.identity;
+            file->version.prior = saved.sent;
+        }
+    }
+    rows.clear();
+    after_batch = session < count ? Work::Day : scope == SyncScope::Recording ? Work::Done : Work::Catalog;
+    entries.reset();
+    if (session == count) session = 0;
+    if (!selected) return next(after_batch);
+    selected = 0;
+    sent_day = true;
+    copy_text(batch.header.day, sizeof(batch.header.day), date);
+    return check_files(false);
+}
+
+bool TokenTransfer::select_recordings() {
+    if (!run.selecting) {
+        auto &job = profile.state.retry;
+        run.selection_revision = job.selection_revision = Config::selection_revision(profile.section);
+        run.selecting = job.selecting = true;
+        if (!selection.load(profile)) return false;
+    }
+    return !run.selection_changed();
+}
+
+Step TokenTransfer::recordings() {
+    using Visit = OxiExport::Plan::VisitResult;
+    phase("oximetry");
+    if (!select_recordings()) return fail("configuration_changed");
+    bool ready = true, boundary = false, first_visit = true;
+    uint32_t next_check = 0;
+    // A replacement archive or a newer checkpoint can invalidate a
+    // parked ordinal. Drop only the unsubmitted selection on restart.
+    const auto begin = [&] {
+        if (first_visit && !cursor.restored) {
+            batch = {};
+            oximetry = {};
+        }
+        first_visit = false;
+    };
+    const auto collect = [&](const OxiExport::Plan::Selection &f) {
+        begin();
+        const auto &o = f.recording;
+        const auto *day = o.name + (o.live ? 5 : 0);
+        auto &h = batch.header;
+        if (!h.count) {
+            h.policy = selection.policy();
+            copy_text(h.source, sizeof(h.source), o.source);
+            memcpy(h.day, day, 8);
+            h.day[8] = 0;
+        } else if (strcmp(o.source, h.source) || strncmp(day, h.day, 8) || h.count == Batch::Recordings) {
+            boundary = true;
+            return Visit::Deferred;
+        }
+        auto *file = batch.add(o.name);
+        if (!file || f.size > UINT32_MAX || f.csv_offset > UINT16_MAX) return Visit::Error;
+        auto &v = file->version;
+        v.offset = f.csv_offset;
+        v.size = f.size;
+        v.modified = f.stamp.modified;
+        v.identity = f.stamp.prefix;
+        return Visit::Staged;
+    };
+    const auto staged = [&](const auto &other) {
+        if ((first_visit && !cursor.restored) || strcmp(other.source, batch.header.source)) return false;
+        for (unsigned i = 0; i < batch.header.count; ++i)
+            if (!strcmp(other.name, batch.files[i].name)) return true;
+        return false;
+    };
+    const bool finished = selection.walk(account, run, false, cursor, collect, next_check, ready, staged);
+    begin();
+    if (run.budget.more) return Step::Next;
+    if (!finished && (!boundary || !cursor.archive)) return fail(ready ? "oximetry_read" : "catalog_not_ready");
+    if (!batch.header.count) return Step::Done;
+    after_batch = Work::Oximetry;
+    return check_files(false);
+}
+
+Step TokenTransfer::check_files(bool replay) {
+    index = 0;
+    recovering = replay;
+    if (!replay) batch.header.firmware = firmware_id();
+    // Keep results for work already accepted by the service. Never
+    // send another file from an interrupted, superseded selection.
+    if (batch.oximetry() && !batch.terminal()) {
+        if (!select_recordings()) return fail("configuration_changed");
+        if (batch.header.policy != selection.policy())
+            return replay ? next(Work::Clear) : fail("source_changed");
+    }
+    changed = hashing = stored = false;
+    return next(Work::Hash);
+}
+
+void TokenTransfer::warn_root(const File &file, const char *reason) {
+    if (!refused_roots) {
+        first_root = file.version.index;
+        copy_text(root_reason, sizeof(root_reason), reason);
+    }
+    refused_roots |= RecordingFiles{file.version.index}.root_bit();
+}
+
+void TokenTransfer::warn(const char *reason, const File *item) {
+    const bool ox = batch.oximetry();
+    if (!ox && item && item->root()) return warn_root(*item, reason);
+    if (!ox && !item && !batch.header.day[0]) {
+        for (unsigned i = 0; i < batch.header.count; ++i) {
+            const auto &file = batch.files[i];
+            if (file.version.outcome == Outcome::Pending || file.version.outcome == Outcome::Failed)
+                warn_root(file, reason);
+        }
+        return;
+    }
+    // The fresh plan will encounter the saved refusals again. Only
+    // count ones which still belong to the requested selection.
+    if (after_batch == Work::Recover) return;
+    auto &dates = ox ? oximetry : cpap;
+    auto &text = ox ? ox_reason : cpap_reason;
+    if (!dates.count) copy_text(text, sizeof(text), reason);
+    const auto *day = batch.header.day;
+    if (ox && !item) {
+        for (unsigned i = 0; i < batch.header.count; ++i) {
+            const auto outcome = batch.files[i].version.outcome;
+            if (outcome == Outcome::Pending || outcome == Outcome::Failed) dates.add(day);
+        }
+    } else if (ox || !dates.count || strcmp(day, last_refused)) {
+        dates.add(day);
+        if (!ox) copy_text(last_refused, sizeof(last_refused), day);
+    }
+}
+
+Step TokenTransfer::missing(File &file) {
+    if (hashing) return fail("source_changed");
+    if (recovering) {
+        if (!batch.terminal()) return next(Work::Clear);
+        // A recovery walk will select the new version from scratch
+        // after committing the other files. A live walk must retry.
+        file.version.outcome = after_batch == Work::Recover ? Outcome::Skipped : Outcome::Retry;
+        ++index;
+        return Step::Next;
+    }
+    if (batch.oximetry()) return fail("source_changed");
+    if (!file.root() && !RecordingFiles{file.version.index}.optional_crc()) return fail("local_missing");
+    const auto left = --batch.header.count - index;
+    memmove(&file, &file + 1, left * sizeof(File));
+    return Step::Next;
+}
+
+bool TokenTransfer::recording_matches(const File &file, const char *path) {
+    const auto &v = file.version;
+    if (OxiExport::recording(batch.header.source, batch.header.day, file.name) == OxiExport::Kind::Bin) {
+        uint64_t revision;
+        return OxiExport::revision(storage, path, revision) && revision == v.identity;
+    }
+    OxiExport::File f{};
+    f.local = path;
+    bool eligible;
+    uint64_t offset = 0;
+    return OxiExport::inspect(storage, batch.header.source, file.name, OxiExport::Kind::Csv,
+                               true, f, eligible, nullptr, nullptr, &offset) &&
+           eligible && offset == v.offset && f.stamp.prefix == v.identity;
+}
+
+Step TokenTransfer::scan_file() {
+    if (index == batch.header.count) return scanned();
+    auto &file = batch.files[index];
+    auto &v = file.version;
+    if (batch.terminal() && v.outcome != Outcome::Confirmed) {
+        ++index;
+        return Step::Next;
+    }
+
+    char path[128];
+    batch.path(file, path);
+    phase("hash", path);
+    SdStorage::Reader reader;
+    if (!reader.open(storage, path, false, true)) return reader.missing() ? missing(file) : fail("local_open");
+    if (reader.size() > UINT32_MAX) return fail("file_too_large");
+    if ((recovering || batch.oximetry() || hashing) &&
+        (reader.size() != v.size || reader.modified() != v.modified)) return missing(file);
+    if (!hashing) {
+        v.size = reader.size();
+        v.modified = reader.modified();
+        if (v.offset > v.size) return fail("source_changed");
+        if (file.length() <= batch.file_limit()) {
+            hash.start(v.offset);
+            hashing = true;
+        }
+    }
+    // An oversized file has no hash. Its refusal follows the same
+    // path, size and firmware without reading the whole recording.
+    CloudImport::Digest bytes{};
+    if (recovering) file.stamp = CloudImport::Receipt::stamp(v.size, reader.fat_stamp());
+    if (hashing) {
+        uint8_t digest[16];
+        const char *why = hash.read(reader, file.remote_name().c_str(), run.operation, progress,
+                                    &run.budget, digest);
+        if (why) return *why ? fail(why) : Step::Next;
+        hashing = false;
+        memcpy(bytes.data(), digest, sizeof(digest));
+        if (batch.oximetry() && !recording_matches(file, path)) return fail("source_changed");
+    }
+    if (recovering) {
+        if (bytes != v.hash) return missing(file);
+        stored |= v.outcome == Outcome::Stored;
+    } else {
+        v.hash = bytes;
+        Refusal refusal{};
+        bool match;
+        if (!refusal.lookup(storage, account, batch, &file, v.hash, match)) return fail("receipt_read");
+        if (match) {
+            v.outcome = Outcome::Skipped;
+            warn(refusal.reason, &file);
+        } else if (file.length() > batch.file_limit()) {
+            if (!batch.reject(file, Outcome::Refused, "file_too_large", key)) return fail("allocation_failed");
+            changed = true;
+        } else if (!batch.oximetry() && file.root()) {
+            if (!changed && !root_changed(account, file.name, v.hash, changed)) return fail("receipt_read");
+        } else changed = true;
+    }
+    ++index;
+    return Step::Next;
+}
+
+Step TokenTransfer::scanned() {
+    index = 0;
+    if (batch.terminal()) return next(Work::Confirm);
+    if (recovering) return next(batch.id.text[0] ? Work::Upload : Work::Create);
+    bool skip = !changed;
+    unsigned pending_files = 0;
+    for (unsigned i = 0; i < batch.header.count; ++i)
+        pending_files += batch.files[i].version.outcome == Outcome::Pending;
+
+    // Common files alone cannot reopen the same refused selection.
+    if (!skip && pending_files && account.declined == batch.header.firmware) {
+        Refusal refusal{};
+        CloudImport::Digest signature;
+        if (!batch.signature(signature) || !refusal.lookup(storage, account, batch, nullptr, signature, skip))
+            return fail("receipt_read");
+        if (skip) warn(refusal.reason, nullptr);
+    }
+    if (skip || !batch.header.count) return complete_batch(true);
+    if (!pending_files) batch.header.phase = Batch::Phase::Terminal;
+    return checkpoint(pending_files ? Work::Create : Work::Confirm);
+}
+
+Step TokenTransfer::verify_account() {
+    phase("account");
+    aircannect::ExportAccount result;
+    if (!send([&] { return api.check_account(key, result, &run.operation); }, true)) return Step::Failed;
+    if (work == Work::Missing) {
+        if (account.owner.fingerprint != result.fingerprint) {
+            profile.state.verified = false;
+            return fail("account_changed");
+        }
+        return next(Work::Clear);
+    }
+    verified(profile, result, run.config_revision);
+    account = profile.state.account;
+    return next(Work::Recover);
+}
+
+Step TokenTransfer::wait_status() {
+    work = Work::Status;
+    wait_ms = PollMs;
+    return Step::Paused;
+}
+
+Step TokenTransfer::confirm() {
+    phase("confirm");
+    if (index == batch.header.count) return next(Work::Clear);
+    const auto &file = batch.files[index];
+    const auto &v = file.version;
+    const auto outcome = v.outcome;
+    if (outcome == Outcome::Refused || (outcome == Outcome::Failed && !refused_batch)) {
+        const auto *item = outcome == Outcome::Refused ? &file : nullptr;
+        Refusal refusal{};
+        refusal.firmware = batch.header.firmware;
+        refusal.size = item ? v.size : 0;
+        if (item) refusal.digest = v.hash;
+        else if (!batch.signature(refusal.digest)) return fail("hash_failed");
+        copy_text(refusal.reason, sizeof(refusal.reason), batch.reasons[v.reason - 1].text);
+        if (!refusal.save(storage, account, batch, item)) return fail("receipt_write");
+        refused_batch |= !item;
+        warn(refusal.reason, item);
+    } else if (outcome == Outcome::Retry) incomplete = true;
+    else if (outcome == Outcome::Confirmed) {
+        if (batch.oximetry()) {
+            const auto path = account.directory() + "/ox/" + batch.header.source + "/" + batch.header.day +
+                              "/" + file.name + ".done";
+            const OxiExport::File::Stamp stamp{v.size, v.modified, v.identity, 0};
+            if (!OxiExport::save(storage, path, stamp)) return fail("receipt_write");
+        } else if (file.root()) {
+            const auto path = account.directory() + "/" + file.name + ".done";
+            if (!OxiExport::save(storage, path, v.hash)) return fail("receipt_write");
+        }
+    }
+    if (!batch.oximetry() && !file.root() &&
+        (index + 1 == batch.header.count || strncmp(file.name, batch.files[index+1].name, 15))) {
+        CloudImport::Receipt receipt{};
+        if (!receipt.confirm(storage, account, batch, index)) return fail("receipt_write");
+    }
+    ++index;
+    return Step::Next;
+}
+
+void TokenTransfer::count_results(bool skipped) {
+    if (!batch.oximetry()) checked_roots = true;
+    uint32_t uploaded = 0, ignored = 0;
+    uint64_t bytes = 0;
+    for (unsigned i = 0; i < batch.header.count; ++i) {
+        const auto &file = batch.files[i];
+        if (skipped || file.version.outcome == Outcome::Skipped) ++ignored;
+        else if (file.version.outcome == Outcome::Confirmed) {
+            ++uploaded;
+            bytes += file.length();
+        }
+    }
+    auto &status = profile.state.status;
+    portENTER_CRITICAL(&profile.state.mux);
+    status.files_seen += batch.header.count;
+    status.files_skipped += ignored;
+    status.files_uploaded += uploaded;
+    status.bytes_uploaded += bytes;
+    portEXIT_CRITICAL(&profile.state.mux);
+    publish_change();
+}
+
+Step TokenTransfer::complete_batch(bool skipped) {
+    if (skipped || batch.terminal()) count_results(skipped);
+    if (cursor.staging) {
+        cursor.staging = false;
+        for (unsigned i = 0; i < batch.header.count; ++i) {
+            if (batch.files[i].version.outcome == Outcome::Confirmed) continue;
+            OxiExport::Day day{};
+            strcpy(day.source, batch.header.source);
+            day.date = strtoul(batch.header.day, nullptr, 10);
+            cursor.checkpoint->keep(day);
+            break;
+        }
+    }
+    // Finish the receipts and close the journal before stopping. A
+    // recovery must not submit the same selection again in this run.
+    if (incomplete) return fail("import_result_incomplete");
+    batch = {};
+    index = 0;
+    poll_started = 0;
+    refused_batch = false;
+    if (after_batch == Work::Recover) return start_plan();
+    return next(after_batch);
+}
+
+Step TokenTransfer::step() {
+    progress.waiting_sd = false;
+    error[0] = 0;
+    ++progress.checkpoint_step;
+    if (batch.oximetry() && (work == Work::Create || work == Work::Upload || work == Work::Process) &&
+        batch.header.policy != selection.policy()) return fail("source_changed");
+    if (batch.header.count && !batch.files) {
+        const auto expected = batch.id;
+        if (!batch.load(storage, account) || !batch.header.count || strcmp(batch.id.text, expected.text))
+            return fail("journal_read");
+    }
+    throttled = false;
+    if (work == Work::Upload) {
+        while (index < batch.header.count && batch.files[index].version.outcome != Outcome::Pending)
+            ++index;
+        if (index == batch.header.count) return remote();
+    }
+    if (work == Work::Account || work == Work::Missing || work == Work::Create ||
+        work == Work::Status || work == Work::Process || (work == Work::Upload && !api.upload_active())) {
+        if ((wait_ms = profile.state.request_wait(millis()))) {
+            throttled = true;
+            return Step::Paused;
+        }
+    }
+    switch (work) {
+    case Work::Account:
+    case Work::Missing: return verify_account();
+    case Work::Recover: return recover();
+    case Work::Catalog: return inventory();
+    case Work::Day: return plan_day();
+    case Work::Oximetry: return recordings();
+    case Work::Hash: return scan_file();
+    case Work::Create:
+    case Work::Upload:
+    case Work::Process:
+    case Work::Status: return remote();
+    case Work::Wait: return wait_status();
+    case Work::Save:
+        if (!batch.save(storage, account)) return fail("journal_write");
+        if (after_save == Work::Hash) return check_files(true);
+        return next(after_save);
+    case Work::Confirm: return confirm();
+    case Work::Clear:
+        if (!Batch{}.save(storage, account)) return fail("journal_remove");
+        return complete_batch();
+    case Work::Done: return Step::Done;
+    }
+    return Step::Failed;
+}
+
+void TokenTransfer::warnings(bool ox) {
+    auto &dates = ox ? profile.state.oximetry : profile.state.failed;
+    auto &pass = ox ? oximetry : cpap;
+    auto &text = ox ? ox_reason : cpap_reason;
+    char observed[9];
+    memcpy(observed, pass.first, sizeof(observed));
+    const bool observed_failure = pass.count;
+    dates.replace(pass, request);
+    auto &status = profile.state.status;
+    portENTER_CRITICAL(&profile.state.mux);
+    auto &reason = ox ? status.failed_oximetry_reason : status.failed_reason;
+    auto &first_day = ox ? status.first_failed_oximetry_day : status.first_failed_day;
+    auto &total = ox ? status.failed_oximetry_files : status.failed_days;
+    // A successful single-day retry can retire the first refusal.
+    // Never attach that reason to the next date.
+    if (!dates.count || strcmp(first_day, dates.first)) reason[0] = 0;
+    if (observed_failure && !strcmp(observed, dates.first)) copy_text(reason, sizeof(reason), text);
+    dates.publish(total, first_day);
+    portEXIT_CRITICAL(&profile.state.mux);
+}
+
+bool TokenTransfer::finish(bool success) {
+    run.transfer_progress = nullptr;
+    request_target_count(profile.id);
+    const auto &engine = *engine_adapter(profile.id);
+    if (run_interrupted(run)) {
+        engine.set_state(State::Idle);
+        return false;
+    }
+    if (!success) {
+        failed(profile, *error ? error : "import_result_incomplete", lost_reply);
+        return false;
+    }
+    auto &status = profile.state.status;
+    if (unrelated || (request.recordings_deferred && !status.files_seen)) {
+        reset_token_retry(profile.state, run.config_revision);
+        engine.set_state(State::Idle);
+        return true;
+    }
+    if (scope != SyncScope::Recording) warnings(true);
+    if (scope != SyncScope::Supplement) warnings(false);
+
+    const auto now = static_cast<uint32_t>(time(nullptr));
+    portENTER_CRITICAL(&profile.state.mux);
+    if (checked_roots) {
+        status.failed_root_files = __builtin_popcount(refused_roots);
+        copy_text(status.first_failed_root, sizeof(status.first_failed_root),
+                  refused_roots ? RecordingFiles::Roots[first_root] + 1 : "");
+        copy_text(status.failed_root_reason, sizeof(status.failed_root_reason), root_reason);
+    }
+    status.current_day[0] = 0;
+    status.last_sync_epoch = now;
+    status.last_error[0] = 0;
+    capture_run_outcome(status.last_run, status, true, now);
+    portEXIT_CRITICAL(&profile.state.mux);
+    reset_token_retry(profile.state, run.config_revision);
+    engine.set_state(State::Idle);
+    return true;
+}
+
+bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, TokenTransfer *transfer) {
+    const auto &request = slot.request;
+    auto &run = slot.context;
+    auto &retry = profile.state.retry;
+    if (request.kind != RequestKind::Retry || retry.config_revision != run.config_revision)
+        reset_token_retry(profile.state, run.config_revision);
+    retry.supplement = request.scope() == SyncScope::Supplement;
+    retry.window = request.window;
+    retry.selecting = retry.deferred = false;
+    copy_text(retry.therapy_day, sizeof(retry.therapy_day), request.entry.therapy_day);
+    set_import_retry(profile.state);
+    auto &status = profile.state.status;
+    portENTER_CRITICAL(&profile.state.mux);
+    status.start_transfer();
+    status.import_uuid[0] = status.import_status[0] = 0;
+    portEXIT_CRITICAL(&profile.state.mux);
+    engine_adapter(profile.id)->set_state(State::Working);
+
+    const char *error = transfer ? snapshot_key(profile, transfer->key, run.config_revision) : "allocation_failed";
+    if (!error && !aircannect::TlsMemory::status().installed) error = "tls_allocator_install";
+    if (!error) {
+        EdfCatalog::get_status(transfer->catalog);
+        if (!transfer->catalog.ready) error = "catalog_not_ready";
+    }
+    if (error) {
+        run.transfer_progress = nullptr;
+        delete transfer;
+        failed(profile, error);
+        return false;
+    }
+    if (profile.state.verified && profile.state.verified_revision == run.config_revision) {
+        transfer->account = profile.state.account;
+        transfer->work = TokenTransfer::Work::Recover;
+    }
+    run.operation.started_ms = run.operation.last_progress_ms = millis();
+    run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
+    run.operation.timeout_policy = BackgroundOperationTimeoutPolicy::NoProgress;
+    run.operation.should_abort = run_aborted;
+    run.operation.ctx = &run;
+    slot.cursor.reset(transfer);
+    return true;
+}
+
+}  // namespace ExportSync::Worker
+
+#endif

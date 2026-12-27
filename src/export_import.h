@@ -1,0 +1,205 @@
+#pragma once
+
+#include <variant>
+
+#include "cloud_import.h"
+#include "export_cloud.h"
+#include "export_upload.h"
+#include "oxi_export_plan.h"
+
+namespace ExportSync::Worker {
+
+struct TokenState : ImportState {
+    CloudImport::Account account{};
+    uint32_t verified_revision = 0;
+    bool verified = false;
+
+    // The test, sync and recovery requests all use the same API key.
+    uint32_t last_call_ms = 0, debt_ms = 0;
+    uint32_t request_wait(uint32_t now);
+};
+
+struct TokenProfile {
+    Engine id;
+    Config::Section section;
+    TokenState &state;
+    const char *name;
+    bool AirBridgeConfig::*enabled, AirBridgeConfig::*automatic;
+    String AirBridgeConfig::*key, AirBridgeConfig::*source;
+    bool AirBridgeConfig::*prefer_bin;
+    bool (*start)(const TokenProfile &, TransferSlot &);
+};
+
+struct TokenCheck : ConnectionCheck {
+    const TokenProfile &profile;
+    TokenCheck(const TokenProfile &p, RunContext &ctx) : ConnectionCheck(ctx), profile(p) {}
+    Step check(aircannect::CloudImportClient &client);
+};
+
+template<class Client>
+struct CheckToken final : TokenCheck {
+    using TokenCheck::TokenCheck;
+    Step step() override {
+        Client api;
+        return check(api);
+    }
+};
+
+struct RecordingSelection {
+    char source[39]{};
+    bool prefer_bin = false;
+
+    bool load(const TokenProfile &profile);
+    uint32_t policy() const;
+    bool walk(const CloudImport::Account &account, RunContext &run, bool count,
+              OxiExport::Plan::Cursor &cursor, const OxiExport::Plan::Visit &visit,
+              uint32_t &next, bool &ready, const OxiExport::Plan::Staged &staged = {}) const;
+};
+
+struct TokenInventory : MonthlyTarget {
+    const TokenProfile &profile;
+    using Rows = ExportRecords::SessionReceipts;
+    struct Month {
+        uint16_t key;
+        uint8_t sessions[31];
+    };
+    struct Batches : MonthRows<Month> {
+        uint32_t count = 0;
+        bool add(const char *day);
+    };
+    struct Roots {
+        PayloadHash hash{};
+        unsigned index = 0, present = 0;
+        bool changed = false;
+    };
+    std::variant<Rows, Batches, Roots, OxiExport::Plan::Cursor> work;
+    RecordingSelection selection;
+    uint32_t date_index = 0, deadline = 0;
+    explicit TokenInventory(const TokenProfile &p) : MonthlyTarget(p.id, true), profile(p) {}
+
+    Rows &monthly_rows() override { return std::get<Rows>(work); }
+    void release() override;
+    bool configure() override;
+    Receipt inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &observations) override;
+    void finish(RunContext &run, int &identification_crc) override;
+    uint32_t next_supplement() const override { return deadline; }
+
+private:
+    bool count_days(LocalBudget &budget);
+    bool count_roots(RunContext &run, Roots &roots);
+};
+
+uint32_t token_retry_delay(const char *error, uint8_t attempt);
+void reset_token_retry(TokenState &state, uint32_t revision);
+bool start_aerivue(const TokenProfile &profile, TransferSlot &slot);
+
+struct TokenTransfer : TransferSteps {
+    using Key = char[Config::ImportKeyMax + 1];
+    using File = CloudImport::File;
+    using Batch = CloudImport::Batch;
+    enum class Work {
+        Account, Recover, Catalog, Day, Oximetry, Hash, Create, Upload,
+        Process, Wait, Status, Missing, Save, Confirm, Clear, Done
+    };
+
+    const Request &request;
+    RunContext &run;
+    const SyncScope scope;
+    Key key{};
+    const TokenProfile &profile;
+    aircannect::CloudImportClient &api;
+    CloudImport::Account account{};
+    struct Progress : TransferProgress {
+        TokenTransfer *transfer;
+        LocalBudget &budget;
+        explicit Progress(TokenTransfer &t) : TransferProgress{}, transfer(&t), budget(t.run.budget) {}
+    } progress;
+    Work work = Work::Account, after_save{}, after_batch{};
+    Batch batch;
+    PayloadHash hash{};
+    unsigned index = 0;
+    uint32_t poll_started = 0;
+    char error[96]{};
+    bool hashing = false, recovering = false, changed = false, incomplete = false;
+    bool stored = false, lost_reply = false, throttled = false;
+    bool refused_batch = false, unrelated = false;
+    bool root_only = false, sent_day = false, checked_roots = false;
+
+    EdfCatalog::Status catalog{};
+    EdfCatalog::DayIndex days;
+    std::unique_ptr<EdfCatalog::Entry, decltype(&aircannect::Memory::free)> entries{nullptr, aircannect::Memory::free};
+    uint32_t count = 0, session = 0, remaining = 0;
+    unsigned selected = 0;
+    ExportRecords::SessionReceipts rows;
+    DateMasks pending;
+    uint16_t month = 0;
+    char date[9]{};
+    RecordingSelection selection;
+    OxiExport::Plan::Cursor cursor{};
+    WarningDates cpap, oximetry;
+    char cpap_reason[48]{}, ox_reason[48]{}, last_refused[9]{};
+    uint8_t refused_roots = 0, first_root = 0;
+    char root_reason[48]{};
+
+    TokenTransfer(const TokenProfile &p, TransferSlot &slot, aircannect::CloudImportClient &client)
+        : request(slot.request), run(slot.context), scope(request.scope()), profile(p), api(client), progress(*this) {
+        run.transfer_progress = &progress;
+    }
+
+    bool storage_access(bool acquire, bool = false) { return export_storage_access(&run, acquire); }
+    bool durable_state_pending() const override { return progress.waiting_sd || work == Work::Save; }
+    bool between_operations() const override { return !api.upload_active(); }
+    const char *wait_reason() const override { return throttled ? "rate_limit" : "import_status"; }
+    void release_transport() override { api.disconnect(); }
+    bool pause() override;
+    size_t retained_file_bytes() const override;
+    void release_buffers() override;
+    Step next(Work phase) { work = phase; return Step::Next; }
+    Step fail(const char *why);
+    void phase(const char *name, const char *file = "");
+    void publish(const char *state);
+    Step checkpoint(Work phase);
+    Step start_plan();
+    Step recover();
+    virtual Step remote() = 0;
+    Step inventory();
+    bool roots();
+    Step plan_day();
+    bool select_recordings();
+    Step recordings();
+    Step check_files(bool replay);
+    void warn_root(const File &file, const char *reason);
+    void warn(const char *reason, const File *item);
+    Step missing(File &file);
+    bool recording_matches(const File &file, const char *path);
+    Step scan_file();
+    Step scanned();
+
+    void backoff();
+
+    template<class Send>
+    bool send(Send operation, bool lookup = false) {
+        bool resumed;
+        progress.needs_receipt = work == Work::Create;
+        const bool ok = with_network(progress, run.operation, operation, lookup, resumed);
+        progress.needs_receipt = false;
+        if (!ok && !api.upload_active()) {
+            backoff();
+            lost_reply = api.dropped();
+            copy_text(error, sizeof(error), resumed && *api.last_error() ? api.last_error() : "storage_unavailable");
+        }
+        return ok;
+    }
+    Step verify_account();
+    Step wait_status();
+    Step confirm();
+    void count_results(bool skipped);
+    Step complete_batch(bool skipped = false);
+    Step step() override;
+    void warnings(bool ox);
+    bool finish(bool success) override;
+};
+
+bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, TokenTransfer *transfer);
+
+}  // namespace ExportSync::Worker

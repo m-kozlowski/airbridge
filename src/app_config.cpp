@@ -643,13 +643,13 @@ bool Config::set_value(const char *key, const char *value) {
             bool changed = false;
             switch (entry.type) {
             case KVEntry::STR: {
-                char path[std::max(aircannect::AC_STORAGE_NFS_EXPORT_MAX, AerivueKeyMax) + 1];
+                char path[std::max(aircannect::AC_STORAGE_NFS_EXPORT_MAX, ImportKeyMax) + 1];
                 if (entry.ptr == &cfg.aerivue_key) {
                     const char *last = value + strlen(value);
                     while (value < last && isspace(static_cast<unsigned char>(*value))) ++value;
                     while (last > value && isspace(static_cast<unsigned char>(last[-1]))) --last;
                     const size_t n = last - value;
-                    if (n > AerivueKeyMax || (n && strspn(value, "*") == n)) return false;
+                    if (n > ImportKeyMax || (n && strspn(value, "*") == n)) return false;
                     for (auto *p = value; p < last; ++p)
                         if (*p < '!' || *p > '~') return false;
                     memcpy(path, value, n);
