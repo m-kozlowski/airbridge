@@ -385,7 +385,8 @@ Lookup day_records(const SdStorage::Session &session, const char *prefix, DayVis
                 (work.banks[0].state == Lookup::Invalid && !work.banks[0].torn) ||
                 (work.banks[1].state == Lookup::Invalid && !work.banks[1].torn)) return Lookup::Invalid;
         }
-        const auto state = work.walk(session, prefix, work.walk_phase < 2 ? nullptr : visitor, context, block, cancelled, *scratch.io, BankBuffer::capacity);
+        const auto state = work.walk(session, prefix, work.walk_phase < 2 ? nullptr : visitor,
+            context, block, cancelled, *scratch.io, BankBuffer::capacity, true);
         if (state != Lookup::Missing) return state;
     }
 }
@@ -407,14 +408,17 @@ bool day_prune(const SdStorage::Session &session, const char *prefix, DayVisitor
         if (!memory) return false;
         resume->work = new (memory) DayPrune::Work;
     }
+    auto &work = resume ? *resume->work : local;
+    // Only the cursor survives a yield. Both handles belong to this SD grant.
+    DayPrune::Work::Output output;
     for (;;) {
-        auto &work = resume ? *resume->work : local;
         const auto phase = work.phase;
         const auto walk_phase = work.walk_phase;
         const bool validated_header = work.validated_header;
         const uint32_t offset = work.offset, written = work.written, count = work.count;
         const int source = work.source;
-        if (work.step(session, prefix, keep, context, block, *scratch.io, BankBuffer::capacity, cancelled)) return true;
+        if (work.step<true>(session, prefix, keep, context, block, *scratch.io,
+                BankBuffer::capacity, cancelled, nullptr, output)) return true;
         if ((cancelled && cancelled(context)) ||
             (phase == work.phase && walk_phase == work.walk_phase && validated_header == work.validated_header &&
              offset == work.offset && written == work.written &&
