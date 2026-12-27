@@ -2,6 +2,7 @@
 
 #include "storage_month.h"
 #include "export_destination.h"
+#include "oxi_export_path.h"
 #include "debug_log.h"
 #include <algorithm>
 #include <bitset>
@@ -373,21 +374,52 @@ struct PackedMonth {
         return key;
     }
 
-    // The slot already identifies YYYY/MM. Store DD for a day journal
-    // (high bit set) or DDhhmmss for a session, one byte per pair.
-    static std::string_view packed_key(const char *key, char (&pairs)[4], const char *month) {
-        if constexpr (!SessionKeys) return key;
-        const auto digits = session_key(key, strlen(key));
+    // Add one so packed digits never terminate an oximetry key.
+    static char pair(const char *p) {
+        return char(1 + 10 * (p[0] - '0') + (p[1] - '0'));
+    }
+
+    // The slot identifies the source and YYYY/MM. Both insertion and lookup
+    // keep the original spelling for journals and unknown oximetry files.
+    using KeyBuffer = char[SessionKeys ? 4 : 16];
+    static std::string_view packed_key(const char *key, KeyBuffer &pairs, const char *month) {
+        const std::string_view raw(key);
+        const auto digits = SessionKeys ? session_key(key, raw.size()) : raw.substr(0, 8);
         const auto n = strlen(month);
-        if (digits.empty() || n < 7 || memcmp(month + n - 7, digits.data(), 4) ||
+        if (digits.size() < 8 || n < 8 || memcmp(month + n - 7, digits.data(), 4) ||
             memcmp(month + n - 2, digits.data() + 4, 2)) return {};
-        size_t used = 0;
-        for (size_t i = 6; i < digits.size(); i += 2) {
-            if (digits[i] == '_') ++i;
-            pairs[used++] = char(1 + 10 * (digits[i] - '0') + (digits[i + 1] - '0'));
+
+        const char *time = digits.data() + 8;
+        if constexpr (SessionKeys) {
+            pairs[0] = pair(digits.data() + 6);
+            if (digits.size() == 8) {
+                pairs[0] |= 0x80; // Day journal.
+                return {pairs, 1};
+            }
+            ++time; // Session separator.
+        } else {
+            if (strspn(key, "0123456789") != 8) return {};
+            if (raw.size() <= 14 || key[8] != '/' || raw.substr(raw.size() - 5) != ".done") return raw;
+            const auto prefix = std::string_view(month, n - 8);
+            const auto source = prefix.substr(prefix.rfind('/') + 1);
+            const auto file = raw.substr(9, raw.size() - 14); // YYYYMMDD/<file>.done
+            const auto kind = OxiExport::recording(source, digits, file);
+            if (kind == OxiExport::Kind::Other) return raw;
+
+            pairs[0] = pair(digits.data() + 6);
+            if (kind == OxiExport::Kind::Csv) pairs[0] |= 0x80;
+            if (file.size() == 40) {
+                // Live CSV keeps all 13 timestamp digits and the full hex
+                // suffix. The high bit distinguishes it from verbatim paths.
+                pairs[1] = file[14];
+                for (unsigned i = 0; i < 6; ++i) pairs[i + 2] = pair(file.data() + 15 + 2*i);
+                memcpy(pairs + 8, file.data() + 28, 8);
+                return {pairs, 16};
+            }
+            time = file.data() + 8;
         }
-        if (used == 1) pairs[0] |= 0x80;
-        return {pairs, used};
+        for (unsigned i = 0; i < 3; ++i) pairs[i + 1] = pair(time + 2*i);
+        return {pairs, 4};
     }
 
     void reserve(unsigned bank_size, size_t limit) {
@@ -401,7 +433,7 @@ struct PackedMonth {
 
     void add(const Table::Row &row, unsigned bank_size, size_t limit, const char *month) {
         if (overflow || row.key[0] == '!' || strchr(row.key, '#')) return; // Proofs and diagnostics.
-        char pairs[4];
+        KeyBuffer pairs;
         const auto key = packed_key(row.key, pairs, month);
         const auto length = key.size() + !SessionKeys;
         if (key.empty() || length > KeyBytes || row.size > MaxPayload) {
@@ -470,7 +502,7 @@ struct PackedMonth {
     State find(const char *key, uint8_t *out, size_t limit, size_t &size) {
         if (!count) return State::Missing;
         const auto end = rows.get() + count;
-        char pairs[4];
+        KeyBuffer pairs;
         const auto wanted = packed_key(key, pairs, path);
         const auto *r = std::lower_bound(rows.get(), end, wanted, [this](Record item, std::string_view key) {
             return name(item) < key;
