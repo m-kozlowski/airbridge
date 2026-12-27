@@ -713,7 +713,9 @@ bool ExportHttpClient::write_part(const ExportUpload &request, ExportUploadResul
             operation_ = nullptr;
             return false;
         }
-        if (!available || read != wanted) {
+        // A CSV converter may use the last of its storage allowance
+        // partway through this chunk. Send those bytes before yielding.
+        if (!available || !read || read > wanted || (metadata && read != wanted)) {
             set_error("local_read_short");
             ok = false;
             break;
