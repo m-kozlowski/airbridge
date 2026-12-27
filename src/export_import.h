@@ -22,6 +22,7 @@ struct TokenState : ImportState {
 };
 
 struct TokenProfile {
+    using Entries = std::unique_ptr<EdfCatalog::Entry, decltype(&aircannect::Memory::free)>;
     Engine id;
     Config::Section section;
     TokenState &state;
@@ -32,9 +33,10 @@ struct TokenProfile {
     bool (*start)(const TokenProfile &, TransferSlot &);
     bool bundled = false;
 
-    unsigned sessions() const { return bundled ? CloudImport::Batch::BundleSessions : CloudImport::Batch::Sessions; }
     bool include_root(unsigned i) const { return !bundled || i != RecordingFiles::IdentificationCrc; }
     bool day(const EdfCatalog::Entry &entry, char (&date)[9]) const;
+    bool snapshot_day(const char *date, uint32_t generation, EdfCatalog::DayIndex &days,
+                      Entries &entries, uint32_t &count) const;
 };
 
 struct TokenCheck : ConnectionCheck {
@@ -63,16 +65,30 @@ struct RecordingSelection {
               uint32_t &next, bool &ready, const OxiExport::Plan::Staged &staged = {}) const;
 };
 
+// Two extra positions distinguish a final pair from a lone recording.
+struct SessionBundle {
+    static constexpr unsigned Limit = CloudImport::Batch::BundleSessions;
+    uint16_t positions[Limit + 2];
+    uint16_t pending = 0;
+    uint8_t used = 0;
+    bool full() const { return used == Limit + 2; }
+    void add(uint16_t position, bool changed);
+    unsigned take(uint16_t *out = nullptr);
+};
+
 struct TokenInventory : ReceiptTarget {
     const TokenProfile &profile;
     using Rows = ExportRecords::SessionReceipts;
     struct Month {
         uint16_t key;
-        uint8_t sessions[31];
+        struct Day {
+            uint8_t sessions : 6;
+            uint8_t pending : 2;
+        } days[31];
     };
     struct Batches : MonthRows<Month> {
         uint32_t count = 0;
-        bool add(const char *day, unsigned limit);
+        bool add(const char *day, const TokenProfile &profile, bool pending);
     };
     struct Roots {
         PayloadHash hash{};
@@ -93,6 +109,7 @@ struct TokenInventory : ReceiptTarget {
 
 private:
     bool count_days(LocalBudget &budget);
+    unsigned count_fragments(const char *day, EdfCatalog::DayIndex &days);
     bool count_roots(RunContext &run, Roots &roots);
 };
 
@@ -132,12 +149,12 @@ struct TokenTransfer : TransferSteps {
     bool refused_batch = false, unrelated = false;
     bool root_only = false, sent_day = false, checked_roots = false;
 
-    EdfCatalog::Status catalog{};
     EdfCatalog::DayIndex days;
-    std::unique_ptr<EdfCatalog::Entry, decltype(&aircannect::Memory::free)> entries{nullptr, aircannect::Memory::free};
+    TokenProfile::Entries entries{nullptr, aircannect::Memory::free};
+    uint32_t catalog_generation = 0;
     uint32_t count = 0, session = 0, remaining = 0;
-    unsigned selected = 0;
-    bool needs_upload = false;
+    SessionBundle bundle;
+    uint8_t selected = 0;
     using Rows = ExportRecords::SessionReceipts;
     struct FreeRows {
         void operator()(Rows *rows) const {
@@ -182,7 +199,7 @@ struct TokenTransfer : TransferSteps {
     virtual void clear_request() {}
     Step inventory();
     bool roots();
-    bool snapshot_day();
+    const char *add_session(const EdfCatalog::Entry &entry, uint16_t prior);
     Step plan_day();
     bool select_recordings();
     Step recordings();

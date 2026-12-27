@@ -11,7 +11,7 @@ namespace ExportSync::Worker {
 
 // A receipt is scoped to a destination. Only the observed file count is
 // shared. Unknown must remain zero for newly allocated and invalidated rows.
-enum class Receipt : uint8_t { Unknown, Waiting, Complete, Recording, Confirming, Roots, Partial };
+enum class Receipt : uint8_t { Unknown, Waiting, Complete, Recording, Confirming, Roots, Partial, Ignored };
 
 // These objects live for a single catalog walk. Each destination provides
 // its receipt lookup and counts files outside the session. A destination

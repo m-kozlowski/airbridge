@@ -596,7 +596,7 @@ struct BacklogEntry {
     static constexpr unsigned Words = receipt_columns.words;
     static constexpr unsigned FileMask = 7, Base = RecordingFiles::PerSession / 2;
     static_assert(Base + 1 <= FileMask && unsigned(Receipt::Unknown) == 0);
-    static_assert(unsigned(Receipt::Recording) <= 3 && unsigned(Receipt::Partial) <= 7);
+    static_assert(unsigned(Receipt::Recording) <= 3 && unsigned(Receipt::Ignored) <= 7);
 
     uint16_t words[Words];
 
@@ -861,10 +861,12 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
         }
         // Keep the actual receipt so the shared file can return without
         // changing any session or invalidating a confirmed recording.
-        if (!target->recordings_ready && receipt != Receipt::Complete && receipt != Receipt::Unknown)
+        if (!target->recordings_ready && receipt != Receipt::Complete &&
+            receipt != Receipt::Ignored && receipt != Receipt::Unknown)
             receipt = Receipt::Waiting;
         switch (receipt) {
             case Receipt::Unknown:
+            case Receipt::Ignored:
             case Receipt::Complete: continue;
             case Receipt::Waiting: ++total.waiting_sessions; continue;
             case Receipt::Confirming: ++total.sessions; continue;
