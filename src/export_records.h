@@ -367,20 +367,26 @@ struct PackedMonth {
     uint8_t *tail(uint16_t offset) {
         return reinterpret_cast<uint8_t *>(rows.get()) + capacity - offset;
     }
-    const char *name(Record offset) {
-        return reinterpret_cast<const char *>(tail(offset));
+    std::string_view name(Record offset) {
+        const auto *key = reinterpret_cast<const char *>(tail(offset));
+        if constexpr (SessionKeys) return {key, (*key & 0x80) ? 1u : 4u};
+        return key;
     }
 
-    // A session keeps all seven digit pairs, a day journal only four.
-    // Encode 00..99 as 1..100 so strcmp still sees the entire key.
-    static std::string_view packed_key(const char *key, char (&pairs)[7]) {
+    // The slot already identifies YYYY/MM. Store DD for a day journal
+    // (high bit set) or DDhhmmss for a session, one byte per pair.
+    static std::string_view packed_key(const char *key, char (&pairs)[4], const char *month) {
         if constexpr (!SessionKeys) return key;
         const auto digits = session_key(key, strlen(key));
+        const auto n = strlen(month);
+        if (digits.empty() || n < 7 || memcmp(month + n - 7, digits.data(), 4) ||
+            memcmp(month + n - 2, digits.data() + 4, 2)) return {};
         size_t used = 0;
-        for (size_t i = 0; i < digits.size(); i += 2) {
+        for (size_t i = 6; i < digits.size(); i += 2) {
             if (digits[i] == '_') ++i;
             pairs[used++] = char(1 + 10 * (digits[i] - '0') + (digits[i + 1] - '0'));
         }
+        if (used == 1) pairs[0] |= 0x80;
         return {pairs, used};
     }
 
@@ -393,11 +399,11 @@ struct PackedMonth {
         capacity = rows ? bytes : 0;
     }
 
-    void add(const Table::Row &row, unsigned bank_size, size_t limit) {
+    void add(const Table::Row &row, unsigned bank_size, size_t limit, const char *month) {
         if (overflow || row.key[0] == '!' || strchr(row.key, '#')) return; // Proofs and diagnostics.
-        char pairs[7];
-        const auto key = packed_key(row.key, pairs);
-        const auto length = key.size() + 1;
+        char pairs[4];
+        const auto key = packed_key(row.key, pairs, month);
+        const auto length = key.size() + !SessionKeys;
         if (key.empty() || length > KeyBytes || row.size > MaxPayload) {
             overflow = true;
             return;
@@ -413,17 +419,17 @@ struct PackedMonth {
         rows.get()[count++] = payload;
         auto *p = tail(payload);
         memcpy(p, key.data(), key.size());
-        p[key.size()] = 0;
+        if constexpr (!SessionKeys) p[key.size()] = 0;
         p[length] = row.size;
         memcpy(p + length + 1, row.data, row.size);
     }
 
     // Close the gap between sorted keys and payloads once per month.
     // Both allocations must fit in the account's existing budget during the copy.
-    void retain(size_t &available, size_t free_in_peer = 0) {
+    void retain(size_t &available, size_t copy_budget) {
         const size_t keys = count * sizeof(Record);
         const size_t used = keys + payload;
-        if (!overflow && used && used <= available && used < capacity && used + capacity <= SlotBytes + free_in_peer) {
+        if (!overflow && used && used <= available && used < capacity && used + capacity <= copy_budget) {
             auto *packed = static_cast<uint8_t *>(aircannect::Memory::alloc_large(used, false));
             if (packed) {
                 memcpy(packed, rows.get(), keys);
@@ -443,7 +449,7 @@ struct PackedMonth {
         const Table::Engine::Bank verified[] = {work.engine.banks[0], work.engine.banks[1]};
         const auto restart = [&] { reset(); };
         const auto collect = [&](const Table::Row &row) {
-            add(row, work.engine.banks[work.engine.walk_phase & 1].count, limit);
+            add(row, work.engine.banks[work.engine.walk_phase & 1].count, limit, name);
             return true;
         };
         reset();
@@ -454,7 +460,7 @@ struct PackedMonth {
             capacity = 0;
         } else {
             std::sort(rows.get(), rows.get() + count, [this](Record a, Record b) {
-                return strcmp(this->name(a), this->name(b)) < 0;
+                return this->name(a) < this->name(b);
             });
         }
         strcpy(path, name);
@@ -464,13 +470,13 @@ struct PackedMonth {
     State find(const char *key, uint8_t *out, size_t limit, size_t &size) {
         if (!count) return State::Missing;
         const auto end = rows.get() + count;
-        char pairs[7];
-        const auto wanted = packed_key(key, pairs);
+        char pairs[4];
+        const auto wanted = packed_key(key, pairs, path);
         const auto *r = std::lower_bound(rows.get(), end, wanted, [this](Record item, std::string_view key) {
             return name(item) < key;
         });
         if (r == end || name(*r) != wanted) return State::Missing;
-        const auto *data = tail(*r) + wanted.size() + 1;
+        const auto *data = tail(*r) + wanted.size() + !SessionKeys;
         if (*data > limit) return State::Invalid;
         size = *data;
         memcpy(out, data+1, size);
@@ -486,7 +492,7 @@ class SessionReceipts {
     static constexpr unsigned MaxPayload = 64;
     static constexpr unsigned Accounts = std::max(2u, unsigned(ExportSync::receipt_columns.count));
     static constexpr size_t SlotBytes = 86 * 1024 / (2 * Accounts);
-    using Month = PackedMonth<8, MaxPayload, SlotBytes, 64, true>;
+    using Month = PackedMonth<4, MaxPayload, 2 * SlotBytes, 64, true>;
     Month slots[2];
     uint8_t latest = 0, previous = 0;
     uint32_t mount = 0, revision = 0, serial = 0;
@@ -547,13 +553,18 @@ public:
         // A 31-day SleepHQ month needs both session and day keys.
         // Borrow only unused copy space from the other month.
         const auto slot = recent ? latest : previous;
-        slots[slot].retain(available, SlotBytes - slots[slot ^ 1].capacity);
+        slots[slot].retain(available, 2 * SlotBytes - slots[slot ^ 1].capacity);
     }
 
-    Month *load(const SdStorage::Session &sd, const char *path, Table::Work &work, bool selected) {
+    Month *load(const SdStorage::Session &sd, const char *path, Table::Work &work, bool selected,
+                bool single = false) {
         if (auto *hit = lookup(path)) return hit;
+        // A session-only lookup never alternates with a day journal.
+        // Give a dense month both halves of this account's allowance.
+        if (single || slots[latest].capacity > SlotBytes) discard_months();
         auto &slot = slots[latest ^ 1];
-        if (!slot.load(sd, path, work, selected) || !current()) return nullptr;
+        if (!slot.load(sd, path, work, selected, single ? 2 * SlotBytes : SlotBytes) || !current())
+            return nullptr;
         return touch(latest ^ 1);
     }
 
@@ -578,7 +589,7 @@ public:
         if (!slot) {
             StorageMonths::Owned<Table> work;
             if (!work.value || !prepare(sd, path, *work.value)) return State::Failed;
-            slot = load(sd, where.month, *work.value, false);
+            slot = load(sd, where.month, *work.value, false, !where.destination->therapy_dates);
             if (!slot) return State::Failed;
         }
         if (slot->overflow) return read(sd, path, out, capacity, size);
@@ -590,7 +601,8 @@ public:
 // through to the same daily batch used to stage acknowledgements.
 class Batch {
 public:
-    struct Month : PackedMonth<sizeof(Table::Row::key), 40, 9 * 1024, 160> {
+    static constexpr size_t MonthBytes = 9 * 1024;
+    struct Month : PackedMonth<sizeof(Table::Row::key), 40, MonthBytes, 160> {
         uint32_t serial = 0, mount = 0, revision = 0;
     };
 
@@ -745,7 +757,7 @@ public:
                 // The CPAP slots have already been released. Compact the
                 // single recording month before the writer can take over.
                 size_t available = limit;
-                month->retain(available, month->capacity);
+                month->retain(available, MonthBytes + month->capacity);
                 month->serial = writes;
                 month->mount = mount;
                 month->revision = revision;
