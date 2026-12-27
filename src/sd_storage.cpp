@@ -99,7 +99,7 @@ uint32_t file_scope_mask(const char *path) {
     constexpr uint32_t sessions = 1u << unsigned(FileScope::SessionFiles);
     constexpr uint32_t str = 1u << unsigned(FileScope::Str);
     constexpr uint32_t sources = recording | reports | exports;
-    constexpr uint32_t identification = sources | (1u << unsigned(FileScope::Identification));
+    constexpr uint32_t identification = recording | exports | (1u << unsigned(FileScope::Identification));
     static constexpr struct { const char *path; uint32_t scopes; } roots[] = {
         {"/DATALOG", sources | sessions},
         {"/STR.edf", sources | str}, {"/STR.edf.part", sources | str},
