@@ -160,10 +160,10 @@ bool AerivueInventory::configure() {
     return selection.load();
 }
 
-Receipt AerivueInventory::inspect(const EdfCatalog::Entry &entry) {
+Receipt AerivueInventory::inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &observations) {
     Aerivue::Receipt saved{};
-    if (!saved.read(storage, aerivue.account, entry, monthly_rows())) {
-        fail("receipt_read");
+    if (const auto *why = saved.read(storage, aerivue.account, entry, monthly_rows(), observations)) {
+        fail(strcmp(why, "catalog_not_ready") ? why : nullptr);
         return Receipt::Unknown;
     }
     if (saved.complete()) return Receipt::Complete;
@@ -328,7 +328,7 @@ struct Transfer final : TransferSteps {
     EdfCatalog::Status catalog{};
     EdfCatalog::DayIndex days;
     std::unique_ptr<EdfCatalog::Entry, decltype(&aircannect::Memory::free)> entries{nullptr, aircannect::Memory::free};
-    uint32_t count = 0, session = 0, remaining = 0, first = 0;
+    uint32_t count = 0, session = 0, remaining = 0;
     unsigned selected = 0;
     ExportRecords::SessionReceipts rows;
     DateMasks pending;
@@ -403,7 +403,7 @@ struct Transfer final : TransferSteps {
             copy_text(date, sizeof(date), request.entry.therapy_day);
             return next(Work::Day);
         }
-        first = remaining = catalog.entries;
+        remaining = catalog.entries;
         return next(Work::Catalog);
     }
 
@@ -438,19 +438,17 @@ struct Transfer final : TransferSteps {
             root_only = true;
             return next(Work::Day);
         }
-        if (skip_complete_month(remaining, first, Id, account.key(), catalog.generation, rows)) {
-            --remaining;
-            return Step::Next;
+        SdStorage::Reader observations;
+        while (remaining && run.budget.take() && !run_aborted(&run)) {
+            EdfCatalog::Entry entry{};
+            const auto ordinal = --remaining;
+            if (!storage.run([&](fs::FS &) { return EdfCatalog::read(ordinal, entry); })) return fail("catalog_read");
+            if (!entry.recording_ready()) continue;
+            Aerivue::Receipt saved{};
+            if (const auto *why = saved.read(storage, account, entry, rows, observations)) return fail(why);
+            if (!saved.complete()) pending.insert(entry.therapy_day, true);
+            if (pending.incomplete) return fail("day_inventory_alloc");
         }
-
-        EdfCatalog::Entry entry{};
-        const auto ordinal = --remaining;
-        if (!storage.run([&](fs::FS &) { return EdfCatalog::read(ordinal, entry); })) return fail("catalog_read");
-        if (!entry.recording_ready()) return Step::Next;
-        Aerivue::Receipt saved{};
-        if (!saved.read(storage, account, entry, rows)) return fail("receipt_read");
-        if (!saved.complete()) pending.insert(entry.therapy_day, true);
-        if (pending.incomplete) return fail("day_inventory_alloc");
         return Step::Next;
     }
 
@@ -476,12 +474,18 @@ struct Transfer final : TransferSteps {
                 return fail("catalog_read");
             entries.reset(snapshot);
         }
+        SdStorage::Reader observations;
         for (; session < count && selected < Batch::Sessions; ++session) {
             if (!run.budget.take()) return Step::Next;
             const auto &entry = entries.get()[session];
             if (!entry.recording_ready()) continue;
             Aerivue::Receipt saved{};
-            if (!saved.read(storage, account, entry, rows)) return fail("receipt_read");
+            if (const auto *why = saved.read(storage, account, entry, rows, observations)) {
+                // A fresh close can precede its audit. Send new sessions now.
+                // The next inventory rechecks previously acknowledged files.
+                if (scope == SyncScope::Recording && !strcmp(why, "catalog_not_ready")) continue;
+                return fail(why);
+            }
             if (saved.complete()) continue;
             if (!selected++ && !roots()) return fail("day_inventory_alloc");
             for (auto item = RecordingFiles::details(); !item.done(1); ++item.index) {
@@ -665,6 +669,7 @@ struct Transfer final : TransferSteps {
         // An oversized file has no hash. Its refusal follows the same
         // path, size and firmware without reading the whole recording.
         Aerivue::Digest bytes{};
+        if (recovering) file.stamp = Aerivue::Receipt::stamp(v.size, reader.fat_stamp());
         if (hashing) {
             uint8_t digest[16];
             const char *why = hash.read(reader, file.remote_name().c_str(), run.operation, progress,
@@ -871,15 +876,8 @@ struct Transfer final : TransferSteps {
         }
         if (!batch.oximetry() && !file.root() &&
             (index + 1 == batch.header.count || strncmp(file.name, batch.files[index+1].name, 15))) {
-            Aerivue::Receipt receipt{v.identity, v.prior, v.prior};
-            for (unsigned j = index + 1; j; --j) {
-                const auto &other = batch.files[j - 1];
-                if (strncmp(other.name, file.name, 15)) break;
-                const auto bit = 1u << (other.version.index - RecordingFiles::RootCount);
-                receipt.present |= bit;
-                if (other.version.outcome == Outcome::Confirmed) receipt.sent |= bit;
-            }
-            if (receipt.sent != v.prior && !receipt.save(storage, account, file.name)) return fail("receipt_write");
+            Aerivue::Receipt receipt{};
+            if (!receipt.confirm(storage, account, batch, index)) return fail("receipt_write");
         }
         ++index;
         return Step::Next;

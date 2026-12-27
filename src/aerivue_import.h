@@ -37,6 +37,8 @@ struct File {
         Outcome outcome;
     } version;
     char name[41];
+    // Recomputed during the terminal read, including after a restart.
+    uint32_t stamp;
 
     bool root() const { return version.index < RecordingFiles::RootCount; }
     uint32_t length() const { return version.size - version.offset; }
@@ -82,12 +84,19 @@ struct Batch {
 struct Receipt {
     uint32_t identity;
     uint16_t present, sent;
+    uint32_t versions[RecordingFiles::PerSession]{};
 
     static uint32_t identity_of(const EdfCatalog::Entry &entry);
+    static uint32_t stamp(uint32_t size, uint32_t modified);
     bool complete() const { return present && present == sent; }
-    bool read(const Session &sd, const Account &account, const EdfCatalog::Entry &entry,
-              ExportRecords::SessionReceipts &rows);
+    const char *read(const Session &sd, const Account &account, const EdfCatalog::Entry &entry,
+                     ExportRecords::SessionReceipts &rows, SdStorage::Reader &observations);
+    bool confirm(const Session &sd, const Account &account, const Batch &batch, unsigned index);
     bool save(const Session &sd, const Account &account, const char *file) const;
+
+private:
+    bool load(const Session &sd, const Account &account, const char *prefix, uint32_t epoch,
+              ExportRecords::SessionReceipts *rows);
 };
 
 struct Refusal {

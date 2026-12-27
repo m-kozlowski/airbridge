@@ -3,6 +3,8 @@
 #if AB_STORAGE_HAS_SDCARD
 
 #include "aerivue_import.h"
+#include "crc.h"
+#include "edf_source_observations.h"
 #include "oxi_export.h"
 
 namespace Aerivue {
@@ -244,15 +246,66 @@ uint32_t Receipt::identity_of(const EdfCatalog::Entry &entry) {
     return entry.finalized_epoch;
 }
 
-bool Receipt::read(const Session &sd, const Account &account, const EdfCatalog::Entry &entry,
-                   ExportRecords::SessionReceipts &rows) {
-    const auto path = account.directory() + "/" + entry.file_prefix + ".done";
+uint32_t Receipt::stamp(uint32_t size, uint32_t modified) {
+    // Ten full FAT tuples plus the masks exceed the receipt payload.
+    const uint32_t fields[]{size, modified};
+    return crc32_ieee(reinterpret_cast<const uint8_t *>(fields), sizeof(fields));
+}
+
+bool Receipt::load(const Session &sd, const Account &account, const char *prefix, uint32_t epoch,
+                   ExportRecords::SessionReceipts *rows) {
+    static_assert(sizeof(Receipt) <= sizeof(Table::Row::data));
+    const auto path = account.directory() + "/" + std::string(prefix, 15) + ".done";
     size_t size = 0;
-    const auto state = rows.find(sd, path.c_str(), reinterpret_cast<uint8_t *>(this), sizeof(*this), size);
+    auto *bytes = reinterpret_cast<uint8_t *>(this);
+    const auto state = rows ? rows->find(sd, path.c_str(), bytes, sizeof(*this), size)
+                            : ExportRecords::read(sd, path.c_str(), bytes, sizeof(*this), size);
     if (state != State::Ready && state != State::Missing) return false;
-    if (state == State::Ready && size != sizeof(*this)) return false;
-    if (state == State::Missing || identity != identity_of(entry)) *this = {identity_of(entry), 0, 0};
+    if (state == State::Missing || size != sizeof(*this) || identity != epoch) *this = {epoch, 0, 0};
     return true;
+}
+
+const char *Receipt::read(const Session &sd, const Account &account, const EdfCatalog::Entry &entry,
+                          ExportRecords::SessionReceipts &rows, SdStorage::Reader &observations) {
+    if (!load(sd, account, entry.file_prefix, identity_of(entry), &rows)) return "receipt_read";
+    if (!sent) return nullptr;
+
+    EdfCatalog::Sources::Observation files{};
+    if (!EdfCatalog::Sources::file_versions(sd, entry, observations, files)) {
+        const auto day = strtoul(entry.therapy_day, nullptr, 10);
+        return EdfCatalog::Sources::ready(day) || EdfCatalog::Sources::failed()
+            ? "source_inventory_read" : "catalog_not_ready";
+    }
+    present = 0;
+    for (unsigned i = 0; i < RecordingFiles::PerSession; ++i) {
+        // The audit lists EDFs then sidecars. The upload alternates them.
+        const auto source = i / 2 + (i % 2) * EdfCatalog::SESSION_FILE_COUNT;
+        const auto bit = 1u << i;
+        const bool exists = files.present & (1u << source);
+        if (exists || !(i % 2)) present |= bit;
+        if (!exists || versions[i] != stamp(files.sizes[source], files.modified[source])) sent &= ~bit;
+    }
+    return nullptr;
+}
+
+bool Receipt::confirm(const Session &sd, const Account &account, const Batch &batch, unsigned index) {
+    const auto &last = batch.files[index];
+    const auto &v = last.version;
+    *this = {v.identity, 0, 0};
+    if (v.prior && !load(sd, account, last.name, v.identity, nullptr)) return false;
+    sent &= v.prior;
+    present = sent;
+    for (unsigned j = index + 1; j; --j) {
+        const auto &file = batch.files[j - 1];
+        if (strncmp(file.name, last.name, 15)) break;
+        const auto ordinal = file.version.index - RecordingFiles::RootCount;
+        present |= 1u << ordinal;
+        if (file.version.outcome == Outcome::Confirmed) {
+            versions[ordinal] = file.stamp;
+            sent |= 1u << ordinal;
+        }
+    }
+    return sent == v.prior || save(sd, account, last.name);
 }
 
 bool Receipt::save(const Session &sd, const Account &account, const char *file) const {

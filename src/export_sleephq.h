@@ -40,7 +40,7 @@ struct SleepHqInventory : MonthlyTarget {
     void release() override;
     bool configure() override;
 
-    Receipt inspect(const EdfCatalog::Entry &entry) override;
+    Receipt inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &) override;
 
     bool count_root_months(LocalBudget &budget);
     void finish(RunContext &run, int &identification_crc) override;

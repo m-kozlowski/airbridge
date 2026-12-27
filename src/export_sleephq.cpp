@@ -613,7 +613,7 @@ bool SleepHqInventory::configure() {
     return true;
 }
 
-Receipt SleepHqInventory::inspect(const EdfCatalog::Entry &entry) {
+Receipt SleepHqInventory::inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &) {
     bool incomplete = false;
     SleepHqSync::PendingFiles files{};
     total.known = SleepHqSync::pending_receipts(storage, {engine.id, account}, entry, files, incomplete,

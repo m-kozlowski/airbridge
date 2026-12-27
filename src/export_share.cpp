@@ -997,7 +997,7 @@ bool ShareInventory::configure() {
     return true;
 }
 
-Receipt ShareInventory::inspect(const EdfCatalog::Entry &entry) {
+Receipt ShareInventory::inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &) {
     return state_marker_exists({engine.id, account}, entry, &monthly_rows()) ? Receipt::Complete : Receipt::Recording;
 }
 

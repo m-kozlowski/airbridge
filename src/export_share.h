@@ -80,7 +80,7 @@ struct ShareInventory : MonthlyTarget {
 
     bool configure() override;
 
-    Receipt inspect(const EdfCatalog::Entry &entry) override;
+    Receipt inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &) override;
 
     void invalidate_files() override;
     bool roots(RunContext &run, int &identification_crc);

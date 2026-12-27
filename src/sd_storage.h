@@ -396,11 +396,14 @@ public:
     uint64_t position() const { return offset_; }
     uint64_t size() const { return size_; }
     int64_t modified() const { return modified_; }
+    // Same packed directory timestamp as the DATALOG audit, independent of TZ.
+    uint32_t fat_stamp() const { return fat_stamp_; }
     explicit operator bool() const { return handle_ != 0; }
 
 private:
     Session session_;
     uint32_t handle_ = 0;
+    uint32_t fat_stamp_ = 0;
     uint64_t size_ = 0;
     int64_t modified_ = 0;
     uint64_t offset_ = 0;

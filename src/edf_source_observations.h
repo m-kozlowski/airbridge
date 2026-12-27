@@ -77,6 +77,9 @@ inline bool retains_prefix(uint32_t version, size_t count) {
 }
 bool sidecar_count(const SdStorage::Session &session, uint32_t index, const Entry &entry,
                    SdStorage::Reader &reader, uint8_t &count);
+// All ten directory entries, including sidecars unsuitable as CRC proof.
+bool file_versions(const SdStorage::Session &session, const Entry &entry,
+                   SdStorage::Reader &reader, Observation &out);
 bool read(const SdStorage::Session &session, uint32_t index,
           const Entry &entry, Key &key, SdStorage::Reader *shared = nullptr, uint32_t date = 0,
           bool *absent = nullptr);

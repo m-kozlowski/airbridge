@@ -371,11 +371,17 @@ struct PackedMonth {
         return reinterpret_cast<const char *>(tail(offset));
     }
 
-    // The marker needs its 15-byte prefix, the journal just its 8-byte
-    // date. Unknown spellings must fall back to a full-key lookup on SD.
-    static std::string_view packed_key(const char *key) {
-        if constexpr (SessionKeys) return session_key(key, strlen(key));
-        return key;
+    // A session keeps all seven digit pairs, a day journal only four.
+    // Encode 00..99 as 1..100 so strcmp still sees the entire key.
+    static std::string_view packed_key(const char *key, char (&pairs)[7]) {
+        if constexpr (!SessionKeys) return key;
+        const auto digits = session_key(key, strlen(key));
+        size_t used = 0;
+        for (size_t i = 0; i < digits.size(); i += 2) {
+            if (digits[i] == '_') ++i;
+            pairs[used++] = char(1 + 10 * (digits[i] - '0') + (digits[i + 1] - '0'));
+        }
+        return {pairs, used};
     }
 
     void reserve(unsigned bank_size, size_t limit) {
@@ -389,7 +395,8 @@ struct PackedMonth {
 
     void add(const Table::Row &row, unsigned bank_size, size_t limit) {
         if (overflow || row.key[0] == '!' || strchr(row.key, '#')) return; // Proofs and diagnostics.
-        const auto key = packed_key(row.key);
+        char pairs[7];
+        const auto key = packed_key(row.key, pairs);
         const auto length = key.size() + 1;
         if (key.empty() || length > KeyBytes || row.size > MaxPayload) {
             overflow = true;
@@ -457,7 +464,8 @@ struct PackedMonth {
     State find(const char *key, uint8_t *out, size_t limit, size_t &size) {
         if (!count) return State::Missing;
         const auto end = rows.get() + count;
-        const auto wanted = packed_key(key);
+        char pairs[7];
+        const auto wanted = packed_key(key, pairs);
         const auto *r = std::lower_bound(rows.get(), end, wanted, [this](Record item, std::string_view key) {
             return name(item) < key;
         });
@@ -478,7 +486,7 @@ class SessionReceipts {
     static constexpr unsigned MaxPayload = 64;
     static constexpr unsigned Accounts = std::max(2u, unsigned(ExportSync::receipt_columns.count));
     static constexpr size_t SlotBytes = 86 * 1024 / (2 * Accounts);
-    using Month = PackedMonth<16, MaxPayload, SlotBytes, 64, true>;
+    using Month = PackedMonth<8, MaxPayload, SlotBytes, 64, true>;
     Month slots[2];
     uint8_t latest = 0, previous = 0;
     uint32_t mount = 0, revision = 0, serial = 0;

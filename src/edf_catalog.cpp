@@ -139,8 +139,10 @@ static bool decode_entry(const uint8_t *data, uint16_t stride, Entry &entry) {
 
 // The caller holds the catalog mutex; this accessor never loads or touches SD.
 static bool metadata_entry(uint32_t index, Entry &entry) {
-    return index < status.entries &&
-        decode_entry(entries + size_t(index) * entry_stride, entry_stride, entry);
+    if (index >= status.entries ||
+        !decode_entry(entries + size_t(index) * entry_stride, entry_stride, entry)) return false;
+    entry.ordinal = index;
+    return true;
 }
 
 static bool read_header(fs::File &file, Header &header) {
@@ -674,7 +676,7 @@ Lookup lookup(const char *file_prefix, Entry *entry, uint32_t *index) {
             const auto *bytes = entries + size_t(i) * entry_stride;
             if (!memcmp(bytes + 8, file_prefix, 15)) {
                 if (index) *index = i;
-                result = !entry || decode_entry(bytes, entry_stride, *entry)
+                result = !entry || metadata_entry(i, *entry)
                     ? Lookup::Found : Lookup::Unavailable;
                 break;
             }
@@ -764,7 +766,7 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index
                     continue;
                 }
                 Entry entry;
-                if (!decode_entry(bytes, entry_stride, entry)) return false;
+                if (!metadata_entry(i, entry)) return false;
                 if (count == capacity) {
                     const uint32_t next = capacity ? capacity * 2 : 4;
                     void *grown = aircannect::Memory::realloc_large(

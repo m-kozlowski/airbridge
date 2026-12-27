@@ -21,6 +21,8 @@ struct Entry {
     char therapy_day[9];
     char file_prefix[16];
     uint8_t flags;
+    // Position in this catalog snapshot only. Never encoded on the card.
+    uint16_t ordinal;
     uint32_t finalized_epoch;
     uint32_t str_digest;
     WiFiSetup::WallTime esp_start;

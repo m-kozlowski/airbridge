@@ -2734,7 +2734,7 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
             }
             slot->directory = cursor;
             handle_ = retain_file(*slot, {}, session.generation_);
-            size_ = modified_ = 0;
+            size_ = modified_ = fat_stamp_ = 0;
             return true;
         }
         char native[258];
@@ -2748,10 +2748,11 @@ bool Reader::open(const Session &session, const char *path, bool directory, bool
             delete input;
             return false;
         }
-        modified_ = 0;
+        modified_ = fat_stamp_ = 0;
         if (read_modified) {
             FILINFO info{};
             if (f_stat(native, &info) != FR_OK) { f_close(input); delete input; return false; }
+            fat_stamp_ = uint32_t(info.fdate) << 16 | info.ftime;
             modified_ = fat_modified(info.fdate, info.ftime);
         }
         size_ = f_size(input);

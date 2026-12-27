@@ -535,6 +535,19 @@ static bool read_row(const SdStorage::Session &session, uint32_t index, const En
     return matches(row, entry) && ready(date) && version == revision();
 }
 
+bool file_versions(const SdStorage::Session &session, const Entry &entry,
+                   SdStorage::Reader &reader, Observation &out) {
+    uint8_t row[ROW] = {};
+    if (!read_row(session, entry.ordinal, entry, row, reader, strtoul(entry.therapy_day, nullptr, 10), nullptr))
+        return false;
+    out.present = SdStorage::get_le16(row + 24);
+    for (size_t i = 0; i < std::size(out.sizes); ++i) {
+        out.sizes[i] = SdStorage::get_le32(row + 28 + i * 8);
+        out.modified[i] = SdStorage::get_le32(row + 32 + i * 8);
+    }
+    return true;
+}
+
 bool sidecar_count(const SdStorage::Session &session, uint32_t index, const Entry &entry,
                    SdStorage::Reader &reader, uint8_t &count) {
     uint8_t row[ROW] = {};
@@ -628,6 +641,7 @@ void str_committed(uint16_t) {}
 uint32_t append_dates(uint32_t, size_t, uint32_t, EdfDaySet &) { return 0; }
 uint32_t retained_prefix(uint32_t) { return 0; }
 bool sidecar_count(const SdStorage::Session &, uint32_t, const Entry &, SdStorage::Reader &, uint8_t &) { return false; }
+bool file_versions(const SdStorage::Session &, const Entry &, SdStorage::Reader &, Observation &) { return false; }
 bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &, SdStorage::Reader *, uint32_t, bool *) { return false; }
 }
 #endif

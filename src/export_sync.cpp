@@ -759,7 +759,8 @@ void CatalogTarget::publish() {
 }
 
 void MonthlyTarget::restore(uint32_t index) {
-    if (index < proof.span.end ||
+    // ready.chk covers the catalog and receipts, not changes inside DATALOG.
+    if (file_versions || index < proof.span.end ||
         !proof.inspect(storage, engine.id, account, index, total.catalog_generation, &monthly_rows()) ||
         proof.span.end > backlog_entry_count) return;
     for (auto i = index; i < proof.span.end; ++i) set(i, Receipt::Complete);
@@ -809,6 +810,9 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
         if (target->invalidate) {
             for (uint32_t i = 0; i < backlog_entry_count; ++i) target->set(i, Receipt::Unknown);
         } else {
+            if (target->file_versions) {
+                for (uint32_t i = keep_counts; i < backlog_entry_count; ++i) target->set(i, Receipt::Unknown);
+            }
             months_changed |= target->changes.months.any();
         }
     }
@@ -854,7 +858,7 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
         // A partial import needs the destination's per-file mask again.
         // The shared four-bit file count describes all files on the card.
         if (receipt == Receipt::Unknown || receipt == Receipt::Partial) {
-            receipt = entry.recording_ready() ? target->inspect(entry) : Receipt::Waiting;
+            receipt = entry.recording_ready() ? target->inspect(entry, observations) : Receipt::Waiting;
             target->set(index, receipt);
         }
         // Keep the actual receipt so the shared file can return without

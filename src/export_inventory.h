@@ -21,15 +21,15 @@ struct CatalogTarget {
     Backlog total{};
     uint32_t supplement_files = 0, uploads = 0;
     ExportRecords::ChangedMonths &changes;
-    const bool journal_dates;
+    const bool journal_dates, file_versions;
     bool invalidate = false, requested = false, reuse_supplement = false;
     bool recordings_ready = false;
 
-    explicit CatalogTarget(Engine id)
+    explicit CatalogTarget(Engine id, bool track_versions = false)
         : engine(*engine_adapter(id)), changes(ExportRecords::changes_for(id)),
-          journal_dates(destination_keys[unsigned(id)].therapy_dates) {}
+          journal_dates(destination_keys[unsigned(id)].therapy_dates), file_versions(track_versions) {}
     virtual bool configure() = 0;
-    virtual Receipt inspect(const EdfCatalog::Entry &) = 0;
+    virtual Receipt inspect(const EdfCatalog::Entry &, SdStorage::Reader &observations) = 0;
     virtual void finish(RunContext &, int &) {}
     virtual void restore(uint32_t) {}
     virtual void seal(uint32_t, bool) {}

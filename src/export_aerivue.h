@@ -50,12 +50,12 @@ struct AerivueInventory final : MonthlyTarget {
     std::variant<Rows, Batches, Roots, OxiExport::Plan::Cursor> work;
     AerivueSelection selection;
     uint32_t date_index = 0, deadline = 0;
-    AerivueInventory() : MonthlyTarget(Engine::Aerivue) {}
+    AerivueInventory() : MonthlyTarget(Engine::Aerivue, true) {}
 
     Rows &monthly_rows() override { return std::get<Rows>(work); }
     void release() override;
     bool configure() override;
-    Receipt inspect(const EdfCatalog::Entry &entry) override;
+    Receipt inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &observations) override;
     void finish(RunContext &run, int &identification_crc) override;
     uint32_t next_supplement() const override { return deadline; }
 
