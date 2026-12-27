@@ -412,10 +412,7 @@ Step TokenTransfer::checkpoint(Work phase) {
 
 Step TokenTransfer::start_plan() {
     if (scope == SyncScope::Supplement) return next(Work::Oximetry);
-    if (scope == SyncScope::Recording) {
-        if (!profile.day(request.entry, date)) return fail("invalid_import_day");
-        return next(Work::Day);
-    }
+    if (scope == SyncScope::Recording) return next(Work::Day);
     remaining = catalog.entries;
     return next(Work::Catalog);
 }
@@ -428,7 +425,6 @@ Step TokenTransfer::recover() {
     if (batch.header.phase == Batch::Phase::Preparing) batch = {};
     if (!batch.header.count) return start_plan();
     // Only idle or explicit sync can resume an unrelated import.
-    if (scope == SyncScope::Recording && !profile.day(request.entry, date)) return fail("invalid_import_day");
     unrelated = (scope == SyncScope::Recording &&
                  (batch.oximetry() || strcmp(batch.header.day, date))) ||
                 (scope == SyncScope::Supplement && !batch.oximetry());
@@ -1057,7 +1053,8 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
     retry.supplement = request.scope() == SyncScope::Supplement;
     retry.window = request.window;
     retry.selecting = retry.deferred = false;
-    copy_text(retry.therapy_day, sizeof(retry.therapy_day), request.entry.therapy_day);
+    // A retry carries only the date. Resolve the noon prefix while we still have it.
+    const bool valid_day = profile.day(request.entry, retry.therapy_day);
     set_import_retry(profile.state);
     auto &status = profile.state.status;
     portENTER_CRITICAL(&profile.state.mux);
@@ -1067,6 +1064,7 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
     engine_adapter(profile.id)->set_state(State::Working);
 
     const char *error = transfer ? snapshot_key(profile, transfer->key, run.config_revision) : "allocation_failed";
+    if (!valid_day) error = "invalid_import_day";
     if (!error && !aircannect::TlsMemory::status().installed) error = "tls_allocator_install";
     if (!error) {
         EdfCatalog::get_status(transfer->catalog);
@@ -1078,6 +1076,7 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
         failed(profile, error);
         return false;
     }
+    memcpy(transfer->date, retry.therapy_day, sizeof(transfer->date));
     if (profile.state.verified && profile.state.verified_revision == run.config_revision) {
         transfer->account = profile.state.account;
         transfer->work = TokenTransfer::Work::Recover;
