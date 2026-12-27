@@ -4,31 +4,11 @@
 #include "aerivue_client.h"
 
 #include <ArduinoJson.h>
-#include <mbedtls/sha256.h>
 #include <string_view>
 #include <strings.h>
 
-#include "hex_util.h"
-
 namespace aircannect {
 namespace {
-
-bool parse(ExportHttpClient &http, const ExportHttpResponse &response, JsonDocument &document,
-           int expected, const char *error) {
-    if (response.status == expected) {
-        const auto result = deserializeJson(document, response.body.c_str(), response.body.length());
-        if (!result) return true;
-        if (result == DeserializationError::NoMemory) error = "response_alloc_failed";
-    }
-    http.set_error(error);
-    return false;
-}
-
-struct JsonReply {
-    ExportHttpResponse response;
-    JsonAllocator allocator{false};
-    JsonDocument document{&allocator};
-};
 
 bool matches_path(const ExportUpload &file, JsonString path) {
     if (!path) return false;
@@ -44,18 +24,6 @@ bool matches_path(const ExportUpload &file, JsonString path) {
 }
 
 }  // namespace
-
-bool AerivueImportId::assign(const char *value, size_t length) {
-    if (!value || length != sizeof(text) - 1) return false;
-    for (size_t i = 0; i < length; ++i) {
-        const bool dash = i == 8 || i == 13 || i == 18 || i == 23;
-        if (dash ? value[i] != '-' : hex_nibble(value[i]) < 0) return false;
-    }
-
-    memcpy(text, value, length);
-    text[length] = 0;
-    return true;
-}
 
 AerivueImportResult::Verdict AerivueImportResult::verdict(
     bool stored, const char *recording, const char *&reason) const {
@@ -90,7 +58,7 @@ AerivueImportResult::Verdict AerivueImportResult::verdict(
     return Verdict::Retry;
 }
 
-bool AerivueClient::check_account(const char *key, AerivueAccount &account,
+bool AerivueClient::check_account(const char *key, ExportAccount &account,
                                   const BackgroundOperationControl *operation) {
     account = {};
     if (!key || !*key) {
@@ -98,9 +66,9 @@ bool AerivueClient::check_account(const char *key, AerivueAccount &account,
         return false;
     }
 
-    JsonReply reply;
+    ExportJsonReply reply;
     if (!http_.request("GET", "/api/v1/me", nullptr, nullptr, key, reply.response, operation) ||
-        !parse(http_, reply.response, reply.document, 200, "invalid_account")) return false;
+        !reply.parse(http_, 200, "invalid_account")) return false;
 
     const JsonString email = reply.document["account"]["email"].as<JsonString>();
     if (!email.size()) {
@@ -108,19 +76,18 @@ bool AerivueClient::check_account(const char *key, AerivueAccount &account,
         return false;
     }
 
-    if (mbedtls_sha256(reinterpret_cast<const uint8_t *>(email.c_str()),
-                       email.size(), account.fingerprint.data(), 0) != 0) {
+    if (!account.assign(email.c_str(), email.size())) {
         http_.set_error("account_hash_failed");
         return false;
     }
     return true;
 }
 
-bool AerivueClient::create(const char *key, AerivueImportId &id,
+bool AerivueClient::create(const char *key, ExportUuid &id,
                            const BackgroundOperationControl &operation) {
-    JsonReply reply;
+    ExportJsonReply reply;
     if (!http_.request("POST", "/api/v1/imports", nullptr, nullptr, key, reply.response, &operation) ||
-        !parse(http_, reply.response, reply.document, 201, "invalid_import_id")) return false;
+        !reply.parse(http_, 201, "invalid_import_id")) return false;
 
     const auto value = reply.document["id"].as<JsonString>();
     if (id.assign(value.c_str(), value.size())) return true;
@@ -129,11 +96,11 @@ bool AerivueClient::create(const char *key, AerivueImportId &id,
     return false;
 }
 
-bool AerivueClient::upload(const char *key, const AerivueImportId &id,
+bool AerivueClient::upload(const char *key, const ExportUuid &id,
                            const ExportUpload &request, const char *&rejection) {
     char path[64];
     snprintf(path, sizeof(path), "/api/v1/imports/%s/files", id.text);
-    JsonReply reply;
+    ExportJsonReply reply;
     ExportUploadResult upload;
     rejection = nullptr;
 
@@ -143,7 +110,7 @@ bool AerivueClient::upload(const char *key, const AerivueImportId &id,
         return true;
     }
 
-    if (!parse(http_, reply.response, reply.document, 201, "invalid_file_reply")) return false;
+    if (!reply.parse(http_, 201, "invalid_file_reply")) return false;
     const auto &doc = reply.document;
     if (!doc["stored"].is<bool>() || !doc["bytes"].is<uint64_t>() ||
         doc["bytes"].as<uint64_t>() != upload.bytes ||
@@ -156,7 +123,7 @@ bool AerivueClient::upload(const char *key, const AerivueImportId &id,
     return true;
 }
 
-bool AerivueClient::process(const char *key, const AerivueImportId &id,
+bool AerivueClient::process(const char *key, const ExportUuid &id,
                             const BackgroundOperationControl &operation) {
     char path[64];
     snprintf(path, sizeof(path), "/api/v1/imports/%s/process", id.text);
@@ -168,7 +135,7 @@ bool AerivueClient::process(const char *key, const AerivueImportId &id,
     return false;
 }
 
-bool AerivueClient::status(const char *key, const AerivueImportId &id,
+bool AerivueClient::status(const char *key, const ExportUuid &id,
                            AerivueImportResult &result, const BackgroundOperationControl &operation) {
     char path[64];
     snprintf(path, sizeof(path), "/api/v1/imports/%s", id.text);
@@ -180,7 +147,7 @@ bool AerivueClient::status(const char *key, const AerivueImportId &id,
         return true;
     }
 
-    if (!parse(http_, response, result.document, 200, "invalid_import_reply")) return false;
+    if (!ExportJsonReply::parse(http_, response, result.document, 200, "invalid_import_reply")) return false;
     const auto status = result.document["status"];
     if (status == "receiving") result.state = State::Receiving;
     else if (status == "importing") result.state = State::Importing;

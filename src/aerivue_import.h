@@ -15,7 +15,7 @@ using RecordingFiles = ExportSync::RecordingFiles;
 struct Account {
     // All destinations use an eight-hex-digit directory. Check the full
     // account fingerprint before consulting anything in that directory.
-    aircannect::AerivueAccount owner;
+    aircannect::ExportAccount owner;
     uint32_t declined = 0;
     uint32_t key() const { return SdStorage::get_le32(owner.fingerprint.data()); }
     std::string directory() const;
@@ -66,7 +66,7 @@ struct Batch {
         char day[9], source[33];
         uint8_t reasons;
     } header{};
-    aircannect::AerivueImportId id{};
+    aircannect::ExportUuid id{};
     using Free = decltype(&aircannect::Memory::free);
     std::unique_ptr<File[], Free> files{nullptr, aircannect::Memory::free};
     std::unique_ptr<Reason[], Free> reasons{nullptr, aircannect::Memory::free};

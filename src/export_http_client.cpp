@@ -33,7 +33,7 @@ static constexpr size_t UPLOAD_CHUNK = 16 * 1024;
 static constexpr uint32_t UPLOAD_PROGRESS_INTERVAL_MS = 60000;
 static constexpr size_t RESPONSE_BODY_INITIAL_RESERVE = 512;
 
-// Both services use a chain rooted at Google Trust Services Root R4.
+// The export services use a chain rooted at Google Trust Services Root R4.
 static const char *TRUST_ANCHOR_GTS_ROOT_R4_CA =
     "-----BEGIN CERTIFICATE-----\n"
     "MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD\n"
@@ -278,6 +278,8 @@ bool ExportHttpClient::open_request(
         esp_http_client_set_header(client_, "Connection", "keep-alive") == ESP_OK &&
         esp_http_client_set_header(client_, "Content-Type",
             content_type ? content_type : "application/json") == ESP_OK &&
+        (!version_header_ ||
+         esp_http_client_set_header(client_, version_header_, version_) == ESP_OK) &&
         (auth_header == ESP_OK ||
          (!authorization.length() && auth_header == ESP_ERR_NOT_FOUND));
 
@@ -362,7 +364,7 @@ bool ExportHttpClient::write_bytes(
 bool ExportHttpClient::append_body(ExportHttpResponse &out,
                                    const char *data,
                                    size_t len) {
-    if (out.body.length() + len > ResponseLimit) {
+    if (out.body.length() + len > out.limit) {
         set_error("response_too_large");
         return false;
     }
@@ -445,7 +447,7 @@ bool ExportHttpClient::read_response(ExportHttpResponse &out,
     const bool successful_status = out.status >= 200 && out.status < 300;
     const bool buffer_body = body_callback == nullptr;
     const bool body_too_large =
-        static_cast<uint64_t>(content_length) > ResponseLimit;
+        static_cast<uint64_t>(content_length) > out.limit;
 
     if (buffer_body &&
         (body_too_large ||
@@ -520,23 +522,29 @@ struct FileForm {
     char type[64], head[512];
     int length;
 
-    // Without a file part, the hash immediately follows the path.
     template<size_t N>
-    bool prepare(const ExportUpload &file, char (&boundary)[N], bool with_file) {
+    void start(char (&boundary)[N]) {
         snprintf(boundary, N, "----AirBridge%08lx", static_cast<unsigned long>(millis()));
-        const int n = snprintf(type, sizeof(type), "multipart/form-data; boundary=%s", boundary);
-        if (n <= 0 || size_t(n) >= sizeof(type)) return false;
-        const int fields = snprintf(head, sizeof(head),
-            "--%s\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n%s"
-            "\r\n--%s\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n%s",
-            boundary, file.name, boundary, file.path);
-        if (fields <= 0 || size_t(fields) >= sizeof(head)) return false;
+        snprintf(type, sizeof(type), "multipart/form-data; boundary=%s", boundary);
+    }
+
+    bool prepare(const ExportUpload &file, const char *boundary, bool metadata, bool first,
+                 bool attach = false) {
+        int fields = 0;
+        if (metadata) {
+            fields = snprintf(head, sizeof(head),
+                "--%s\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n%s"
+                "\r\n--%s\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n%s",
+                boundary, file.name, boundary, file.path);
+            if (fields <= 0 || size_t(fields) >= sizeof(head)) return false;
+        }
         const auto room = sizeof(head) - fields;
-        const int last = with_file
-            ? snprintf(head + fields, room,
-                "\r\n--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
-                "Content-Type: application/octet-stream\r\n\r\n", boundary, file.name)
-            : snprintf(head + fields, room, hash_part, boundary, file.content_hash, boundary);
+        const int last = attach
+            ? snprintf(head + fields, room, hash_part, boundary, file.content_hash, boundary)
+            : snprintf(head + fields, room,
+                "%s--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+                "Content-Type: application/octet-stream\r\n\r\n",
+                first && !metadata ? "" : "\r\n", boundary, metadata ? "file" : "files", file.name);
         if (last <= 0 || size_t(last) >= room) return false;
         length = fields + last;
         return true;
@@ -548,76 +556,134 @@ bool ExportHttpClient::attach_hash(const char *api_path, const char *bearer,
                                    const ExportUpload &file, ExportHttpResponse &response) {
     FileForm form;
     char boundary[sizeof(upload_.boundary)];
+    form.start(boundary);
     if (!file.name || !file.path || !file.content_hash || strlen(file.content_hash) != 32 ||
-        !form.prepare(file, boundary, false)) {
+        !form.prepare(file, boundary, true, true, true)) {
         set_error("bad_attach_request");
         return false;
     }
     return request("POST", api_path, form.head, form.type, bearer, response, file.operation);
 }
 
-bool ExportHttpClient::open_upload(const char *api_path, const char *bearer,
-                                   const ExportUpload &request) {
-    FileForm form;
-    auto &boundary = upload_.boundary;
-    const int tail = form.prepare(request, boundary, true)
-        ? snprintf(nullptr, 0, hash_part, boundary, "", boundary) : -1;
-    if (tail < 0) {
-        set_error("multipart_size_failed");
-        return false;
-    }
-    const uint64_t length = request.size + form.length + tail + 32;
-    if (!open_request("POST", api_path, form.type, bearer, length, request.operation)) return false;
-    if (!write_all(form.head, form.length, request.operation)) {
-        disconnect();
-        return false;
-    }
-
-    upload_.started = millis();
-    upload_.next_log = upload_.started + UPLOAD_PROGRESS_INTERVAL_MS;
-    upload_.sent = 0;
-    upload_.size = request.size;
-    copy_cstr(upload_.route, sizeof(upload_.route), api_path);
-    copy_cstr(upload_.name, sizeof(upload_.name), request.name);
-    copy_cstr(upload_.path, sizeof(upload_.path), request.path);
-    copy_cstr(upload_.hash, sizeof(upload_.hash), request.content_hash ? request.content_hash : "");
-    esp_rom_md5_init(&upload_.md5);
-    return true;
-}
-
 bool ExportHttpClient::upload_file(const char *api_path, const char *bearer,
                                    const ExportUpload &request, ExportUploadResult &out,
                                    ExportHttpResponse &response) {
-    out = ExportUploadResult{};
+    const ExportUploadFiles files{1, const_cast<ExportUpload *>(&request),
+        [](void *ctx, unsigned, ExportUpload &part) {
+            part = *static_cast<const ExportUpload *>(ctx);
+            return true;
+        }, {}};
+    return multipart(api_path, bearer, files, request.operation, true, out, response);
+}
+
+bool ExportHttpClient::upload_files(const char *api_path, const char *bearer, const ExportUploadFiles &files,
+                                    const BackgroundOperationControl &operation, ExportUploadResult &out,
+                                    ExportHttpResponse &response) {
+    return multipart(api_path, bearer, files, &operation, false, out, response);
+}
+
+bool ExportHttpClient::multipart(const char *api_path, const char *bearer, const ExportUploadFiles &files,
+                                 const BackgroundOperationControl *operation, bool metadata,
+                                 ExportUploadResult &out, ExportHttpResponse &response) {
+    out = {};
     response.status = 0;
     response.body.clear();
     set_error("");
-
-    const char *hash = request.content_hash ? request.content_hash : "";
-    if (!api_path || !api_path[0] || !request.name || !request.name[0] ||
-        !request.path || !request.read || strlen(api_path) >= sizeof(upload_.route) ||
-        strlen(request.name) >= sizeof(upload_.name) || strlen(request.path) >= sizeof(upload_.path) ||
-        (*hash && strlen(hash) != 32)) {
+    auto &u = upload_;
+    const auto invalid = [&](const char *why) {
         if (upload_active()) disconnect();
-        set_error("bad_upload_request");
+        set_error(why);
+        return false;
+    };
+    if (!api_path || !*api_path || strlen(api_path) >= sizeof(u.route) || !files.count ||
+        files.count > 1000 || !files.describe) return invalid("bad_upload_request");
+
+    FileForm form;
+    ExportUpload part;
+    const auto describe = [&](unsigned i) {
+        part = {};
+        if (!files.describe(files.ctx, i, part) || !part.name || !*part.name ||
+            strpbrk(part.name, "\r\n\"") || strlen(part.name) >= sizeof(u.name) || !part.read)
+            return false;
+        part.operation = operation;
+        if (!metadata) return true;
+        return part.path && strlen(part.path) < sizeof(u.path) &&
+               (!part.content_hash || !*part.content_hash || strlen(part.content_hash) == 32);
+    };
+    if (upload_active()) {
+        if (strcmp(u.route, api_path) || u.metadata != metadata || u.count != files.count ||
+            (!metadata && memcmp(u.hash, files.selection.data(), files.selection.size())) ||
+            !describe(u.index) || !part.offset || u.size != part.size || strcmp(u.name, part.name) ||
+            (metadata && (strcmp(u.path, part.path) || strcmp(u.hash, part.content_hash ? part.content_hash : ""))))
+            disconnect();
+    }
+
+    constexpr char end[] = "\r\n--%s--\r\n";
+    bool continuing = upload_active();
+    if (!continuing) {
+        form.start(u.boundary);
+        const int tail = metadata ? snprintf(nullptr, 0, hash_part, u.boundary, "", u.boundary) + 32
+                                  : snprintf(nullptr, 0, end, u.boundary);
+        uint64_t length = tail;
+        for (unsigned i = 0; i < files.count; ++i) {
+            if (!describe(i) || !form.prepare(part, u.boundary, metadata, !i)) return invalid("bad_upload_request");
+            if (part.size > INT_MAX || (length += form.length + part.size) > INT_MAX)
+                return invalid("request_too_large");
+        }
+        if (!open_request("POST", api_path, form.type, bearer, length, operation)) return false;
+        copy_cstr(u.route, sizeof(u.route), api_path);
+        u.started = millis();
+        u.next_log = u.started + UPLOAD_PROGRESS_INTERVAL_MS;
+        u.index = 0;
+        u.completed = 0;
+        u.count = files.count;
+        u.metadata = metadata;
+        if (metadata) {
+            copy_cstr(u.path, sizeof(u.path), part.path);
+            copy_cstr(u.hash, sizeof(u.hash), part.content_hash ? part.content_hash : "");
+            esp_rom_md5_init(&u.md5);
+        } else memcpy(u.hash, files.selection.data(), files.selection.size());
+    }
+    operation_ = operation;
+    for (; u.index < files.count; ++u.index) {
+        if (!continuing) {
+            if (!describe(u.index) || !form.prepare(part, u.boundary, metadata, !u.index))
+                return invalid("bad_upload_request");
+            if (!write_all(form.head, form.length, operation)) {
+                disconnect();
+                return false;
+            }
+            u.sent = 0;
+            u.size = part.size;
+            copy_cstr(u.name, sizeof(u.name), part.name);
+        }
+        continuing = false;
+        if (part.offset) *part.offset = u.sent;
+        if (!write_part(part, out, metadata)) return false;
+        u.completed += u.sent;
+    }
+    out.bytes = u.completed;
+    u.route[0] = 0;
+    const int len = metadata ? snprintf(form.head, sizeof(form.head), hash_part, u.boundary, out.content_hash, u.boundary)
+                             : snprintf(form.head, sizeof(form.head), end, u.boundary);
+    if (len <= 0 || size_t(len) >= sizeof(form.head) || !write_all(form.head, len, operation)) {
+        disconnect();
         return false;
     }
-    if (request.size > INT_MAX) {
-        if (upload_active()) disconnect();
-        set_error("request_too_large");
-        return false;
+    const bool ok = read_response(response, nullptr, nullptr, operation);
+    const auto elapsed = millis() - u.started;
+    if (ok && elapsed >= UPLOAD_PROGRESS_INTERVAL_MS) {
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] upload complete file=%s bytes=%llu elapsed_ms=%lu\n",
+                  tag_, u.name, static_cast<unsigned long long>(out.bytes), static_cast<unsigned long>(elapsed));
     }
+    return ok;
+}
 
-    if (upload_active() && (!request.offset || strcmp(upload_.route, api_path) ||
-        upload_.size != request.size || strcmp(upload_.name, request.name) ||
-        strcmp(upload_.path, request.path) || strcmp(upload_.hash, hash))) disconnect();
-    if (!upload_active() && !open_upload(api_path, bearer, request)) return false;
-    operation_ = request.operation;
-    if (request.offset) *request.offset = upload_.sent;
-    const bool hash_precomputed = *hash != 0;
+bool ExportHttpClient::write_part(const ExportUpload &request, ExportUploadResult &out, bool metadata) {
+    const bool hash_precomputed = !metadata || (request.content_hash && *request.content_hash);
     // Keep the smaller oximetry working set while its catalog is open.
     size_t block = std::min<uint64_t>(request.size ? request.size : 1,
-        hash_precomputed ? UPLOAD_CHUNK : WRITE_CHUNK);
+        metadata && hash_precomputed ? UPLOAD_CHUNK : WRITE_CHUNK);
     auto *buffer = static_cast<uint8_t *>(Memory::alloc_large(block, false));
     if (!buffer && block > WRITE_CHUNK) {
         block = WRITE_CHUNK;
@@ -678,6 +744,7 @@ bool ExportHttpClient::upload_file(const char *api_path, const char *bearer,
         return false;
     }
 
+    if (!metadata) return true;
     if (hash_precomputed) {
         copy_cstr(out.content_hash, sizeof(out.content_hash),
                   request.content_hash);
@@ -691,27 +758,7 @@ bool ExportHttpClient::upload_file(const char *api_path, const char *bearer,
                          sizeof(out.content_hash), HexCase::Lower);
     }
 
-    char part[160];
-    const auto *boundary = upload_.boundary;
-    upload_.route[0] = 0;
-    const int len = snprintf(part, sizeof(part), hash_part, boundary, out.content_hash, boundary);
-    if (len <= 0 || static_cast<size_t>(len) >= sizeof(part) ||
-        !write_all(part, static_cast<size_t>(len), request.operation)) {
-        disconnect();
-        return false;
-    }
-    const bool response_ok = read_response(response, nullptr, nullptr,
-                                           request.operation);
-    const uint32_t upload_elapsed_ms = millis() - upload_started_ms;
-    if (response_ok &&
-        upload_elapsed_ms >= UPLOAD_PROGRESS_INTERVAL_MS) {
-        Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[%s] upload complete file=%s bytes=%llu elapsed_ms=%lu\n",
-                  tag_, request.name,
-                  static_cast<unsigned long long>(out.bytes),
-                  static_cast<unsigned long>(upload_elapsed_ms));
-    }
-    return response_ok;
+    return true;
 }
 
 }  // namespace aircannect

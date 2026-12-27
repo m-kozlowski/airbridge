@@ -31,7 +31,7 @@ const char *snapshot_key(Key &out, uint32_t revision) {
     return nullptr;
 }
 
-void verified(const aircannect::AerivueAccount &account, uint32_t revision) {
+void verified(const aircannect::ExportAccount &account, uint32_t revision) {
     auto &state = aerivue;
     if (!state.verified || state.account.owner.fingerprint != account.fingerprint ||
         state.verified_revision != revision) {
@@ -63,7 +63,7 @@ struct Check final : ConnectionCheck {
             return Step::Failed;
         }
         AerivueClient client;
-        aircannect::AerivueAccount account;
+        aircannect::ExportAccount account;
         if (!client.check_account(key, account, &run.operation)) {
             backoff(client, run.config_revision);
             copy_text(error, sizeof(error), client.last_error());
@@ -767,7 +767,7 @@ struct Transfer final : TransferSteps {
 
     Step verify_account() {
         phase("account");
-        aircannect::AerivueAccount result;
+        aircannect::ExportAccount result;
         if (!send([&] { return api.check_account(key, result, &run.operation); }, true)) return Step::Failed;
         if (work == Work::Missing) {
             if (account.owner.fingerprint != result.fingerprint) {

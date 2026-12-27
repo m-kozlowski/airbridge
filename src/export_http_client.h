@@ -1,6 +1,7 @@
 #pragma once
 
 #include <Arduino.h>
+#include <array>
 #include <esp_http_client.h>
 #include <esp_rom_md5.h>
 #include <stddef.h>
@@ -30,6 +31,15 @@ struct ExportUpload {
     uint64_t *offset = nullptr;
 };
 
+// Describe a part by index without opening its source. A POST can span
+// worker turns. The selection identifies the immutable list across turns.
+struct ExportUploadFiles {
+    unsigned count;
+    void *ctx;
+    bool (*describe)(void *, unsigned, ExportUpload &);
+    std::array<uint8_t, 16> selection;
+};
+
 struct ExportUploadResult {
     uint64_t bytes = 0;
     char content_hash[33] = {};
@@ -38,6 +48,8 @@ struct ExportUploadResult {
 struct ExportHttpResponse {
     int status = 0;
     LargeTextBuffer body;
+    static constexpr size_t DefaultLimit = 16 * 1024;
+    size_t limit = DefaultLimit;
 };
 
 // One connection per account. The caller decides which requests can be
@@ -45,9 +57,11 @@ struct ExportHttpResponse {
 class ExportHttpClient {
 public:
     enum class Drop : uint8_t { None, BeforeBody, BeforeReply };
-    static constexpr size_t ResponseLimit = 16 * 1024;
 
-    ExportHttpClient(const char *host, const char *tag) : host_(host), tag_(tag) {}
+    static constexpr size_t ResponseLimit = ExportHttpResponse::DefaultLimit;
+
+    ExportHttpClient(const char *host, const char *tag, const char *header = nullptr, const char *version = nullptr)
+        : host_(host), tag_(tag), version_header_(header), version_(version) {}
     ~ExportHttpClient();
     ExportHttpClient(const ExportHttpClient &) = delete;
     ExportHttpClient &operator=(const ExportHttpClient &) = delete;
@@ -66,6 +80,9 @@ public:
     bool upload_file(const char *api_path, const char *bearer,
                      const ExportUpload &request, ExportUploadResult &out,
                      ExportHttpResponse &response);
+    bool upload_files(const char *api_path, const char *bearer, const ExportUploadFiles &files,
+                      const BackgroundOperationControl &operation, ExportUploadResult &out,
+                      ExportHttpResponse &response);
     bool upload_active() const { return upload_.route[0] != 0; }
 
     bool operation_allows(const BackgroundOperationControl *operation, const char *stage);
@@ -78,7 +95,10 @@ public:
     uint32_t retry_after_ms() const;
 
 private:
-    bool open_upload(const char *api_path, const char *bearer, const ExportUpload &request);
+    bool multipart(const char *api_path, const char *bearer, const ExportUploadFiles &files,
+                   const BackgroundOperationControl *operation, bool metadata,
+                   ExportUploadResult &out, ExportHttpResponse &response);
+    bool write_part(const ExportUpload &request, ExportUploadResult &out, bool metadata);
     bool read_response(ExportHttpResponse &out,
                        ExportHttpBodyCallback body_callback = nullptr,
                        void *body_ctx = nullptr,
@@ -103,12 +123,16 @@ private:
     struct Multipart {
         char route[64]{};
         uint32_t started = 0, next_log = 0;
-        uint64_t sent = 0, size = 0;
+        uint64_t sent = 0, size = 0, completed = 0;
+        unsigned index = 0, count = 0;
+        bool metadata = false;
         char boundary[sizeof("----AirBridge00000000")]{}, name[80]{}, path[40]{}, hash[33]{};
         md5_context_t md5;
     } upload_;
     const char *host_;
     const char *tag_;
+    const char *version_header_;
+    const char *version_;
     esp_http_client_handle_t client_ = nullptr;
 #if AB_TLS_PROFILE_ENABLED
     TlsMemory::Measurement tls_measurement_;
