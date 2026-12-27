@@ -1,0 +1,717 @@
+#include "export_http_client.h"
+
+#include <algorithm>
+#include <errno.h>
+#include <esp_transport.h>
+#include <limits.h>
+#include <stdio.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+#include "air10_clock.h"
+#include "debug_log.h"
+#include "hex_util.h"
+#include "memory_manager.h"
+#include "string_util.h"
+#include "tls_memory.h"
+
+namespace aircannect {
+namespace {
+
+// IDF emits ON_HEADER only after parsing a header. A truncated status line
+// already counts as a reply. Observe only this task's synchronous header read.
+thread_local int *first_read = nullptr;
+
+static constexpr uint32_t CONNECT_TIMEOUT_MS = 10000;
+static constexpr uint32_t READ_WAIT_MS = 500;
+static constexpr uint32_t HTTP_TIMEOUT_MS = 15000;
+static constexpr size_t READ_CHUNK = 384;
+static constexpr size_t WRITE_CHUNK = 4096;
+// Take one SD turn per block, even when TLS sends it in smaller writes.
+static constexpr size_t UPLOAD_CHUNK = 16 * 1024;
+static constexpr uint32_t UPLOAD_PROGRESS_INTERVAL_MS = 60000;
+static constexpr size_t RESPONSE_BODY_INITIAL_RESERVE = 512;
+
+// Both services use a chain rooted at Google Trust Services Root R4.
+static const char *TRUST_ANCHOR_GTS_ROOT_R4_CA =
+    "-----BEGIN CERTIFICATE-----\n"
+    "MIICCTCCAY6gAwIBAgINAgPlwGjvYxqccpBQUjAKBggqhkjOPQQDAzBHMQswCQYD\n"
+    "VQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2VzIExMQzEUMBIG\n"
+    "A1UEAxMLR1RTIFJvb3QgUjQwHhcNMTYwNjIyMDAwMDAwWhcNMzYwNjIyMDAwMDAw\n"
+    "WjBHMQswCQYDVQQGEwJVUzEiMCAGA1UEChMZR29vZ2xlIFRydXN0IFNlcnZpY2Vz\n"
+    "IExMQzEUMBIGA1UEAxMLR1RTIFJvb3QgUjQwdjAQBgcqhkjOPQIBBgUrgQQAIgNi\n"
+    "AATzdHOnaItgrkO4NcWBMHtLSZ37wWHO5t5GvWvVYRg1rkDdc/eJkTBa6zzuhXyi\n"
+    "QHY7qca4R9gq55KRanPpsXI5nymfopjTX15YhmUPoYRlBtHci8nHc8iMai/lxKvR\n"
+    "HYqjQjBAMA4GA1UdDwEB/wQEAwIBhjAPBgNVHRMBAf8EBTADAQH/MB0GA1UdDgQW\n"
+    "BBSATNbrdP9JNqPV2Py1PsVq8JQdjDAKBggqhkjOPQQDAwNpADBmAjEA6ED/g94D\n"
+    "9J+uHXqnLrmvT/aDHQ4thQEd0dlq7A/Cr8deVl5c1RxYIigL9zC2L7F8AjEA8GE8\n"
+    "p/SgguMh1YQdc4acLa/KNJvxn7kjNuK8YAOdgLOaVsjh4rsUecrNIdSUtUlD\n"
+    "-----END CERTIFICATE-----\n";
+
+void note_operation_progress(
+    const BackgroundOperationControl *operation) {
+    if (operation) {
+        const_cast<BackgroundOperationControl *>(operation)
+            ->note_progress(millis());
+    }
+}
+
+}  // namespace
+
+extern "C" int __real_esp_transport_read(esp_transport_handle_t, char *, int, int);
+extern "C" int __wrap_esp_transport_read(esp_transport_handle_t t, char *buf, int len, int timeout) {
+    const int n = __real_esp_transport_read(t, buf, len, timeout);
+    if (first_read && !*first_read) *first_read = n;
+    return n;
+}
+
+ExportHttpClient::~ExportHttpClient() {
+    disconnect();
+    if (tls_connections_ || requests_sent_)
+        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] HTTPS requests=%u tls_connections=%u\n",
+                  tag_, unsigned(requests_sent_), unsigned(tls_connections_));
+}
+
+void ExportHttpClient::set_error(const char *error) {
+    drop_ = Drop::None;
+    copy_cstr(last_error_, sizeof(last_error_), error ? error : "");
+}
+
+void ExportHttpClient::reset() {
+    disconnect();
+    set_error("");
+    last_request_[0] = 0;
+    last_http_status_ = 0;
+    retry_after_[0] = 0;
+}
+
+bool ExportHttpClient::has_transport() const {
+    return client_ != nullptr;
+}
+
+void ExportHttpClient::disconnect() {
+    upload_.route[0] = 0;
+    operation_ = nullptr;
+    if (client_) {
+        esp_http_client_cleanup(client_);
+        client_ = nullptr;
+    }
+    header_capacity_ = 0;
+#if AB_TLS_PROFILE_ENABLED
+    tls_measurement_.stop();
+#endif
+}
+
+bool ExportHttpClient::tls_heap_available() {
+    const auto heap = TlsMemory::admission();
+    if (heap.available) return true;
+
+    set_error("tls_heap_guard");
+    Log::logf(CAT_EXPORT, LOG_WARN,
+              "[%s] TLS heap guard free=%u max_alloc=%u min_free=%u "
+              "min_max_alloc=%u psram_tls=%u\n",
+              tag_, static_cast<unsigned>(heap.internal_free),
+              static_cast<unsigned>(heap.internal_largest),
+              static_cast<unsigned>(heap.minimum_free),
+              static_cast<unsigned>(heap.minimum_largest),
+              heap.psram_allocator ? 1u : 0u);
+    return false;
+}
+
+bool ExportHttpClient::operation_allows(
+    const BackgroundOperationControl *operation, const char *stage) {
+    if (!operation) return true;
+
+    const uint32_t now = millis();
+    const auto reason = operation->stop_reason(now);
+    if (reason == BackgroundOperationStop::None) return true;
+
+    // IDF callbacks close the transport. Log once when the blocking call returns.
+    if (stage && reason == BackgroundOperationStop::Deadline) {
+        Log::logf(CAT_EXPORT, LOG_WARN,
+                  "[%s] timeout stage=%s elapsed_ms=%lu limit_ms=%lu\n",
+                  tag_, stage, (unsigned long)(now - operation->started_ms),
+                  (unsigned long)operation->timeout_ms);
+    }
+    set_error(background_operation_stop_error(reason));
+    return false;
+}
+
+esp_err_t ExportHttpClient::http_event(esp_http_client_event_t *event) {
+    auto *self = static_cast<ExportHttpClient *>(event->user_data);
+    if (!self) return ESP_OK;
+    if (event->event_id == HTTP_EVENT_ON_CONNECTED) {
+        self->reused_ = false;
+        ++self->tls_connections_;
+    }
+    if (event->event_id == HTTP_EVENT_HEADERS_SENT) ++self->requests_sent_;
+    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
+        !strcasecmp(event->header_key, "Retry-After")) {
+        const char *value = event->header_value;
+        copy_cstr(self->retry_after_, sizeof(self->retry_after_),
+                  strlen(value) < sizeof(self->retry_after_) ? value : "");
+    }
+    if (!self->operation_) return ESP_OK;
+
+    if (event->event_id == HTTP_EVENT_ON_CONNECTED ||
+        event->event_id == HTTP_EVENT_ON_HEADER ||
+        event->event_id == HTTP_EVENT_ON_DATA) {
+        if (!self->operation_allows(self->operation_, nullptr)) {
+            // IDF ignores callback errors during synchronous reads.
+            esp_http_client_close(event->client);
+            return ESP_FAIL;
+        }
+    }
+
+    return ESP_OK;
+}
+
+uint32_t ExportHttpClient::retry_after_ms() const {
+    if (last_http_status_ != 429 || !retry_after_[0]) return 0;
+    char value[sizeof(retry_after_)];
+    copy_cstr(value, sizeof(value), retry_after_);
+    trim_ascii(value);
+    uint32_t delta = 0;
+    int64_t seconds;
+    if (parse_uint32_decimal(value, delta)) {
+        seconds = delta;
+    } else {
+        struct tm date = {};
+        const char *end = strptime(value, "%a, %d %b %Y %H:%M:%S GMT", &date);
+        if (!end || *end) return 0;
+        const int64_t due = Air10Clock::civil_seconds({date.tm_year + 1900, date.tm_mon + 1,
+            date.tm_mday, date.tm_hour, date.tm_min, date.tm_sec});
+        seconds = due - time(nullptr);
+    }
+    // Deadlines use signed millis() differences. Zero would disable retries.
+    if (seconds > INT32_MAX / 1000) return 0;
+    return seconds > 0 ? uint32_t(seconds) * 1000 : 1000;
+}
+
+bool ExportHttpClient::open_request(
+    const char *method,
+    const char *path,
+    const char *content_type,
+    const char *bearer,
+    uint64_t content_length,
+    const BackgroundOperationControl *operation) {
+    if (upload_active()) disconnect();
+    snprintf(last_request_, sizeof(last_request_), "%s %s",
+             method ? method : "GET", path ? path : "/");
+    last_http_status_ = 0;
+    retry_after_[0] = 0;
+    // A cooperative SD yield here precedes the request. The previous response is drained.
+    if (!operation_allows(operation, "prepare")) return false;
+    if (content_length > INT_MAX) {
+        set_error("request_too_large");
+        return false;
+    }
+
+    char url[192];
+    const int length = snprintf(url, sizeof(url), "https://%s%s",
+                                host_, path ? path : "/");
+    if (length < 0 || static_cast<size_t>(length) >= sizeof(url)) {
+        set_error("request_url_too_long");
+        return false;
+    }
+
+    // IDF must fit each complete header in its transmit buffer.
+    const size_t header_capacity = std::max<size_t>(
+        512, bearer ? strlen(bearer) + 32 : 0);
+    if (client_ && header_capacity > header_capacity_) disconnect();
+
+    reused_ = client_ != nullptr;
+    if (!client_) {
+        if (!tls_heap_available()) return false;
+
+        esp_http_client_config_t config = {};
+        config.url = url;
+        config.cert_pem = TRUST_ANCHOR_GTS_ROOT_R4_CA;
+        config.user_agent = "AirBridge";
+        config.timeout_ms = CONNECT_TIMEOUT_MS;
+        config.buffer_size = 512;
+        config.buffer_size_tx = header_capacity;
+        config.disable_auto_redirect = true;
+        config.max_authorization_retries = -1;
+        config.event_handler = http_event;
+        config.user_data = this;
+#if AB_TLS_PROFILE_ENABLED
+        tls_measurement_.start(tag_);
+#endif
+        client_ = esp_http_client_init(&config);
+        if (!client_) {
+            disconnect();
+            set_error("http_client_alloc_failed");
+            return false;
+        }
+        header_capacity_ = header_capacity;
+    }
+
+    operation_ = operation;
+    LargeTextBuffer authorization;
+    if (bearer && *bearer) {
+        if (!authorization.append("Bearer ") ||
+            !authorization.append(bearer)) {
+            set_error("request_header_alloc_failed");
+            disconnect();
+            return false;
+        }
+    }
+
+    const esp_http_client_method_t http_method =
+        method && strcmp(method, "POST") == 0 ? HTTP_METHOD_POST
+                                             : HTTP_METHOD_GET;
+
+    const esp_err_t auth_header = authorization.length()
+        ? esp_http_client_set_header(client_, "Authorization",
+                                     authorization.c_str())
+        : esp_http_client_delete_header(client_, "Authorization");
+
+    const bool prepared =
+        esp_http_client_set_url(client_, url) == ESP_OK &&
+        esp_http_client_set_method(client_, http_method) == ESP_OK &&
+        esp_http_client_set_timeout_ms(client_, CONNECT_TIMEOUT_MS) == ESP_OK &&
+        esp_http_client_set_header(client_, "Accept",
+            "application/vnd.api+json, application/json") == ESP_OK &&
+        esp_http_client_set_header(client_, "Accept-Encoding", "identity") == ESP_OK &&
+        esp_http_client_set_header(client_, "Connection", "keep-alive") == ESP_OK &&
+        esp_http_client_set_header(client_, "Content-Type",
+            content_type ? content_type : "application/json") == ESP_OK &&
+        (auth_header == ESP_OK ||
+         (!authorization.length() && auth_header == ESP_ERR_NOT_FOUND));
+
+    if (!prepared) {
+        set_error("request_header_failed");
+        disconnect();
+        return false;
+    }
+
+    const uint32_t connect_started_ms = millis();
+    const esp_err_t opened =
+        esp_http_client_open(client_, static_cast<int>(content_length));
+    if (finish_open(opened, connect_started_ms)) return true;
+    // IDF sends only headers in open(). A bodyless POST may already have run.
+    if (reused_ && opened == ESP_ERR_HTTP_WRITE_DATA && !strcmp(last_error_, "connect_failed"))
+        drop_ = content_length ? Drop::BeforeBody : Drop::BeforeReply;
+    return false;
+}
+
+bool ExportHttpClient::finish_open(esp_err_t opened, uint32_t connect_started_ms) {
+    if (!operation_allows(operation_, "open") || opened != ESP_OK || last_error_[0]) {
+        if (!last_error_[0]) set_error("connect_failed");
+        if (strcmp(last_error_, "preempted") != 0) {
+            const int socket_error = esp_http_client_get_errno(client_);
+            int tls_error = 0;
+            int tls_flags = 0;
+            const esp_err_t tls_result =
+                esp_http_client_get_and_clear_last_tls_error(
+                    client_, &tls_error, &tls_flags);
+            Log::logf(CAT_EXPORT, LOG_WARN,
+                      "[%s] connect failed esp=%s(0x%x) errno=%d/%.32s\n",
+                      tag_, esp_err_to_name(opened), static_cast<unsigned>(opened),
+                      socket_error, socket_error ? strerror(socket_error) : "none");
+            Log::logf(CAT_EXPORT, LOG_WARN,
+                      "[%s] tls=%s(0x%x) code=%d verify=0x%x elapsed_ms=%u\n",
+                      tag_, esp_err_to_name(tls_result),
+                      static_cast<unsigned>(tls_result), tls_error,
+                      static_cast<unsigned>(tls_flags),
+                      static_cast<unsigned>(millis() - connect_started_ms));
+        }
+        disconnect();
+        return false;
+    }
+
+    esp_http_client_set_timeout_ms(client_, HTTP_TIMEOUT_MS);
+    return true;
+}
+
+bool ExportHttpClient::write_all(
+    const char *data,
+    size_t len,
+    const BackgroundOperationControl *operation) {
+    return write_bytes(reinterpret_cast<const uint8_t *>(data), len,
+                       operation);
+}
+
+bool ExportHttpClient::write_bytes(
+    const uint8_t *data,
+    size_t len,
+    const BackgroundOperationControl *operation) {
+    size_t offset = 0;
+    while (offset < len) {
+        if (!operation_allows(operation, "write")) return false;
+
+        const size_t chunk = std::min(len - offset, WRITE_CHUNK);
+        const int written = esp_http_client_write(
+            client_, reinterpret_cast<const char *>(data + offset), chunk);
+        if (!operation_allows(operation, "write")) return false;
+        if (written <= 0) {
+            // A failed IDF write may already have sent part of this chunk.
+            set_error("write_failed");
+            return false;
+        }
+
+        offset += static_cast<size_t>(written);
+        note_operation_progress(operation);
+    }
+
+    return true;
+}
+
+bool ExportHttpClient::append_body(ExportHttpResponse &out,
+                                   const char *data,
+                                   size_t len) {
+    if (out.body.length() + len > ResponseLimit) {
+        set_error("response_too_large");
+        return false;
+    }
+    if (out.body.append(data, len)) return true;
+    set_error("response_alloc_failed");
+    return false;
+}
+
+bool ExportHttpClient::consume_body(
+    ExportHttpResponse &out,
+    const uint8_t *data,
+    size_t len,
+    ExportHttpBodyCallback body_callback,
+    void *body_ctx,
+    bool buffer_body) {
+    if (body_callback && !body_callback(body_ctx, data, len)) {
+        set_error("response_body_callback_failed");
+        return false;
+    }
+    if (!buffer_body) return true;
+    return append_body(out, reinterpret_cast<const char *>(data), len);
+}
+
+bool ExportHttpClient::request(const char *method, const char *path, const char *body,
+                               const char *content_type, const char *bearer,
+                               ExportHttpResponse &out, const BackgroundOperationControl *operation,
+                               ExportHttpBodyCallback body_callback, void *body_ctx) {
+    out.status = 0;
+    out.body.clear();
+    set_error("");
+    const size_t body_len = body ? strlen(body) : 0;
+    if (!open_request(method, path, content_type, bearer, body_len, operation)) return false;
+    if (body_len && !write_all(body, body_len, operation)) {
+        disconnect();
+        return false;
+    }
+    return read_response(out, body_callback, body_ctx, operation);
+}
+
+bool ExportHttpClient::read_response(ExportHttpResponse &out,
+                                     ExportHttpBodyCallback body_callback,
+                                     void *body_ctx,
+                                     const BackgroundOperationControl *operation) {
+    esp_http_client_set_timeout_ms(client_, READ_WAIT_MS);
+    uint32_t progress_ms = millis();
+    int64_t content_length = -1;
+    int first = 0;
+    while (true) {
+        if (!operation_allows(operation, "headers")) {
+            disconnect();
+            return false;
+        }
+
+        first_read = &first;
+        content_length = esp_http_client_fetch_headers(client_);
+        first_read = nullptr;
+        if (!operation_allows(operation, "headers") || last_error_[0]) {
+            disconnect();
+            return false;
+        }
+        if (content_length >= 0) {
+            note_operation_progress(operation);
+            break;
+        }
+        if (content_length != -ESP_ERR_HTTP_EAGAIN ||
+            static_cast<uint32_t>(millis() - progress_ms) >=
+                HTTP_TIMEOUT_MS) {
+            set_error("response_header_failed");
+            if (reused_ && first < 0 && first != ERR_TCP_TRANSPORT_NO_MEM)
+                drop_ = Drop::BeforeReply;
+            disconnect();
+            return false;
+        }
+
+        vTaskDelay(1);
+    }
+
+    out.status = esp_http_client_get_status_code(client_);
+    last_http_status_ = out.status;
+    const bool successful_status = out.status >= 200 && out.status < 300;
+    const bool buffer_body = body_callback == nullptr;
+    const bool body_too_large =
+        static_cast<uint64_t>(content_length) > ResponseLimit;
+
+    if (buffer_body &&
+        (body_too_large ||
+         !out.body.reserve(RESPONSE_BODY_INITIAL_RESERVE))) {
+        set_error(body_too_large ? "response_too_large"
+                                 : "response_alloc_failed");
+        disconnect();
+        return false;
+    }
+
+    progress_ms = millis();
+    uint8_t buf[READ_CHUNK];
+    while (true) {
+        if (!operation_allows(operation, "body")) {
+            disconnect();
+            return false;
+        }
+
+        // Drain bytes cached while fetching headers even if IDF reports
+        // the message complete already.
+        const int count = esp_http_client_read(
+            client_, reinterpret_cast<char *>(buf), sizeof(buf));
+        if (!operation_allows(operation, "body") || last_error_[0]) {
+            disconnect();
+            return false;
+        }
+        if (count > 0) {
+            if (!consume_body(out, buf, static_cast<size_t>(count),
+                              successful_status ? body_callback : nullptr,
+                              body_ctx, buffer_body)) {
+                disconnect();
+                return false;
+            }
+
+            note_operation_progress(operation);
+            progress_ms = millis();
+            continue;
+        }
+        if (count == 0 && esp_http_client_is_complete_data_received(client_)) {
+            break;
+        }
+        if ((count < 0 && count != -ESP_ERR_HTTP_EAGAIN) ||
+            static_cast<uint32_t>(millis() - progress_ms) >=
+                HTTP_TIMEOUT_MS) {
+            set_error("response_incomplete");
+            disconnect();
+            return false;
+        }
+
+        vTaskDelay(1);
+    }
+
+    operation_ = nullptr;
+    if (!esp_http_client_is_persistent_connection(client_)) {
+        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] HTTP response closed connection: %.*s status=%d\n",
+                  tag_, int(strcspn(last_request_, "?")), last_request_, out.status);
+        disconnect();
+    }
+    if (!successful_status) {
+        snprintf(last_error_, sizeof(last_error_), "http_%d", out.status);
+        return false;
+    }
+    return true;
+}
+
+namespace {
+// The hash is always 32 hex digits, including when computed during transfer.
+constexpr char hash_part[] =
+    "\r\n--%s\r\nContent-Disposition: form-data; name=\"content_hash\"\r\n\r\n%s\r\n--%s--\r\n";
+
+struct FileForm {
+    char type[64], head[512];
+    int length;
+
+    // Without a file part, the hash immediately follows the path.
+    template<size_t N>
+    bool prepare(const ExportUpload &file, char (&boundary)[N], bool with_file) {
+        snprintf(boundary, N, "----AirBridge%08lx", static_cast<unsigned long>(millis()));
+        const int n = snprintf(type, sizeof(type), "multipart/form-data; boundary=%s", boundary);
+        if (n <= 0 || size_t(n) >= sizeof(type)) return false;
+        const int fields = snprintf(head, sizeof(head),
+            "--%s\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n%s"
+            "\r\n--%s\r\nContent-Disposition: form-data; name=\"path\"\r\n\r\n%s",
+            boundary, file.name, boundary, file.path);
+        if (fields <= 0 || size_t(fields) >= sizeof(head)) return false;
+        const auto room = sizeof(head) - fields;
+        const int last = with_file
+            ? snprintf(head + fields, room,
+                "\r\n--%s\r\nContent-Disposition: form-data; name=\"file\"; filename=\"%s\"\r\n"
+                "Content-Type: application/octet-stream\r\n\r\n", boundary, file.name)
+            : snprintf(head + fields, room, hash_part, boundary, file.content_hash, boundary);
+        if (last <= 0 || size_t(last) >= room) return false;
+        length = fields + last;
+        return true;
+    }
+};
+}  // namespace
+
+bool ExportHttpClient::attach_hash(const char *api_path, const char *bearer,
+                                   const ExportUpload &file, ExportHttpResponse &response) {
+    FileForm form;
+    char boundary[sizeof(upload_.boundary)];
+    if (!file.name || !file.path || !file.content_hash || strlen(file.content_hash) != 32 ||
+        !form.prepare(file, boundary, false)) {
+        set_error("bad_attach_request");
+        return false;
+    }
+    return request("POST", api_path, form.head, form.type, bearer, response, file.operation);
+}
+
+bool ExportHttpClient::open_upload(const char *api_path, const char *bearer,
+                                   const ExportUpload &request) {
+    FileForm form;
+    auto &boundary = upload_.boundary;
+    const int tail = form.prepare(request, boundary, true)
+        ? snprintf(nullptr, 0, hash_part, boundary, "", boundary) : -1;
+    if (tail < 0) {
+        set_error("multipart_size_failed");
+        return false;
+    }
+    const uint64_t length = request.size + form.length + tail + 32;
+    if (!open_request("POST", api_path, form.type, bearer, length, request.operation)) return false;
+    if (!write_all(form.head, form.length, request.operation)) {
+        disconnect();
+        return false;
+    }
+
+    upload_.started = millis();
+    upload_.next_log = upload_.started + UPLOAD_PROGRESS_INTERVAL_MS;
+    upload_.sent = 0;
+    upload_.size = request.size;
+    copy_cstr(upload_.route, sizeof(upload_.route), api_path);
+    copy_cstr(upload_.name, sizeof(upload_.name), request.name);
+    copy_cstr(upload_.path, sizeof(upload_.path), request.path);
+    copy_cstr(upload_.hash, sizeof(upload_.hash), request.content_hash ? request.content_hash : "");
+    esp_rom_md5_init(&upload_.md5);
+    return true;
+}
+
+bool ExportHttpClient::upload_file(const char *api_path, const char *bearer,
+                                   const ExportUpload &request, ExportUploadResult &out,
+                                   ExportHttpResponse &response) {
+    out = ExportUploadResult{};
+    response.status = 0;
+    response.body.clear();
+    set_error("");
+
+    const char *hash = request.content_hash ? request.content_hash : "";
+    if (!api_path || !api_path[0] || !request.name || !request.name[0] ||
+        !request.path || !request.read || strlen(api_path) >= sizeof(upload_.route) ||
+        strlen(request.name) >= sizeof(upload_.name) || strlen(request.path) >= sizeof(upload_.path) ||
+        (*hash && strlen(hash) != 32)) {
+        if (upload_active()) disconnect();
+        set_error("bad_upload_request");
+        return false;
+    }
+    if (request.size > INT_MAX) {
+        if (upload_active()) disconnect();
+        set_error("request_too_large");
+        return false;
+    }
+
+    if (upload_active() && (!request.offset || strcmp(upload_.route, api_path) ||
+        upload_.size != request.size || strcmp(upload_.name, request.name) ||
+        strcmp(upload_.path, request.path) || strcmp(upload_.hash, hash))) disconnect();
+    if (!upload_active() && !open_upload(api_path, bearer, request)) return false;
+    operation_ = request.operation;
+    if (request.offset) *request.offset = upload_.sent;
+    const bool hash_precomputed = *hash != 0;
+    // Keep the smaller oximetry working set while its catalog is open.
+    size_t block = std::min<uint64_t>(request.size ? request.size : 1,
+        hash_precomputed ? UPLOAD_CHUNK : WRITE_CHUNK);
+    auto *buffer = static_cast<uint8_t *>(Memory::alloc_large(block, false));
+    if (!buffer && block > WRITE_CHUNK) {
+        block = WRITE_CHUNK;
+        buffer = static_cast<uint8_t *>(Memory::alloc_large(block, false));
+    }
+    if (!buffer) {
+        set_error("upload_buffer_alloc");
+        disconnect();
+        return false;
+    }
+    auto &md5 = upload_.md5;
+    auto &sent = upload_.sent;
+    const auto upload_started_ms = upload_.started;
+    auto &next_progress_ms = upload_.next_log;
+    bool ok = true;
+    while (sent < request.size) {
+        if (!operation_allows(request.operation, "upload_read")) {
+            ok = false;
+            break;
+        }
+        const uint64_t remaining = request.size - sent;
+        const size_t wanted = std::min<uint64_t>(remaining, block);
+        size_t read = 0;
+        const bool available = request.read(request.ctx, buffer, wanted, read);
+        if (request.offset && available && !read) {
+            Memory::free(buffer);
+            operation_ = nullptr;
+            return false;
+        }
+        if (!available || read != wanted) {
+            set_error("local_read_short");
+            ok = false;
+            break;
+        }
+        if (!hash_precomputed) esp_rom_md5_update(&md5, buffer, read);
+        if (!write_bytes(buffer, read, request.operation)) {
+            ok = false;
+            break;
+        }
+        sent += read;
+        out.bytes = sent;
+
+        const uint32_t now_ms = millis();
+        if (static_cast<int32_t>(now_ms - next_progress_ms) >= 0) {
+            Log::logf(CAT_EXPORT, LOG_INFO,
+                      "[%s] upload progress %s %llu/%llu B %lums\n",
+                      tag_, request.name,
+                      static_cast<unsigned long long>(sent),
+                      static_cast<unsigned long long>(request.size),
+                      static_cast<unsigned long>(now_ms - upload_started_ms));
+            next_progress_ms = now_ms + UPLOAD_PROGRESS_INTERVAL_MS;
+        }
+        taskYIELD();
+    }
+    Memory::free(buffer);
+    if (!ok) {
+        disconnect();
+        return false;
+    }
+
+    if (hash_precomputed) {
+        copy_cstr(out.content_hash, sizeof(out.content_hash),
+                  request.content_hash);
+    } else {
+        esp_rom_md5_update(&md5,
+                           reinterpret_cast<const uint8_t *>(request.name),
+                           strlen(request.name));
+        uint8_t digest[16];
+        esp_rom_md5_final(digest, &md5);
+        (void)hex_encode(digest, sizeof(digest), out.content_hash,
+                         sizeof(out.content_hash), HexCase::Lower);
+    }
+
+    char part[160];
+    const auto *boundary = upload_.boundary;
+    upload_.route[0] = 0;
+    const int len = snprintf(part, sizeof(part), hash_part, boundary, out.content_hash, boundary);
+    if (len <= 0 || static_cast<size_t>(len) >= sizeof(part) ||
+        !write_all(part, static_cast<size_t>(len), request.operation)) {
+        disconnect();
+        return false;
+    }
+    const bool response_ok = read_response(response, nullptr, nullptr,
+                                           request.operation);
+    const uint32_t upload_elapsed_ms = millis() - upload_started_ms;
+    if (response_ok &&
+        upload_elapsed_ms >= UPLOAD_PROGRESS_INTERVAL_MS) {
+        Log::logf(CAT_EXPORT, LOG_INFO,
+                  "[%s] upload complete file=%s bytes=%llu elapsed_ms=%lu\n",
+                  tag_, request.name,
+                  static_cast<unsigned long long>(out.bytes),
+                  static_cast<unsigned long>(upload_elapsed_ms));
+    }
+    return response_ok;
+}
+
+}  // namespace aircannect

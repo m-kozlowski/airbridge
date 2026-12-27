@@ -150,7 +150,7 @@ private:
         uint32_t id = 0, deadline = 0;
         char prior[sizeof(aircannect::SleepHqImportInfo::processed_at)]{};
         bool failed = false, found = false;
-        aircannect::SleepHqUploadResult ack{};
+        aircannect::ExportUploadResult ack{};
         uint32_t page = 0;
         SleepHqOximetry::Journal destination{};
         std::string journal;

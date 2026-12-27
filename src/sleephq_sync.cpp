@@ -32,7 +32,7 @@ using aircannect::SleepHqClient;
 using aircannect::SleepHqImportInfo;
 using aircannect::SleepHqImportStatusKind;
 using aircannect::SleepHqUploadRequest;
-using aircannect::SleepHqUploadResult;
+using aircannect::ExportUploadResult;
 using aircannect::copy_cstr;
 using aircannect::sleephq_classify_import_status;
 
@@ -831,7 +831,7 @@ static bool import_has_file(SleepHqClient &client, const SleepHqUploadRequest &f
 
 // A lost POST reply is not a rejection. Check this import on the new
 // connection. An existing STR association cannot prove a later reattach.
-static bool send_file(SleepHqClient &client, SleepHqUploadRequest file, SleepHqUploadResult &result, uint32_t &page,
+static bool send_file(SleepHqClient &client, SleepHqUploadRequest file, ExportUploadResult &result, uint32_t &page,
                       BackgroundOperationControl &operation, Progress &progress,
                       char *error, size_t error_size, bool *uncertain = nullptr,
                       bool *hash_rejected = nullptr, bool already_present = false) {
@@ -1024,7 +1024,7 @@ struct Run::DayWork {
     uint32_t uploaded_before = 0, present_before = 0, attached_before = 0;
     bool migrating = false;
     bool upload_unknown = false, process_unknown = false;
-    SleepHqUploadResult ack{};
+    ExportUploadResult ack{};
     uint32_t ack_page = 0;
     bool hash_rejected = false;
     bool finished = false, matched = false, destination_pending = false;
@@ -1405,8 +1405,8 @@ bool Run::oximetry_uploaded(const char *name, const SleepHqOximetry::Journal &pr
     }
     if (previous.team != team_id_) return true;
     OximetryName upload_name;
-    SleepHqUploadRequest file{previous.id, oximetry_name(name, previous, upload_name),
-                               "./", nullptr, previous.bytes};
+    SleepHqUploadRequest file{{oximetry_name(name, previous, upload_name), "./", nullptr, previous.bytes},
+                              previous.id};
     if (!reservation_ready_ &&
         !import_has_file(client_, file, reservation_found_, reservation_page_, operation, progress, error, error_size))
         return false;
@@ -1510,8 +1510,8 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         reader.storage = &storage;
         reader.size = size;
         copy_cstr(reader.path, sizeof(reader.path), path);
-        SleepHqUploadRequest upload{previous.id, name, "./", nullptr, size, FileReader::read,
-                                    FileReader::reset, &reader, &operation, &reader.offset};
+        SleepHqUploadRequest upload{{name, "./", nullptr, size, FileReader::read, &reader,
+                                     &operation, &reader.offset}, previous.id, FileReader::reset};
         if (!send_file(client_, upload, work.ack, work.page, operation, progress, error, error_size)) return false;
         operation.note_progress(millis());
         ++progress.files_uploaded;
@@ -2154,7 +2154,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             snprintf(remote_path, sizeof(remote_path), f.root_bit ? "./" : "./DATALOG/%s/", day);
             progress.phase = "attach";
             publish(progress, callback, context);
-            SleepHqUploadRequest upload{state.import_id, f.name, remote_path, f.hash, f.size};
+            SleepHqUploadRequest upload{{f.name, remote_path, f.hash, f.size}, state.import_id};
             upload.operation = &operation;
             auto &result = work.ack;
             ++progress.checkpoint_step;
