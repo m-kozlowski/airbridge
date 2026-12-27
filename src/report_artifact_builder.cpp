@@ -162,13 +162,29 @@ std::atomic_flag download_in_use = ATOMIC_FLAG_INIT;
 }  // namespace
 void DayTables::discard() { bank_writes.fetch_add(2); }
 DayTables::~DayTables() { clear(); }
-void DayTables::clear() {
-    if (state) { state->~State(); aircannect::Memory::free(state); state = nullptr; }
+void DayTables::take(DayTables &from, const char *prefix) {
+    auto *rows = from.state.exchange(nullptr);
+    if (!rows) return;
+    if (prefix && rows->day != table_day(prefix)) {
+        from.state.store(rows);
+        return;
+    }
+    // A cached absence or unfinished scan is local to the original job.
+    for (auto &slot : rows->slots)
+        if (!slot.complete || slot.bank.state != Lookup::Ready) slot.clear();
+    clear();
+    state.store(rows);
+}
+bool DayTables::clear() {
+    auto *rows = state.exchange(nullptr);
+    if (!rows) return false;
+    rows->~State();
+    aircannect::Memory::free(rows);
+    return true;
 }
 bool DayTables::reclaim_downloads() {
     if (download_in_use.test_and_set()) return false;
-    const bool reclaimed = downloads.state != nullptr;
-    downloads.clear();
+    const bool reclaimed = downloads.clear();
     download_in_use.clear();
     return reclaimed;
 }
@@ -184,7 +200,7 @@ DayTables::Scope::Scope(DayTables *tables, const char *download_prefix) : previo
         if (void *memory = aircannect::Memory::alloc_large(sizeof(State), false))
             tables->state = new (memory) State;
     }
-    active_tables = tables ? tables->state : nullptr;
+    active_tables = tables ? tables->state.load() : nullptr;
     if (!active_tables) return;
     auto &s = *active_tables;
     const auto card = SdStorage::card_epoch();

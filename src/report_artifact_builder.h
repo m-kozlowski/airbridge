@@ -4,6 +4,7 @@
 #include "report_edf.h"
 #include "sd_storage.h"
 #include "large_text_buffer.h"
+#include <atomic>
 
 namespace ReportArtifact {
 
@@ -39,12 +40,15 @@ struct DayRecord {
     uint32_t date = 0, clock = 0, name_generation = 0;
 };
 static_assert(sizeof(DayRecord) == 124, "day record stays below one wire row");
-// Producer turns borrow their job's rows. A download borrows the last
+// Producer and GC turns borrow their own rows. A download borrows the last
 // requested day's rows while its directory is protected by a read lease.
 class DayTables {
 public:
     DayTables() = default;
     ~DayTables();
+    // Transfer between scopes. A different date leaves the source untouched.
+    void take(DayTables &from, const char *prefix = nullptr);
+    bool clear();
     static bool reclaim_downloads();
     static void discard();  // Orphan GC removed a bank outright.
     DayTables(const DayTables &) = delete;
@@ -59,8 +63,8 @@ public:
         bool borrowed = false;
     };
 private:
-    void clear();
-    State *state = nullptr;
+    // The reclaimer competes only for parked rows, never an active Scope.
+    std::atomic<State *> state{nullptr};
 };
 using DayVisitor = bool (*)(const DayRecord &, void *);
 class DayRead {

@@ -633,6 +633,9 @@ using CleanupDates = EdfDaySet;
 CleanupDates cleanup_due{{}, 0, true}, cleanup_after_result;
 std::atomic<uint32_t> cleanup_result_revision{0};
 
+// Only the rows between STR planning, preparation and GC are reclaimable.
+ReportArtifact::DayTables str_tables;
+
 struct DayCleanup;
 struct ArtifactCleanup {
     uint32_t writes = 0, mount = 0;
@@ -740,6 +743,7 @@ void invalidate_str();
 bool dataset(const SdStorage::Session &session, bool explicit_rebuild = false);
 
 void invalidate_publications() {
+    str_tables.clear();
     aircannect::Memory::free(publications);
     publications = nullptr;
     publication_count = publication_capacity = 0;
@@ -797,6 +801,7 @@ void forget_day_graph(uint16_t day) {
 }
 
 void recheck_all_dates() {
+    str_tables.clear();
     backfill_dates.full = true;
     backfill_revision = 0;
     for (size_t i = 0; i < publication_count; ++i) {
@@ -1043,7 +1048,7 @@ bool evictable(const Job &job) {
     return job.state == JobState::Complete && !job.pinned() && !remaining_delivery_ms(job, millis());
 }
 bool reclaim_result() {
-    if (ReportArtifact::DayTables::reclaim_downloads()) return true;
+    if (str_tables.clear() || ReportArtifact::DayTables::reclaim_downloads()) return true;
     // Called by Memory in any allocating task, including error serialization
     // with this mutex already held. Do not wait or touch SD here.
     if (!mutex || xSemaphoreTake(mutex, 0) != pdTRUE) return false;
@@ -3289,12 +3294,14 @@ bool prepare_day(const SdStorage::Session &session, Job &job, uint16_t day, Sess
     if (!job.preparation) job.preparation.reset(new (std::nothrow) PrepareWork);
     if (!job.preparation) return note_issue(job, "artifact_alloc");
     auto &work = *job.preparation;
+    // Undoing an STR edit may match the older head. Refresh from the newest
+    // manifest so listings and direct requests see the same version.
+    const auto *previous = !work.started && has_sessions && !session.report_before() ?
+        publication_entry(day, 0, false) : nullptr;
+    const bool refresh = previous && previous->str_only && memcmp(previous->key, manifest_key, sizeof(manifest_key));
+    if (refresh) work.tables.take(str_tables, manifest);
     ReportArtifact::DayTables::Scope tables(&work.tables);
     if (!work.started) {
-        // Undoing an STR edit may match the older head. Refresh from the newest
-        // manifest so listings and direct requests see the same version.
-        const auto *prior = has_sessions && !session.report_before() ? publication_entry(day, 0, false) : nullptr;
-        const bool refresh = prior && prior->str_only && memcmp(prior->key, manifest_key, sizeof(manifest_key));
         const auto known = has_sessions ? ReportArtifact::document_lookup(session, manifest, refresh ? nullptr : manifest_key, saved)
                                         : ReportArtifact::Lookup::Missing;
         if (known == ReportArtifact::Lookup::Ready && !refresh) {
@@ -3339,7 +3346,7 @@ bool prepare_day(const SdStorage::Session &session, Job &job, uint16_t day, Sess
         if (refresh && known == ReportArtifact::Lookup::Ready) {
             Log::ScopedMicros measured(job.prepare_summary_us, job.diagnostics);
             const auto header = job.body.length();
-            if (refresh_str_summary(session, job, day, manifest, *prior, saved)) {
+            if (refresh_str_summary(session, job, day, manifest, *previous, saved)) {
                 work.reused = true;
                 work.next = sessions.size();
                 work.phase = PrepareWork::Publish;
@@ -3418,6 +3425,7 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
     const auto day = last_day(job.request, session.report_before());
     const auto sessions = sessions_between(day, day);
     if (!prepare_day(session, job, day, sessions)) return false;
+    if (job.built_day && job.preparation->reused) str_tables.take(job.preparation->tables);
 
     // A background job can also supply a foreground reply. Leave the saved
     // manifest unchanged and never resume its writer with the extra field.
@@ -5169,9 +5177,10 @@ struct DayCleanup : DayInventory {
     }
     ReportArtifact::Lookup collect() {
         using ReportArtifact::Lookup;
-        ReportArtifact::DayTables::Scope scope(manifests_only ? &tables : nullptr);
         char prefix[96];
         publication_prefix(day, prefix);
+        if (manifests_only && phase == Inventory) tables.take(str_tables, prefix);
+        ReportArtifact::DayTables::Scope scope(manifests_only ? &tables : nullptr);
         if (phase == Inventory) {
             if (!manifests_only && !inventory([&] { return active(); })) return Lookup::Failed;
             if (missing) return Lookup::Ready;
@@ -5874,6 +5883,7 @@ bool collect_artifacts(const SdStorage::Session &session, CleanupTrace &trace) {
             static_cast<unsigned long>(artifact_cleanup.active_ms + (millis() - trace.start)),
             static_cast<unsigned long>(millis() - artifact_cleanup.started_ms));
         cleanup_due = {};
+        str_tables.clear();
         days.swap(artifact_cleanup.days); anchors.swap(artifact_cleanup.anchors);
         artifact_cleanup.complete = true;
         trace.completed = true;
@@ -5947,14 +5957,35 @@ bool check_backfill(const SdStorage::Session &session, const Request &request, b
     done = state == ReportArtifact::Lookup::Ready && !memcmp(key, document.key, sizeof(key));
     if (!done) {
         strcat(prefix, ".refused");
-        state = ReportArtifact::document_lookup(session, prefix, key, document);
+        const bool refresh = !period && entry && entry->str_only;
+        ReportArtifact::DayTables rows;
+        if (refresh) rows.take(str_tables, prefix);
+        {
+            ReportArtifact::DayTables::Scope scope(refresh ? &rows : nullptr);
+            state = ReportArtifact::document_lookup(session, prefix, key, document);
+        }
         if (state == ReportArtifact::Lookup::Failed) return false;
+        if (refresh && state == ReportArtifact::Lookup::Missing) str_tables.take(rows);
         done = state == ReportArtifact::Lookup::Ready;
     }
     return true;
 }
 
 void start_backfill(uint32_t current) {
+    // The last period can still occupy a result slot when planning the
+    // next night. Keep withdrawn IDs for 409 and any body still on loan.
+    if (xSemaphoreTake(mutex, 0) == pdTRUE) {
+        portENTER_CRITICAL(&status_mux);
+        const auto stale = status.jobs.stale;
+        portEXIT_CRITICAL(&status_mux);
+        for (size_t i = 0; i < jobs.count; ++i) {
+            auto &job = jobs.data[i];
+            if ((stale & (uint32_t(1) << i)) && job.data_revision != current && evictable(job))
+                Payload{}.swap(job.body);
+        }
+        unlock_jobs();
+    }
+
     // A second change can arrive before the first set of periods is done.
     const auto &prior = build_inventory.scope;
     if (background_retry || backfill_before || backfill_period < std::size(PERIODS)) {
