@@ -15,6 +15,7 @@
 #include "crc.h"
 #include "export_files.h"
 #include "export_records.h"
+#include "export_upload.h"
 #include "hex_util.h"
 #include "debug_log.h"
 #include "sleephq_client.h"
@@ -87,55 +88,7 @@ struct StatePaths {
     char journal[80];
 };
 
-struct FileReader {
-    explicit FileReader(Progress &p) : progress(p) {}
-    SdStorage::Session *storage;
-    SdStorage::Reader file;
-    char path[128];
-    uint64_t size;
-    Progress &progress;
-    uint64_t offset = 0;
-    bool detail = false;
-
-    bool open() {
-        file.close();
-        if (!storage || !file.open(*storage, path) || file.size() != size ||
-            (offset && !file.seek(offset))) {
-            file.close();
-            return false;
-        }
-        return true;
-    }
-
-    static bool read(void *context, uint8_t *out, size_t length,
-                     size_t &read_size) {
-        auto *reader = static_cast<FileReader *>(context);
-        read_size = 0;
-        if (!reader || !out) return false;
-        auto &progress = reader->progress;
-        auto *run = progress.transfer;
-        if (!progress.budget.take()) return true;
-        if (run && !run->storage_access(true, reader->detail)) {
-            if (progress.waiting_sd) return true;
-            run->storage_access(false);
-            return false;
-        }
-        if (reader->open()) read_size = reader->file.read(out, length);
-        reader->file.close();
-        if (run && !run->storage_access(false, reader->detail)) return false;
-        if (read_size != length) return false;
-        reader->offset += read_size;
-        progress.checkpoint_units = reader->offset;
-        return true;
-    }
-
-    static bool reset(void *context) {
-        auto *reader = static_cast<FileReader *>(context);
-        if (!reader) return false;
-        reader->offset = reader->progress.checkpoint_units = 0;
-        return true;
-    }
-};
+using FileReader = ExportSync::FileReader<Progress>;
 
 static void set_error(char *out, size_t out_size, const char *error) {
     copy_cstr(out, out_size, error ? error : "sleephq_sync_failed");
@@ -153,30 +106,16 @@ static bool operation_allows(const BackgroundOperationControl &operation,
 template <typename F>
 static bool network_request(Progress &progress, BackgroundOperationControl &operation, F &&request,
                             bool *uncertain = nullptr, bool lookup = false) {
-    // Observe a pending yield before the bounded response begins. Once latched,
-    // the client's normal abort path rejects it without starting another request.
-    const auto stop = operation.stop_reason(millis());
-    const bool previous = progress.network_request;
-    const bool previous_lookup = progress.lookup;
-    progress.lookup = lookup;
-    progress.network_request = true;
     progress.issued = true;
-    // A rejected preflight cannot leave an unknown remote write to reconcile.
-    if (uncertain && stop == BackgroundOperationStop::None) *uncertain = true;
+    bool resumed;
+    const bool ok = ExportSync::with_network(progress, operation, request, lookup, resumed, uncertain);
     auto *run = progress.transfer;
-    const bool handoff = run && !previous && stop == BackgroundOperationStop::None;
-    const bool released = !handoff || run->storage_access(false);
-    const bool ok = released && request();
-    progress.network_request = previous;
-    progress.lookup = previous_lookup;
-    const bool needs_card = handoff && !progress.waiting_sd;
-    const bool resumed = released && (!needs_card || run->storage_access(true) || progress.waiting_sd);
     if (run && run->take_client_step()) {
         if (uncertain) *uncertain = false;
         if (resumed) return progress.again();
         return false;
     }
-    return ok && resumed;
+    return ok;
 }
 
 static bool create_destination(SleepHqClient &client, uint32_t team, SleepHqImportInfo &info,
@@ -699,10 +638,9 @@ static void file_path(const char *day, const DayFile &file, char *out, size_t si
     RecordingFiles::path(day, file.root_bit, file.name, out, size);
 }
 
-struct HashCursor {
+struct HashCursor : ExportSync::PayloadHash {
     char name[RecordingFiles::NameSize] = {};
-    uint64_t offset = 0, size = 0;
-    md5_context_t md5;
+    uint64_t size = 0;
 };
 
 static bool hash_file(SdStorage::Session &storage, const char *day, DayFile &file,
@@ -727,41 +665,16 @@ static bool hash_file(SdStorage::Session &storage, const char *day, DayFile &fil
     HashCursor &cursor = saved ? *saved : local;
     if (strcmp(cursor.name, file.name) || cursor.size != file.size) {
         copy_cstr(cursor.name, sizeof(cursor.name), file.name);
-        cursor.offset = 0;
         cursor.size = file.size;
-        esp_rom_md5_init(&cursor.md5);
+        cursor.start();
     }
-    if (cursor.offset && !reader.seek(cursor.offset)) {
-        set_error(error, error_size, "source_seek_failed");
-        return false;
-    }
-    std::unique_ptr<uint8_t, decltype(&aircannect::Memory::free)> buffer(
-        static_cast<uint8_t *>(aircannect::Memory::alloc_large(SdStorage::READ_CHUNK_BYTES)),
-        aircannect::Memory::free);
-    if (!buffer) {
-        set_error(error, error_size, "hash_buffer_alloc");
-        return false;
-    }
-    uint64_t remaining = file.size - cursor.offset;
-    progress.checkpoint_units = cursor.offset;
-    while (remaining) {
-        if (saved && !progress.budget.take()) return progress.again();
-        if (!operation_allows(operation, error, error_size)) return false;
-        const size_t n = remaining < SdStorage::READ_CHUNK_BYTES ? remaining : SdStorage::READ_CHUNK_BYTES;
-        if (reader.read(buffer.get(), n) != n) {
-            set_error(error, error_size, "source_read_failed");
-            return false;
-        }
-        esp_rom_md5_update(&cursor.md5, buffer.get(), n);
-        remaining -= n;
-        cursor.offset += n;
-        progress.checkpoint_units = cursor.offset;
-        operation.note_progress(millis());
-    }
-    reader.close();
-    esp_rom_md5_update(&cursor.md5, reinterpret_cast<const uint8_t *>(file.name), strlen(file.name));
     uint8_t digest[16];
-    esp_rom_md5_final(digest, &cursor.md5);
+    const auto result = cursor.read(reader, file.name, operation, progress, saved ? &progress.budget : nullptr, digest);
+    if (result) {
+        if (!*result) return progress.again();
+        set_error(error, error_size, result);
+        return false;
+    }
     cursor.name[0] = 0;
     return aircannect::hex_encode(digest, sizeof(digest), file.hash,
                                   sizeof(file.hash), aircannect::HexCase::Lower);

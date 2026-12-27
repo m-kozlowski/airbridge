@@ -16,7 +16,7 @@ struct Destination {
     ImportStatus imports{};
     const char *name = nullptr;
     String endpoint, team, device;
-    bool has_endpoint = false, has_imports = false;
+    bool has_endpoint = false, has_imports = false, has_team = false, uuid_imports = false;
     bool enabled = false, configured = false, automatic = false;
     const char *sync_blocked = nullptr, *check_blocked = nullptr, *backlog_state = nullptr;
 };

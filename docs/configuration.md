@@ -112,7 +112,7 @@ AirBridge, independently of `resmed_time`.
 
 ### Storage export
 
-SMB, NFS and SleepHQ exports require SD support and a mounted card.
+SMB, NFS, SleepHQ and Aerivue exports require SD support and a mounted card.
 
 | Key | Default | Description |
 |-----|---------|-------------|
@@ -138,6 +138,11 @@ SMB, NFS and SleepHQ exports require SD support and a mounted card.
 | `sleephq_device_id` | *(empty)* | Optional SleepHQ device ID for CPAP imports |
 | `sleephq_oximetry_source` | *(empty)* | Empty disables oximetry uploads; `auto` includes all devices; `udp` or a device ID selects just that source. Independent of the local report selection. |
 | `sleephq_prefer_bin` | false | By default SleepHQ receives CSV. When live and ring-memory CSVs from the same device overlap, the shorter sampling interval wins. At equal intervals SleepHQ receives the memory recording. When enabled it receives original BIN recordings where available. Devices with history downloads enabled wait for their original; live-only devices and UDP still send CSV. |
+| `aerivue_enabled` | false | Enable Aerivue export |
+| `aerivue_auto_after_therapy` | true | Automatic export when enabled, manual when disabled |
+| `aerivue_key` | *(empty)* | Aerivue upload key, up to 192 printable ASCII characters without spaces |
+| `aerivue_oximetry_source` | *(empty)* | Leave empty for CPAP only. Choose `auto` for all oximeters, `udp` or a device ID for one source. |
+| `aerivue_prefer_bin` | false | Send CSV by default. Enable to wait for original BIN recordings from devices with history downloads. Other sources still send CSV. |
 
 ### Oximetry
 
@@ -199,6 +204,7 @@ All commands are prefixed with `$`. Anything without `$` is sent to the AirSense
 | `$EXPORT SMB` | Sync pending recordings to SMB |
 | `$EXPORT NFS` | Sync pending recordings to NFS |
 | `$EXPORT SLEEPHQ` | Sync pending recordings to SleepHQ |
+| `$EXPORT AERIVUE` | Sync pending recordings to Aerivue |
 | `$WIFI` / `$WIFI STATUS` | Connection state, RSSI, roaming flag |
 | `$WIFI LIST` | List configured networks |
 | `$WIFI ADD ssid pass` | Add a network (max 4) |

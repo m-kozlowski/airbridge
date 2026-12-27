@@ -80,6 +80,8 @@ struct TransferSteps {
     bool can_yield_to_peer() const { return !durable_state_pending() && between_operations(); }
     virtual bool pause() = 0;
     virtual void release_buffers() {}
+    // Variable file lists that cannot yet be reconstructed from receipts.
+    virtual size_t retained_file_bytes() const { return 0; }
     virtual void release_transport() {}
     virtual void log_partial(uint32_t, bool) const {}
     uint32_t wait_ms = 0;
@@ -123,6 +125,7 @@ struct EndpointStatus {
     using Address = String (*)(const AirBridgeConfig &);
     Address endpoint;
     Field team, device;
+    bool uuid_imports = false;
 
     template<class T>
     constexpr EndpointStatus(T &owner, portMUX_TYPE &lock, const char *label = nullptr,

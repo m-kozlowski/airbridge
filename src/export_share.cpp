@@ -594,7 +594,15 @@ struct ShareTransfer final : TransferSteps {
         : profile(owner), request(slot.request), run(slot.context), catalog(index), files_revision(revision),
           config(settings) { run.sd_phase = "sessions"; }
 
-    ShareConnection connection;
+    // A parked share has closed its socket. Release the protocol client
+    // with the upload buffer, keeping the validated account and file cursor.
+    struct Free {
+        void operator()(ShareConnection *client) const {
+            client->~ShareConnection();
+            aircannect::Memory::free(client);
+        }
+    };
+    std::unique_ptr<ShareConnection, Free> connection;
     ShareFile file;
     ShareRecordings recordings;
     EdfCatalog::Entry entry{};
@@ -619,20 +627,21 @@ struct ShareTransfer final : TransferSteps {
         DayLog(uint32_t entries, const char *label) : capacity(std::min(entries, MaxMonths)), tag(label) {}
 
         Month *month(const char *date) {
-            if (!capacity) return nullptr;
-            if (!months) {
-                const size_t bytes = capacity * sizeof(Month);
-                months.reset(static_cast<Month *>(aircannect::Memory::alloc_large(bytes, false)));
-                if (!months) {
-                    capacity = 0;
-                    return nullptr;
-                }
-            }
             auto *rows = months.get();
             for (unsigned i = count; i; --i)
                 if (!memcmp(rows[i - 1].key, date, 6)) return &rows[i - 1];
             if (count == capacity) return nullptr;
-            auto &row = rows[count++];
+            if (count % 8 == 0) {
+                const size_t bytes = std::min(count + 8, capacity) * sizeof(Month);
+                auto *grown = aircannect::Memory::realloc_large(rows, bytes, false);
+                if (!grown) {
+                    capacity = count;
+                    return nullptr;
+                }
+                months.release();
+                months.reset(static_cast<Month *>(grown));
+            }
+            auto &row = months.get()[count++];
             row = {};
             memcpy(row.key, date, 6);
             return &row;
@@ -687,10 +696,10 @@ struct ShareTransfer final : TransferSteps {
 
     void release_transport() override {
         receipts.clear();
-        connection.client().abort_connection();
+        if (connection) connection->client().abort_connection();
+        connection.reset();
         heap_caps_free(buffer);
         buffer = nullptr;
-        connection.phase = ShareConnection::Phase::Start;
         run.off_card = false;
     }
 
@@ -701,7 +710,7 @@ struct ShareTransfer final : TransferSteps {
 
     Step step() override {
         error[0] = 0;
-        if (closing) return buffer ? connection.disconnect(run) : Step::Done;
+        if (closing) return buffer ? connection->disconnect(run) : Step::Done;
         if (!buffer) {
             buffer_size = UPLOAD_BUFFER_PSRAM;
             buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(buffer_size, false));
@@ -709,13 +718,15 @@ struct ShareTransfer final : TransferSteps {
                 buffer_size = UPLOAD_BUFFER_FALLBACK;
                 buffer = static_cast<uint8_t *>(aircannect::Memory::alloc_large(buffer_size));
             }
-            if (!buffer) {
+            auto *mem = aircannect::Memory::alloc_large(sizeof(ShareConnection));
+            if (mem) connection.reset(new (mem) ShareConnection{});
+            if (!buffer || !connection) {
                 copy_text(error, sizeof(error), "upload_buffer_alloc");
                 return Step::Failed;
             }
         }
-        if (connection.phase != ShareConnection::Phase::Ready)
-            return connection.connect(config, run, error, sizeof(error));
+        if (connection->phase != ShareConnection::Phase::Ready)
+            return connection->connect(config, run, error, sizeof(error));
 
         if (session) {
             if (!files.done(1)) {
@@ -725,7 +736,7 @@ struct ShareTransfer final : TransferSteps {
                     return Step::Failed;
                 }
                 RecordingFiles::path(entry.therapy_day, false, name, path, sizeof(path));
-                const auto result = file.step(profile, connection.client(), path, nullptr, buffer, buffer_size, run,
+                const auto result = file.step(profile, connection->client(), path, nullptr, buffer, buffer_size, run,
                                               error, sizeof(error), nullptr, nullptr, files.optional_crc());
                 if (result != Step::Done) return result;
                 ++files.index;
@@ -757,7 +768,7 @@ struct ShareTransfer final : TransferSteps {
                     !read_root_state(share_account(config), name, buffer, buffer_size, root, error, sizeof(error), run))
                     return run.budget.more ? Step::Next : Step::Failed;
                 if (root.exists) {
-                    const auto result = file.step(profile, connection.client(), name, &root, buffer, buffer_size, run,
+                    const auto result = file.step(profile, connection->client(), name, &root, buffer, buffer_size, run,
                                                   error, sizeof(error), &config);
                     if (result != Step::Done) return result;
                 }
@@ -771,7 +782,7 @@ struct ShareTransfer final : TransferSteps {
                 if (uploading) {
                     const auto &f = recordings.selected;
                     const auto remote = "/Oximetry/" + f.relative;
-                    const auto result = file.step(profile, connection.client(), f.local.c_str(), nullptr, buffer, buffer_size,
+                    const auto result = file.step(profile, connection->client(), f.local.c_str(), nullptr, buffer, buffer_size,
                                                   run, error, sizeof(error), nullptr, remote.c_str());
                     if (result != Step::Done) return result;
                     uploading = false;
@@ -838,7 +849,7 @@ struct ShareTransfer final : TransferSteps {
     bool finish(bool success) override {
         auto &status = profile.state.status;
         const auto &engine = *engine_adapter(request.engine);
-        if (!success) connection.client().abort_connection();
+        if (!success && connection) connection->client().abort_connection();
         if (!success || run_interrupted(run)) {
             if (run_interrupted(run)) engine.set_state(State::Idle);
             else engine.set_state(State::Error, error[0] ? error : "share_sync_failed");

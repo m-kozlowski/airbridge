@@ -837,7 +837,7 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
         if (!target->total.known) continue;
         if (target->at(index) == Receipt::Unknown) target->restore(index);
         const auto receipt = target->at(index);
-        read |= receipt == Receipt::Unknown ||
+        read |= receipt == Receipt::Unknown || receipt == Receipt::Partial ||
             (target->recordings_ready && receipt == Receipt::Recording && !row.files());
     }
     EdfCatalog::Entry entry{};
@@ -851,7 +851,9 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
         auto &total = target->total;
         if (!total.known) continue;
         auto receipt = target->at(index);
-        if (receipt == Receipt::Unknown) {
+        // A partial import needs the destination's per-file mask again.
+        // The shared four-bit file count describes all files on the card.
+        if (receipt == Receipt::Unknown || receipt == Receipt::Partial) {
             receipt = entry.recording_ready() ? target->inspect(entry) : Receipt::Waiting;
             target->set(index, receipt);
         }
@@ -864,13 +866,14 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
             case Receipt::Complete: continue;
             case Receipt::Waiting: ++total.waiting_sessions; continue;
             case Receipt::Confirming: ++total.sessions; continue;
+            case Receipt::Partial:
             case Receipt::Roots:
             case Receipt::Recording:
                 ++total.sessions;
                 ++target->uploads;
                 break;
         }
-        if (receipt == Receipt::Roots) continue;
+        if (receipt != Receipt::Recording) continue;
         if (!row.files() && !observed) {
             observed = true;
             uint8_t sidecars = 0;
@@ -1008,7 +1011,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     const auto more_rows = [&] {
         // During the handoff the archive writer can run alongside parked
         // uploads. Share the same allowance across the catalog targets.
-        size_t available = LocalBudget::InventoryBytes;
+        size_t available = run.budget.inventory_bytes;
         for (bool recent : {true, false})
             for (auto *target : targets) target->retain_month(recent, available);
         return more();
@@ -1217,6 +1220,16 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
 
 static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan plan) {
     LocalBudget budget;
+    unsigned parked = 0;
+    size_t files = 0;
+    for (const auto &slot : transfers) {
+        if (!slot.cursor) continue;
+        ++parked;
+        files += slot.cursor->retained_file_bytes();
+    }
+    if (parked > 3) budget.inventory_bytes = LocalBudget::MinInventoryBytes;
+    else if (parked == 3) budget.inventory_bytes = 10752;
+    budget.inventory_bytes -= std::min<size_t>(files, budget.inventory_bytes - LocalBudget::MinInventoryBytes);
     supplements.refresh(plan);
     bool settled = true, catalog_visited = false;
     for (size_t i = 0; i < engines.size(); ++i) {
@@ -2596,7 +2609,7 @@ static uint8_t status_changes(const Status &a, const Status &b) {
         x.finished_epoch != y.finished_epoch || x.files_uploaded != y.files_uploaded ||
         x.files_skipped != y.files_skipped || x.files_attached != y.files_attached ||
         x.bytes_uploaded != y.bytes_uploaded || x.import_id != y.import_id ||
-        strcmp(x.import_status, y.import_status) || strcmp(x.error, y.error))
+        strcmp(x.import_uuid, y.import_uuid) || strcmp(x.import_status, y.import_status) || strcmp(x.error, y.error))
         fields |= EXPORT_LAST_RUN;
     if (a.check.state != b.check.state || strcmp(a.check.error, b.check.error))
         fields |= EXPORT_CHECK;
@@ -2608,7 +2621,9 @@ static uint8_t status_changes(const Status &a, const Status &b) {
 }
 
 static bool import_changes(const ImportStatus &a, const ImportStatus &b) {
-    return a.failed_days != b.failed_days || strcmp(a.first_failed_day, b.first_failed_day) ||
+    return strcmp(a.import_uuid, b.import_uuid) || strcmp(a.failed_reason, b.failed_reason) ||
+        strcmp(a.failed_oximetry_reason, b.failed_oximetry_reason) ||
+        a.failed_days != b.failed_days || strcmp(a.first_failed_day, b.first_failed_day) ||
         a.invalid_journals != b.invalid_journals || strcmp(a.first_invalid_day, b.first_invalid_day) ||
         a.failed_oximetry_files != b.failed_oximetry_files ||
         strcmp(a.first_failed_oximetry_day, b.first_failed_oximetry_day) ||
@@ -2631,6 +2646,8 @@ void Snapshot::capture(Fields *delta) {
         target.name = fields.name ? fields.name : engine_name(engine.id);
         target.has_endpoint = fields.endpoint != nullptr;
         target.has_imports = fields.imports != nullptr;
+        target.has_team = fields.team != nullptr;
+        target.uuid_imports = fields.uuid_imports;
         if (fields.endpoint) target.endpoint = fields.endpoint(cfg);
         if (fields.team) target.team = cfg.*fields.team;
         if (fields.device) target.device = cfg.*fields.device;

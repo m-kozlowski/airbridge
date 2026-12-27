@@ -8,8 +8,8 @@
 #include <memory>
 #include <string_view>
 
-// ExportSync groups records by month. Share exporters and SleepHQ each
-// encode their own receipts and journals.
+// ExportSync groups records by month. Each destination encodes its own
+// receipts and journals.
 namespace ExportRecords {
 using State = StorageMonths::State;
 using Table = StorageMonths::Table<80, 64, StorageBanks::SessionIo, SdStorage::FileScope::ReceiptBanks>;
@@ -412,11 +412,11 @@ struct PackedMonth {
     }
 
     // Close the gap between sorted keys and payloads once per month.
-    // Both allocations must fit in this slot even during the copy.
-    void retain(size_t &available) {
+    // Both allocations must fit in the account's existing budget during the copy.
+    void retain(size_t &available, size_t free_in_peer = 0) {
         const size_t keys = count * sizeof(Record);
         const size_t used = keys + payload;
-        if (!overflow && used && used <= available && used < capacity && used + capacity <= SlotBytes) {
+        if (!overflow && used && used <= available && used < capacity && used + capacity <= SlotBytes + free_in_peer) {
             auto *packed = static_cast<uint8_t *>(aircannect::Memory::alloc_large(used, false));
             if (packed) {
                 memcpy(packed, rows.get(), keys);
@@ -532,9 +532,14 @@ public:
     // Consecutive marker and day journal lookups can need both months.
     // Once both use the same month, release the older one at handoff.
     void retain_month(bool recent, size_t &available) {
-        if (recent) slots[latest].retain(available);
-        else if (previous != latest) slots[previous].retain(available);
-        else slots[latest ^ 1] = {};
+        if (previous == latest) {
+            if (!recent) return;
+            slots[latest ^ 1] = {};
+        }
+        // A 31-day SleepHQ month needs both session and day keys.
+        // Borrow only unused copy space from the other month.
+        const auto slot = recent ? latest : previous;
+        slots[slot].retain(available, SlotBytes - slots[slot ^ 1].capacity);
     }
 
     Month *load(const SdStorage::Session &sd, const char *path, Table::Work &work, bool selected) {
@@ -715,7 +720,9 @@ private:
 public:
     explicit Batch(const SdStorage::Session &session, Month *count = nullptr, size_t limit = SIZE_MAX)
         : sd(session), month(count), limit(limit),
-        revision(SdStorage::files_revision(SdStorage::FileScope::Export)),mount(SdStorage::mount_revision()) {}
+        revision(SdStorage::files_revision(SdStorage::FileScope::Export)),mount(SdStorage::mount_revision()) {
+        if (month && month->capacity > limit) *month = {};
+    }
     State read(const char *legacy,uint8_t *bytes,size_t capacity,size_t &size) {
         Address where;
         if (month) {
@@ -727,6 +734,10 @@ public:
                 revision = SdStorage::files_revision(SdStorage::FileScope::Export);
                 prepared = true;
                 if (!month->load(sd,where.month,*work.value,false,limit) || !valid()) return State::Failed;
+                // The CPAP slots have already been released. Compact the
+                // single recording month before the writer can take over.
+                size_t available = limit;
+                month->retain(available, month->capacity);
                 month->serial = writes;
                 month->mount = mount;
                 month->revision = revision;

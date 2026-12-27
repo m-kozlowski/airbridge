@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "app_config.h"
 #include "task_coordination.h"
 #include "ui_languages_generated.h"
@@ -42,6 +43,7 @@ static const struct {
     {Config::Section::Smb, "smb", "SMB"},
     {Config::Section::SleepHq, "sleephq", "SleepHQ"},
     {Config::Section::Nfs, "nfs", "NFS"},
+    {Config::Section::Aerivue, "aerivue", "Aerivue"},
     {Config::Section::Updates, "updates", "Firmware updates"},
     {Config::Section::Logging, "logging", "Logging"},
 #if AB_WIREGUARD_ENABLED
@@ -133,6 +135,11 @@ static const KVEntry kv_table[] = {
     KV_STR("sleephq_device_id", "shq_device", sleephq_device_id, "", SleepHq),
     KV_OXI_BOOL("sleephq_prefer_bin", "shq_bin", sleephq_prefer_bin, false, SleepHq, "0=CSV", "1=BIN"),
     KV_OXI_STR("sleephq_oximetry_source", "shq_oxi", sleephq_oximetry_source, "", SleepHq),
+    KV_BOOL("aerivue_enabled", "aer_enable", aerivue_enabled, false, Aerivue),
+    KV_BOOL("aerivue_auto_after_therapy", "aer_auto", aerivue_auto_after_therapy, true, Aerivue, "0=Manual", "1=Automatic"),
+    KV_SECRET("aerivue_key", "aer_key", aerivue_key, "", Aerivue),
+    KV_OXI_BOOL("aerivue_prefer_bin", "aer_bin", aerivue_prefer_bin, false, Aerivue, "0=CSV", "1=BIN"),
+    KV_OXI_STR("aerivue_oximetry_source", "aer_oxi", aerivue_oximetry_source, "", Aerivue),
 #if AB_WIREGUARD_ENABLED
     KV_WG_MODE("wg_mode", "wg_mode", wireguard.mode, 0, Vpn, "off=Off", "away=Away from home Wi-Fi", "always=Always"),
     KV_STR("wg_home", "wg_home", wireguard.home_ssids, "", Vpn),
@@ -636,7 +643,19 @@ bool Config::set_value(const char *key, const char *value) {
             bool changed = false;
             switch (entry.type) {
             case KVEntry::STR: {
-                char path[aircannect::AC_STORAGE_NFS_EXPORT_MAX + 1];
+                char path[std::max(aircannect::AC_STORAGE_NFS_EXPORT_MAX, AerivueKeyMax) + 1];
+                if (entry.ptr == &cfg.aerivue_key) {
+                    const char *last = value + strlen(value);
+                    while (value < last && isspace(static_cast<unsigned char>(*value))) ++value;
+                    while (last > value && isspace(static_cast<unsigned char>(last[-1]))) --last;
+                    const size_t n = last - value;
+                    if (n > AerivueKeyMax || (n && strspn(value, "*") == n)) return false;
+                    for (auto *p = value; p < last; ++p)
+                        if (*p < '!' || *p > '~') return false;
+                    memcpy(path, value, n);
+                    path[n] = 0;
+                    value = path;
+                }
                 if (entry.section == Section::Nfs && *value) {
                     if (entry.ptr == &cfg.nfs_host) {
                         if (!valid_nfs_host(value)) return false;

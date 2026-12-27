@@ -422,6 +422,7 @@ static void __attribute__((noinline)) command_export(
             response += " bytes=" + String(static_cast<unsigned long long>(status.bytes_uploaded));
             if (imports.import_id)
                 response += " import=" + String(imports.import_id);
+            if (imports.import_uuid[0]) response += " import=" + String(imports.import_uuid);
             if (imports.import_status[0])
                 response += " import_status=" +
                             String(imports.import_status);

@@ -150,6 +150,18 @@ struct Progress {
         char device[40]{};
         Day pending[Pending]{};
         uint32_t crc = 0;
+
+        void keep(Day day) {
+            // Keep the oldest exceptions exact regardless of traversal order.
+            // A full list folds the two newest dates into one all-source range.
+            for (unsigned i=0; i<count; ++i) {
+                auto &saved = pending[i];
+                if (saved==day) return;
+                if (day.date < saved.date) std::swap(day, saved);
+            }
+            if (count==Pending) pending[Pending-1].source[0] = 0;
+            else pending[count++] = day;
+        }
     } checkpoint;
     View *view = nullptr;
     Day *days = nullptr;
@@ -177,17 +189,6 @@ struct Progress {
         auto *next = static_cast<Day *>(aircannect::Memory::realloc_large(days, (count+1)*sizeof(Day)));
         if (!next) { full=true; return; }
         days=next; days[count++]=day;
-    }
-    void pending(Day day) {
-        // Keep the oldest exceptions exact regardless of traversal order.
-        // A full list folds the two newest dates into one all-source range.
-        for (unsigned i=0; i<checkpoint.count; ++i) {
-            auto &saved = checkpoint.pending[i];
-            if (saved==day) return;
-            if (day.date < saved.date) std::swap(day, saved);
-        }
-        if (checkpoint.count==Pending) checkpoint.pending[Pending-1].source[0] = 0;
-        else checkpoint.pending[checkpoint.count++] = day;
     }
     void begin(const Session &sd,const std::string &account,uint32_t policy) {
         release_changes();
@@ -273,8 +274,8 @@ bool walk_share(const Session &sd, const std::string &account, bool check_only, 
             progress->release_changes();
         }
     }
-    constexpr auto bytes = ExportSync::LocalBudget::InventoryBytes;
-    static_assert(sizeof(ShareCursor::Work) + Progress::Days * sizeof(Day) < bytes);
+    static_assert(sizeof(ShareCursor::Work) + Progress::Days * sizeof(Day) < ExportSync::LocalBudget::MinInventoryBytes);
+    const auto bytes = budget ? budget->inventory_bytes : ExportSync::LocalBudget::InventoryBytes;
     const auto available = bytes - sizeof(ShareCursor::Work) - progress->count * sizeof(Day);
     ExportRecords::Batch receipts(sd, check_only ? &progress->month : nullptr, available);
     auto walk_day=[&](const Day &day) {
@@ -323,7 +324,7 @@ bool walk_share(const Session &sd, const std::string &account, bool check_only, 
             if (!visit(f)) return false;
             if (!check_only && (!save(sd,path,f.stamp,&receipts) || !receipts.finish())) return false;
         }
-        if (!complete || unsent) progress->pending(day);
+        if (!complete || unsent) progress->checkpoint.keep(day);
         if (saved) saved->files.count = 0;
         progress->file = 0;
         complete = true;

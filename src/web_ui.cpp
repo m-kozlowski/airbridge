@@ -534,6 +534,7 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Storage &status,
         jsonAddString(json, "smb_sync", "unsupported");
         jsonAddString(json, "sleephq_sync", "unsupported");
         jsonAddString(json, "nfs_sync", "unsupported");
+        jsonAddString(json, "aerivue_sync", "unsupported");
 #endif
     }
 }
@@ -704,7 +705,7 @@ static size_t buildStatusJson(char *out, size_t cap) {
 
 static const uint32_t STATUS_CACHE_TTL_MS = 500;
 // Includes bounded owner strings at the WebUI escape worst case (two bytes)
-// and three export errors, uint32 owner revisions and SPI diagnostics.
+// and four export errors, uint32 owner revisions and SPI diagnostics.
 static const size_t STATUS_JSON_MAX = AB_STORAGE_HAS_SDCARD ? 6784 : 4096;
 static String status_cache;
 static uint32_t status_cache_built_at = 0;
@@ -1419,7 +1420,7 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         jsonAddString(json, "name", target.name);
         if (target.has_endpoint) jsonAddString(json, "endpoint", target.endpoint.c_str());
         else if (full) jsonAddString(json, "endpoint", target.name);
-        if (target.has_imports) {
+        if (target.has_team) {
             jsonAddString(json, "team_id", target.team.c_str());
             jsonAddString(json, "device_id", target.device.c_str());
         }
@@ -1455,7 +1456,8 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         snprintf(bytes, sizeof(bytes), ",\"bytes_uploaded\":%llu",
                  static_cast<unsigned long long>(last.bytes_uploaded));
         json += bytes;
-        jsonAddUInt32(json, "import_id", last.import_id);
+        if (target.uuid_imports) jsonAddString(json, "import_id", last.import_uuid);
+        else jsonAddUInt32(json, "import_id", last.import_id);
         jsonAddString(json, "import_status", last.import_status);
         jsonAddString(json, "error", last.error);
         json += '}';
@@ -1480,8 +1482,14 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         jsonAddUInt32(json, "failed_oximetry_files", imports.failed_oximetry_files);
         jsonAddString(json, "first_failed_oximetry_day", imports.first_failed_oximetry_day);
         jsonAddString(json, "warning", imports.warning());
-        jsonAddUInt32(json, "files_attached", imports.files_attached);
-        jsonAddUInt32(json, "import_id", imports.import_id);
+        if (!target.uuid_imports) {
+            jsonAddUInt32(json, "files_attached", imports.files_attached);
+            jsonAddUInt32(json, "import_id", imports.import_id);
+        } else {
+            jsonAddString(json, "import_id", imports.import_uuid);
+            jsonAddString(json, "failed_reason", imports.failed_reason);
+            jsonAddString(json, "failed_oximetry_reason", imports.failed_oximetry_reason);
+        }
         jsonAddString(json, "import_status", imports.import_status);
         jsonAddBool(json, "retry_pending", imports.retry_pending);
         jsonAddUInt32(json, "retry_at_epoch", imports.retry_at_epoch);

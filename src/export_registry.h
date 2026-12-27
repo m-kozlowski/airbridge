@@ -3,6 +3,7 @@
 #include <tuple>
 #include <utility>
 
+#include "export_aerivue.h"
 #include "export_share.h"
 #include "export_sleephq.h"
 
@@ -84,8 +85,8 @@ template<const SleepHqProfile &profile>
 inline constexpr RetryHooks sleephq_hooks{
     profile.state.retry,
     [](uint32_t revision) { reset_sleephq_retry(profile, revision); },
-    [](Request &request) { return prepare_sleephq_retry(profile, request); },
-    sleephq_resource_wait, [] { restore_sleephq_repair(profile); }, &profile.state.server};
+    [](Request &request) { return prepare_import_retry(profile.state, request); },
+    cloud_resource_wait, [] { restore_sleephq_repair(profile); }, &profile.state.server};
 
 template<const SleepHqProfile &profile>
 constexpr auto sleephq_destination() {
@@ -98,7 +99,7 @@ constexpr auto sleephq_destination() {
             return run_logged(slot, [](TransferSlot &s) { return start_sleephq(profile, s); },
                               profile.state.status, false);
         },
-        {PostScope::Day, sleephq_retry_delay, nullptr, &sleephq_hooks<profile>, sleephq_recordings}}};
+        {PostScope::Day, sleephq_retry_delay, nullptr, &sleephq_hooks<profile>, cloud_recordings}}};
 }
 
 inline ShareState smb_state{};
@@ -119,10 +120,28 @@ inline constexpr SleepHqProfile sleephq_profile{
     &AirBridgeConfig::sleephq_client_id, &AirBridgeConfig::sleephq_client_secret, &AirBridgeConfig::sleephq_team_id,
     &AirBridgeConfig::sleephq_device_id, &AirBridgeConfig::sleephq_oximetry_source, "SleepHQ"};
 
+constexpr Operation aerivue_operations[] = {
+    manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_supplement, retry_sync,
+};
+
+constexpr auto aerivue_destination() {
+    EndpointStatus fields{aerivue.status, aerivue.mux, "Aerivue"};
+    fields.uuid_imports = true;
+    return Destination<AerivueInventory>{{
+        Engine::Aerivue, Config::Section::Aerivue, aerivue_operations,
+        &AirBridgeConfig::aerivue_enabled, &AirBridgeConfig::aerivue_auto_after_therapy,
+        [](const auto &cfg) { return !cfg.aerivue_key.isEmpty(); },
+        fields,
+        check_aerivue,
+        [](TransferSlot &slot) { return run_logged(slot, start_aerivue, aerivue.status, false); },
+        {PostScope::Day, aerivue_retry_delay, nullptr, &aerivue_hooks, cloud_recordings}}};
+}
+
 constexpr Registry registry{
     share_destination<smb_profile>(),
     sleephq_destination<sleephq_profile>(),
     share_destination<nfs_profile>(),
+    aerivue_destination(),
 };
 constexpr decltype(registry.adapters) engines = registry.adapters;
 static_assert(registry.valid, "Choose one catalog target or both independent inventory callbacks");

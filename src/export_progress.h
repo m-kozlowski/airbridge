@@ -8,11 +8,12 @@ namespace ExportSync {
 // starts a fresh allowance only on return to the dispatcher.
 struct LocalBudget {
     static constexpr unsigned Limit = 32;
-    // At 3,650 sessions the archive writer and suspended accounts leave
-    // 11,845 B for the count's current phase, including receipt rows.
-    static constexpr unsigned InventoryBytes = 11520;
+    // Cache space left at an SD handoff with the archive writer, the
+    // report reader and up to four paused transfers (3,650 sessions).
+    static constexpr unsigned InventoryBytes = 11520, MinInventoryBytes = 5120;
     unsigned left = Limit;
     bool more = false;
+    unsigned inventory_bytes = InventoryBytes;
 
     bool take() {
         if (!left) {

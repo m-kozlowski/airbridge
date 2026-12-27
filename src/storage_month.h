@@ -6,6 +6,7 @@ namespace StorageBanks { struct FileIo; }
 #include <type_traits>
 #include "memory_manager.h"
 #include <Arduino.h>
+#include <FS.h>
 
 // Fixed-name monthly banks. Logical keys and payload codecs belong to callers;
 // tombstones prevent interrupted legacy imports from resurrecting removed work.

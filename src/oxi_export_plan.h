@@ -6,7 +6,9 @@
 
 namespace OxiExport::Plan {
 using Stop = std::function<bool()>;
-enum class VisitResult { Confirmed, Rejected, Deferred, Error };
+// A staged file is part of a multi-file import. Keep it pending until
+// the service returns a per-recording result for the whole submission.
+enum class VisitResult { Confirmed, Rejected, Staged, Deferred, Error };
 
 // Resume at the unacknowledged recording. Never retain the open catalog,
 // SD lease or receipt batch across a status wait.
@@ -19,13 +21,16 @@ struct Cursor {
     std::unique_ptr<Checkpoint, decltype(&aircannect::Memory::free)> checkpoint{nullptr, aircannect::Memory::free};
     unsigned overlap = 0;
     bool checked = false, reserved = false, counterpart = false, remember = false;
-    bool visiting = false;
+    bool visiting = false, staging = false;
     uint64_t archive = 0;
     uint32_t version = 0, files = 0, generation = 0;
     unsigned date_index = 0;
     bool complete = true, full = false, restored = false;
     bool counting = false;
     char account[sizeof("/airbridge/xxx_00000000")]{};
+
+    // Keep the position but release the archive pages while a peer runs.
+    void park();
 };
 
 // These views are valid only during the visit. The stamp and size cover
@@ -38,6 +43,7 @@ struct Selection : File {
     int64_t csv_local_start;
 };
 using Visit = std::function<VisitResult(const Selection &)>;
+using Staged = std::function<bool(const ReportOximetry::Original &)>;
 using Downloads = std::function<bool(const char *)>;
 
 // Optional for services with per-file imports. Keep only the local receipt
@@ -55,11 +61,14 @@ struct Imports {
     virtual bool clear(ExportRecords::Batch &, const std::string &key) const = 0;
 };
 
+uint32_t selection_key(std::string_view pref, const char *from, const char *to,
+                       bool prefer_bin, uint32_t download_policy);
+
 // Runs on the export worker. A count observes the same selection and
 // precedence as an upload but never acknowledges a recording or directory.
 bool walk(const SdStorage::Session &sd, const std::string &account, std::string_view preference,
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
           const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin = false,
           uint32_t download_policy = 0, const Imports *imports = nullptr, Cursor *resume = nullptr,
-          ExportSync::LocalBudget *budget = nullptr);
+          ExportSync::LocalBudget *budget = nullptr, const Staged &staged = {});
 }

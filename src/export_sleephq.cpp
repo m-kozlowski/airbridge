@@ -17,11 +17,6 @@
 
 namespace ExportSync::Worker {
 
-SourceWindow sleephq_recordings() {
-    return {SdStorage::files_revision(SdStorage::FileScope::OximetryExport),
-            ReportOximetry::export_identity().version, OxiBle::recordings_revision()};
-}
-
 constexpr uint32_t SLEEPHQ_IDLE_TIMEOUT_MS = 5 * 60 * 1000UL;
 
 static void publish_sleephq_progress(
@@ -103,26 +98,6 @@ uint32_t sleephq_retry_delay(const char *error, uint8_t attempt) {
     return retryable ? export_retry_delay(attempt) : 0;
 }
 
-static void publish_sleephq_retry(const SleepHqProfile &profile) {
-    const auto &retry = profile.state.retry;
-    auto &status = profile.state.status;
-    const int32_t left = int32_t(retry.due_ms - millis());
-    const uint32_t retry_at = retry.pending
-        ? static_cast<uint32_t>(time(nullptr)) + (left > 0 ? left / 1000 : 0) : 0;
-    portENTER_CRITICAL(&profile.state.mux);
-    status.retry_pending = retry.pending;
-    status.retry_at_epoch = retry_at;
-    portEXIT_CRITICAL(&profile.state.mux);
-    publish_change();
-}
-
-void set_sleephq_retry(const SleepHqProfile &profile, uint32_t delay_ms = 0) {
-    auto &retry = profile.state.retry;
-    retry.pending = delay_ms != 0;
-    retry.due_ms = millis() + delay_ms;
-    publish_sleephq_retry(profile);
-}
-
 void restore_sleephq_repair(const SleepHqProfile &profile) {
     auto &saved = profile.state.suspended_repair;
     if (!saved.pending) return;
@@ -130,7 +105,7 @@ void restore_sleephq_repair(const SleepHqProfile &profile) {
         saved.mount == SdStorage::mount_revision() &&
         (!saved.selecting || saved.selection_revision == Config::selection_revision(profile.section))) {
         profile.state.retry = saved;
-        publish_sleephq_retry(profile);
+        publish_import_retry(profile.state);
     }
     saved = {};
 }
@@ -154,31 +129,13 @@ void reset_sleephq_retry(const SleepHqProfile &profile, uint32_t revision) {
     retry = {};
     retry.config_revision = revision;
     retry.mount = SdStorage::mount_revision();
-    set_sleephq_retry(profile);
-}
-
-uint32_t sleephq_resource_wait(const char *error) {
-    return !strcmp(error, "tls_heap_guard") ? SleepHqRetry::HeapCheckMs : 0;
-}
-
-uint32_t prepare_sleephq_retry(const SleepHqProfile &profile, Request &request) {
-    const auto &job = profile.state.retry;
-    if (job.deferred && !aircannect::TlsMemory::admission().available) {
-        set_sleephq_retry(profile, SleepHqRetry::HeapCheckMs);
-        return SleepHqRetry::HeapCheckMs;
-    }
-    request.retry_supplement = job.supplement;
-    request.window = job.window;
-    copy_text(request.entry.therapy_day, sizeof(request.entry.therapy_day), job.therapy_day);
-    copy_text(request.from_day, sizeof(request.from_day), job.from_day);
-    copy_text(request.to_day, sizeof(request.to_day), job.to_day);
-    return 0;
+    set_import_retry(profile.state);
 }
 
 static void sleephq_failed(const SleepHqProfile &profile, const char *error, const SleepHqSync::Progress &progress = {},
                            const char *request = "") {
     auto &retry = profile.state.retry;
-    const auto wait = sleephq_resource_wait(error);
+    const auto wait = cloud_resource_wait(error);
     retry.deferred = wait != 0;
     const auto server = profile.state.server.remaining(retry.config_revision, millis());
     const uint32_t delay_ms = server ? server : wait ? wait : sleephq_retry_delay(error, retry.attempt);
@@ -195,7 +152,7 @@ static void sleephq_failed(const SleepHqProfile &profile, const char *error, con
         note_export_progress(diagnostics, progress.phase ? progress.phase : "admission",
                              delay_ms ? "retry_backoff" : "failed", delay_ms != 0);
     engine_adapter(profile.id)->set_state(State::Error, error);
-    set_sleephq_retry(profile, delay_ms);
+    set_import_retry(profile.state, delay_ms);
     retry.delay_source = server ? "Retry-After" : wait ? "tls_heap" : delay_ms ? "backoff" : "none";
     const auto level = delay_ms ? LOG_WARN : LOG_ERROR;
     Log::logf(CAT_EXPORT, level, "[SLEEPHQ] Sync %s: %s\n", retry.deferred ? "deferred" : "failed", error);
@@ -218,14 +175,7 @@ static bool selected_oximetry(const std::string &account, const char *preference
     bool ready;
     const auto policy = OxiBle::recordings_revision();
     const auto ok = SleepHqOximetry::sync(storage, account, preference, from, to, count_only, visit,
-        [&] {
-            if (OxiBle::recordings_revision() != policy) return true;
-            if (!run_aborted(&run)) return false;
-            if (!run.storage_yielded || !storage.valid()) return true;
-            // Keep the overlap decisions for the rest of this archive.
-            run.budget.left = 0;
-            return false;
-        },
+        [&] { return stop_recording_walk(run, policy); },
         OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy, check_upload, cursor, &run.budget);
     if (!ready && error) copy_text(error, error_size, "catalog_not_ready");
     if (ok && next_check) *next_check = static_cast<uint32_t>(deadline);
@@ -322,7 +272,10 @@ struct SleepHqTransfer final : TransferSteps {
         sync.release_transport();
     }
 
-    void release_buffers() override { sync.release_buffers(); }
+    void release_buffers() override {
+        ox_cursor.park();
+        sync.release_buffers();
+    }
     bool durable_state_pending() const override { return progress.waiting_sd || sync.confirming(); }
     bool between_operations() const override { return !sync.upload_active(); }
     const char *wait_reason() const override { return wait_for_count ? "backlog" : "import_status"; }
@@ -370,11 +323,7 @@ struct SleepHqTransfer final : TransferSteps {
         const bool history = (scope == SyncScope::Full || scope == SyncScope::Range) &&
             request.action == Action::Sync;
         if (phase == Phase::Catalog && !remaining && month_index < pending.used) {
-            auto &month = pending.rows[month_index];
-            const auto d = 32 - __builtin_clz(month.mask);
-            snprintf(date, sizeof(date), "%08lu", (unsigned long)(month.base() + d));
-            month.mask &= ~(1u << (d - 1));
-            if (!month.mask) ++month_index;
+            pending.take(month_index, date);
             ++selected_days;
             run.progress_step += uint64_t(1) << 32;
             phase = Phase::Day;
@@ -590,7 +539,7 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     // If therapy interrupts an active repair retry, keep its original
     // range due until finish() records an outcome.
     if (request.kind != RequestKind::Retry || request.action != Action::Repair)
-        set_sleephq_retry(profile);
+        set_import_retry(profile.state);
     char error[96] = {};
     SleepHqSync::Config config = {};
     if (!snapshot_sleephq_config(profile, config, run.config_revision, error, sizeof(error))) {

@@ -85,11 +85,18 @@ struct AirBridgeConfig {
     String      sleephq_device_id;
     String      sleephq_oximetry_source;
     bool        sleephq_prefer_bin;
+
+    bool        aerivue_enabled;
+    bool        aerivue_auto_after_therapy;
+    String      aerivue_key;
+    String      aerivue_oximetry_source;
+    bool        aerivue_prefer_bin;
 };
 
 namespace Config {
+    constexpr size_t AerivueKeyMax = 192;
     enum class Section : uint8_t {
-        All, Network, Access, Time, Oximetry, Uart, Smb, SleepHq, Nfs, Updates, Logging, Vpn, Count
+        All, Network, Access, Time, Oximetry, Uart, Smb, SleepHq, Nfs, Updates, Logging, Vpn, Aerivue, Count
     };
 
     void init();

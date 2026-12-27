@@ -1,0 +1,1061 @@
+#include "board.h"
+
+#if AB_STORAGE_HAS_SDCARD
+
+#include "export_aerivue.h"
+
+#include "build_info.h"
+#include "hex_util.h"
+#include "oxi_ble.h"
+
+namespace ExportSync::Worker {
+namespace {
+using Aerivue::Batch;
+using Aerivue::File;
+using Aerivue::Outcome;
+using Aerivue::Refusal;
+using aircannect::AerivueClient;
+using Result = aircannect::AerivueImportResult;
+
+constexpr auto Id = Engine::Aerivue;
+constexpr auto Section = Config::Section::Aerivue;
+using Key = char[Config::AerivueKeyMax + 1];
+
+const char *snapshot_key(Key &out, uint32_t revision) {
+    Config::Guard guard;
+    const auto &key = Config::get().aerivue_key;
+    if (revision != Config::revision(Section)) return "configuration_changed";
+    if (key.isEmpty()) return "credentials_missing";
+    if (key.length() >= sizeof(out)) return "configuration_too_long";
+    copy_text(out, sizeof(out), key.c_str());
+    return nullptr;
+}
+
+void verified(const aircannect::AerivueAccount &account, uint32_t revision) {
+    auto &state = aerivue;
+    if (!state.verified || state.account.owner.fingerprint != account.fingerprint ||
+        state.verified_revision != revision) {
+        state.account = {account};
+        state.verified_revision = revision;
+        state.verified = true;
+        auto &changes = ExportRecords::changes_for(Id);
+        changes.months.set();
+        changes.mark_supplement();
+    }
+}
+
+void backoff(AerivueClient &client, uint32_t revision) {
+    if (const auto wait = client.retry_after_ms()) aerivue.server = {revision, millis(), wait};
+    if (!strcmp(client.last_error(), "http_401") || !strcmp(client.last_error(), "http_403"))
+        aerivue.verified = false;
+}
+
+struct Check final : ConnectionCheck {
+    using ConnectionCheck::ConnectionCheck;
+
+    Step step() override {
+        Key key;
+        auto *failure = snapshot_key(key, run.config_revision);
+        if (!failure && aerivue.request_wait(millis())) failure = "rate_limited";
+        if (!failure && !aircannect::TlsMemory::status().installed) failure = "tls_allocator_install";
+        if (failure) {
+            copy_text(error, sizeof(error), failure);
+            return Step::Failed;
+        }
+        AerivueClient client;
+        aircannect::AerivueAccount account;
+        if (!client.check_account(key, account, &run.operation)) {
+            backoff(client, run.config_revision);
+            copy_text(error, sizeof(error), client.last_error());
+            return Step::Failed;
+        }
+        if (run_aborted(&run)) return Step::Failed;
+        verified(account, run.config_revision);
+        if (aerivue.retry.blocked) reset_aerivue_retry(run.config_revision);
+        return Step::Done;
+    }
+};
+
+bool root_changed(const char *name, const Aerivue::Digest &hash, bool &changed) {
+    Aerivue::Digest prior{};
+    const auto path = aerivue.account.directory() + "/" + name + ".done";
+    const auto result = OxiExport::read(storage, path, prior);
+    if (result == OxiExport::Read::Error) return false;
+    changed |= result == OxiExport::Read::Missing || prior != hash;
+    return true;
+}
+
+}  // namespace
+
+uint32_t AerivueState::request_wait(uint32_t now) {
+    // At most 120 requests in a burst, then 4800 per hour.
+    constexpr uint32_t interval = 750, burst = 120 * interval;
+    debt_ms -= std::min(debt_ms, uint32_t(now - last_call_ms));
+    last_call_ms = now;
+    if (debt_ms >= burst) return debt_ms - burst + 1;
+    debt_ms += interval;
+    return 0;
+}
+
+ConnectionCheck *check_aerivue(RunContext &run) {
+    return new (std::nothrow) Check(run);
+}
+
+uint32_t aerivue_retry_delay(const char *error, uint8_t attempt) {
+    if (!strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
+        !strcmp(error, "http_401") || !strcmp(error, "http_403") ||
+        !strcmp(error, "account_changed") || !strcmp(error, "configuration_too_long")) return 0;
+    return export_retry_delay(attempt);
+}
+
+void reset_aerivue_retry(uint32_t revision) {
+    auto &retry = aerivue.retry;
+    const auto mount = SdStorage::mount_revision();
+    if (retry.config_revision != revision || retry.mount != mount) {
+        aerivue.failed = {};
+        aerivue.oximetry = {};
+        portENTER_CRITICAL(&aerivue.mux);
+        static_cast<ImportStatus &>(aerivue.status) = {};
+        portEXIT_CRITICAL(&aerivue.mux);
+    }
+    retry = {};
+    retry.config_revision = revision;
+    retry.mount = mount;
+    set_import_retry(aerivue);
+}
+
+bool AerivueSelection::load() {
+    Config::Guard guard;
+    const auto &cfg = Config::get();
+    prefer_bin = cfg.aerivue_prefer_bin;
+    if (cfg.aerivue_oximetry_source.length() >= sizeof(source)) return false;
+    copy_text(source, sizeof(source), cfg.aerivue_oximetry_source.c_str());
+    return true;
+}
+
+uint32_t AerivueSelection::policy() const {
+    return OxiExport::Plan::selection_key(source, "", "", prefer_bin, OxiBle::recordings_revision());
+}
+
+bool AerivueSelection::walk(const Aerivue::Account &account, RunContext &run, bool count,
+                            OxiExport::Plan::Cursor &cursor, const OxiExport::Plan::Visit &visit,
+                            uint32_t &next, bool &ready, const OxiExport::Plan::Staged &staged) const {
+    if (!*source) return true;
+    time_t due = 0;
+    const auto policy = OxiBle::recordings_revision();
+    const auto ok = OxiExport::Plan::walk(storage, account.directory(), source, "", "", count, visit,
+        [&] { return stop_recording_walk(run, policy); }, OxiBle::recordings_enabled,
+        time(nullptr), due, ready, prefer_bin, policy, nullptr, &cursor, &run.budget, staged);
+    if (ok) next = static_cast<uint32_t>(due);
+    return ok;
+}
+
+bool AerivueInventory::configure() {
+    if (!aerivue.verified || aerivue.verified_revision != total.config_revision) return false;
+    if (const auto *error = aerivue.account.bind(storage)) {
+        fail(error);
+        return false;
+    }
+    account = aerivue.account.key();
+    return selection.load();
+}
+
+Receipt AerivueInventory::inspect(const EdfCatalog::Entry &entry) {
+    Aerivue::Receipt saved{};
+    if (!saved.read(storage, aerivue.account, entry, monthly_rows())) {
+        fail("receipt_read");
+        return Receipt::Unknown;
+    }
+    if (saved.complete()) return Receipt::Complete;
+    if (!saved.present) return Receipt::Recording;
+    if (recordings_ready) total.files += __builtin_popcount(saved.present & ~saved.sent);
+    return Receipt::Partial;
+}
+
+void AerivueInventory::release() {
+    if (std::holds_alternative<Rows>(work)) work.emplace<Batches>();
+}
+
+// Each submission carries its own common files, even when the
+// recording count requires splitting an unusually fragmented date.
+bool AerivueInventory::Batches::add(const char *day) {
+    const TherapyDate date(day);
+    if (!date.valid() || date.month > UINT16_MAX) return false;
+    auto i = used;
+    while (i && rows[i - 1].key != date.month) --i;
+    if (!i) {
+        if (!push({uint16_t(date.month), {}})) return false;
+        i = used;
+    }
+    auto &n = rows[i - 1].sessions[date.day - 1];
+    if (!n) ++count;
+    if (++n == Batch::Sessions) n = 0;
+    return true;
+}
+
+bool AerivueInventory::count_days(LocalBudget &budget) {
+    if (uploads < 2) return true;
+    auto &batches = std::get<Batches>(work);
+    EdfCatalog::Status catalog;
+    EdfCatalog::get_status(catalog);
+    const auto end = std::min(catalog.entries, date_index + budget.left);
+    const auto include = [&](uint32_t i, const EdfCatalog::Entry &entry) {
+        const auto receipt = at(i);
+        return (receipt != Receipt::Recording && receipt != Receipt::Partial) || batches.add(entry.therapy_day);
+    };
+    if (date_index < end && !EdfCatalog::visit_loaded(total.catalog_generation, include, date_index, end)) {
+        fail("catalog_read");
+        return false;
+    }
+    budget.left -= end - date_index;
+    date_index = end;
+    if (date_index < catalog.entries) {
+        budget.more = true;
+        return false;
+    }
+    uploads = batches.count;
+    return true;
+}
+
+bool AerivueInventory::count_roots(RunContext &run, Roots &roots) {
+    // STR can be rewritten at the same size within one FAT timestamp.
+    // With pending dates all present roots already travel with each import.
+    for (; roots.index < RecordingFiles::RootCount; ++roots.index) {
+        if (!run.budget.take()) return false;
+        const auto *path = RecordingFiles::Roots[roots.index];
+        SdStorage::Reader reader;
+        if (!reader.open(storage, path)) {
+            if (reader.missing()) continue;
+            fail("local_open");
+            return false;
+        }
+        if (!uploads && !roots.changed) {
+            if (!roots.hash.offset) roots.hash.start();
+            uint8_t digest[16];
+            TransferProgress progress{};
+            const auto *error = roots.hash.read(reader, path + 1, run.operation, progress, &run.budget, digest);
+            if (error) {
+                if (*error) fail(error);
+                return false;
+            }
+            roots.hash.offset = 0;
+            Aerivue::Digest hash;
+            memcpy(hash.data(), digest, sizeof(digest));
+            if (!root_changed(path + 1, hash, roots.changed)) {
+                fail("receipt_read");
+                return false;
+            }
+        }
+        ++roots.present;
+    }
+    total.files += (uploads ? uploads : unsigned(roots.changed)) * roots.present;
+    return true;
+}
+
+void AerivueInventory::finish(RunContext &run, int &) {
+    if (std::holds_alternative<Batches>(work)) {
+        if (!count_days(run.budget)) return;
+        work.emplace<Roots>();
+    }
+    if (auto *roots = std::get_if<Roots>(&work)) {
+        if (recordings_ready && !count_roots(run, *roots)) return;
+        work.emplace<OxiExport::Plan::Cursor>();
+    }
+    run.sd_phase = "aerivue_oximetry";
+    bool ready = true;
+    auto pending = [&](const auto &) {
+        ++supplement_files;
+        return OxiExport::Plan::VisitResult::Confirmed;
+    };
+    if (!reuse_supplement && !selection.walk(aerivue.account, run, true,
+            std::get<OxiExport::Plan::Cursor>(work), pending, deadline, ready)) {
+        if (!run.budget.more) fail(ready ? "oximetry_inventory" : "catalog_not_ready");
+        return;
+    }
+    total.files += supplement_files;
+}
+
+namespace {
+
+uint32_t firmware_id() {
+    const auto *version = airbridge_version();
+    const auto id = crc32_ieee(reinterpret_cast<const uint8_t *>(version), strlen(version));
+    return id ? id : 1;
+}
+
+void failed(const char *error, bool lost_reply = false) {
+    auto &retry = aerivue.retry;
+    const auto wait = cloud_resource_wait(error);
+    const auto server = aerivue.server.remaining(retry.config_revision, millis());
+    const uint32_t delay = server ? server : wait ? wait :
+        lost_reply && !retry.attempt ? 2000 : aerivue_retry_delay(error, retry.attempt);
+    retry.deferred = wait != 0;
+    retry.blocked = delay == 0;
+    if (delay && !retry.deferred && retry.attempt < UINT8_MAX) ++retry.attempt;
+    engine_adapter(Id)->set_state(State::Error, error);
+    set_import_retry(aerivue, delay);
+    Log::logf(CAT_EXPORT, LOG_WARN, "[AERIVUE] %s retry_ms=%lu\n", error, (unsigned long)delay);
+}
+
+struct Transfer final : TransferSteps {
+    enum class Work {
+        Account, Recover, Catalog, Day, Oximetry, Hash, Create, Upload,
+        Process, Wait, Status, Missing, Save, Confirm, Clear, Done
+    };
+
+    const Request &request;
+    RunContext &run;
+    const SyncScope scope;
+    Key key{};
+    AerivueClient api;
+    Aerivue::Account account{};
+    struct Progress : TransferProgress {
+        Transfer *transfer;
+        LocalBudget &budget;
+        explicit Progress(Transfer &t) : TransferProgress{}, transfer(&t), budget(t.run.budget) {}
+    } progress;
+    Work work = Work::Account, after_save{}, after_batch{};
+    Batch batch;
+    PayloadHash hash{};
+    unsigned index = 0;
+    uint32_t poll_started = 0;
+    char error[96]{};
+    bool hashing = false, recovering = false, changed = false, retry = false;
+    bool stored = false, lost_reply = false, throttled = false;
+    bool refused_batch = false, unrelated = false;
+    bool root_only = false, sent_day = false;
+
+    EdfCatalog::Status catalog{};
+    EdfCatalog::DayIndex days;
+    std::unique_ptr<EdfCatalog::Entry, decltype(&aircannect::Memory::free)> entries{nullptr, aircannect::Memory::free};
+    uint32_t count = 0, session = 0, remaining = 0, first = 0;
+    unsigned selected = 0;
+    ExportRecords::SessionReceipts rows;
+    DateMasks pending;
+    uint16_t month = 0;
+    char date[9]{};
+    AerivueSelection selection;
+    OxiExport::Plan::Cursor cursor{};
+    WarningDates cpap, oximetry;
+    char cpap_reason[48]{}, ox_reason[48]{}, last_refused[9]{};
+
+    explicit Transfer(TransferSlot &slot)
+        : request(slot.request), run(slot.context), scope(request.scope()), progress(*this) {
+        run.transfer_progress = &progress;
+    }
+
+    bool storage_access(bool acquire, bool = false) { return export_storage_access(&run, acquire); }
+    bool durable_state_pending() const override { return progress.waiting_sd || work == Work::Save; }
+    bool between_operations() const override { return !api.upload_active(); }
+    const char *wait_reason() const override { return throttled ? "rate_limit" : "import_status"; }
+    void release_transport() override { api.disconnect(); }
+    bool pause() override {
+        rows.clear();
+        entries.reset();
+        return true;
+    }
+    size_t retained_file_bytes() const override {
+        return batch.files ? batch.capacity * sizeof(File) : 0;
+    }
+    void release_buffers() override {
+        rows.clear();
+        cursor.park();
+        // A server wait only needs the cursor. The exact files and
+        // previous replies are already in the journal at these boundaries.
+        if (work == Work::Status || work == Work::Create || work == Work::Process ||
+            (work == Work::Upload && !api.upload_active())) batch.files.reset();
+    }
+
+    Step next(Work phase) { work = phase; return Step::Next; }
+    Step fail(const char *why) {
+        copy_text(error, sizeof(error), why);
+        return Step::Failed;
+    }
+
+    void phase(const char *name, const char *file = "") {
+        progress.phase = name;
+        copy_text(progress.file, sizeof(progress.file), file);
+        advance_export(run, progress.checkpoint_units, name, file);
+    }
+
+    void publish(const char *state, const File *uploaded = nullptr) {
+        auto &status = aerivue.status;
+        portENTER_CRITICAL(&aerivue.mux);
+        copy_text(status.current_day, sizeof(status.current_day), batch.header.day);
+        copy_text(status.import_uuid, sizeof(status.import_uuid), batch.id.text);
+        copy_text(status.import_status, sizeof(status.import_status), state);
+        if (uploaded) {
+            ++status.files_uploaded;
+            status.bytes_uploaded += uploaded->length();
+        }
+        portEXIT_CRITICAL(&aerivue.mux);
+        publish_change();
+    }
+
+    Step checkpoint(Work phase) {
+        after_save = phase;
+        return next(Work::Save);
+    }
+
+    Step start_plan() {
+        if (scope == SyncScope::Supplement) return next(Work::Oximetry);
+        if (scope == SyncScope::Recording) {
+            copy_text(date, sizeof(date), request.entry.therapy_day);
+            return next(Work::Day);
+        }
+        first = remaining = catalog.entries;
+        return next(Work::Catalog);
+    }
+
+    Step recover() {
+        phase("existing_import");
+        if (const auto *error = account.bind(storage)) return fail(error);
+        if (!batch.load(storage, account)) return fail("journal_read");
+        if (!batch.header.count) return start_plan();
+        // Only idle or explicit sync can resume an unrelated import.
+        unrelated = (scope == SyncScope::Recording &&
+                     (batch.oximetry() || strcmp(batch.header.day, request.entry.therapy_day))) ||
+                    (scope == SyncScope::Supplement && !batch.oximetry());
+        if (unrelated) return Step::Done;
+
+        after_batch = Work::Recover;
+        Log::logf(CAT_EXPORT, LOG_INFO, "[AERIVUE] resume id=%s day=%s\n", batch.id.text, batch.header.day);
+        publish("resuming");
+        if (batch.terminal() || !batch.id.text[0]) return check_files(true);
+        return next(Work::Status);
+    }
+
+    Step inventory() {
+        phase("day_inventory");
+        if (!remaining) {
+            rows.clear();
+            if (month < pending.used) {
+                pending.take(month, date);
+                return next(Work::Day);
+            }
+            pending = {};
+            if (sent_day) return next(Work::Oximetry);
+            root_only = true;
+            return next(Work::Day);
+        }
+        if (skip_complete_month(remaining, first, Id, account.key(), catalog.generation, rows)) {
+            --remaining;
+            return Step::Next;
+        }
+
+        EdfCatalog::Entry entry{};
+        const auto ordinal = --remaining;
+        if (!storage.run([&](fs::FS &) { return EdfCatalog::read(ordinal, entry); })) return fail("catalog_read");
+        if (!entry.recording_ready()) return Step::Next;
+        Aerivue::Receipt saved{};
+        if (!saved.read(storage, account, entry, rows)) return fail("receipt_read");
+        if (!saved.complete()) pending.insert(entry.therapy_day, true);
+        if (pending.incomplete) return fail("day_inventory_alloc");
+        return Step::Next;
+    }
+
+    bool roots() {
+        for (unsigned i = 0; i < RecordingFiles::RootCount; ++i) {
+            auto *file = batch.add(RecordingFiles::Roots[i] + 1);
+            if (!file) return false;
+            file->version.index = i;
+        }
+        return true;
+    }
+
+    Step plan_day() {
+        phase("day_inventory");
+        if (root_only) {
+            if (!roots()) return fail("day_inventory_alloc");
+            after_batch = Work::Oximetry;
+            return check_files(false);
+        }
+        if (!entries) {
+            EdfCatalog::Entry *snapshot = nullptr;
+            if (!storage.run([&](fs::FS &) { return EdfCatalog::snapshot_day(date, snapshot, count, &days); }))
+                return fail("catalog_read");
+            entries.reset(snapshot);
+        }
+        for (; session < count && selected < Batch::Sessions; ++session) {
+            if (!run.budget.take()) return Step::Next;
+            const auto &entry = entries.get()[session];
+            if (!entry.recording_ready()) continue;
+            Aerivue::Receipt saved{};
+            if (!saved.read(storage, account, entry, rows)) return fail("receipt_read");
+            if (saved.complete()) continue;
+            if (!selected++ && !roots()) return fail("day_inventory_alloc");
+            for (auto item = RecordingFiles::details(); !item.done(1); ++item.index) {
+                if (saved.sent & (1u << (item.index - RecordingFiles::RootCount))) continue;
+                char name[RecordingFiles::NameSize];
+                if (!item.name(entry, name)) return fail("invalid_filename");
+                auto *file = batch.add(name);
+                if (!file) return fail("day_inventory_alloc");
+                file->version.index = item.index;
+                file->version.identity = saved.identity;
+                file->version.prior = saved.sent;
+            }
+        }
+        rows.clear();
+        after_batch = session < count ? Work::Day : scope == SyncScope::Recording ? Work::Done : Work::Catalog;
+        entries.reset();
+        if (session == count) session = 0;
+        if (!selected) return next(after_batch);
+        selected = 0;
+        sent_day = true;
+        copy_text(batch.header.day, sizeof(batch.header.day), date);
+        return check_files(false);
+    }
+
+    bool select_recordings() {
+        if (!run.selecting) {
+            auto &job = aerivue.retry;
+            run.selection_revision = job.selection_revision = Config::selection_revision(Section);
+            run.selecting = job.selecting = true;
+            if (!selection.load()) return false;
+        }
+        return !run.selection_changed();
+    }
+
+    Step recordings() {
+        using Visit = OxiExport::Plan::VisitResult;
+        phase("oximetry");
+        if (!select_recordings()) return fail("configuration_changed");
+        bool ready = true, boundary = false, first_visit = true;
+        uint32_t next_check = 0;
+        // A replacement archive or a newer checkpoint can invalidate a
+        // parked ordinal. Drop only the unsubmitted selection on restart.
+        const auto begin = [&] {
+            if (first_visit && !cursor.restored) {
+                batch = {};
+                oximetry = {};
+            }
+            first_visit = false;
+        };
+        const auto collect = [&](const OxiExport::Plan::Selection &f) {
+            begin();
+            const auto &o = f.recording;
+            const auto *day = o.name + (o.live ? 5 : 0);
+            auto &h = batch.header;
+            if (!h.count) {
+                h.policy = selection.policy();
+                copy_text(h.source, sizeof(h.source), o.source);
+                memcpy(h.day, day, 8);
+                h.day[8] = 0;
+            } else if (strcmp(o.source, h.source) || strncmp(day, h.day, 8) || h.count == Batch::Recordings) {
+                boundary = true;
+                return Visit::Deferred;
+            }
+            auto *file = batch.add(o.name);
+            if (!file || f.size > UINT32_MAX || f.csv_offset > UINT16_MAX) return Visit::Error;
+            auto &v = file->version;
+            v.offset = f.csv_offset;
+            v.size = f.size;
+            v.modified = f.stamp.modified;
+            v.identity = f.stamp.prefix;
+            return Visit::Staged;
+        };
+        const auto staged = [&](const auto &other) {
+            if ((first_visit && !cursor.restored) || strcmp(other.source, batch.header.source)) return false;
+            for (unsigned i = 0; i < batch.header.count; ++i)
+                if (!strcmp(other.name, batch.files[i].name)) return true;
+            return false;
+        };
+        const bool finished = selection.walk(account, run, false, cursor, collect, next_check, ready, staged);
+        begin();
+        if (run.budget.more) return Step::Next;
+        if (!finished && (!boundary || !cursor.archive)) return fail(ready ? "oximetry_read" : "catalog_not_ready");
+        if (!batch.header.count) return Step::Done;
+        after_batch = Work::Oximetry;
+        return check_files(false);
+    }
+
+    Step check_files(bool replay) {
+        index = 0;
+        recovering = replay;
+        if (!replay) batch.header.firmware = firmware_id();
+        // Keep results for work already accepted by the service. Never
+        // send another file from an interrupted, superseded selection.
+        if (batch.oximetry() && !batch.terminal()) {
+            if (!select_recordings()) return fail("configuration_changed");
+            if (batch.header.policy != selection.policy())
+                return replay ? next(Work::Clear) : fail("source_changed");
+        }
+        changed = hashing = stored = false;
+        return next(Work::Hash);
+    }
+
+    void warn(const char *reason, bool whole = false) {
+        // The fresh plan will encounter the saved refusals again. Only
+        // count ones which still belong to the requested selection.
+        if (after_batch == Work::Recover) return;
+        const bool ox = batch.oximetry();
+        auto &dates = ox ? oximetry : cpap;
+        auto &text = ox ? ox_reason : cpap_reason;
+        if (!dates.count) copy_text(text, sizeof(text), reason);
+        const auto *day = batch.header.day;
+        if (ox && whole) {
+            for (unsigned i = 0; i < batch.header.count; ++i) {
+                const auto outcome = batch.files[i].version.outcome;
+                if (outcome == Outcome::Pending || outcome == Outcome::Failed) dates.add(day);
+            }
+        } else if (ox || !dates.count || strcmp(day, last_refused)) {
+            dates.add(day);
+            if (!ox) copy_text(last_refused, sizeof(last_refused), day);
+        }
+    }
+
+    Step missing(File &file) {
+        if (hashing) return fail("source_changed");
+        if (recovering) {
+            if (!batch.terminal()) return next(Work::Clear);
+            // A recovery walk will select the new version from scratch
+            // after committing the other files. A live walk must retry.
+            file.version.outcome = after_batch == Work::Recover ? Outcome::Skipped : Outcome::Retry;
+            ++index;
+            return Step::Next;
+        }
+        if (batch.oximetry()) return fail("source_changed");
+        if (!file.root() && !RecordingFiles{file.version.index}.optional_crc()) return fail("local_missing");
+        const auto left = --batch.header.count - index;
+        memmove(&file, &file + 1, left * sizeof(File));
+        return Step::Next;
+    }
+
+    bool recording_matches(const File &file, const char *path) {
+        const auto &v = file.version;
+        if (OxiExport::recording(batch.header.source, batch.header.day, file.name) == OxiExport::Kind::Bin) {
+            uint64_t revision;
+            return OxiExport::revision(storage, path, revision) && revision == v.identity;
+        }
+        OxiExport::File f{};
+        f.local = path;
+        bool eligible;
+        uint64_t offset = 0;
+        return OxiExport::inspect(storage, batch.header.source, file.name, OxiExport::Kind::Csv,
+                                   true, f, eligible, nullptr, nullptr, &offset) &&
+               eligible && offset == v.offset && f.stamp.prefix == v.identity;
+    }
+
+    Step scan_file() {
+        if (index == batch.header.count) return scanned();
+        auto &file = batch.files[index];
+        auto &v = file.version;
+        if (batch.terminal() && v.outcome != Outcome::Confirmed) {
+            ++index;
+            return Step::Next;
+        }
+
+        char path[128];
+        batch.path(file, path);
+        phase("hash", path);
+        SdStorage::Reader reader;
+        if (!reader.open(storage, path, false, true)) return reader.missing() ? missing(file) : fail("local_open");
+        if (reader.size() > UINT32_MAX) return fail("file_too_large");
+        if ((recovering || batch.oximetry() || hashing) &&
+            (reader.size() != v.size || reader.modified() != v.modified)) return missing(file);
+        if (!hashing) {
+            v.size = reader.size();
+            v.modified = reader.modified();
+            if (v.offset > v.size) return fail("source_changed");
+            if (file.length() <= batch.file_limit()) {
+                hash.start(v.offset);
+                hashing = true;
+            }
+        }
+        // An oversized file has no hash. Its refusal follows the same
+        // path, size and firmware without reading the whole recording.
+        Aerivue::Digest bytes{};
+        if (hashing) {
+            uint8_t digest[16];
+            const char *why = hash.read(reader, file.remote_name().c_str(), run.operation, progress,
+                                        &run.budget, digest);
+            if (why) return *why ? fail(why) : Step::Next;
+            hashing = false;
+            memcpy(bytes.data(), digest, sizeof(digest));
+            if (batch.oximetry() && !recording_matches(file, path)) return fail("source_changed");
+        }
+        if (recovering) {
+            if (bytes != v.hash) return missing(file);
+            stored |= v.outcome == Outcome::Stored;
+        } else {
+            v.hash = bytes;
+            Refusal refusal{};
+            bool match;
+            if (!refusal.lookup(storage, account, batch, &file, v.hash, match)) return fail("receipt_read");
+            if (match) {
+                v.outcome = Outcome::Skipped;
+                warn(refusal.reason);
+            } else if (file.length() > batch.file_limit()) {
+                v.outcome = Outcome::Refused;
+                batch.explain("file_too_large", key);
+                changed = true;
+            } else if (!batch.oximetry() && file.root()) {
+                if (!changed && !root_changed(file.name, v.hash, changed)) return fail("receipt_read");
+            } else changed = true;
+        }
+        ++index;
+        return Step::Next;
+    }
+
+    Step scanned() {
+        index = 0;
+        if (batch.terminal()) return next(Work::Confirm);
+        bool skip = !recovering && !changed;
+        unsigned pending_files = 0, skipped = 0;
+        for (unsigned i = 0; i < batch.header.count; ++i) {
+            const auto outcome = batch.files[i].version.outcome;
+            pending_files += outcome == Outcome::Pending;
+            skipped += outcome == Outcome::Skipped || outcome == Outcome::Stored;
+        }
+
+        // Common files alone cannot reopen the same refused selection.
+        if (!recovering && !skip && pending_files && account.declined == batch.header.firmware) {
+            Refusal refusal{};
+            Aerivue::Digest signature;
+            if (!batch.signature(signature) || !refusal.lookup(storage, account, batch, nullptr, signature, skip))
+                return fail("receipt_read");
+            if (skip) warn(refusal.reason, true);
+        }
+        auto &status = aerivue.status;
+        portENTER_CRITICAL(&aerivue.mux);
+        status.files_seen += batch.header.count;
+        status.files_skipped += skip ? batch.header.count : skipped;
+        portEXIT_CRITICAL(&aerivue.mux);
+        if (recovering) return next(batch.id.text[0] ? Work::Upload : Work::Create);
+        if (skip || !batch.header.count) return complete_batch();
+        if (!pending_files) batch.header.phase = Batch::Phase::Terminal;
+        return checkpoint(pending_files ? Work::Create : Work::Confirm);
+    }
+
+    template<class Send>
+    bool send(Send operation, bool lookup = false) {
+        bool resumed;
+        progress.needs_receipt = work == Work::Create;
+        const bool ok = with_network(progress, run.operation, operation, lookup, resumed);
+        progress.needs_receipt = false;
+        if (!ok && !api.upload_active()) {
+            backoff(api, run.config_revision);
+            lost_reply = api.dropped();
+            copy_text(error, sizeof(error), resumed && *api.last_error() ? api.last_error() : "storage_unavailable");
+        }
+        return ok;
+    }
+
+    Step verify_account() {
+        phase("account");
+        aircannect::AerivueAccount result;
+        if (!send([&] { return api.check_account(key, result, &run.operation); }, true)) return Step::Failed;
+        if (work == Work::Missing) {
+            if (account.owner.fingerprint != result.fingerprint) {
+                aerivue.verified = false;
+                return fail("account_changed");
+            }
+            return next(Work::Clear);
+        }
+        verified(result, run.config_revision);
+        account = aerivue.account;
+        return next(Work::Recover);
+    }
+
+    Step create() {
+        phase("create_import");
+        if (!send([&] { return api.create(key, batch.id, run.operation); })) return Step::Failed;
+        batch.header.phase = Batch::Phase::Receiving;
+        publish("receiving");
+        Log::logf(CAT_EXPORT, LOG_INFO, "[AERIVUE] created id=%s day=%s files=%u\n",
+                  batch.id.text, batch.header.day, unsigned(batch.header.count));
+        return checkpoint(Work::Upload);
+    }
+
+    Step upload() {
+        if (index == batch.header.count) {
+            index = 0;
+            batch.header.phase = stored ? Batch::Phase::Processing : Batch::Phase::Terminal;
+            return checkpoint(stored ? Work::Process : Work::Confirm);
+        }
+        auto &file = batch.files[index];
+        FileReader<Progress> reader(progress);
+        batch.path(file, reader.path);
+        reader.storage = &storage;
+        reader.size = file.version.size;
+        reader.start = file.version.offset;
+        phase("upload", reader.path);
+        const auto name = file.remote_name();
+        char folder[24], digest[33];
+        batch.folder(file, folder);
+        if (!aircannect::hex_encode(file.version.hash.data(), file.version.hash.size(),
+                                    digest, sizeof(digest), aircannect::HexCase::Lower)) return fail("hash_failed");
+        const aircannect::ExportUpload payload{name.c_str(), folder, digest, file.length(), reader.read,
+                                               &reader, &run.operation, &reader.offset};
+        const char *refusal = nullptr;
+        if (!send([&] { return api.upload(key, batch.id, payload, refusal); }))
+            return api.upload_active() ? Step::Next : Step::Failed;
+        if (refusal) {
+            file.version.outcome = Outcome::Refused;
+            batch.explain(refusal, key);
+        } else {
+            file.version.outcome = Outcome::Stored;
+            stored = true;
+            publish("receiving", &file);
+        }
+        ++index;
+        return checkpoint(Work::Upload);
+    }
+
+    Step process() {
+        phase("process");
+        if (!send([&] { return api.process(key, batch.id, run.operation); })) return Step::Failed;
+        if (!poll_started) poll_started = millis();
+        publish("importing");
+        return next(Work::Wait);
+    }
+
+    Step wait_status() {
+        work = Work::Status;
+        wait_ms = 2000;
+        return Step::Paused;
+    }
+
+    Step status() {
+        phase("import_status");
+        Result result;
+        if (!send([&] { return api.status(key, batch.id, result, run.operation); }, true)) return Step::Failed;
+        switch (result.state) {
+        case Result::State::Missing: return next(Work::Missing);
+        case Result::State::Importing:
+            if (!poll_started) poll_started = millis();
+            publish("importing");
+            if (millis() - poll_started >= 60000) return fail("import_pending");
+            return next(Work::Wait);
+        case Result::State::Receiving:
+            if (poll_started && millis() - poll_started >= 60000) return fail("import_pending");
+            batch.header.phase = Batch::Phase::Receiving;
+            return check_files(true);
+        case Result::State::Done:
+        case Result::State::Failed:
+            batch.finish(result, key);
+            publish(result.state == Result::State::Done ? "done" : "failed");
+            return checkpoint(Work::Hash);
+        }
+        return fail("invalid_import_reply");
+    }
+
+    Step confirm() {
+        phase("confirm");
+        if (index == batch.header.count) return next(Work::Clear);
+        const auto &file = batch.files[index];
+        const auto &v = file.version;
+        const auto outcome = v.outcome;
+        if (outcome == Outcome::Refused || (outcome == Outcome::Failed && !refused_batch)) {
+            const auto *item = outcome == Outcome::Refused ? &file : nullptr;
+            Refusal refusal{};
+            refusal.firmware = batch.header.firmware;
+            refusal.size = item ? v.size : 0;
+            if (item) refusal.digest = v.hash;
+            else if (!batch.signature(refusal.digest)) return fail("hash_failed");
+            copy_text(refusal.reason, sizeof(refusal.reason), batch.reason);
+            if (!refusal.save(storage, account, batch, item)) return fail("receipt_write");
+            refused_batch |= !item;
+            warn(refusal.reason, !item);
+        } else if (outcome == Outcome::Retry) retry = true;
+        else if (outcome == Outcome::Confirmed) {
+            if (batch.oximetry()) {
+                const auto path = account.directory() + "/ox/" + batch.header.source + "/" + batch.header.day +
+                                  "/" + file.name + ".done";
+                const OxiExport::File::Stamp stamp{v.size, v.modified, v.identity, 0};
+                if (!OxiExport::save(storage, path, stamp)) return fail("receipt_write");
+            } else if (file.root()) {
+                const auto path = account.directory() + "/" + file.name + ".done";
+                if (!OxiExport::save(storage, path, v.hash)) return fail("receipt_write");
+            }
+        }
+        if (!batch.oximetry() && !file.root() &&
+            (index + 1 == batch.header.count || strncmp(file.name, batch.files[index+1].name, 15))) {
+            Aerivue::Receipt receipt{v.identity, v.prior, v.prior};
+            for (unsigned j = index + 1; j; --j) {
+                const auto &other = batch.files[j - 1];
+                if (strncmp(other.name, file.name, 15)) break;
+                const auto bit = 1u << (other.version.index - RecordingFiles::RootCount);
+                receipt.present |= bit;
+                if (other.version.outcome == Outcome::Confirmed) receipt.sent |= bit;
+            }
+            if (receipt.sent != v.prior && !receipt.save(storage, account, file.name)) return fail("receipt_write");
+        }
+        ++index;
+        return Step::Next;
+    }
+
+    Step complete_batch() {
+        if (cursor.staging) {
+            cursor.staging = false;
+            for (unsigned i = 0; i < batch.header.count; ++i) {
+                if (batch.files[i].version.outcome == Outcome::Confirmed) continue;
+                OxiExport::Day day{};
+                strcpy(day.source, batch.header.source);
+                day.date = strtoul(batch.header.day, nullptr, 10);
+                cursor.checkpoint->keep(day);
+                break;
+            }
+        }
+        batch = {};
+        index = 0;
+        poll_started = 0;
+        refused_batch = false;
+        if (after_batch == Work::Recover) return start_plan();
+        return next(after_batch);
+    }
+
+    Step step() override {
+        progress.waiting_sd = false;
+        error[0] = 0;
+        ++progress.checkpoint_step;
+        if (batch.oximetry() && (work == Work::Create || work == Work::Upload || work == Work::Process) &&
+            batch.header.policy != selection.policy()) return fail("source_changed");
+        if (batch.header.count && !batch.files) {
+            const auto expected = batch.id;
+            if (!batch.load(storage, account) || !batch.header.count || strcmp(batch.id.text, expected.text))
+                return fail("journal_read");
+        }
+        throttled = false;
+        if (work == Work::Upload) {
+            while (index < batch.header.count && batch.files[index].version.outcome != Outcome::Pending)
+                ++index;
+            if (index == batch.header.count) return upload();
+        }
+        if (work == Work::Account || work == Work::Missing || work == Work::Create ||
+            work == Work::Status || work == Work::Process || (work == Work::Upload && !api.upload_active())) {
+            if ((wait_ms = aerivue.request_wait(millis()))) {
+                throttled = true;
+                return Step::Paused;
+            }
+        }
+        switch (work) {
+        case Work::Account:
+        case Work::Missing: return verify_account();
+        case Work::Recover: return recover();
+        case Work::Catalog: return inventory();
+        case Work::Day: return plan_day();
+        case Work::Oximetry: return recordings();
+        case Work::Hash: return scan_file();
+        case Work::Create: return create();
+        case Work::Upload: return upload();
+        case Work::Process: return process();
+        case Work::Wait: return wait_status();
+        case Work::Status: return status();
+        case Work::Save:
+            if (!batch.save(storage, account)) return fail("journal_write");
+            if (after_save == Work::Hash) return check_files(true);
+            return next(after_save);
+        case Work::Confirm: return confirm();
+        case Work::Clear:
+            if (!Batch{}.save(storage, account)) return fail("journal_remove");
+            return complete_batch();
+        case Work::Done: return Step::Done;
+        }
+        return Step::Failed;
+    }
+
+    void warnings(bool ox) {
+        auto &dates = ox ? aerivue.oximetry : aerivue.failed;
+        auto &pass = ox ? oximetry : cpap;
+        auto &text = ox ? ox_reason : cpap_reason;
+        char observed[9];
+        memcpy(observed, pass.first, sizeof(observed));
+        const bool observed_failure = pass.count;
+        dates.replace(pass, request);
+        auto &status = aerivue.status;
+        portENTER_CRITICAL(&aerivue.mux);
+        auto &reason = ox ? status.failed_oximetry_reason : status.failed_reason;
+        auto &first_day = ox ? status.first_failed_oximetry_day : status.first_failed_day;
+        auto &total = ox ? status.failed_oximetry_files : status.failed_days;
+        // A successful single-day retry can retire the first refusal.
+        // Never attach that reason to the next date.
+        if (!dates.count || strcmp(first_day, dates.first)) reason[0] = 0;
+        if (observed_failure && !strcmp(observed, dates.first)) copy_text(reason, sizeof(reason), text);
+        dates.publish(total, first_day);
+        portEXIT_CRITICAL(&aerivue.mux);
+    }
+
+    bool finish(bool success) override {
+        run.transfer_progress = nullptr;
+        request_target_count(Id);
+        const auto &engine = *engine_adapter(Id);
+        if (run_interrupted(run)) {
+            engine.set_state(State::Idle);
+            return false;
+        }
+        if (!success || retry) {
+            failed(*error ? error : "import_result_incomplete", lost_reply);
+            return false;
+        }
+        auto &status = aerivue.status;
+        if (unrelated || (request.recordings_deferred && !status.files_seen)) {
+            reset_aerivue_retry(run.config_revision);
+            engine.set_state(State::Idle);
+            return true;
+        }
+        if (scope != SyncScope::Recording) warnings(true);
+        if (scope != SyncScope::Supplement) warnings(false);
+
+        const auto now = static_cast<uint32_t>(time(nullptr));
+        portENTER_CRITICAL(&aerivue.mux);
+        status.current_day[0] = 0;
+        status.last_sync_epoch = now;
+        status.last_error[0] = 0;
+        capture_run_outcome(status.last_run, status, true, now);
+        portEXIT_CRITICAL(&aerivue.mux);
+        reset_aerivue_retry(run.config_revision);
+        engine.set_state(State::Idle);
+        return true;
+    }
+};
+
+}  // namespace
+
+bool start_aerivue(TransferSlot &slot) {
+    const auto &request = slot.request;
+    auto &run = slot.context;
+    auto &retry = aerivue.retry;
+    if (request.kind != RequestKind::Retry || retry.config_revision != run.config_revision)
+        reset_aerivue_retry(run.config_revision);
+    retry.supplement = request.scope() == SyncScope::Supplement;
+    retry.window = request.window;
+    retry.selecting = retry.deferred = false;
+    copy_text(retry.therapy_day, sizeof(retry.therapy_day), request.entry.therapy_day);
+    set_import_retry(aerivue);
+    auto &status = aerivue.status;
+    portENTER_CRITICAL(&aerivue.mux);
+    status.start_transfer();
+    status.import_uuid[0] = status.import_status[0] = 0;
+    portEXIT_CRITICAL(&aerivue.mux);
+    engine_adapter(Id)->set_state(State::Working);
+
+    auto *transfer = new (std::nothrow) Transfer(slot);
+    const char *error = transfer ? snapshot_key(transfer->key, run.config_revision) : "allocation_failed";
+    if (!error && !aircannect::TlsMemory::status().installed) error = "tls_allocator_install";
+    if (!error) {
+        EdfCatalog::get_status(transfer->catalog);
+        if (!transfer->catalog.ready) error = "catalog_not_ready";
+    }
+    if (error) {
+        run.transfer_progress = nullptr;
+        delete transfer;
+        failed(error);
+        return false;
+    }
+    if (aerivue.verified && aerivue.verified_revision == run.config_revision) {
+        transfer->account = aerivue.account;
+        transfer->work = Transfer::Work::Recover;
+    }
+    run.operation.started_ms = run.operation.last_progress_ms = millis();
+    run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
+    run.operation.timeout_policy = BackgroundOperationTimeoutPolicy::NoProgress;
+    run.operation.should_abort = run_aborted;
+    run.operation.ctx = &run;
+    slot.cursor.reset(transfer);
+    return true;
+}
+
+}  // namespace ExportSync::Worker
+
+#endif

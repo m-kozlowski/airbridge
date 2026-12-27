@@ -252,22 +252,70 @@ struct CatalogWork {
     unsigned date_index = 0;
     bool complete = true, selected = false, ambiguous = false;
     time_t deadline = 0;
+
+    // A turn can stop between recordings, inside the overlap walk, or
+    // on a remote operation. Reopen at the first unconsumed row.
+    void checkpoint(Cursor &to, bool upload) const {
+        const auto &c = candidate;
+        const bool inspected = c.format == Candidate::Format::Done;
+        to.before = *c.source ? before : key;
+        to.date_index = *c.source ? before_index : date_index;
+        to.complete = complete;
+        *to.checkpoint = progress.checkpoint;
+        to.full = progress.full;
+        to.generation = progress.generation;
+        to.overlap = inspected ? std::max(ordinal, skip) : 0;
+        to.checked = inspected && c.checked;
+        to.reserved = c.reserved;
+        to.counterpart = inspected && c.counterpart;
+        to.remember = inspected && c.remember;
+        to.visiting = inspected && upload;
+    }
 };
+
+void Cursor::park() {
+    if (!local || !checkpoint) return;
+    if (!local->selected) {
+        // Device resolution and the initial change walk have no recording
+        // ordinal yet. Retain their cursors without the index pages.
+        local->catalog.release_pages(local->utc);
+        if (!local->restore) checkpoint.reset();
+        return;
+    }
+    if (!local->restore) local->checkpoint(*this, local->visiting);
+    local.reset();
+}
 
 void Cursor::Free::operator()(CatalogWork *work) const {
     work->~CatalogWork();
     aircannect::Memory::free(work);
 }
 
+uint32_t selection_key(std::string_view pref, const char *from, const char *to,
+                       bool prefer_bin, uint32_t download_policy) {
+    auto policy=crc32_ieee_initial();
+    for (const auto text : {pref,std::string_view(from),std::string_view(to)}) {
+        policy=crc32_ieee_update(policy,reinterpret_cast<const uint8_t *>(text.data()),text.size());
+        const uint8_t delimiter=0;
+        policy=crc32_ieee_update(policy,&delimiter,1);
+    }
+    {
+        const uint8_t format = prefer_bin ? 1 : 2;
+        policy = crc32_ieee_update(policy, &format, 1);
+        policy = crc32_ieee_update(policy, reinterpret_cast<const uint8_t *>(&download_policy), sizeof(download_policy));
+    }
+    return crc32_ieee_finish(policy);
+}
+
 namespace {
-constexpr size_t CountBytes = ExportSync::LocalBudget::InventoryBytes;
-static_assert(sizeof(CatalogWork) + OxiExport::Progress::Days * sizeof(OxiExport::Day) < CountBytes);
+static_assert(sizeof(CatalogWork) + OxiExport::Progress::Days * sizeof(OxiExport::Day) < ExportSync::LocalBudget::MinInventoryBytes);
 
 bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry::Identity id,
                   std::string_view pref, const char *from, const char *to, bool count_only,
                   const Visit &visit, const Stop &stop, const Stop &stale,
                   const Downloads &downloads, time_t now, time_t &deadline, bool prefer_bin, uint32_t download_policy,
-                  const Imports *imports, Cursor *resume, uint32_t files, ExportSync::LocalBudget *budget) {
+                  const Imports *imports, Cursor *resume, uint32_t files, ExportSync::LocalBudget *budget,
+                  const Staged &staged) {
     using Catalog = OxiDayRegistry::ExportCatalog;
     using Lookup = Catalog::Lookup;
     using namespace OxiDayRegistry::V6;
@@ -291,12 +339,15 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         if (!mem) return false;
         work.reset(new(mem) CatalogWork{});
     }
+    const auto bytes = budget ? budget->inventory_bytes : ExportSync::LocalBudget::InventoryBytes;
     const auto suspend = [&] {
         if (stale()) { budget->more = false; return false; }
         // Leave room for the archive writer when retaining a receipt bank
         // or expanding the list of changed dates across a handoff.
-        if (work->month.rows || work->progress.view || work->progress.days)
+        if (work->month.rows || work->progress.view || work->progress.days ||
+            bytes < ExportSync::LocalBudget::InventoryBytes)
             work->catalog.release_pages(work->utc);
+        resume->restored = resume->restored || work->restore;
         resume->archive = id.id;
         resume->version = id.version;
         resume->files = files;
@@ -307,18 +358,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     deadline = work->deadline;
     auto &catalog = work->catalog;
     auto &progress=work->progress;
-    auto policy=crc32_ieee_initial();
-    for (const auto text : {pref,std::string_view(from),std::string_view(to)}) {
-        policy=crc32_ieee_update(policy,reinterpret_cast<const uint8_t *>(text.data()),text.size());
-        const uint8_t delimiter=0;
-        policy=crc32_ieee_update(policy,&delimiter,1);
-    }
-    {
-        const uint8_t format = prefer_bin ? 1 : 2;
-        policy = crc32_ieee_update(policy, &format, 1);
-        policy = crc32_ieee_update(policy, reinterpret_cast<const uint8_t *>(&download_policy), sizeof(download_policy));
-    }
-    const auto policy_key = crc32_ieee_finish(policy);
+    const auto policy_key = selection_key(pref, from, to, prefer_bin, download_policy);
     if (continuing && progress.checkpoint.policy != policy_key) return false;
     if (!continuing) {
         // A date repair has no evidence about the rest of the account.
@@ -391,7 +431,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     }
     if (!work->selected) key = {};
     work->selected = true;
-    const auto available = CountBytes - sizeof(CatalogWork) - progress.count * sizeof(OxiExport::Day);
+    const auto available = bytes - sizeof(CatalogWork) - progress.count * sizeof(OxiExport::Day);
     ExportRecords::Batch records(sd, count_only ? &work->month : nullptr, available);
     Receipts receipts{sd,account,progress,records,{},prefer_bin,downloads,imports,resume ? budget : nullptr};
     auto check = [&](Candidate &item) {
@@ -406,14 +446,17 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         OxiExport::Day d{};
         strcpy(d.source,folder.f.source);
         d.date=strtoul(folder.f.date,nullptr,10);
-        progress.pending(d);
+        progress.checkpoint.keep(d);
     };
     auto finish = [&] {
         if (!*folder.f.source) return true;
         return (count_only || !complete || receipts.finish(folder)) && records.finish();
     };
     auto &date_index = work->date_index;
-    if (resume) resume->restored = continuing || restoring;
+    if (resume) {
+        resume->restored = continuing || restoring;
+        if (!resume->restored) resume->staging = false;
+    }
     if (restoring) {
         key = resume->before;
         progress.checkpoint = *resume->checkpoint;
@@ -427,6 +470,12 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     auto &visiting = work->visiting;
     auto &ordinal = work->ordinal;
     const auto take = [&] { return !resume || !budget || budget->take(); };
+    const auto save_position = [&](bool upload) {
+        work->checkpoint(*resume, upload);
+        resume->archive = id.id;
+        resume->version = id.version;
+        resume->files = files;
+    };
     const bool ok = [&] {
         for (;; c = {}) {
             if (receipts.stopped(stop)) return false;
@@ -478,23 +527,8 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                 }
             }
             auto defer = [&](bool upload) {
-                if (resume && resume->checkpoint && !stale() && (!sd.valid() || records.finish())) {
-                    resume->before = work->before;
-                    resume->date_index = work->before_index;
-                    resume->complete = complete;
-                    *resume->checkpoint = progress.checkpoint;
-                    resume->full = progress.full;
-                    resume->generation = progress.generation;
-                    resume->archive = id.id;
-                    resume->version = id.version;
-                    resume->files = files;
-                    resume->overlap = ordinal;
-                    resume->checked = c.checked;
-                    resume->reserved = c.reserved;
-                    resume->counterpart = c.counterpart;
-                    resume->remember = c.remember;
-                    resume->visiting = upload;
-                }
+                if (resume && resume->checkpoint && !stale() && (!sd.valid() || records.finish()))
+                    save_position(upload);
                 return false;
             };
             // A late BIN changes the registry, and disabling downloads changes the policy key.
@@ -524,12 +558,16 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                     bool simulated = false;
                     if (!receipts.inspect(other) ||
                         (count_only && !work->counted.mark(sd,token,false,simulated,stop))) return false;
+                    // A batch still owns its selection across local turns.
+                    // It suppresses overlapping files without confirming them.
+                    const bool in_batch = staged && staged(other);
+                    simulated |= in_batch;
                     if (other.pending() && !simulated &&
                         (!check(c) || !check(other))) return defer(false);
                     if (c.suppressed_by(other,simulated)) {
-                        // A simulated or in-flight import can still fall through.
-                        // Permanent precedence changes with the archive or policy.
-                        if (simulated || other.reserved) pending();
+                        // The batch outcome covers its own folder. A suppressed
+                        // alternative in a different folder must be revisited.
+                        if (other.reserved || (simulated && (!in_batch || !folder.f.matches(other)))) pending();
                         c.blocked = true;
                         break;
                     }
@@ -548,8 +586,12 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                     const auto result = visit(f);
                     if (result == VisitResult::Error || stale()) return false;
                     if (result == VisitResult::Deferred) return defer(true);
-                    if (result == VisitResult::Rejected) {
-                        pending();
+                    if (result == VisitResult::Rejected || result == VisitResult::Staged) {
+                        if (result == VisitResult::Rejected) pending();
+                        else {
+                            if (!resume || !resume->checkpoint) return false;
+                            resume->staging = true;
+                        }
                         complete = false;
                         continue;
                     }
@@ -569,6 +611,13 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         return false;
     }
     if (work->counted.spilled && !OxiDayRegistry::clear_count_scratch(sd)) return false;
+    if (ok && resume && resume->staging) {
+        // The last group still needs server results. Leave the durable
+        // checkpoint untouched until all its file receipts are on SD.
+        if (stop()) return false;
+        save_position(false);
+        return true;
+    }
     const bool unchanged = count_only && !progress.full && progress.checkpoint.generation == progress.generation;
     return ok && !stop() && progress.finish(sd,account,unchanged);
 }
@@ -577,7 +626,8 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
 bool walk(const SdStorage::Session &sd, const std::string &account, std::string_view preference,
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
           const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin, uint32_t download_policy,
-          const Imports *imports, Cursor *resume, ExportSync::LocalBudget *budget) {
+          const Imports *imports, Cursor *resume, ExportSync::LocalBudget *budget,
+          const Staged &staged) {
     const auto archive = ReportOximetry::export_identity();
     ready = archive.id != 0;
     if (!ready) return false;
@@ -600,7 +650,7 @@ bool walk(const SdStorage::Session &sd, const std::string &account, std::string_
     };
     const auto interrupted = [&] { return stop() || stale(); };
     return sync_catalog(sd,account,archive,preference,from,to,count_only,visit,interrupted,stale,
-                        downloads,now,deadline,prefer_bin,download_policy,imports,resume,files,budget);
+                        downloads,now,deadline,prefer_bin,download_policy,imports,resume,files,budget,staged);
 }
 }
 #endif

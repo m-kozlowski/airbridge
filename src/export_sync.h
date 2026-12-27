@@ -61,6 +61,7 @@ struct RunOutcome {
     uint64_t bytes_uploaded;
     uint32_t import_id;
     char import_status[32];
+    char import_uuid[37];
     char error[96];
 };
 
@@ -112,6 +113,9 @@ struct ImportStatus {
     uint32_t files_attached;
     uint32_t import_id;
     char import_status[32];
+    char import_uuid[37];
+    char failed_reason[48];
+    char failed_oximetry_reason[48];
     uint32_t failed_days;
     char first_failed_day[9];
     uint32_t invalid_journals;
@@ -128,7 +132,7 @@ struct ImportStatus {
     }
 };
 
-struct SleepHqStatus : Status, ImportStatus {};
+struct CloudStatus : Status, ImportStatus {};
 
 struct PublicationStamp {
     uint32_t exports, catalog, files, network;

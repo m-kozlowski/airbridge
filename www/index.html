@@ -6198,7 +6198,7 @@ function wifiRemove(idx) {
 
 const CFG_SECTIONS = /* CONFIG_SECTIONS */ [];
 
-const STORAGE_SECTIONS = ['smb', 'sleephq', 'nfs'];
+const STORAGE_SECTIONS = ['smb', 'sleephq', 'nfs', 'aerivue'];
 let configStorageSupported = false;
 let configSection = 'network';
 
@@ -6226,8 +6226,8 @@ function renderConfigFields(root, d, oxiSources = []) {
     var row = document.createElement('div'); row.className = 'row';
     var isPass = categoryInfo?.secrets?.includes(k) || k.includes('pass') || k.includes('secret');
     var opts = categoryInfo?.options[k];
-    if (k === 'sleephq_oximetry_source') {
-      opts = [['', t('common.disabled')], ['auto', t('config.option.sleephq_oximetry_source.auto')], ['udp','UDP']];
+    if (k.endsWith('_oximetry_source')) {
+      opts = [['', t('common.disabled')], ['auto', t('config.option.' + k + '.auto')], ['udp','UDP']];
       for (const {id, name} of oxiSources) {
         if (!opts.some(o => o[0] === id)) opts.push([id, name || id]);
       }
@@ -6255,7 +6255,7 @@ function renderConfigFields(root, d, oxiSources = []) {
         var option = document.createElement('option');
         option.value = o[0];
         uiText(option, o[1] == null ? uiMessage('config.unknown', {value:o[0]}) :
-          k === 'sleephq_oximetry_source' || (k === 'ui_language' && o[0] !== 'auto') ? o[1] :
+          k.endsWith('_oximetry_source') || (k === 'ui_language' && o[0] !== 'auto') ? o[1] :
           uiMessage('config.option.' + k + '.' + o[0], {}, o[1]));
         control.appendChild(option);
       });
@@ -6500,15 +6500,16 @@ async function loadConfigFields(root, section, messageId) {
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'config_read_failed');
     let sources = [];
-    if (configStorageSupported && Object.hasOwn(d, 'sleephq_oximetry_source')) {
+    if (configStorageSupported && Object.keys(d).some(k => k.endsWith('_oximetry_source'))) {
       try {
         const result = await api('/api/export?sources=1');
         if (result?.ok) sources = (await result.json()).oximetry_sources || [];
       } catch (_) { /* Saved and built-in choices remain available. */ }
     }
     const drafts = collectConfigChanges(root);
-    if (drafts.sleephq_oximetry_source && !sources.some(s => s.id === drafts.sleephq_oximetry_source))
-      sources.push({id:drafts.sleephq_oximetry_source});
+    for (const [k, id] of Object.entries(drafts)) {
+      if (k.endsWith('_oximetry_source') && id && !sources.some(s => s.id === id)) sources.push({id});
+    }
     renderConfigFields(root, d, sources);
     root.querySelectorAll('[data-key]').forEach(input => {
       if (!Object.hasOwn(drafts, input.dataset.key)) return;
@@ -6657,6 +6658,7 @@ const syncRequestErrors = new Map();
 function syncCardStatus(id, state, fresh, requestError) {
   const syncError = requestError?.check ? null : requestError?.error ?? requestError;
   const errors = [syncError, state.error,
+    state.failed_days && state.failed_reason, state.failed_oximetry_files && state.failed_oximetry_reason,
     state.backlog_state === 'error' ? state.backlog_error : '']
     .filter((error, index, all) => error && all.indexOf(error) === index).map(uiError);
   const reason = uiMessage('common.value', {value:{items:errors, separator:'; '}});
@@ -6678,7 +6680,8 @@ function syncCardStatus(id, state, fresh, requestError) {
       storage_busy:'sync.waitingStorage', sd_write_wait:'sync.waitingStorage',
       sd_io_wait:'sync.waitingStorage', sd_reader_wait:'sync.waitingDownload',
       network:'sync.waitingWifi', standby:'sync.waitingStandby', usb:'sync.waitingUsb',
-      retry_backoff:'sync.waitingRetry'};
+      retry_backoff:'sync.waitingRetry', rate_limit:'sync.waitingLimit',
+      import_status:'sync.processing'};
     if (waiting[activity.wait]) return result(waiting[activity.wait], '', {}, activity.file || '');
     if (state.state === 'working') {
       const phase = 'sync.phase.' + activity.phase;
@@ -6734,7 +6737,7 @@ function createSyncCards() {
         <h4 class="sync-run-heading"><span data-i18n="sync.lastRun"></span><span data-sync="run-result" tabindex="0"></span></h4>
         <div class="time-row"><span class="label" data-i18n="sync.uploadedFiles"></span><span class="value" data-sync="uploaded"></span></div>
         <div class="time-row"><span class="label" data-i18n="sync.skippedFiles"></span><span class="value" data-sync="skipped"></span></div>
-        ${state.import_id !== undefined ? '<div class="time-row"><span class="label" data-i18n="sync.attachedFiles"></span><span class="value" data-sync="attached"></span></div>' : ''}
+        ${state.import_id !== undefined && state.files_attached !== undefined ? '<div class="time-row"><span class="label" data-i18n="sync.attachedFiles"></span><span class="value" data-sync="attached"></span></div>' : ''}
         <h4 data-i18n="sync.waitingToSync"></h4>
         <div class="time-row"><span class="label" data-i18n="sync.sessionCount"></span><span class="value" data-sync="pending-sessions"></span></div>
         <div class="time-row"><span class="label" data-i18n="sync.fileCount"></span><span class="value" data-sync="pending-files"></span></div>
