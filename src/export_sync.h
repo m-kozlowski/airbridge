@@ -116,6 +116,9 @@ struct ImportStatus {
     char import_uuid[37];
     char failed_reason[48];
     char failed_oximetry_reason[48];
+    char failed_root_reason[48];
+    char first_failed_root[sizeof("Identification.tgt")];
+    uint8_t failed_root_files;
     uint32_t failed_days;
     char first_failed_day[9];
     uint32_t invalid_journals;
@@ -128,6 +131,7 @@ struct ImportStatus {
     const char *warning() const {
         if (invalid_journals) return "day_journal_invalid";
         if (failed_days) return "import_failed";
+        if (failed_root_files) return "root_file_failed";
         return failed_oximetry_files ? "oximetry_import_failed" : "";
     }
 };

@@ -6658,7 +6658,8 @@ const syncRequestErrors = new Map();
 function syncCardStatus(id, state, fresh, requestError) {
   const syncError = requestError?.check ? null : requestError?.error ?? requestError;
   const errors = [syncError, state.error,
-    state.failed_days && state.failed_reason, state.failed_oximetry_files && state.failed_oximetry_reason,
+    state.failed_days && state.failed_reason, state.failed_root_files && state.failed_root_reason,
+    state.failed_oximetry_files && state.failed_oximetry_reason,
     state.backlog_state === 'error' ? state.backlog_error : '']
     .filter((error, index, all) => error && all.indexOf(error) === index).map(uiError);
   const reason = uiMessage('common.value', {value:{items:errors, separator:'; '}});
@@ -6696,6 +6697,8 @@ function syncCardStatus(id, state, fresh, requestError) {
       warnings.push(result('sync.invalidJournals', '', {count:state.invalid_journals, date:state.first_invalid_day}));
     if (state.failed_days)
       warnings.push(result('sync.failedDays', '', {count:state.failed_days, date:state.first_failed_day}));
+    if (state.failed_root_files)
+      warnings.push(result('sync.failedRoots', '', {count:state.failed_root_files, file:state.first_failed_root}));
     if (state.failed_oximetry_files)
       warnings.push(result('sync.failedOximetry', '', {count:state.failed_oximetry_files, date:state.first_failed_oximetry_day}));
     if (warnings.length === 1) return warnings[0];

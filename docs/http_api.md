@@ -339,10 +339,11 @@ and `{"supported":false}` on builds without SD. On SD builds, the `exports` even
 `backlog_state`, `backlog_sessions`, `backlog_files` and `error`. Read backlog
 counts when `backlog_state` is `"ready"`. SleepHQ and Aerivue can finish with dates pending.
 
-| `warning` | Count | First affected date (`YYYYMMDD`) |
+| `warning` | Count | First affected date (`YYYYMMDD`) or filename |
 |---|---|---|
 | `day_journal_invalid` | `invalid_journals` dates skipped because saved SleepHQ import progress is damaged | `first_invalid_day` |
 | `import_failed` | `failed_days` rejected CPAP dates | `first_failed_day` |
+| `root_file_failed` | `failed_root_files` rejected shared files (Aerivue) | `first_failed_root` |
 | `oximetry_import_failed` | `failed_oximetry_files` rejected oximetry files | `first_failed_oximetry_day` |
 
 When several counts are positive, `warning` reports the first match in table order.
@@ -350,8 +351,10 @@ Rejected oximetry files remain in `backlog_files` while other uploads continue.
 SleepHQ REPAIR also skips dates with damaged import progress.
 
 Aerivue reports `import_id` as a UUID string (empty when unavailable).
-SleepHQ uses a numeric ID. With Aerivue, `failed_reason` and
-`failed_oximetry_reason` describe the first refusal of each kind.
+SleepHQ uses a numeric ID. Aerivue reports the first refusal of each kind in
+`failed_reason`, `failed_root_reason` and `failed_oximetry_reason`.
+It counts a shared file such as `STR.edf` once, independently of `failed_days`.
+Its `files_uploaded` and `bytes_uploaded` totals include only confirmed files.
 
 Read `activity.phase`, `activity.wait` and `activity.file` for progress,
 `last_run` and `sync_blocked` for sync status, and `check_state` and

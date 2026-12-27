@@ -86,18 +86,41 @@ bool Batch::signature(Digest &out) const {
     return true;
 }
 
-void Batch::explain(const char *message, const char *key) {
-    if (*reason) return;
+bool Batch::reserve_reasons() {
+    if (reasons) return true;
+    const size_t bytes = reason_limit() * sizeof(Reason);
+    reasons.reset(static_cast<Reason *>(aircannect::Memory::alloc_large(bytes, false)));
+    return bool(reasons);
+}
+
+size_t Batch::retained_bytes() const {
+    return (files ? capacity * sizeof(File) : 0) + (reasons ? reason_limit() * sizeof(Reason) : 0);
+}
+
+bool Batch::reject(File &file, Outcome outcome, const char *message, const char *key) {
+    if (!reserve_reasons()) return false;
+
+    Reason detail{};
+    auto &reason = detail.text;
     if (!message || !*message || strchr(message, '@') || strcasestr(message, "avu_") ||
         (*key && strstr(message, key))) message = "refused";
     size_t n = std::min(strlen(message), sizeof(reason) - 1);
     while (n && (message[n] & 0xc0) == 0x80) --n;
     for (size_t i = 0; i < n; ++i)
         reason[i] = static_cast<unsigned char>(message[i]) < 32 ? ' ' : message[i];
-    reason[n] = 0;
+
+    unsigned index = 0;
+    while (index < header.reasons && strcmp(reasons[index].text, reason)) ++index;
+    if (index == header.reasons) {
+        if (index >= reason_limit()) return false;
+        reasons[header.reasons++] = detail;
+    }
+    file.version.reason = index + 1;
+    file.version.outcome = outcome;
+    return true;
 }
 
-void Batch::finish(const aircannect::AerivueImportResult &result, const char *key) {
+bool Batch::finish(const aircannect::AerivueImportResult &result, const char *key) {
     using Verdict = aircannect::AerivueImportResult::Verdict;
     for (unsigned i = 0; i < header.count; ++i) {
         auto &file = files[i];
@@ -106,14 +129,18 @@ void Batch::finish(const aircannect::AerivueImportResult &result, const char *ke
         const char *why = nullptr;
         switch (result.verdict(outcome == Outcome::Stored,
                                oximetry() ? file.remote_name().c_str() : nullptr, why)) {
-        case Verdict::Confirmed: outcome = Outcome::Confirmed; continue;
-        case Verdict::Refused: outcome = Outcome::Refused; break;
-        case Verdict::Failed: outcome = Outcome::Failed; break;
-        case Verdict::Retry: outcome = Outcome::Retry; continue;
+        case Verdict::Confirmed: outcome = Outcome::Confirmed; break;
+        case Verdict::Retry: outcome = Outcome::Retry; break;
+        case Verdict::Refused:
+            if (!reject(file, Outcome::Refused, why, key)) return false;
+            break;
+        case Verdict::Failed:
+            if (!reject(file, Outcome::Failed, why, key)) return false;
+            break;
         }
-        explain(why, key);
     }
     header.phase = Phase::Terminal;
+    return true;
 }
 
 namespace {
@@ -133,9 +160,15 @@ struct Journal {
     unsigned rows = 0, expected = 0;
     bool valid = true, no_memory = false;
 
+    static unsigned row_count(const Batch &batch) {
+        return batch.header.count ? 2u + batch.header.reasons + batch.header.count : 0;
+    }
+
     bool valid_name(const File &file) const {
         const auto &v = file.version;
         if (v.outcome > Outcome::Skipped || v.offset > v.size) return false;
+        const bool rejected = v.outcome == Outcome::Refused || v.outcome == Outcome::Failed;
+        if (rejected != bool(v.reason) || v.reason > batch.header.reasons) return false;
         if (!batch.terminal() && v.outcome != Outcome::Pending && v.outcome != Outcome::Stored &&
             v.outcome != Outcome::Skipped && v.outcome != Outcome::Refused) return false;
         if (batch.oximetry())
@@ -154,31 +187,34 @@ struct Journal {
     bool decode(const Table::Row &row) {
         auto &h = batch.header;
         if (!row.present) return false;
-        switch (rows++) {
-        case 0:
-            if (strcmp(row.key, "selection1") || row.size != sizeof(h)) return false;
+        const auto index = rows++;
+        if (index == 0) {
+            if (strcmp(row.key, "selection2") || row.size != sizeof(h)) return false;
             memcpy(&h, row.data, sizeof(h));
+            if (!h.count || h.count > (batch.oximetry() ? Batch::Recordings : Batch::Limit) ||
+                h.reasons > h.count || h.reasons > batch.reason_limit()) return false;
+            if (h.reasons && !batch.reserve_reasons()) { no_memory = true; return false; }
             expected = h.count;
             h.count = 0;
-            return expected && expected <= (batch.oximetry() ? Batch::Recordings : Batch::Limit) &&
-                   h.phase <= Batch::Phase::Terminal && !h.source[sizeof(h.source)-1] && !h.day[8] &&
+            return h.phase <= Batch::Phase::Terminal && !h.source[sizeof(h.source)-1] && !h.day[8] &&
                    (!h.day[0] || strspn(h.day, "0123456789") == 8);
-        case 1:
+        }
+        if (index == 1) {
             if (strcmp(row.key, "id") || row.size != sizeof(batch.id.text) || row.data[row.size-1]) return false;
             return row.data[0] ? batch.id.assign(reinterpret_cast<const char *>(row.data), row.size - 1) :
                    h.phase == Batch::Phase::Planned || batch.terminal();
-        case 2:
-            if (strcmp(row.key, "reason") || row.size != sizeof(batch.reason) || row.data[row.size-1]) return false;
-            memcpy(batch.reason, row.data, row.size);
-            return true;
-        default:
-            if (h.count >= expected || row.size != sizeof(File::Version) || strlen(row.key) >= sizeof(File::name))
-                return false;
-            auto *file = batch.add(row.key);
-            if (!file) { no_memory = true; return false; }
-            memcpy(&file->version, row.data, row.size);
-            return valid_name(*file);
         }
+        if (index - 2 < h.reasons) {
+            if (strcmp(row.key, "reason") || row.size != sizeof(Batch::Reason) || row.data[row.size-1]) return false;
+            memcpy(&batch.reasons[index - 2], row.data, row.size);
+            return true;
+        }
+        if (h.count >= expected || row.size != sizeof(File::Version) || strlen(row.key) >= sizeof(File::name))
+            return false;
+        auto *file = batch.add(row.key);
+        if (!file) { no_memory = true; return false; }
+        memcpy(&file->version, row.data, row.size);
+        return valid_name(*file);
     }
 
     static bool visit(const Table::Row &row, void *ctx) {
@@ -197,10 +233,10 @@ struct Journal {
             memcpy(row.data, &value, row.size);
             return true;
         };
-        if (index == 0) return encode("selection1", batch.header);
+        if (index == 0) return encode("selection2", batch.header);
         if (index == 1) return encode("id", batch.id.text);
-        if (index == 2) return encode("reason", batch.reason);
-        const auto &file = batch.files[index - 3];
+        if (index - 2 < batch.header.reasons) return encode("reason", batch.reasons[index - 2]);
+        const auto &file = batch.files[index - 2 - batch.header.reasons];
         return encode(file.name, file.version);
     }
 };
@@ -215,7 +251,7 @@ bool Batch::load(const Session &sd, const Account &account) {
     const auto state = Table::scan_on(sd, path.c_str(), *work.value, Journal::visit, &decoder);
     if (state == State::Failed || decoder.no_memory) return false;
     if (state == State::Missing || (state == State::Ready && decoder.valid &&
-        (!decoder.rows || (header.count == decoder.expected && decoder.rows == 3 + header.count)))) return true;
+        header.count == decoder.expected && decoder.rows == Journal::row_count(*this))) return true;
 
     *this = {};
     auto bad = path + ".bad";
@@ -239,7 +275,7 @@ bool Batch::save(const Session &sd, const Account &account) const {
         (!Table::Traits::path(path.c_str(), 0, w.reader.path) || !sd.ensure_parent(w.reader.path, false) ||
          !Table::initialize_on(sd, path.c_str(), w))) return false;
     return Table::rewrite_on(sd, path.c_str(), w, [](const Table::Row &, void *) { return false; },
-                             const_cast<Batch *>(this), nullptr, Journal::append, header.count ? header.count + 3 : 0);
+                             const_cast<Batch *>(this), nullptr, Journal::append, Journal::row_count(*this));
 }
 
 uint32_t Receipt::identity_of(const EdfCatalog::Entry &entry) {

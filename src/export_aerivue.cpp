@@ -327,7 +327,7 @@ struct Transfer final : TransferSteps {
     bool hashing = false, recovering = false, changed = false, incomplete = false;
     bool stored = false, lost_reply = false, throttled = false;
     bool refused_batch = false, unrelated = false;
-    bool root_only = false, sent_day = false;
+    bool root_only = false, sent_day = false, checked_roots = false;
 
     EdfCatalog::Status catalog{};
     EdfCatalog::DayIndex days;
@@ -342,6 +342,8 @@ struct Transfer final : TransferSteps {
     OxiExport::Plan::Cursor cursor{};
     WarningDates cpap, oximetry;
     char cpap_reason[48]{}, ox_reason[48]{}, last_refused[9]{};
+    uint8_t refused_roots = 0, first_root = 0;
+    char root_reason[48]{};
 
     explicit Transfer(TransferSlot &slot)
         : request(slot.request), run(slot.context), scope(request.scope()), progress(*this) {
@@ -359,7 +361,7 @@ struct Transfer final : TransferSteps {
         return true;
     }
     size_t retained_file_bytes() const override {
-        return batch.files ? batch.capacity * sizeof(File) : 0;
+        return batch.retained_bytes();
     }
     void release_buffers() override {
         rows.clear();
@@ -367,7 +369,10 @@ struct Transfer final : TransferSteps {
         // A server wait only needs the cursor. The exact files and
         // previous replies are already in the journal at these boundaries.
         if (work == Work::Status || work == Work::Create || work == Work::Process ||
-            (work == Work::Upload && !api.upload_active())) batch.files.reset();
+            (work == Work::Upload && !api.upload_active())) {
+            batch.files.reset();
+            batch.reasons.reset();
+        }
     }
 
     Step next(Work phase) { work = phase; return Step::Next; }
@@ -382,16 +387,12 @@ struct Transfer final : TransferSteps {
         advance_export(run, progress.checkpoint_units, name, file);
     }
 
-    void publish(const char *state, const File *uploaded = nullptr) {
+    void publish(const char *state) {
         auto &status = aerivue.status;
         portENTER_CRITICAL(&aerivue.mux);
         copy_text(status.current_day, sizeof(status.current_day), batch.header.day);
         copy_text(status.import_uuid, sizeof(status.import_uuid), batch.id.text);
         copy_text(status.import_status, sizeof(status.import_status), state);
-        if (uploaded) {
-            ++status.files_uploaded;
-            status.bytes_uploaded += uploaded->length();
-        }
         portEXIT_CRITICAL(&aerivue.mux);
         publish_change();
     }
@@ -457,6 +458,12 @@ struct Transfer final : TransferSteps {
     }
 
     bool roots() {
+        // The first fresh selection replaces the recovered import's
+        // warnings. The recorder may already have rewritten STR.
+        if (!sent_day) {
+            refused_roots = 0;
+            root_reason[0] = 0;
+        }
         for (unsigned i = 0; i < RecordingFiles::RootCount; ++i) {
             auto *file = batch.add(RecordingFiles::Roots[i] + 1);
             if (!file) return false;
@@ -592,16 +599,33 @@ struct Transfer final : TransferSteps {
         return next(Work::Hash);
     }
 
-    void warn(const char *reason, bool whole = false) {
+    void warn_root(const File &file, const char *reason) {
+        if (!refused_roots) {
+            first_root = file.version.index;
+            copy_text(root_reason, sizeof(root_reason), reason);
+        }
+        refused_roots |= RecordingFiles{file.version.index}.root_bit();
+    }
+
+    void warn(const char *reason, const File *item) {
+        const bool ox = batch.oximetry();
+        if (!ox && item && item->root()) return warn_root(*item, reason);
+        if (!ox && !item && !batch.header.day[0]) {
+            for (unsigned i = 0; i < batch.header.count; ++i) {
+                const auto &file = batch.files[i];
+                if (file.version.outcome == Outcome::Pending || file.version.outcome == Outcome::Failed)
+                    warn_root(file, reason);
+            }
+            return;
+        }
         // The fresh plan will encounter the saved refusals again. Only
         // count ones which still belong to the requested selection.
         if (after_batch == Work::Recover) return;
-        const bool ox = batch.oximetry();
         auto &dates = ox ? oximetry : cpap;
         auto &text = ox ? ox_reason : cpap_reason;
         if (!dates.count) copy_text(text, sizeof(text), reason);
         const auto *day = batch.header.day;
-        if (ox && whole) {
+        if (ox && !item) {
             for (unsigned i = 0; i < batch.header.count; ++i) {
                 const auto outcome = batch.files[i].version.outcome;
                 if (outcome == Outcome::Pending || outcome == Outcome::Failed) dates.add(day);
@@ -693,10 +717,9 @@ struct Transfer final : TransferSteps {
             if (!refusal.lookup(storage, account, batch, &file, v.hash, match)) return fail("receipt_read");
             if (match) {
                 v.outcome = Outcome::Skipped;
-                warn(refusal.reason);
+                warn(refusal.reason, &file);
             } else if (file.length() > batch.file_limit()) {
-                v.outcome = Outcome::Refused;
-                batch.explain("file_too_large", key);
+                if (!batch.reject(file, Outcome::Refused, "file_too_large", key)) return fail("allocation_failed");
                 changed = true;
             } else if (!batch.oximetry() && file.root()) {
                 if (!changed && !root_changed(file.name, v.hash, changed)) return fail("receipt_read");
@@ -709,29 +732,21 @@ struct Transfer final : TransferSteps {
     Step scanned() {
         index = 0;
         if (batch.terminal()) return next(Work::Confirm);
-        bool skip = !recovering && !changed;
-        unsigned pending_files = 0, skipped = 0;
-        for (unsigned i = 0; i < batch.header.count; ++i) {
-            const auto outcome = batch.files[i].version.outcome;
-            pending_files += outcome == Outcome::Pending;
-            skipped += outcome == Outcome::Skipped || outcome == Outcome::Stored;
-        }
+        if (recovering) return next(batch.id.text[0] ? Work::Upload : Work::Create);
+        bool skip = !changed;
+        unsigned pending_files = 0;
+        for (unsigned i = 0; i < batch.header.count; ++i)
+            pending_files += batch.files[i].version.outcome == Outcome::Pending;
 
         // Common files alone cannot reopen the same refused selection.
-        if (!recovering && !skip && pending_files && account.declined == batch.header.firmware) {
+        if (!skip && pending_files && account.declined == batch.header.firmware) {
             Refusal refusal{};
             Aerivue::Digest signature;
             if (!batch.signature(signature) || !refusal.lookup(storage, account, batch, nullptr, signature, skip))
                 return fail("receipt_read");
-            if (skip) warn(refusal.reason, true);
+            if (skip) warn(refusal.reason, nullptr);
         }
-        auto &status = aerivue.status;
-        portENTER_CRITICAL(&aerivue.mux);
-        status.files_seen += batch.header.count;
-        status.files_skipped += skip ? batch.header.count : skipped;
-        portEXIT_CRITICAL(&aerivue.mux);
-        if (recovering) return next(batch.id.text[0] ? Work::Upload : Work::Create);
-        if (skip || !batch.header.count) return complete_batch();
+        if (skip || !batch.header.count) return complete_batch(true);
         if (!pending_files) batch.header.phase = Batch::Phase::Terminal;
         return checkpoint(pending_files ? Work::Create : Work::Confirm);
     }
@@ -800,12 +815,10 @@ struct Transfer final : TransferSteps {
         if (!send([&] { return api.upload(key, batch.id, payload, refusal); }))
             return api.upload_active() ? Step::Next : Step::Failed;
         if (refusal) {
-            file.version.outcome = Outcome::Refused;
-            batch.explain(refusal, key);
+            if (!batch.reject(file, Outcome::Refused, refusal, key)) return fail("allocation_failed");
         } else {
             file.version.outcome = Outcome::Stored;
             stored = true;
-            publish("receiving", &file);
         }
         ++index;
         return checkpoint(Work::Upload);
@@ -842,7 +855,7 @@ struct Transfer final : TransferSteps {
             return check_files(true);
         case Result::State::Done:
         case Result::State::Failed:
-            batch.finish(result, key);
+            if (!batch.finish(result, key)) return fail("allocation_failed");
             publish(result.state == Result::State::Done ? "done" : "failed");
             return checkpoint(Work::Hash);
         }
@@ -862,10 +875,10 @@ struct Transfer final : TransferSteps {
             refusal.size = item ? v.size : 0;
             if (item) refusal.digest = v.hash;
             else if (!batch.signature(refusal.digest)) return fail("hash_failed");
-            copy_text(refusal.reason, sizeof(refusal.reason), batch.reason);
+            copy_text(refusal.reason, sizeof(refusal.reason), batch.reasons[v.reason - 1].text);
             if (!refusal.save(storage, account, batch, item)) return fail("receipt_write");
             refused_batch |= !item;
-            warn(refusal.reason, !item);
+            warn(refusal.reason, item);
         } else if (outcome == Outcome::Retry) incomplete = true;
         else if (outcome == Outcome::Confirmed) {
             if (batch.oximetry()) {
@@ -887,7 +900,32 @@ struct Transfer final : TransferSteps {
         return Step::Next;
     }
 
-    Step complete_batch() {
+    // Count only results committed on SD. If the journal survives a
+    // restart, the run that retires it accounts for the import once.
+    void count_results(bool skipped) {
+        if (!batch.oximetry()) checked_roots = true;
+        uint32_t uploaded = 0, ignored = 0;
+        uint64_t bytes = 0;
+        for (unsigned i = 0; i < batch.header.count; ++i) {
+            const auto &file = batch.files[i];
+            if (skipped || file.version.outcome == Outcome::Skipped) ++ignored;
+            else if (file.version.outcome == Outcome::Confirmed) {
+                ++uploaded;
+                bytes += file.length();
+            }
+        }
+        auto &status = aerivue.status;
+        portENTER_CRITICAL(&aerivue.mux);
+        status.files_seen += batch.header.count;
+        status.files_skipped += ignored;
+        status.files_uploaded += uploaded;
+        status.bytes_uploaded += bytes;
+        portEXIT_CRITICAL(&aerivue.mux);
+        publish_change();
+    }
+
+    Step complete_batch(bool skipped = false) {
+        if (skipped || batch.terminal()) count_results(skipped);
         if (cursor.staging) {
             cursor.staging = false;
             for (unsigned i = 0; i < batch.header.count; ++i) {
@@ -1004,6 +1042,12 @@ struct Transfer final : TransferSteps {
 
         const auto now = static_cast<uint32_t>(time(nullptr));
         portENTER_CRITICAL(&aerivue.mux);
+        if (checked_roots) {
+            status.failed_root_files = __builtin_popcount(refused_roots);
+            copy_text(status.first_failed_root, sizeof(status.first_failed_root),
+                      refused_roots ? RecordingFiles::Roots[first_root] + 1 : "");
+            copy_text(status.failed_root_reason, sizeof(status.failed_root_reason), root_reason);
+        }
         status.current_day[0] = 0;
         status.last_sync_epoch = now;
         status.last_error[0] = 0;

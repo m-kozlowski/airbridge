@@ -1488,6 +1488,9 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         } else {
             jsonAddString(json, "import_id", imports.import_uuid);
             jsonAddString(json, "failed_reason", imports.failed_reason);
+            jsonAddUInt32(json, "failed_root_files", imports.failed_root_files);
+            jsonAddString(json, "first_failed_root", imports.first_failed_root);
+            jsonAddString(json, "failed_root_reason", imports.failed_root_reason);
             jsonAddString(json, "failed_oximetry_reason", imports.failed_oximetry_reason);
         }
         jsonAddString(json, "import_status", imports.import_status);

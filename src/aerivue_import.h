@@ -35,6 +35,7 @@ struct File {
         uint16_t offset, prior;
         uint8_t index;
         Outcome outcome;
+        uint8_t reason; // One-based index into this import's refusal messages.
     } version;
     char name[41];
     // Recomputed during the terminal read, including after a restart.
@@ -50,7 +51,12 @@ struct Batch {
     // Split on session boundaries so even that pause fits in 4 KiB.
     static constexpr unsigned Sessions = 4, Recordings = 24;
     static constexpr unsigned Limit = RecordingFiles::RootCount + Sessions * RecordingFiles::PerSession;
-    static_assert(Limit * sizeof(File) <= 4096 && Recordings <= Limit);
+    // CPAP can report file_too_large, http_413, not_stored and one
+    // import-wide error. Every oximeter recording can have its own error.
+    struct Reason { char text[48]; };
+    static constexpr unsigned CpapReasons = 4;
+    static_assert(Limit * sizeof(File) + CpapReasons * sizeof(Reason) <= 4096);
+    static_assert(Recordings * (sizeof(File) + sizeof(Reason)) <= 4096);
 
     enum class Phase : uint8_t { Planned, Receiving, Processing, Terminal };
     struct Header {
@@ -58,11 +64,12 @@ struct Batch {
         uint16_t count;
         Phase phase;
         char day[9], source[33];
+        uint8_t reasons;
     } header{};
     aircannect::AerivueImportId id{};
-    char reason[48]{};
     using Free = decltype(&aircannect::Memory::free);
     std::unique_ptr<File[], Free> files{nullptr, aircannect::Memory::free};
+    std::unique_ptr<Reason[], Free> reasons{nullptr, aircannect::Memory::free};
     unsigned capacity = 0;
 
     bool oximetry() const { return header.source[0]; }
@@ -72,8 +79,11 @@ struct Batch {
     void path(const File &file, char (&out)[128]) const;
     void folder(const File &file, char (&out)[24]) const;
     bool signature(Digest &out) const;
-    void explain(const char *message, const char *key);
-    void finish(const aircannect::AerivueImportResult &result, const char *key);
+    unsigned reason_limit() const { return oximetry() ? header.count : CpapReasons; }
+    bool reserve_reasons();
+    size_t retained_bytes() const;
+    bool reject(File &file, Outcome outcome, const char *message, const char *key);
+    bool finish(const aircannect::AerivueImportResult &result, const char *key);
 
     bool load(const Session &sd, const Account &account);
     bool save(const Session &sd, const Account &account) const;
@@ -102,7 +112,7 @@ private:
 struct Refusal {
     Digest digest;
     uint32_t firmware, size;
-    char reason[sizeof(Batch::reason)];
+    char reason[sizeof(Batch::Reason::text)];
 
     static std::string path(const Account &account, const Batch &batch, const File *file);
     bool lookup(const Session &sd, const Account &account, const Batch &batch,

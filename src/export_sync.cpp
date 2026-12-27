@@ -2626,6 +2626,8 @@ static uint8_t status_changes(const Status &a, const Status &b) {
 
 static bool import_changes(const ImportStatus &a, const ImportStatus &b) {
     return strcmp(a.import_uuid, b.import_uuid) || strcmp(a.failed_reason, b.failed_reason) ||
+        a.failed_root_files != b.failed_root_files || strcmp(a.first_failed_root, b.first_failed_root) ||
+        strcmp(a.failed_root_reason, b.failed_root_reason) ||
         strcmp(a.failed_oximetry_reason, b.failed_oximetry_reason) ||
         a.failed_days != b.failed_days || strcmp(a.first_failed_day, b.first_failed_day) ||
         a.invalid_journals != b.invalid_journals || strcmp(a.first_invalid_day, b.first_invalid_day) ||
