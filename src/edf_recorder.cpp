@@ -885,7 +885,7 @@ static bool fetch_str_record(uint8_t *record, size_t capacity, StrReadCursor &cu
     if (!cursor.duration_read ||
         !therapy_duration.present || therapy_duration.sample_count != 1) {
         cursor.duration_read = false;
-        if (!post_processing_cancelled()) post_error("STR duration unavailable");
+        if (!post_processing_yielded && !post_processing_cancelled()) post_error("STR duration unavailable");
         return false;
     }
 
@@ -894,10 +894,7 @@ static bool fetch_str_record(uint8_t *record, size_t capacity, StrReadCursor &cu
     const char *failed_tag = "";
     const char *failure = "render failed";
     for (auto &signal = cursor.signal; signal + 1 < schema.signal_count; signal++) {
-        if (post_processing_cancelled()) {
-            complete = false;
-            break;
-        }
+        if (post_processing_cancelled()) return false;
         if (millis() - trace.checked_ms >= 1000) {
             ++trace.probes;
             if (!trace.check_generation(generation, false)) return false;
@@ -913,6 +910,7 @@ static bool fetch_str_record(uint8_t *record, size_t capacity, StrReadCursor &cu
         } else if (mask_events && !strcmp(tag, "MSE")) {
             value = *mask_events;
         } else if (!read_stored_value(tag, session_native_day, value)) {
+            if (post_processing_yielded) return false;
             failure = "read failed";
             Log::logf(CAT_EDF, LOG_DEBUG,
                       "STR read failed for %s day=%04X\n",
@@ -4075,6 +4073,8 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
     if (!str_collected.ready && !str_collected.metadata_pending) {
         str_collected.ready = collect_str_summary(record, generation, trace,
             str_collected.cursor, compare_saved && !required && !str_collected.force_full_read);
+        if (post_processing_yielded && !strcmp(trace.result, "read_failed"))
+            trace.result = "interrupted";
         if ((required && AB_EDF_PROFILE_ENABLED) ||
             (!str_collected.ready && (required || !post_processing_yielded))) {
             const bool observed = trace.generation_read && (str_collected.ready ||
