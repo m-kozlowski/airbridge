@@ -494,7 +494,7 @@ bool read_clocks(const std::string &root, const char *source, SourceIdentity &id
         if (!p) return no_capacity(capacity_failed);
         fold.reset(new(p) Fold{*index,source,identity});
     }
-    if (!clock_files(root + "/clock", false, capacity_failed, [&](const auto &dir, uint32_t, const FileMeta &f) {
+    if (!clock_files<false>(root + "/clock", capacity_failed, [&](const auto &dir, uint32_t, const FileMeta &f) {
         return observe(bins,source,identity,dir+"/"+f.text,replay,capacity_failed,nullptr,{},fold.get());
     })) return false;
     Turn sd;
@@ -537,11 +537,6 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
     std::unique_ptr<BinScratch, decltype(&aircannect::Memory::free)> scratch(nullptr, aircannect::Memory::free);
     auto convert_batch = [&](bool more) {
         if (!bins.count) return true;
-        if (!scratch) {
-            auto *mem = aircannect::Memory::alloc_large(sizeof(BinScratch), false);
-            if (!mem) return no_capacity(capacity_failed);
-            scratch.reset(new (mem) BinScratch);
-        }
         bool matched=false;
         if (index) {
             if (!ready && !index->source(source,identity,ready,false)) return false;
@@ -583,6 +578,12 @@ bool archive_source(const char *source, const char *day, const ReportOximetry::V
                 replay.reset(new (mem) ClockReplay{});
             }
             if (!read_clocks(root, source, identity, bins, replay.get(), capacity_failed)) return false;
+        }
+
+        if (!scratch) {
+            auto *mem = aircannect::Memory::alloc_large(sizeof(BinScratch), false);
+            if (!mem) return no_capacity(capacity_failed);
+            scratch.reset(new (mem) BinScratch);
         }
         for (size_t i = 0; i < bins.count; ++i) {
             auto &bin = bins.p[i];

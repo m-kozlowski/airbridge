@@ -9,10 +9,12 @@
 #include <Arduino.h>
 #include <FS.h>
 #include <algorithm>
+#include <cstdlib>
 #include <memory>
 #include <new>
 #include <string>
 #include <string_view>
+#include <type_traits>
 
 namespace OxiArchive {
 using namespace SdStorage;
@@ -118,16 +120,6 @@ template<class T> void sort_names(Items<T> &items) {
         });
 }
 
-struct FileMeta { char text[41]{}; uint16_t fdate, ftime; uint32_t size; };
-template<class Accept> bool file_metadata(const std::string &dir, Items<FileMeta> &files, Accept accept,
-                                         bool *capacity_failed) {
-    Turn sd;
-    return sd.acquire() && entries(sd, dir, [&](const Reader::Entry &e) {
-        if (e.directory || e.size > UINT32_MAX || !accept(std::string_view(e.name))) return true;
-        FileMeta f{{}, e.fdate, e.ftime, uint32_t(e.size)};
-        return strlcpy(f.text, e.name, sizeof(f.text)) < sizeof(f.text) && files.push(f, capacity_failed);
-    });
-}
 inline void sort_sources(Items<Name> &sources, bool path_tree_order) {
     if (!path_tree_order) sort_names(sources);
     else if (sources.count > 1) std::sort(sources.p, sources.p + sources.count,
@@ -148,6 +140,18 @@ bool entries(const Session &sd, const std::string &path, Visit visit) {
     }
     return false;
 }
+
+struct FileMeta { char text[41]{}; uint16_t fdate, ftime; uint32_t size; };
+template<class Accept, class Store>
+bool file_metadata(const std::string &dir, Accept accept, Store store) {
+    Turn sd;
+    return sd.acquire() && entries(sd, dir, [&](const Reader::Entry &e) {
+        if (e.directory || e.size > UINT32_MAX || !accept(std::string_view(e.name))) return true;
+        FileMeta f{{}, e.fdate, e.ftime, uint32_t(e.size)};
+        return strlcpy(f.text, e.name, sizeof(f.text)) < sizeof(f.text) && store(f);
+    });
+}
+
 template <class T, class Accept>
 bool names(const Session &sd, const std::string &path, Items<T> &items, bool dirs, Accept accept,
            bool *capacity_failed = nullptr, const char *only = "") {
@@ -234,16 +238,38 @@ bool calendar_months(const std::string &root, bool sorted, bool *capacity_failed
     return true;
 }
 
-template<class Visit>
-bool clock_files(const std::string &root, bool sorted, bool *capacity_failed, Visit visit) {
-    return calendar_months(root, sorted, capacity_failed, [&](const auto &month, uint32_t ym) {
-        Items<FileMeta> files;
-        if (!file_metadata(month, files, [](auto n) {
+// Fixed-width clock names sort numerically. Only the inventory needs FAT
+// metadata and sorted paths. Clock selection keeps the original walk order.
+template<bool Inventory, class Visit>
+bool clock_files(const std::string &root, bool *capacity_failed, Visit visit) {
+    struct Stamp { uint64_t ms; };
+    struct Metadata : Stamp { uint16_t fdate, ftime; uint32_t size; };
+    using Clock = std::conditional_t<Inventory, Metadata, Stamp>;
+    return calendar_months(root, Inventory, capacity_failed, [&](const auto &month, uint32_t ym) {
+        Items<Clock> files;
+        if (!file_metadata(month, [](auto n) {
                 return n.size() == 18 && digits(n.substr(0, 13), 13) && n.substr(13) == ".json";
-            }, capacity_failed)) return false;
-        if (sorted) sort_names(files);
-        for (size_t i = 0; i < files.count; ++i)
-            if (!visit(month, ym, files.p[i])) return false;
+            }, [&](const FileMeta &f) {
+                const Stamp stamp{strtoull(f.text, nullptr, 10)};
+                if constexpr (Inventory) return files.push({stamp, f.fdate, f.ftime, f.size}, capacity_failed);
+                else return files.push(stamp, capacity_failed);
+            })) return false;
+
+        if constexpr (Inventory) {
+            if (files.count > 1) std::sort(files.p, files.p + files.count,
+                [](const Clock &a, const Clock &b) { return a.ms < b.ms; });
+        }
+        for (size_t i = 0; i < files.count; ++i) {
+            const auto &clock = files.p[i];
+            FileMeta f{};
+            snprintf(f.text, sizeof(f.text), "%013llu.json", (unsigned long long)clock.ms);
+            if constexpr (Inventory) {
+                f.fdate = clock.fdate;
+                f.ftime = clock.ftime;
+                f.size = clock.size;
+            }
+            if (!visit(month, ym, f)) return false;
+        }
         return true;
     });
 }

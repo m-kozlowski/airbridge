@@ -1689,16 +1689,16 @@ bool Append::inventory(bool clocks, const char *only,
         };
         if (clocks) {
             row.type = RecordingType::ClockFile;
-            if (!clock_files(dir + "/clock",true,capacity_failed,[&](const auto &, uint32_t ym, const FileMeta &f) {
+            if (!clock_files<true>(dir + "/clock",capacity_failed,[&](const auto &, uint32_t ym, const FileMeta &f) {
                 file(f); row.folder_date=ym;
                 return merge(&row,false,false);
             })) return false;
         } else if (!recording_days_with_revisions(dir,only_day,capacity_failed,[&](const char *day, uint32_t revision) {
             Items<FileMeta> files;
-            if (!file_metadata(OximetryCsv::day_directory(dir,day),files,[&](std::string_view name) {
+            if (!file_metadata(OximetryCsv::day_directory(dir,day),[&](std::string_view name) {
                 if (name.size()==22 && name.substr(18)==".rev") name.remove_suffix(4);
                 return OxiExport::recording(source,day,name) != OxiExport::Kind::Other;
-            },capacity_failed)) return false;
+            },[&](const FileMeta &f) { return files.push(f,capacity_failed); })) return false;
             if (files.count > 1) std::sort(files.p, files.p + files.count,
                 [](const FileMeta &a, const FileMeta &b) { return strcmp(a.text,b.text)<0; });
             row.folder_date = strtoul(day,nullptr,10);
