@@ -64,8 +64,6 @@ struct File {
             return size == o.size && modified == o.modified && prefix == o.prefix;
         }
     } stamp;
-    uint16_t ring_number = 0; // SleepHQ ring number plus one.
-    int64_t csv_local_start = 0;
 };
 
 inline bool revision(const Session &sd, const std::string &dir, uint64_t &out) {
@@ -77,7 +75,7 @@ inline bool revision(const Session &sd, const std::string &dir, uint64_t &out) {
 
 inline bool inspect(const Session &sd, const std::string &source, const std::string &name,
                     Kind kind, bool csv_only, File &f, bool &eligible,
-                    uint32_t *period_ms = nullptr, int64_t *offset = nullptr) {
+                    uint32_t *period_ms = nullptr, int64_t *offset = nullptr, uint64_t *csv_offset = nullptr) {
     eligible = false;
     Reader local;
     if (!local.open(sd, f.local.c_str(), false, true)) return false;
@@ -120,6 +118,7 @@ inline bool inspect(const Session &sd, const std::string &source, const std::str
                 if (!local.read_at(pos, reinterpret_cast<uint8_t *>(buf), n)) return false;
                 prefix = {buf, n};
             }
+            if (csv_offset) *csv_offset = pos;
             constexpr std::string_view columns = OximetryCsv::Columns;
             if (f.size - pos <= columns.size() + 2) return true;
             struct Field { uint64_t offset; std::string_view text; };

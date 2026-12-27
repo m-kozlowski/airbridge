@@ -1,0 +1,65 @@
+#pragma once
+
+#include "oxi_export.h"
+#include "oxi_registry_pages.h"
+#include <functional>
+
+namespace OxiExport::Plan {
+using Stop = std::function<bool()>;
+enum class VisitResult { Confirmed, Rejected, Deferred, Error };
+
+// Resume at the unacknowledged recording. Never retain the open catalog,
+// SD lease or receipt batch across a status wait.
+struct CatalogWork;
+struct Cursor {
+    struct Free { void operator()(CatalogWork *) const; };
+    std::unique_ptr<CatalogWork, Free> local;
+    OxiDayRegistry::V6::RecordingRow before{};
+    using Checkpoint = OxiExport::Progress::Checkpoint;
+    std::unique_ptr<Checkpoint, decltype(&aircannect::Memory::free)> checkpoint{nullptr, aircannect::Memory::free};
+    unsigned overlap = 0;
+    bool checked = false, reserved = false, counterpart = false, remember = false;
+    bool visiting = false;
+    uint64_t archive = 0;
+    uint32_t version = 0, files = 0, generation = 0;
+    unsigned date_index = 0;
+    bool complete = true, full = false, restored = false;
+    bool counting = false;
+    char account[sizeof("/airbridge/xxx_00000000")]{};
+};
+
+// These views are valid only during the visit. The stamp and size cover
+// the whole original, even for a service that starts at the CSV columns.
+struct Selection : File {
+    const ReportOximetry::Original &recording;
+    uint32_t identity_key;
+    Kind kind;
+    uint64_t csv_offset;
+    int64_t csv_local_start;
+};
+using Visit = std::function<VisitResult(const Selection &)>;
+using Downloads = std::function<bool(const char *)>;
+
+// Optional for services with per-file imports. Keep only the local receipt
+// across SD turns. Only the current caller can query the remote import.
+struct Imports {
+    struct Record {
+        uint8_t bytes[sizeof(ExportRecords::Table::Row::data)];
+        size_t size = 0;
+    };
+    enum class Claim { None, Rejected, Pending };
+
+    virtual bool read(ExportRecords::Batch &, const std::string &key, Record &) const = 0;
+    virtual Claim match(const Record &, const File::Stamp &) const = 0;
+    virtual bool uploaded(const char *name, const Record &, bool &found) const = 0;
+    virtual bool clear(ExportRecords::Batch &, const std::string &key) const = 0;
+};
+
+// Runs on the export worker. A count observes the same selection and
+// precedence as an upload but never acknowledges a recording or directory.
+bool walk(const SdStorage::Session &sd, const std::string &account, std::string_view preference,
+          const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
+          const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin = false,
+          uint32_t download_policy = 0, const Imports *imports = nullptr, Cursor *resume = nullptr,
+          ExportSync::LocalBudget *budget = nullptr);
+}

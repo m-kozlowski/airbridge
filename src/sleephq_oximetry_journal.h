@@ -16,16 +16,18 @@ struct Journal {
         return ExportRecords::write(sd, path, reinterpret_cast<const uint8_t *>(this), sizeof(*this), true, note);
     }
 
-    ExportRecords::State read(const SdStorage::Session &sd, const char *path,
-                              ExportRecords::Batch *batch = nullptr) {
+    bool decode(const uint8_t *record, size_t size) {
+        if (size != sizeof(*this)) return false;
+        memcpy(this, record, size);
+        return true;
+    }
+
+    ExportRecords::State read(const SdStorage::Session &sd, const char *path) {
         size_t n = 0;
         uint8_t record[sizeof(ExportRecords::Table::Row::data)];
-        const auto state = batch ? batch->read(path, record, sizeof(record), n)
-                                 : ExportRecords::read(sd, path, record, sizeof(record), n);
+        const auto state = ExportRecords::read(sd, path, record, sizeof(record), n);
         if (state != ExportRecords::State::Ready) return state;
-        if (n != sizeof(*this)) return ExportRecords::State::Missing;
-        memcpy(this, record, n);
-        return state;
+        return decode(record, n) ? state : ExportRecords::State::Missing;
     }
 
     bool matches(uint64_t size, int64_t time, uint32_t fingerprint) const {

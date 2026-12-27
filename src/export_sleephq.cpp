@@ -245,7 +245,7 @@ static bool shq_oximetry(uint32_t account, const char *source, bool prefer_bin, 
         first = false;
     };
     const auto ok = selected_oximetry(ox_account(request.engine, account),
-        source, request.from_day, request.to_day, prefer_bin, false, [&](const OxiExport::File &f) {
+        source, request.from_day, request.to_day, prefer_bin, false, [&](const auto &f) {
             begin_walk();
             if (progress.issued || run.storage_yielded) {
                 progress.next_step = true;
@@ -253,9 +253,10 @@ static bool shq_oximetry(uint32_t account, const char *source, bool prefer_bin, 
             }
             const auto journal = f.receipt + ".import";
             if (!storage.ensure_parent(journal.c_str(), false)) return VisitResult::Error;
-            if (sync.sync_oximetry_file(storage, f.local.c_str(), f.ring_number, f.csv_local_start,
-                    f.size, journal.c_str(), f.stamp.modified, f.stamp.prefix, run.operation, progress,
-                    publish_sleephq_progress, &run, error, error_size, request.action == Action::Repair))
+            if (sync.sync_oximetry_file(storage, f.local.c_str(), SleepHqOximetry::ring_number(f),
+                    f.csv_local_start, f.size, journal.c_str(), f.stamp.modified, f.stamp.prefix,
+                    run.operation, progress, publish_sleephq_progress, &run, error, error_size,
+                    request.action == Action::Repair))
                 return VisitResult::Confirmed;
             if (progress.poll_delay_ms || progress.next_step) return VisitResult::Deferred;
             if (strcmp(error, "import_failed")) return VisitResult::Error;
