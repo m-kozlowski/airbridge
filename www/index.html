@@ -2536,9 +2536,9 @@ function reportExactTrack(track, view, px) {
 function decodeReportWindow(raw, manifest, channels, exact) {
   if (!(raw instanceof ArrayBuffer) || raw.byteLength<48) return null;
   const bytes=new Uint8Array(raw), view=new DataView(raw), limit=bytes.length-4;
-  const identity=Array.from(bytes.subarray(12,44),b=>b.toString(16).padStart(2,'0')).join('');
+  const windowKey=Array.from(bytes.subarray(12,44),b=>b.toString(16).padStart(2,'0')).join('');
   if (new TextDecoder().decode(bytes.subarray(0,8))!=='ABWIN001' || view.getUint16(8,true)!==manifest.day ||
-      view.getUint16(10,true)!==channels || identity!==manifest.identity) return null;
+      view.getUint16(10,true)!==channels || windowKey!==manifest.window_key) return null;
   const blocks=[];
   let total=0;
   for (let pos=44; pos<limit;) {
@@ -2625,7 +2625,8 @@ async function reportRawSegments(manifest, exact, mask, request, signal) {
     bounds.last=Math.max(bounds.last,Math.ceil(track.origin+end)-1);
     if (track.id==='Flow') channel.block=block;
   }
-  const prefix='edf-window1:'+manifest.dataset+':'+manifest.identity+':';
+  if (!/^[a-f0-9]{64}$/.test(manifest.window_key)) throw new Error('report_range_not_cached');
+  const prefix='edf-window1:'+manifest.dataset+':'+manifest.window_key+':';
   const plan=await reportWindowPlan(prefix,mask,bounds,signals,
     (range,raw)=>decodeReportWindow(raw,manifest,range.mask,exact));
   if (signal.aborted) throw new DOMException('Aborted','AbortError');
@@ -3468,6 +3469,11 @@ async function loadArtifactReport(view, selection, generation, signal) {
     }
   }
   if (manifest?.tile_format !== 2 || manifest.histogram_format !== 2) manifest = null;
+  // Only the matching published night can use the key from the date lookup.
+  // A fresh prepare supplies its own key, even before the full card scan ends.
+  if (manifest && !stale && chosen?.window_key && manifest.day === day &&
+      manifest.identity === chosen.identity && manifest.window_key !== chosen.window_key)
+    manifest = {...manifest,window_key:chosen.window_key};
   if ((!manifest || chosen?.stale || verifyDay) && !offline) {
     try {
       manifest = await edfReportRequest('summary','action=prepare&day='+day,generation,signal);

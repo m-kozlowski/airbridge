@@ -2635,7 +2635,9 @@ void period_prefix(const Request &request, char (&path)[96]) {
 bool publication_key(const Request &request, uint8_t (&key)[32], uint16_t before = 0,
                      CachedPublication *entry = nullptr) {
     const uint16_t last = last_day(request, before);
-    if (!entry && (request.view == View::Period || request.period == 1))
+    // A focused audit can see new sessions before refresh_index has
+    // invalidated the previous night's and period's key comparisons.
+    if (!entry && !calendar_only && (request.view == View::Period || request.period == 1))
         entry = publication_entry(last, request.view == View::Period ? request.period : 0, false);
     if (entry && entry->state == ReportArtifact::Lookup::Ready && entry->match == KeyMatch::Current) {
         memcpy(key, entry->key, sizeof(key));
@@ -2676,6 +2678,24 @@ bool publication_key(const Request &request, uint8_t (&key)[32], uint16_t before
     if (entry && entry->state == ReportArtifact::Lookup::Ready)
         entry->match = memcmp(key, entry->key, sizeof(key)) ? KeyMatch::Stale : KeyMatch::Current;
     return true;
+}
+
+// A one-day period identifies the recordings and their session ordinals
+// without the STR settings and fallback statistics in the night summary.
+bool sample_key(uint16_t day, uint8_t (&key)[32]) {
+    Request request;
+    request.view = View::Period;
+    request.day = day;
+    request.period = 1;
+    return publication_key(request, key);
+}
+
+bool append_sample_key(Job &job, uint16_t day) {
+    uint8_t key[32];
+    if (!sample_key(day, key)) return note_issue(job, "publication_key");
+    char hex[65];
+    aircannect::hex_encode(key, sizeof(key), hex, sizeof(hex), aircannect::HexCase::Lower);
+    return job.body.print(",\"window_key\":\"%s\"", hex);
 }
 
 // This optional file only defers collection. Failure discards its hints; it
@@ -3199,9 +3219,7 @@ __attribute__((noinline)) bool prepare_session_documents(const SdStorage::Sessio
     return work.groups.good();
 }
 
-bool prepare_json(const SdStorage::Session &session, Job &job) {
-    if (job.request.view == View::Period) return prepare_period(session, job);
-    const uint16_t day = last_day(job.request, session.report_before());
+bool prepare_day(const SdStorage::Session &session, Job &job, uint16_t day, SessionRange sessions) {
     if (!dataset(session)) return note_issue(job, "dataset_identity");
     char manifest[96], identity[65]; uint8_t manifest_key[32];
     publication_prefix(day, manifest);
@@ -3212,7 +3230,7 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
         source_path(*failed, failed->unreadable_file - 1, "edf", path);
         return note_issue(job, "source_read", path);
     }
-    const bool has_sessions = sessions_between(day, day).size() != 0;
+    const bool has_sessions = sessions.size() != 0;
     if (!job.preparation) job.preparation.reset(new (std::nothrow) PrepareWork);
     if (!job.preparation) return note_issue(job, "artifact_alloc");
     auto &work = *job.preparation;
@@ -3227,7 +3245,7 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
             auto *cached = cached_day_entry(day, true);
             const bool checked = cached && cached->artifacts_checked &&
                 !memcmp(cached->artifact_key, manifest_key, sizeof(manifest_key));
-            const auto unchecked = checked ? SessionRange{} : sessions_between(day, day);
+            const auto unchecked = checked ? SessionRange{} : sessions;
             for (auto i : unchecked) {
                 const auto &entry = index[i];
                 for (uint8_t kind = 0; kind < 3; ++kind) {
@@ -3261,7 +3279,6 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
         start_json(job.body, revision() + 1, job.data_revision);
         job.body.print("\"dataset\":\"%s\",\"identity\":\"%s\",\"day\":%u,\"tile_format\":2,\"histogram_format\":2,\"artifacts\":[", dataset_id, identity, day);
     }
-    const auto sessions = sessions_between(day, day);
     for (; work.next < sessions.size(); ++work.next) {
         if (aborted(&job, session)) return false;
         const auto i = sessions.first[work.next];
@@ -3321,6 +3338,19 @@ bool prepare_json(const SdStorage::Session &session, Job &job) {
     portEXIT_CRITICAL(&status_mux);
     return true;
 }
+
+bool prepare_json(const SdStorage::Session &session, Job &job) {
+    if (job.request.view == View::Period) return prepare_period(session, job);
+    const auto day = last_day(job.request, session.report_before());
+    const auto sessions = sessions_between(day, day);
+    if (!prepare_day(session, job, day, sessions)) return false;
+
+    // A background job can also supply a foreground reply. Leave the saved
+    // manifest unchanged and never resume its writer with the extra field.
+    job.preparation.reset();
+    return !sessions.size() || (job.body.remove_suffix('}') && append_sample_key(job, day) && job.body.print("}"));
+}
+
 void append_event(Payload &body, const Event &event, bool &comma, const char *type = nullptr) {
     body.print("%s{\"time_ms\":%lld,\"duration_ms\":%lld,\"type\":\"%s\"}",
                comma ? "," : "", static_cast<long long>(event.time_ms),
@@ -3413,6 +3443,7 @@ bool days_json(const SdStorage::Session &session, Job &job) {
             aircannect::hex_encode(document.key, 32, identity, sizeof(identity), aircannect::HexCase::Lower);
             job.body.print(",\"publication\":{\"day\":\"%.8s\",\"digest\":\"%s\",\"bytes\":%u},\"identity\":\"%s\",\"stale\":%s",
                 Paths::day_from_path(prefix), digest, document.bytes, identity, stale ? "true" : "false");
+            if (focused && !stale && !append_sample_key(job, day)) return false;
         }
         job.body.print("}");
         end = begin;
@@ -4490,7 +4521,7 @@ bool window_binary(const SdStorage::Session &session, Job &job) {
         job.window.reset(new (std::nothrow) WindowWork(session, job));
         if (!job.window) return note_issue(job, "window_alloc");
         uint8_t header[44] = {}, key[32];
-        if (!dataset(session) || !publication_key(request, key))
+        if (!dataset(session) || !sample_key(request.day, key))
             return note_issue(job, "publication_key");
         memcpy(header, "ABWIN001", 8);
         SdStorage::put_le16(header + 8, request.day);
