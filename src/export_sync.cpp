@@ -593,33 +593,31 @@ static uint32_t backlog_catalog_generation = UINT32_MAX;
 static uint32_t backlog_files_revision = UINT32_MAX;
 
 struct BacklogEntry {
-    // Four 3-bit receipts fit beside a 4-bit file count. Further groups
-    // use the same shifts, so no receipt straddles two words.
-    static constexpr unsigned PerWord = 4;
-    static constexpr unsigned Words = receipt_columns.count ? (receipt_columns.count + PerWord - 1) / PerWord : 1;
-    static constexpr unsigned FileMask = 15, ReceiptMask = 7;
-    static_assert(RecordingFiles::PerSession <= FileMask);
-    static_assert(unsigned(Receipt::Unknown) == 0 && unsigned(Receipt::Recording) <= ReceiptMask);
+    static constexpr unsigned Words = receipt_columns.words;
+    static constexpr unsigned FileMask = 7, Base = RecordingFiles::PerSession / 2;
+    static_assert(Base + 1 <= FileMask && unsigned(Receipt::Unknown) == 0);
+    static_assert(unsigned(Receipt::Recording) <= 3 && unsigned(Receipt::Partial) <= 7);
 
     uint16_t words[Words];
 
-    static unsigned shift(unsigned column) { return 4 + 3 * (column % PerWord); }
-
-    uint8_t files() const { return words[0] & FileMask; }
+    uint8_t files() const {
+        const auto count = words[0] & FileMask;
+        return count ? Base + count - 1 : 0;
+    }
     void set_files(unsigned count) {
-        assert(count <= FileMask);
-        words[0] = (words[0] & ~FileMask) | count;
+        assert(!count || (count >= Base && count <= RecordingFiles::PerSession));
+        words[0] = (words[0] & ~FileMask) | (count ? count - Base + 1 : 0);
     }
 
     Receipt at(Engine id) const {
-        const auto column = receipt_columns[id];
-        return Receipt((words[column / PerWord] >> shift(column)) & ReceiptMask);
+        const auto field = receipt_columns.field(id);
+        return Receipt((words[field.word] >> field.shift) & field.mask);
     }
     void set(Engine id, Receipt receipt) {
-        const auto column = receipt_columns[id];
-        auto &word = words[column / PerWord];
-        const unsigned offset = shift(column);
-        word = (word & ~(ReceiptMask << offset)) | (unsigned(receipt) << offset);
+        const auto field = receipt_columns.field(id);
+        assert(unsigned(receipt) <= field.mask);
+        auto &word = words[field.word];
+        word = (word & ~(field.mask << field.shift)) | (unsigned(receipt) << field.shift);
     }
     void clear_receipts() {
         const auto count = files();
@@ -760,7 +758,7 @@ void CatalogTarget::publish() {
 
 void MonthlyTarget::restore(uint32_t index) {
     // ready.chk covers the catalog and receipts, not changes inside DATALOG.
-    if (file_versions || index < proof.span.end ||
+    if (index < proof.span.end ||
         !proof.inspect(storage, engine.id, account, index, total.catalog_generation, &monthly_rows()) ||
         proof.span.end > backlog_entry_count) return;
     for (auto i = index; i < proof.span.end; ++i) set(i, Receipt::Complete);

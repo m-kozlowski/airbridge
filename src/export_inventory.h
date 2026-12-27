@@ -11,7 +11,7 @@ namespace ExportSync::Worker {
 
 // A receipt is scoped to a destination. Only the observed file count is
 // shared. Unknown must remain zero for newly allocated and invalidated rows.
-enum class Receipt : uint8_t { Unknown, Waiting, Complete, Confirming, Roots, Partial, Recording };
+enum class Receipt : uint8_t { Unknown, Waiting, Complete, Recording, Confirming, Roots, Partial };
 
 // These objects live for a single catalog walk. Each destination provides
 // its receipt lookup and counts files outside the session. A destination
@@ -59,23 +59,24 @@ struct CatalogTarget {
     void publish();
 };
 
-// The two existing bank layouts use different catalog keys. The journal
-// date can precede the file month for recordings started before noon.
-struct MonthlyTarget : CatalogTarget {
+struct ReceiptTarget : CatalogTarget {
     uint32_t account = 0;
-    ExportRecords::MonthProof proof;
     virtual ExportRecords::SessionReceipts &monthly_rows() = 0;
-
     using CatalogTarget::CatalogTarget;
-
-    void restore(uint32_t index) override;
-
-    void seal(uint32_t index, bool interrupted) override;
 
     void retain_month(bool recent, size_t &available) override {
         monthly_rows().retain_month(recent, available);
     }
     void release() override { monthly_rows().clear(); }
+};
+
+// A catalog proof cannot cover changes inside DATALOG. Only accounts
+// that accept the catalog identity alone can skip a whole month.
+struct MonthlyTarget : ReceiptTarget {
+    ExportRecords::MonthProof proof;
+    explicit MonthlyTarget(Engine id) : ReceiptTarget(id) {}
+    void restore(uint32_t index) override;
+    void seal(uint32_t index, bool interrupted) override;
 };
 
 struct CatalogPass {

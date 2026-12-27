@@ -56,7 +56,7 @@ struct RecordingSelection {
               uint32_t &next, bool &ready, const OxiExport::Plan::Staged &staged = {}) const;
 };
 
-struct TokenInventory : MonthlyTarget {
+struct TokenInventory : ReceiptTarget {
     const TokenProfile &profile;
     using Rows = ExportRecords::SessionReceipts;
     struct Month {
@@ -75,7 +75,7 @@ struct TokenInventory : MonthlyTarget {
     std::variant<Rows, Batches, Roots, OxiExport::Plan::Cursor> work;
     RecordingSelection selection;
     uint32_t date_index = 0, deadline = 0;
-    explicit TokenInventory(const TokenProfile &p) : MonthlyTarget(p.id, true), profile(p) {}
+    explicit TokenInventory(const TokenProfile &p) : ReceiptTarget(p.id, true), profile(p) {}
 
     Rows &monthly_rows() override { return std::get<Rows>(work); }
     void release() override;

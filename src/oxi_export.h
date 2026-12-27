@@ -235,8 +235,11 @@ struct Progress {
 
 struct ShareListings {
     OxiArchive::SavedNames<3,33> sources;
-    OxiArchive::CalendarCursor calendar;
     OxiArchive::SavedNames<3,41> files;
+    // Only the active share with a calendar walk needs a month of
+    // dates. If space is tight the next turn can reopen the listing.
+    using Calendar = OxiArchive::CalendarCursor;
+    std::unique_ptr<Calendar, decltype(&aircannect::Memory::free)> calendar{nullptr, aircannect::Memory::free};
 };
 
 // A deferred visitor leaves its day uncommitted. Resume with fresh
@@ -342,6 +345,10 @@ bool walk_share(const Session &sd, const std::string &account, bool check_only, 
     }
     const auto pending_from = progress->pending_from;
     if (progress->full || pending_from) {
+        if (saved && !saved->calendar) {
+            if (auto *p = aircannect::Memory::alloc_large(sizeof(ShareListings::Calendar), false))
+                saved->calendar.reset(new (p) ShareListings::Calendar{});
+        }
         Items<Name> sources;
         if (!list_names(sources, saved ? &saved->sources : nullptr, [&] {
             if (!names(sd,OximetryCsv::Root,sources,true,O2Ring::valid_source)) return false;
@@ -355,10 +362,11 @@ bool walk_share(const Session &sd, const std::string &account, bool check_only, 
                 Day day{};strcpy(day.source,source);day.date=strtoul(date,nullptr,10);
                 cursor.date=day.date;
                 return walk_day(day);
-            }, &sd, std::max(pending_from,cursor.date), saved ? &saved->calendar : nullptr)) return false;
+            }, &sd, std::max(pending_from,cursor.date), saved ? saved->calendar.get() : nullptr)) return false;
             cursor.date=0;
         }
     }
+    if (saved) saved->calendar.reset();
     if (verify_remote) return !stop();
     const bool already_counted = check_only && !progress->full && progress->checkpoint.generation==progress->generation;
     return !stop() && progress->finish(sd,account,already_counted);
