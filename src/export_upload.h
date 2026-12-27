@@ -10,8 +10,8 @@
 
 namespace ExportSync {
 
-// Both import APIs hash the transmitted bytes followed by the remote
-// name. A CSV can omit the metadata line from both the hash and POST.
+// The caller selects the source bytes that determine the upload.
+// Breathing Room uses the CSV clock metadata when converting samples.
 struct PayloadHash {
     uint64_t offset = 0;
     md5_context_t md5;

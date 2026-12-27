@@ -721,19 +721,22 @@ Step TokenTransfer::missing(File &file) {
     return Step::Next;
 }
 
-bool TokenTransfer::recording_matches(const File &file, const char *path) {
+bool TokenTransfer::check_recording(const File &file, const char *path, bool &matches) {
     const auto &v = file.version;
     if (OxiExport::recording(batch.header.source, batch.header.day, file.name) == OxiExport::Kind::Bin) {
         uint64_t revision;
-        return OxiExport::revision(storage, path, revision) && revision == v.identity;
+        if (!OxiExport::revision(storage, path, revision)) return false;
+        matches = revision == v.identity;
+        return true;
     }
     OxiExport::File f{};
     f.local = path;
     bool eligible;
     uint64_t offset = 0;
-    return OxiExport::inspect(storage, batch.header.source, file.name, OxiExport::Kind::Csv,
-                               true, f, eligible, nullptr, nullptr, &offset) &&
-           eligible && offset == v.offset && f.stamp.prefix == v.identity;
+    if (!OxiExport::inspect(storage, batch.header.source, file.name, OxiExport::Kind::Csv,
+                            true, f, eligible, nullptr, nullptr, &offset)) return false;
+    matches = eligible && offset == v.offset && f.stamp.prefix == v.identity;
+    return true;
 }
 
 Step TokenTransfer::scan_file() {
@@ -761,7 +764,8 @@ Step TokenTransfer::scan_file() {
         v.modified = modified;
         if (v.offset > v.size) return fail("source_changed");
         if (converted || file.length() <= batch.file_limit(account)) {
-            hash.start(v.offset);
+            // The V3 clock offset determines both the ViHealth filename and every timestamp.
+            hash.start(converted ? 0 : v.offset);
             hashing = true;
         }
     }
@@ -775,7 +779,11 @@ Step TokenTransfer::scan_file() {
         if (why) return *why ? fail(why) : Step::Next;
         hashing = false;
         memcpy(bytes.data(), digest, sizeof(digest));
-        if (batch.oximetry() && !recording_matches(file, path)) return fail("source_changed");
+        if (batch.oximetry()) {
+            bool matches;
+            if (!check_recording(file, path, matches)) return fail("source_read_failed");
+            if (!matches) return missing(file);
+        }
     }
     if (recovering) {
         if (bytes != v.hash) return missing(file);

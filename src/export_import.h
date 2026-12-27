@@ -190,7 +190,7 @@ struct TokenTransfer : TransferSteps {
     void warn_root(const File &file, const char *reason);
     void warn(const char *reason, const File *item);
     Step missing(File &file);
-    bool recording_matches(const File &file, const char *path);
+    bool check_recording(const File &file, const char *path, bool &matches);
     Step scan_file();
     Step scanned();
 
