@@ -283,12 +283,16 @@ uint32_t firmware_id() {
     return id ? id : 1;
 }
 
+constexpr uint32_t PollMs = 2000;
+
 void failed(const char *error, bool lost_reply = false) {
     auto &retry = aerivue.retry;
     const auto wait = cloud_resource_wait(error);
     const auto server = aerivue.server.remaining(retry.config_revision, millis());
+    const bool retry_soon = !retry.attempt && (lost_reply || !strcmp(error, "response_header_failed") ||
+        !strcmp(error, "response_incomplete") || !strcmp(error, "http_404"));
     const uint32_t delay = server ? server : wait ? wait :
-        lost_reply && !retry.attempt ? 2000 : aerivue_retry_delay(error, retry.attempt);
+        retry_soon ? PollMs : aerivue_retry_delay(error, retry.attempt);
     retry.deferred = wait != 0;
     retry.blocked = delay == 0;
     if (delay && !retry.deferred && retry.attempt < UINT8_MAX) ++retry.attempt;
@@ -817,7 +821,7 @@ struct Transfer final : TransferSteps {
 
     Step wait_status() {
         work = Work::Status;
-        wait_ms = 2000;
+        wait_ms = PollMs;
         return Step::Paused;
     }
 
