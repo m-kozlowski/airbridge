@@ -772,6 +772,16 @@ Step TokenTransfer::check_files(bool replay) {
     index = 0;
     recovering = replay;
     if (!replay) batch.header.firmware = firmware_id();
+
+    // Only the live transfer saw the revision before hashing this batch.
+    // A journal recovered after interruption proves no such continuity.
+    reuse_edf_hash = false;
+    if (!batch.oximetry() && batch.header.day[0]) {
+        const auto revision = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
+        reuse_edf_hash = batch.terminal() && after_batch != Work::Recover && revision == edf_revision;
+        edf_revision = revision;
+    }
+
     // Keep results for work already accepted by the service. Never
     // send another file from an interrupted, superseded selection.
     if (batch.oximetry() && !batch.terminal()) {
@@ -877,6 +887,17 @@ Step TokenTransfer::scan_file() {
 
     char path[128];
     batch.path(file, path);
+    if (reuse_edf_hash && !file.root() && !RecordingFiles{v.index}.optional_crc()) {
+        phase("confirm", path);
+        SdStorage::FileInfo info;
+        if (!storage.run([&](fs::FS &) { return SdStorage::file_info(path, info); })) return fail("local_open");
+        const auto stamp = (uint32_t(info.fdate) << 16) | info.ftime;
+        if (!info.present || info.directory || info.size != v.size || stamp != v.modified)
+            return missing(file);
+        ++index;
+        return Step::Next;
+    }
+
     phase("hash", path);
     SdStorage::Reader reader;
     // Before an import ID is known, STR can be reselected without losing
@@ -993,6 +1014,19 @@ Step TokenTransfer::wait_status() {
 Step TokenTransfer::confirm() {
     phase("confirm");
     if (index == batch.header.count) return next(Work::Clear);
+    // SD can change hands between the last check and a receipt. Repeat
+    // verification of session files at most once, before writing receipts.
+    if (!batch.oximetry() && batch.header.day[0]) {
+        const auto revision = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
+        if (revision != edf_revision) {
+            if (index || !reuse_edf_hash) return fail("source_changed");
+            edf_revision = revision;
+            reuse_edf_hash = false;
+            while (index < batch.header.count && batch.files[index].root()) ++index;
+            return next(Work::Hash);
+        }
+    }
+
     const auto &file = batch.files[index];
     const auto &v = file.version;
     const auto outcome = v.outcome;

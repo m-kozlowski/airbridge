@@ -122,7 +122,7 @@ struct TokenTransfer : TransferSteps {
     using Key = char[Config::ImportKeyMax + 1];
     using File = CloudImport::File;
     using Batch = CloudImport::Batch;
-    enum class Work {
+    enum class Work : uint8_t {
         Account, Recover, Catalog, Day, Oximetry, Hash, Create, Upload,
         Process, Wait, Status, Missing, Save, Confirm, Clear, Done
     };
@@ -142,6 +142,7 @@ struct TokenTransfer : TransferSteps {
     Batch::Slot journal = Batch::Slot::Main;
     Batch batch;
     PayloadHash hash{};
+    uint32_t edf_revision = 0;
     unsigned index = 0;
     uint32_t poll_started = 0;
     char error[96]{};
@@ -149,6 +150,7 @@ struct TokenTransfer : TransferSteps {
     bool stored = false, lost_reply = false, throttled = false;
     bool refused_batch = false, unrelated = false;
     bool root_only = false, sent_day = false, checked_roots = false;
+    bool reuse_edf_hash = false;
 
     EdfCatalog::DayIndex days;
     TokenProfile::Entries entries{nullptr, aircannect::Memory::free};
