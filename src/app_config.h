@@ -160,6 +160,7 @@ namespace Config {
     typedef void (*kv_visitor_fn)(const char *key, const String &val,
                                   bool sensitive, void *ctx);
     bool parse_section(const char *name, Section &out);
+    const char *section_label(Section section);
     void foreach_kv(kv_visitor_fn fn, void *ctx, Section section = Section::All);
 
     bool add_network(const char *ssid, const char *pass);

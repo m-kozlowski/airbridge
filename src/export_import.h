@@ -26,7 +26,6 @@ struct TokenProfile {
     Engine id;
     Config::Section section;
     TokenState &state;
-    const char *name;
     bool AirBridgeConfig::*enabled, AirBridgeConfig::*automatic;
     String AirBridgeConfig::*key, AirBridgeConfig::*source;
     bool AirBridgeConfig::*prefer_bin;

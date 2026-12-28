@@ -518,24 +518,28 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Storage &status,
         jsonAddString(json, "edf_identification", status.edf_identification ? "ready" : "missing");
         jsonAddInt(json, "edf_catalog_entries", status.edf_catalog_entries);
         jsonAddInt(json, "edf_catalog_generation", status.edf_catalog_generation);
+#else
+        jsonAddString(json, "edf", "unsupported");
+#endif
         for (const auto &key : ExportSync::destination_keys) {
-            const auto &target = status.exports[unsigned(key.id)];
             String prefix = key.name;
             prefix.toLowerCase();
-            jsonAddString(json, (prefix + "_sync").c_str(), target.sync);
+#if AB_STORAGE_HAS_SDCARD
+            const auto &target = status.exports[unsigned(key.id)];
+            const char *sync = target.sync;
+#else
+            const char *sync = "unsupported";
+#endif
+            jsonAddString(json, (prefix + "_sync").c_str(), sync);
+#if AB_STORAGE_HAS_SDCARD
             jsonAddInt(json, (prefix + "_files_uploaded").c_str(), target.files_uploaded);
             jsonAddInt(json, (prefix + "_files_skipped").c_str(), target.files_skipped);
             jsonAddString(json, (prefix + "_error").c_str(), target.error);
+#endif
         }
+#if AB_STORAGE_HAS_SDCARD
         jsonAddInt(json, "sleephq_import_id", status.sleephq_import_id);
         jsonAddString(json, "sleephq_import_status", status.sleephq_import_status);
-#else
-        jsonAddString(json, "edf", "unsupported");
-        jsonAddString(json, "smb_sync", "unsupported");
-        jsonAddString(json, "sleephq_sync", "unsupported");
-        jsonAddString(json, "nfs_sync", "unsupported");
-        jsonAddString(json, "aerivue_sync", "unsupported");
-        jsonAddString(json, "breathingroom_sync", "unsupported");
 #endif
     }
 }

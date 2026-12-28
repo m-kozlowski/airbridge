@@ -2762,7 +2762,7 @@ void Snapshot::capture(Fields *delta) {
     for (const auto &engine : engines) {
         ExportSync::Destination target;
         const auto &fields = engine.published;
-        target.name = fields.name ? fields.name : engine_name(engine.id);
+        target.name = Config::section_label(engine.section);
         target.has_endpoint = fields.endpoint != nullptr;
         target.has_imports = fields.imports != nullptr;
         target.has_team = fields.team != nullptr;

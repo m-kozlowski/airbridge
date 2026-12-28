@@ -20,7 +20,6 @@ struct SleepHqProfile {
     SleepHqState &state;
     bool AirBridgeConfig::*enabled, AirBridgeConfig::*automatic, AirBridgeConfig::*prefer_bin;
     EndpointStatus::Field client_id, client_secret, team, device, oximetry_source;
-    const char *name = nullptr;
 };
 
 struct SleepHqInventory : MonthlyTarget {

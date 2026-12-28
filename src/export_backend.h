@@ -125,16 +125,15 @@ struct EndpointStatus {
     ImportStatus *imports = nullptr;
 
     using Field = String AirBridgeConfig::*;
-    const char *name;
     using Address = String (*)(const AirBridgeConfig &);
     Address endpoint;
     Field team, device;
     bool uuid_imports = false;
 
     template<class T>
-    constexpr EndpointStatus(T &owner, portMUX_TYPE &lock, const char *label = nullptr,
-                             Address address = nullptr, Field team_id = nullptr, Field device_id = nullptr)
-        : value(owner), mux(&lock), name(label), endpoint(address), team(team_id), device(device_id) {
+    constexpr EndpointStatus(T &owner, portMUX_TYPE &lock, Address address = nullptr,
+                             Field team_id = nullptr, Field device_id = nullptr)
+        : value(owner), mux(&lock), endpoint(address), team(team_id), device(device_id) {
         if constexpr (std::is_base_of_v<ImportStatus, T>) imports = &owner;
     }
 };

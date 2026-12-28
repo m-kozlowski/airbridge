@@ -738,6 +738,12 @@ bool Config::parse_section(const char *name, Section &out) {
     return false;
 }
 
+const char *Config::section_label(Section section) {
+    for (const auto &entry : config_sections)
+        if (entry.section == section) return entry.label;
+    return nullptr;
+}
+
 Config::Update::Update() {
 #if AB_WIREGUARD_ENABLED
     before_ = cfg.wireguard;

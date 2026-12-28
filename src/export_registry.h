@@ -73,7 +73,7 @@ constexpr auto share_destination() {
     return Destination<BoundTarget<ShareInventory, profile>>{{
         profile.id, profile.section, share_operations, profile.enabled, profile.automatic,
         [](const auto &cfg) { return profile.configured(cfg); },
-        {profile.state.status, profile.state.mux, nullptr, [](const auto &cfg) { return profile.address(cfg); }},
+        {profile.state.status, profile.state.mux, [](const auto &cfg) { return profile.address(cfg); }},
         [](RunContext &run) { return check_share(profile, run); },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return start_share(profile, s); }, profile.state.status);
@@ -96,7 +96,7 @@ constexpr auto sleephq_destination() {
     return Destination<BoundTarget<SleepHqInventory, profile>>{{
         profile.id, profile.section, sleephq_operations, profile.enabled, profile.automatic,
         [](const auto &cfg) { return !(cfg.*profile.client_id).isEmpty() && !(cfg.*profile.client_secret).isEmpty(); },
-        {profile.state.status, profile.state.mux, profile.name, nullptr, profile.team, profile.device},
+        {profile.state.status, profile.state.mux, nullptr, profile.team, profile.device},
         [](RunContext &run) { return check_sleephq(profile, run); },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return start_sleephq(profile, s); },
@@ -121,7 +121,7 @@ inline constexpr SleepHqProfile sleephq_profile{
     Engine::SleepHq, Config::Section::SleepHq, sleephq_state,
     &AirBridgeConfig::sleephq_enabled, &AirBridgeConfig::sleephq_auto_after_therapy, &AirBridgeConfig::sleephq_prefer_bin,
     &AirBridgeConfig::sleephq_client_id, &AirBridgeConfig::sleephq_client_secret, &AirBridgeConfig::sleephq_team_id,
-    &AirBridgeConfig::sleephq_device_id, &AirBridgeConfig::sleephq_oximetry_source, "SleepHQ"};
+    &AirBridgeConfig::sleephq_device_id, &AirBridgeConfig::sleephq_oximetry_source};
 
 constexpr Operation token_operations[] = {
     manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_supplement, retry_sync,
@@ -136,7 +136,7 @@ inline constexpr RetryHooks token_hooks{
 
 template<const TokenProfile &profile, class Client>
 constexpr auto token_destination() {
-    EndpointStatus fields{profile.state.status, profile.state.mux, profile.name};
+    EndpointStatus fields{profile.state.status, profile.state.mux};
     fields.uuid_imports = true;
     return Destination<BoundTarget<TokenInventory, profile>>{{
         profile.id, profile.section, token_operations, profile.enabled, profile.automatic,
@@ -152,14 +152,14 @@ constexpr auto token_destination() {
 
 inline TokenState aerivue{};
 inline constexpr TokenProfile aerivue_profile{
-    Engine::Aerivue, Config::Section::Aerivue, aerivue, "Aerivue",
+    Engine::Aerivue, Config::Section::Aerivue, aerivue,
     &AirBridgeConfig::aerivue_enabled, &AirBridgeConfig::aerivue_auto_after_therapy,
     &AirBridgeConfig::aerivue_key, &AirBridgeConfig::aerivue_oximetry_source,
     &AirBridgeConfig::aerivue_prefer_bin, start_aerivue};
 
 inline TokenState breathing_room{};
 inline constexpr TokenProfile breathing_room_profile{
-    Engine::BreathingRoom, Config::Section::BreathingRoom, breathing_room, "Breathing Room",
+    Engine::BreathingRoom, Config::Section::BreathingRoom, breathing_room,
     &AirBridgeConfig::breathingroom_enabled, &AirBridgeConfig::breathingroom_auto_after_therapy,
     &AirBridgeConfig::breathingroom_token, &AirBridgeConfig::breathingroom_oximetry_source,
     &AirBridgeConfig::breathingroom_prefer_bin, start_breathing_room, true};
