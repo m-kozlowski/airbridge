@@ -516,6 +516,12 @@ Step TokenTransfer::recover() {
 Step TokenTransfer::inventory() {
     phase("day_inventory");
     if (!remaining) {
+        // All batches of the previous night have been checked. A single
+        // recording request instead clears its retry state in finish().
+        if (confirmed_batch_day[0]) {
+            profile.state.retry.attempt = 0;
+            confirmed_batch_day[0] = 0;
+        }
         rows.reset();
         if (month < pending.used) {
             pending.take(month, date);
@@ -542,6 +548,8 @@ Step TokenTransfer::inventory() {
         if (saved.complete() || (profile.bundled && !saved.present)) continue;
         char group[9];
         if (!profile.day(entry, group)) return fail("invalid_import_day");
+        // A recovered journal can cover only part of a fragmented night.
+        if (confirmed_batch_day[0] && !strcmp(group, confirmed_batch_day)) confirmed_batch_day[0] = 0;
         pending.insert(group, true);
         if (pending.incomplete) return fail("day_inventory_alloc");
     }
@@ -1044,7 +1052,7 @@ Step TokenTransfer::confirm() {
     return Step::Next;
 }
 
-void TokenTransfer::count_results(bool skipped) {
+uint32_t TokenTransfer::count_results(bool skipped) {
     if (!batch.oximetry()) checked_roots = true;
     uint32_t uploaded = 0, ignored = 0;
     uint64_t bytes = 0;
@@ -1064,10 +1072,12 @@ void TokenTransfer::count_results(bool skipped) {
     status.bytes_uploaded += bytes;
     portEXIT_CRITICAL(&profile.state.mux);
     publish_change();
+    return uploaded;
 }
 
 Step TokenTransfer::complete_batch(bool skipped) {
-    if (skipped || batch.terminal()) count_results(skipped);
+    const bool settled = !skipped && batch.terminal();
+    const auto confirmed = (skipped || settled) ? count_results(skipped) : 0;
     if (cursor.staging) {
         cursor.staging = false;
         for (unsigned i = 0; i < batch.header.count; ++i) {
@@ -1082,11 +1092,16 @@ Step TokenTransfer::complete_batch(bool skipped) {
     // Finish the receipts and close the journal before stopping. A
     // recovery must not submit the same selection again in this run.
     if (incomplete) return fail("import_result_incomplete");
-    if (!skipped && batch.terminal()) {
+    if (settled) {
         // The journal and its receipts are settled. A retry of the next
         // import will start here, without replaying earlier imports.
         run.progress->watch.rebase();
         progress.checkpoint_step = 0;
+    }
+    if (profile.state.retry.attempt && batch.header.day[0] && !batch.oximetry()) {
+        if (confirmed && confirmed == batch.header.count && strcmp(batch.header.day, last_refused))
+            memcpy(confirmed_batch_day, batch.header.day, sizeof(confirmed_batch_day));
+        else confirmed_batch_day[0] = 0;
     }
     clear_request();
     batch = {};

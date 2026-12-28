@@ -170,6 +170,7 @@ struct TokenTransfer : TransferSteps {
     DateMasks pending;
     uint16_t month = 0;
     char date[9]{};
+    char confirmed_batch_day[9]{};
     RecordingSelection selection;
     OxiExport::Plan::Cursor cursor{};
     WarningDates cpap, oximetry;
@@ -236,7 +237,7 @@ struct TokenTransfer : TransferSteps {
     Step verify_account();
     Step wait_status();
     Step confirm();
-    void count_results(bool skipped);
+    uint32_t count_results(bool skipped);
     Step complete_batch(bool skipped = false);
     Step step() override;
     Step advance();
