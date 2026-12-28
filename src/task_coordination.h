@@ -101,7 +101,8 @@ struct Activity {
         return live_priority || recording || (respect_pending && reports.foreground_pending);
     }
 
-    bool background_paused() const { return foreground(false) || export_storage || updating; }
+    bool scans_paused() const { return foreground(false) || updating; }
+    bool background_paused() const { return scans_paused() || export_storage; }
 
     // Never make an inventory wait for a report that needs its results.
     bool maintenance_paused() const {

@@ -4646,9 +4646,9 @@ static void cleanup_pending_import() {
         if (work) { work->~Cleanup(); aircannect::Memory::free(work); work = nullptr; }
         files = current_files; mount = current_mount; finished = false;
     }
-    if (finished || journals_deferred || !audit_can_continue() ||
-        TaskCoordination::runtime.snapshot().at(millis()).tasks.maintenance_paused() ||
-        !SdStorage::try_acquire_idle()) return;
+    if (finished || journals_deferred || !audit_can_continue()) return;
+    const auto tasks = TaskCoordination::runtime.snapshot().at(millis()).tasks;
+    if (tasks.exporting || tasks.maintenance_paused() || !SdStorage::try_acquire_idle()) return;
     if (!work) {
         void *memory = aircannect::Memory::alloc_large(sizeof(EdfPending::Store::Cleanup));
         if (memory) work = new (memory) EdfPending::Store::Cleanup;
