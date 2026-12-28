@@ -68,6 +68,7 @@ struct Batch {
     static constexpr unsigned MinBrp = 4096;
     static constexpr unsigned BundleFiles = __builtin_popcount(BundleMask);
     static constexpr unsigned BundleSessions = (Limit - 2) / BundleFiles;
+    enum class Slot : uint8_t { Main, PostTherapy };
     enum class Phase : uint8_t { Planned, Receiving, Processing, Terminal, Verifying, Preparing };
     struct Header {
         uint32_t firmware, policy;
@@ -104,8 +105,8 @@ struct Batch {
     size_t retained_bytes() const;
     bool reject(File &file, Outcome outcome, const char *message, const char *key);
 
-    bool load(const Session &sd, const Account &account);
-    bool save(const Session &sd, const Account &account) const;
+    bool load(const Session &sd, const Account &account, Slot slot);
+    bool save(const Session &sd, const Account &account, Slot slot) const;
 };
 
 // Completed files in an otherwise incomplete session survive a new

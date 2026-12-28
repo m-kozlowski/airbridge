@@ -422,12 +422,12 @@ bool TokenTransfer::pause(bool suspended) {
     if (!suspended || !storage.valid() || !batch.files || !batch.header.count) return true;
     if (work == Work::Day || work == Work::Oximetry || (work == Work::Hash && !recovering)) {
         batch.header.phase = Batch::Phase::Preparing;
-        return batch.save(storage, account);
+        return batch.save(storage, account, journal);
     }
     // A source changed during final verification. Preserve the skipped
     // file before dropping the list or a reload would confirm it.
     if (work != Work::Save && batch.terminal() && changed) {
-        if (!batch.save(storage, account)) return false;
+        if (!batch.save(storage, account, journal)) return false;
         changed = false;
     }
     return true;
@@ -484,16 +484,25 @@ Step TokenTransfer::start_plan() {
     return next(Work::Catalog);
 }
 
+bool TokenTransfer::load_journal(Batch::Slot slot) {
+    journal = slot;
+    if (!batch.load(storage, account, journal)) return false;
+    // A restart lost the partial hash. Preparing cannot have issued a POST.
+    if (batch.header.phase == Batch::Phase::Preparing) batch = {};
+    return true;
+}
+
 Step TokenTransfer::recover() {
     phase("existing_import");
     if (const auto *error = account.bind(storage)) return fail(error);
-    if (!batch.load(storage, account)) return fail("journal_read");
-    // A restart lost the partial hash. Preparing cannot have issued a POST.
-    if (batch.header.phase == Batch::Phase::Preparing) batch = {};
+    if (!select_journal()) return fail("journal_read");
     if (!batch.header.count) return start_plan();
-    // Only idle or explicit sync can resume an unrelated import.
+    // Finish an interrupted post-therapy upload before reusing its
+    // journal for the next therapy date.
+    const int order = strcmp(batch.header.day, date);
+    const bool previous_post = journal == Batch::Slot::PostTherapy && order < 0;
     unrelated = (scope == SyncScope::Recording &&
-                 (batch.oximetry() || strcmp(batch.header.day, date))) ||
+                 (batch.oximetry() || (order && !previous_post))) ||
                 (scope == SyncScope::Supplement && !batch.oximetry());
     if (unrelated) return Step::Done;
 
@@ -833,6 +842,15 @@ Step TokenTransfer::scan_file() {
     if (index == batch.header.count) return scanned();
     auto &file = batch.files[index];
     auto &v = file.version;
+    // A receiving Aerivue import already has this copy of the cumulative
+    // STR. Recheck it against the card only when issuing the final receipt.
+    // A lost upload reply leaves the file Pending and cannot prove storage.
+    if (batch.header.phase == Batch::Phase::Receiving && !batch.oximetry() &&
+        batch.header.day[0] && v.index == RecordingFiles::Str && v.outcome == Outcome::Stored) {
+        stored = true;
+        ++index;
+        return Step::Next;
+    }
     if (batch.terminal() && v.outcome != Outcome::Confirmed) {
         ++index;
         return Step::Next;
@@ -1022,7 +1040,12 @@ Step TokenTransfer::complete_batch(bool skipped) {
     index = 0;
     poll_started = 0;
     refused_batch = false;
-    if (after_batch == Work::Recover) return start_plan();
+    if (after_batch == Work::Recover) {
+        // A restart may have interrupted both the fresh date and its predecessor.
+        if (journal == Batch::Slot::PostTherapy && scope != SyncScope::Recording)
+            return next(Work::Recover);
+        return start_plan();
+    }
     return next(after_batch);
 }
 
@@ -1035,7 +1058,7 @@ Step TokenTransfer::step() {
     if (batch.header.count && !batch.files) {
         const auto expected = batch.id;
         const auto expected_phase = batch.header.phase;
-        if (!batch.load(storage, account) || !batch.header.count || batch.header.phase != expected_phase ||
+        if (!batch.load(storage, account, journal) || !batch.header.count || batch.header.phase != expected_phase ||
             strcmp(batch.id.text, expected.text)) return fail("journal_read");
         if (expected_phase == Batch::Phase::Preparing) batch.header.phase = Batch::Phase::Planned;
     }
@@ -1066,12 +1089,12 @@ Step TokenTransfer::step() {
     case Work::Status: return remote();
     case Work::Wait: return wait_status();
     case Work::Save:
-        if (!batch.save(storage, account)) return fail("journal_write");
+        if (!batch.save(storage, account, journal)) return fail("journal_write");
         if (after_save == Work::Hash) return check_files(true);
         return next(after_save);
     case Work::Confirm: return confirm();
     case Work::Clear:
-        if (!Batch{}.save(storage, account)) return fail("journal_remove");
+        if (!Batch{}.save(storage, account, journal)) return fail("journal_remove");
         return complete_batch();
     case Work::Done: return Step::Done;
     }

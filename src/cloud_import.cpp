@@ -130,10 +130,10 @@ namespace {
 using ExportRecords::Table;
 using ExportRecords::State;
 
-std::string journal(const Account &account) {
+std::string journal(const Account &account, Batch::Slot slot) {
     ExportRecords::Address where;
     if (!ExportRecords::address((account.directory() + "/owner").c_str(), where)) return {};
-    return std::string(where.account) + "/inflight";
+    return std::string(where.account) + (slot == Batch::Slot::PostTherapy ? "/post" : "/inflight");
 }
 
 // Store the selection in one generation. No upload may start with a
@@ -259,10 +259,10 @@ struct Journal {
 };
 }  // namespace
 
-bool Batch::load(const Session &sd, const Account &account) {
+bool Batch::load(const Session &sd, const Account &account, Slot slot) {
     *this = {};
     StorageMonths::Owned<Table> work;
-    const auto path = journal(account);
+    const auto path = journal(account, slot);
     if (!work.value || path.empty()) return false;
     Journal decoder{*this, account.bundled};
     const auto state = Table::scan_on(sd, path.c_str(), *work.value, Journal::visit, &decoder);
@@ -284,9 +284,9 @@ bool Batch::load(const Session &sd, const Account &account) {
     });
 }
 
-bool Batch::save(const Session &sd, const Account &account) const {
+bool Batch::save(const Session &sd, const Account &account, Slot slot) const {
     StorageMonths::Owned<Table> work;
-    const auto path = journal(account);
+    const auto path = journal(account, slot);
     if (!work.value || path.empty()) return false;
     auto &w = *work.value;
     if (!id.text[0] && header.count &&

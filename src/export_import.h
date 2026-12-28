@@ -139,6 +139,7 @@ struct TokenTransfer : TransferSteps {
         explicit Progress(TokenTransfer &t) : TransferProgress{}, transfer(&t), budget(t.run.budget) {}
     } progress;
     Work work = Work::Account, after_save{}, after_batch{};
+    Batch::Slot journal = Batch::Slot::Main;
     Batch batch;
     PayloadHash hash{};
     unsigned index = 0;
@@ -192,6 +193,8 @@ struct TokenTransfer : TransferSteps {
     void publish(const char *state);
     Step checkpoint(Work phase);
     Step start_plan();
+    bool load_journal(Batch::Slot slot);
+    virtual bool select_journal() { return load_journal(Batch::Slot::Main); }
     Step recover();
     virtual aircannect::CloudImportClient &api() = 0;
     virtual Step remote() = 0;
