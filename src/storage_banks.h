@@ -281,7 +281,11 @@ struct Rewrite : Walk<Traits, Io, Cached, BufferRows>, AppendRows<typename Trait
     struct Output {
         typename Io::Writer writer;
         uint64_t next = UINT64_MAX;
-        ~Output() { writer.close(); }
+        ~Output() { close(); }
+        void close() {
+            writer.close();
+            next = UINT64_MAX;
+        }
         bool put(const typename Io::Session &session, const char *path, uint64_t at,
                  const uint8_t *data, size_t size, bool (*cancelled)(void *),
                  void *context, bool finish = false) {
@@ -369,14 +373,6 @@ struct Rewrite : Walk<Traits, Io, Cached, BufferRows>, AppendRows<typename Trait
         SdStorage::put_le32(header + 12, generation); SdStorage::put_le32(header + 16, count);
         SdStorage::put_le32(header + 20, Traits::identity(prefix)); memcpy(header + 24, hash, 32);
         SdStorage::put_le32(header + 60, crc32_ieee(header, 60));
-    }
-    template<bool Retained = false>
-    bool step(const typename Io::Session &session, const char *prefix, Visitor keep,
-              void *context, uint8_t *block, BankRead &io, size_t capacity,
-              bool (*cancelled)(void *), const Row *added = nullptr) {
-        Output output;
-        return step<Retained>(session, prefix, keep, context, block, io, capacity,
-                              cancelled, added, output);
     }
     template<bool Retained>
     bool step(const typename Io::Session &session, const char *prefix, Visitor keep,

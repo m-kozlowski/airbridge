@@ -384,6 +384,9 @@ struct Table {
         }
         auto &e = work.engine;
         e.append = append; e.append_count = count;
+        // SessionIo has a separate writer. FileIo borrows the reader slot.
+        constexpr bool retain = std::is_same_v<Io, StorageBanks::SessionIo>;
+        typename Engine::Output output;
         for (;;) {
             if (checkpoint && !checkpoint(owner)) {
                 verification.clear();
@@ -393,13 +396,13 @@ struct Table {
             const auto walk = e.walk_phase;
             const auto offset = e.offset;
             const auto pending = e.pending_input;
-            if (e.template step<std::is_same<Io, StorageBanks::SessionIo>::value>(
-                       access, prefix, keep, context, work.bytes, work.reader,
-                       sizeof(work.bytes), nullptr, added)) {
+            if (e.template step<retain>(access, prefix, keep, context, work.bytes, work.reader,
+                                       sizeof(work.bytes), nullptr, added, output)) {
                 const bool valid = access.valid();
                 if (!valid) verification.clear();
                 return valid;
             }
+            if constexpr (!retain) output.close();
             if (phase == e.phase && walk == e.walk_phase && offset == e.offset &&
                 pending == e.pending_input) {
                 work.reader.reader.close();
