@@ -3112,8 +3112,9 @@ function renderReportAvailability() {
   uiText(next,uiMessage(edfPeriod?'report.nextPeriod':'report.nextDay'),'aria-label');
   uiText(document.getElementById('reportAvailability'), !source ? uiMessage('report.waiting')
     : source === 'device' ? (blocked ? uiMessage('report.standby') : '')
-    : lastStatus.report_error === 'usb_storage' ? uiMessage('report.usb')
-    : lastStatus.report_state === 'waiting_storage' ? (blocked ? uiMessage('report.waitingStorage') : '')
+    : lastStatus.report_state === 'waiting_storage' &&
+      !['usb_storage_active','sd_unavailable'].includes(lastStatus.report_error)
+      ? (blocked ? uiMessage('report.waitingStorage') : '')
     : lastStatus.report_error ? uiError(lastStatus.report_error)
     : lastStatus.report_state === 'building' ? (blocked && !reportPlot.summary ? uiMessage('report.preparing') : '')
     : ({blocked:uiMessage('report.unavailable'), error:uiMessage('report.error')}[lastStatus.report_state] || ''));

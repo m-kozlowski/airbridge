@@ -14,6 +14,7 @@
 #include "memory_manager.h"
 #include "sd_storage.h"
 #include "storage_browser.h"
+#include "task_coordination.h"
 #endif
 
 namespace ResmedFirmwareRepository {
@@ -166,17 +167,19 @@ void init() {
 
 void poll() {
     if (!mutex) return;
-    const bool available = SdStorage::mounted() && SdStorage::local_access_allowed();
+    const auto *blocked = TaskCoordination::conditions().storage_blocked();
+    const bool available = !blocked;
     const uint32_t files = SdStorage::files_revision(SdStorage::FileScope::Firmware);
     xSemaphoreTake(mutex, portMAX_DELAY);
     status.supported = true;
-    if (status.available != available || files != status.files_revision) {
+    if (status.available != available || files != status.files_revision ||
+        (blocked && strcmp(status.error, blocked))) {
         status.available = available;
         status.files_revision = files;
         status.ready = false;
         published.reset();
         ++status.revision;
-        snprintf(status.error, sizeof(status.error), "%s", available ? "" : "storage_unavailable");
+        snprintf(status.error, sizeof(status.error), "%s", blocked ? blocked : "");
     }
     xSemaphoreGive(mutex);
 }

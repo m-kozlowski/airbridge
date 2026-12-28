@@ -914,12 +914,17 @@ void publish_demand_locked(bool foreground = false) {
     TaskCoordination::runtime.reports(demand);
 }
 
+bool set_state_locked(State state, const char *error) {
+    if (status.state == state && !strcmp(status.error, error)) return false;
+    status.state = state;
+    snprintf(status.error, sizeof(status.error), "%s", error);
+    return true;
+}
+
 void publish(State state, const char *error = "") {
     portENTER_CRITICAL(&status_mux);
     const bool changed = status.state != state;
-    if (changed || strcmp(status.error, error)) {
-        status.state = state;
-        snprintf(status.error, sizeof(status.error), "%s", error);
+    if (set_state_locked(state, error)) {
         if (changed) publish_demand_locked();
         ++status.revision;
     }
@@ -6183,6 +6188,11 @@ bool maintenance_work(SdStorage::Session &session, MaintenancePhase phase,
     return ok;
 }
 
+const char *report_blocked(uint16_t before, bool revoked = false) {
+    if (const auto *reason = TaskCoordination::conditions().storage_blocked()) return reason;
+    return revoked || (!before && !AirSenseState::local_background_allowed()) ? "not_idle" : nullptr;
+}
+
 bool work_turn() {
     static const char *reported_index_error = nullptr;
     // Keep a refused admission's FIFO ticket across worker retries.
@@ -6332,13 +6342,12 @@ bool work_turn() {
         session.end();
         return false;
     }
-    if (before && !job) {
+    const char *blocked = report_blocked(before);
+    if (before && !job && !blocked) {
         session.end();
         publish(State::Ready);
         return false;
     }
-    const char *blocked = !before && !AirSenseState::local_background_allowed() ? "not_idle" :
-        !SdStorage::local_access_allowed() ? "usb_storage" : !SdStorage::mounted() ? "no_sd" : nullptr;
     // A cold picker needs only the loaded catalog. Let the recorder release
     // routine SD work while the picker waits for its first grant.
     const bool opening_calendar = !before && !blocked && !scanned && !wait_for_append && job && !job->background &&
@@ -6447,19 +6456,17 @@ bool work_turn() {
             index_error = "catalog_not_ready";
             index_error_entry = SIZE_MAX;
         }
-        const bool preempted = !session.valid() || (!before && !AirSenseState::local_background_allowed());
-        const bool yielding = session.yield_requested();
-        if (preempted || yielding || index_failure == IndexFailure::Preempted)
-            maintenance_wait(preempted ? "not_idle" : "storage_busy");
-        else if (index_failure == IndexFailure::WaitingCatalog) maintenance_wait("catalog_not_ready");
+        const auto *preempted = report_blocked(before, !session.valid());
+        const bool yielding = session.yield_requested() || index_failure == IndexFailure::Preempted;
+        const char *reason = preempted ? preempted : yielding ? "storage_busy" :
+            index_failure == IndexFailure::WaitingCatalog ? "catalog_not_ready" : nullptr;
+        if (reason) maintenance_wait(reason);
         session.end();
-        timing.finish(preempted || yielding || index_failure == IndexFailure::Preempted);
+        timing.finish(preempted || yielding);
         finish_backfill_turn();
-        if (preempted || yielding || index_failure == IndexFailure::Preempted || index_failure == IndexFailure::WaitingCatalog) {
-            defer_job(job, preempted ? "not_idle" : yielding || index_failure == IndexFailure::Preempted ?
-                "storage_busy" : "catalog_not_ready");
-            publish(preempted ? State::Blocked : State::WaitingStorage,
-                    preempted ? "not_idle" : yielding || index_failure == IndexFailure::Preempted ? "storage_busy" : "catalog_not_ready");
+        if (reason) {
+            defer_job(job, reason);
+            publish(preempted ? State::Blocked : State::WaitingStorage, reason);
         } else {
             Log::logf(CAT_REPORT, reported_index_error == index_error ? LOG_DEBUG : LOG_WARN,
                 "EDF index failed: %s entry=%ld\n", index_error,
@@ -6635,7 +6642,7 @@ bool work_turn() {
         else success = job->request.action == Action::Days ? days_json(session, *job) : summary_json(session, *job);
         if (success) job->code = 200;
     }
-    const bool interrupted = (!before && !AirSenseState::local_background_allowed()) || !session.valid();
+    const auto *interrupted = report_blocked(before, !session.valid());
     EdfCatalog::Status catalog;
     EdfCatalog::get_status(catalog);
     const auto result_generation = retained ? append_generation : catalog_generation;
@@ -6680,7 +6687,7 @@ bool work_turn() {
     }
     if (job->build) job->build->pause();
     if (job->window) job->window->input.file.close();
-    if (interrupted || yielded) maintenance_wait(interrupted ? "not_idle" : "storage_busy");
+    if (interrupted || yielded) maintenance_wait(interrupted ? interrupted : "storage_busy");
     observe_report_jobs(true);
     session.end();
     finish_maintenance_progress();
@@ -6699,13 +6706,13 @@ bool work_turn() {
             new (&job->body) Payload;
         }
         job->code = 0;
-        job->wait_reason = interrupted ? "not_idle" : changed ? "data_changed" : "storage_yield";
+        job->wait_reason = interrupted ? interrupted : changed ? "data_changed" : "storage_yield";
         portENTER_CRITICAL(&status_mux);
         if (job->shared) job->background = false;
         job->state = JobState::Queued;
         portEXIT_CRITICAL(&status_mux);
         unlock_jobs();
-        publish(interrupted ? State::Blocked : State::Building, interrupted ? "not_idle" : "");
+        publish(interrupted ? State::Blocked : State::Building, interrupted ? interrupted : "");
         return yielded;
     } else if (!success && !job->code) error_body(*job, 503, job->issue && !strcmp(job->issue, "recording_headroom") ?
         "recording_headroom" : "report_build_failed");
@@ -6834,10 +6841,11 @@ void tick() {
     static uint32_t loaded_generation = 0, waiting_for_date = 0;
     static bool checked_access = false;
     static OximetryInputs checked_oxi_inputs{};
-    const bool local = SdStorage::local_access_allowed();
-    const bool mounted = SdStorage::mounted();
+    const auto conditions = TaskCoordination::conditions();
+    const char *storage_error = conditions.storage_blocked();
+    const bool readable = !storage_error;
     const auto before = SdStorage::recording_before();
-    const bool available = local && mounted && worker_task && (before || AirSenseState::local_background_allowed());
+    const bool available = readable && worker_task && (before || AirSenseState::local_background_allowed());
     const uint32_t catalog = EdfCatalog::revision(), files = SdStorage::files_revision(SdStorage::FileScope::Reports);
     bool changed = false, invalidated = false;
     const auto archive = ReportOximetry::identity();
@@ -6852,11 +6860,18 @@ void tick() {
         changed = true;
     }
     // A deliberate USB unmount pauses reports, not a request to rebuild metadata.
-    if (local && status.mounted != mounted) {
-        status.mounted = mounted;
+    if (conditions.local && status.mounted != conditions.mounted) {
+        status.mounted = conditions.mounted;
         invalidated = true;
         changed = true;
     }
+    // Publish the reason and availability together, including the first
+    // snapshot after the card returns, before the worker gets another turn.
+    const auto previous_state = status.state;
+    if (storage_error) changed |= set_state_locked(State::Blocked, storage_error);
+    else if (!available && worker_task) changed |= set_state_locked(State::Blocked, "not_idle");
+    else if (available && status.state == State::Blocked) changed |= set_state_locked(State::Ready, "");
+    const bool state_changed = previous_state != status.state;
     if (status.available != available) { status.available = available; changed = true; }
     if (changed) publish_demand_locked();
     if (status.report_before != before) {
@@ -6880,7 +6895,7 @@ void tick() {
     if (changed) ++status.revision;
     const auto publication = status.revision;
     const bool check = status.jobs.ready && (checked_results != publication ||
-        observed_catalog != catalog || checked_access != (local && mounted) || checked_oxi_inputs != oxi_inputs);
+        observed_catalog != catalog || checked_access != readable || checked_oxi_inputs != oxi_inputs);
     portEXIT_CRITICAL(&status_mux);
     if (check) {
         const ResultInputs inputs;
@@ -6897,9 +6912,7 @@ void tick() {
         }
         portEXIT_CRITICAL(&status_mux);
     }
-    if (!local) publish(State::Blocked, "usb_storage");
-    else if (!mounted) publish(State::Blocked, "no_sd");
-    else if (!available && worker_task) publish(State::Blocked, "not_idle");
+    if (state_changed) TaskCoordination::changed(TaskCoordination::Change::Reports);
     const uint32_t sources = EdfCatalog::Sources::revision();
     const uint32_t wanted = EdfCatalog::Sources::wanted_day();
     const bool day_checked = waiting_for_date && wanted != waiting_for_date;
@@ -6936,7 +6949,7 @@ static bool submit_job(const Request &request, uint32_t &id, Delivery delivery, 
     Status publication;
     get_status(publication);
     if (!worker_task) return reject("worker_unavailable");
-    if (!publication.mounted) return reject("no_sd");
+    if (const auto *reason = TaskCoordination::conditions().storage_blocked()) return reject(reason);
     const auto before = SdStorage::recording_before();
     if (!publication.available || before != publication.report_before || (before && !closed_read(request, before)))
         return reject("not_idle");

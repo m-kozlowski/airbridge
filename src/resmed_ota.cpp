@@ -10,6 +10,7 @@
 #include "resmed_firmware_repository.h"
 #include "file_upload.h"
 #include "sd_storage.h"
+#include "task_coordination.h"
 #include "uart_arbiter.h"
 #include "board.h"
 
@@ -148,7 +149,7 @@ bool acquire_firmware(Input &input, const char *path) {
     const uint32_t started = millis();
     while (!input.session.begin(SdStorage::Access::Firmware, path)) {
         if (cancelled()) return false;
-        if (!SdStorage::local_access_allowed() || !SdStorage::mounted()) return fail("sd_unavailable");
+        if (const auto *reason = TaskCoordination::conditions().storage_blocked()) return fail(reason);
         if (millis() - started >= 5000) return fail("sd_busy");
         vTaskDelay(pdMS_TO_TICKS(20));
     }
@@ -969,8 +970,8 @@ bool start_install(const InstallRequest &request, const char **error) {
 bool start_dump(const char **error) {
     if (error) *error = nullptr;
 #if AB_STORAGE_HAS_SDCARD
-    if (!SdStorage::mounted()) {
-        if (error) *error = "sd_unavailable";
+    if (const auto *reason = TaskCoordination::conditions().storage_blocked()) {
+        if (error) *error = reason;
         return false;
     }
     if (!OtaManager::begin_resmed_flash(error)) return false;
@@ -1031,7 +1032,8 @@ void poll() {
     const char *blocked = OtaManager::resmed_flash_blocked(staged);
     const char *dump_blocked = "sd_unsupported";
 #if AB_STORAGE_HAS_SDCARD
-    dump_blocked = SdStorage::mounted() ? OtaManager::resmed_flash_blocked() : "sd_unavailable";
+    dump_blocked = TaskCoordination::conditions().storage_blocked();
+    if (!dump_blocked) dump_blocked = OtaManager::resmed_flash_blocked();
 #endif
     OtaManager::Status ota;
     const bool can_upload = OtaManager::get_status(ota) && !ota.upload_blocked;

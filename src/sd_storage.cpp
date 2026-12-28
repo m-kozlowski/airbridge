@@ -592,9 +592,16 @@ uint32_t retain_file(OpenFile &slot, const fs::File &file, uint32_t owner) {
     return slot.id;
 }
 
+ExclusiveBlock local_block() {
+    if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE)) return ExclusiveBlock::Unmounted;
+    return __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE) == Mode::Local
+        ? ExclusiveBlock::None : ExclusiveBlock::Usb;
+}
+
 ExclusiveBlock background_block(bool recording_active, FileScope writes = FileScope::Count) {
-    if (!local_access_allowed() && !(writes == FileScope::Receipts && receipt_handoff()))
-        return ExclusiveBlock::Usb;
+    const auto block = local_block();
+    if (block != ExclusiveBlock::None &&
+        !(block == ExclusiveBlock::Usb && writes == FileScope::Receipts && receipt_handoff())) return block;
     if (!mounted()) return ExclusiveBlock::Unmounted;
     if (recording_active || __atomic_load_n(&recorder_waiting, __ATOMIC_ACQUIRE))
         return ExclusiveBlock::Recording;
@@ -1747,9 +1754,10 @@ void advance_usb() {
 
 bool local_access_allowed() {
 #if AB_STORAGE_HAS_SDCARD
-    if (__atomic_load_n(&media_lost, __ATOMIC_ACQUIRE)) return false;
-#endif
+    return local_block() == ExclusiveBlock::None;
+#else
     return __atomic_load_n(&status.mode, __ATOMIC_ACQUIRE) == Mode::Local;
+#endif
 }
 
 ExclusiveBlock exclusive_block() {

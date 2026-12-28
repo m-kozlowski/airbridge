@@ -6,6 +6,7 @@
 #include "debug_log.h"
 #include "board.h"
 #include "sd_storage.h"
+#include "task_coordination.h"
 
 #include <Arduino.h>
 #include <algorithm>
@@ -538,8 +539,8 @@ const char *result_name(Result result) {
     case Result::QueueFull: return "queue_full";
     case Result::NoMemory: return "no_memory";
     case Result::Closed: return "closed";
-    case Result::SdUnavailable: return "storage_unavailable";
-    case Result::SdUsb: return "usb_storage_active";
+    case Result::SdUnavailable: return TaskCoordination::Conditions::SdUnavailable;
+    case Result::SdUsb: return TaskCoordination::Conditions::UsbStorageActive;
     case Result::SdRecording: return "sd_recording";
     case Result::DeviceNotIdle: return "device_not_idle";
     }

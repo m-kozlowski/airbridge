@@ -1,6 +1,5 @@
 #include "airbridge_ota.h"
 #include "task_coordination.h"
-#include "sd_storage.h"
 
 #include "app_config.h"
 #include "build_info.h"
@@ -757,8 +756,7 @@ bool request_reboot(bool (*prepare)()) {
         if (prepare) Log::logf(CAT_OTA, LOG_WARN, "Prepared reboot refused: ota_unavailable\n");
         return false;
     }
-    const char *rejected = nullptr;
-    if (!SdStorage::local_access_allowed()) rejected = "usb_storage_active";
+    const char *rejected = TaskCoordination::conditions().storage_blocked(false);
     if (!rejected && prepare) {
         if (runtime.operation != OP_NONE || ResmedOta::is_active()) rejected = "ota_busy";
         else if (runtime.reboot_pending) rejected = "reboot_pending";
