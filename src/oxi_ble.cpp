@@ -968,10 +968,7 @@ static bool oxyii_send_command(uint8_t cmd, const uint8_t *payload, size_t paylo
     return true;
 }
 
-static bool oxyii_send_auth(uint32_t now_ms) {
-    time_t seconds = time(nullptr);
-    if (seconds < 1704067200) return false;
-
+static bool oxyii_send_auth(uint32_t now_ms, time_t seconds) {
     uint8_t session_key[16] = {};
     for (size_t i = 0; i < 8; i++) session_key[i] = OxyiiSession::Mask[i * 2];
     session_key[8] = '0';
@@ -996,7 +993,7 @@ static bool oxyii_sync_datetime(uint32_t now_ms) {
     if (!WiFiSetup::time_synced()) return false;
 
     time_t now = time(nullptr);
-    if (now < 1704067200) return false;
+    if (!WiFiSetup::plausible_epoch(now)) return false;
 
     struct tm t;
     localtime_r(&now, &t);
@@ -1045,13 +1042,14 @@ static void oxyii_poll(uint32_t now_ms) {
     if (oxyii_pending_cmd != OXYII_NO_PENDING_CMD) return;
 
     if (oxyii_need_auth) {
-        if (time(nullptr) < 1704067200) {
+        const time_t seconds = time(nullptr);
+        if (!WiFiSetup::plausible_epoch(seconds)) {
             if (!oxyii_waiting_clock)
                 Log::logf(CAT_OXI, LOG_INFO, "OxyII auth waiting for clock\n");
             oxyii_waiting_clock = true;
             return;
         }
-        if (oxyii_send_auth(now_ms)) {
+        if (oxyii_send_auth(now_ms, seconds)) {
             oxyii_need_auth = false;
             oxyii_need_setup = true;
             Log::logf(CAT_OXI, LOG_DEBUG, "OxyII auth sent, starting setup\n");

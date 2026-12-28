@@ -25,7 +25,7 @@ void read(Therapy &out) {
 static void statusClocks(char (&esp_time)[20], char (&resmed_time)[20]) {
     strcpy(esp_time, "--");
     time_t now = time(nullptr);
-    if (now > 1700000000) {
+    if (WiFiSetup::plausible_epoch(now)) {
         struct tm t;
         localtime_r(&now, &t);
         snprintf(esp_time, sizeof(esp_time), "%04d-%02d-%02d %02d:%02d",

@@ -10,6 +10,7 @@
 #include "airsense_state.h"
 #include "debug_log.h"
 #include "json_util.h"
+#include "wifi_setup.h"
 #include <FS.h>
 #include <atomic>
 #include <new>
@@ -101,8 +102,8 @@ bool observe(Items<Bin> &bins, const char *source, SourceIdentity &identity, con
     const auto ids = doc["FileList"].as<JsonString>();
     if (ids.isNull()) return true;
     const int64_t when = doc["utc_ms"], delta = doc["ring_minus_utc_s"];
-    if (when < 1704067200000LL || when > 4102444800000LL || delta < -3155760000LL ||
-        delta > 3155760000LL) return true;
+    if (!WiFiSetup::plausible_epoch(when / 1000) || when > 4102444800000LL ||
+        delta < -3155760000LL || delta > 3155760000LL) return true;
 
     const char *peer = doc["ble"] | "";
     char canonical[17];

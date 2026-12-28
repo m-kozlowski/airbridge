@@ -9,6 +9,7 @@
 
 #include "debug_log.h"
 #include "lwip_core_guard.h"
+#include "wifi_setup.h"
 
 extern "C" {
 #include "esp_wireguard.h"
@@ -25,8 +26,6 @@ static constexpr uint32_t CHECK_INTERVAL_MS = 1000;
 // Reject a session whose peer has been silent this long; WireGuard rekeys
 // every two minutes, so a healthy peer always handshakes well within it.
 static constexpr int32_t HANDSHAKE_STALE_S = 300;
-// Earliest wall clock treated as synced (2024-01-01T00:00:00Z).
-static constexpr time_t MIN_VALID_EPOCH = 1704067200;
 
 // The library keeps a single global tunnel; these mirror that.
 wireguard_config_t wg_config = ESP_WIREGUARD_CONFIG_DEFAULT();
@@ -125,7 +124,7 @@ void WireguardService::poll(bool sta_online,
 
     // Handshake initiations carry a TAI64N timestamp; the peer drops any
     // that is older than one it has already seen.
-    if (!clock_valid || time(nullptr) < MIN_VALID_EPOCH) {
+    if (!clock_valid || !WiFiSetup::plausible_epoch(time(nullptr))) {
         set_state(WireguardState::WaitingClock);
         return;
     }

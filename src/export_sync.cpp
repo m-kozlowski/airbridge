@@ -1473,7 +1473,7 @@ static void schedule_destinations(bool startup = false) {
     // Both the NTP callback and the AirSense fallback wake this worker.
     // Do not mistake an unset clock for permission to upload the entire SD.
     const auto now = time(nullptr);
-    const uint32_t today = now < MaintenanceStamp::MinEpoch ? UINT32_MAX : now / 86400;
+    const uint32_t today = WiFiSetup::plausible_epoch(now) ? now / 86400 : UINT32_MAX;
     if (coordinator.today != today) {
         const bool changed = coordinator.today != 0;
         coordinator.today = today;

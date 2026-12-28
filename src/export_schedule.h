@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "export_sync.h"
+#include "wifi_setup.h"
 
 namespace ExportSync {
 
@@ -267,7 +268,6 @@ enum class PostScope : uint8_t { None, Session, SessionAndStr, Day, Therapy };
 // Loaded by the destination under its inventory's SD grant. A missing
 // receipt is due immediately. Disabled or unreadable schedules stay idle.
 struct MaintenanceStamp {
-    static constexpr uint32_t MinEpoch = 1609459200; // 2021-01-01 UTC
     uint32_t revision = 0, mount = 0, epoch = 0;
     bool loaded = false;
 
@@ -276,7 +276,7 @@ struct MaintenanceStamp {
     }
 
     bool due(int64_t now, uint32_t interval_ms, uint32_t &wait_ms) const {
-        if (now < MinEpoch) return false;
+        if (!WiFiSetup::plausible_epoch(now)) return false;
         const int64_t left = (int64_t(epoch) - now) * 1000 + interval_ms;
         if (!epoch || left <= 0) return true;
         wait_ms = std::min<int64_t>(wait_ms, std::min<int64_t>(left, interval_ms));

@@ -13,6 +13,12 @@ namespace WiFiSetup {
         uint16_t milliseconds;
         ClockSource source;
     };
+    // A plausible ESP clock may come from AirSense. NTP-only operations
+    // still require time_synced(). This does not limit EDF recording dates.
+    constexpr bool plausible_epoch(int64_t seconds) {
+        return seconds >= 1704067200; // 2024-01-01 UTC
+    }
+
     // ESP wall time at a recent monotonic tick; unknown across a clock step.
     WallTime wall_time_at(uint32_t uptime_ms);
     bool time_synced();

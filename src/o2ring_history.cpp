@@ -71,7 +71,7 @@ void identify(std::string_view sn) {
 }
 
 bool observe_clock(std::string_view ids, int64_t rtc, WiFiSetup::WallTime wall, uint32_t rtt) {
-    if (!rtc || wall.source == WiFiSetup::ClockSource::Unknown || wall.seconds < 1704067200) return false;
+    if (!rtc || wall.source == WiFiSetup::ClockSource::Unknown || !WiFiSetup::plausible_epoch(wall.seconds)) return false;
     char month[12], zone[8];
     time_t t = wall.seconds;
     tm local{};

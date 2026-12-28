@@ -11,6 +11,7 @@
 #include "debug_log.h"
 #include "memory_manager.h"
 #include "oxi_export.h"
+#include "wifi_setup.h"
 
 namespace ExportSync::Worker {
 
@@ -198,7 +199,7 @@ static bool verification_stamp(MaintenanceStamp &stamp, const ShareConfig &confi
     if (!state_marker_path(share_account(config), "verify", directory, sizeof(directory), path, sizeof(path))) return false;
     uint8_t marker[8] = {'A','B','S','V'};
     if (completed) {
-        if (completed < MaintenanceStamp::MinEpoch || completed == UINT32_MAX) return false;
+        if (!WiFiSetup::plausible_epoch(completed) || completed == UINT32_MAX) return false;
         SdStorage::put_le32(marker + 4, completed);
         if (!write_share_marker(directory, path, marker, sizeof(marker))) return false;
     } else {
