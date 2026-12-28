@@ -675,20 +675,6 @@ static bool hash_file(SdStorage::Session &storage, const char *day, DayFile &fil
     char path[128];
     file_path(day, file, path, sizeof(path));
     copy_cstr(progress.file, sizeof(progress.file), path);
-    if (size_only) {
-        SdStorage::FileInfo info;
-        if (!storage.run([&](fs::FS &) { return SdStorage::file_info(path, info); }) || info.directory) {
-            set_error(error, error_size, "source_read_failed");
-            return false;
-        }
-        if (!info.present) {
-            snprintf(error, error_size, "local_missing:%s", path);
-            return false;
-        }
-        file.size = info.size;
-        file.deferred = true;
-        return true;
-    }
     SdStorage::Reader reader;
     if (!reader.open(storage, path)) {
         if (file.optional_crc && reader.missing() && storage.valid()) {
@@ -705,6 +691,11 @@ static bool hash_file(SdStorage::Session &storage, const char *day, DayFile &fil
         return false;
     }
     file.size = reader.size();
+    // Reader reuses the DATALOG date directory even for a size-only lookup.
+    if (size_only) {
+        file.deferred = true;
+        return true;
+    }
     HashCursor local;
     HashCursor &cursor = saved ? *saved : local;
     if (strcmp(cursor.name, file.name) || cursor.size != file.size) {
