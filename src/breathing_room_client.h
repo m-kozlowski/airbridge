@@ -7,6 +7,7 @@
 namespace aircannect {
 
 struct BreathingRoomUpload {
+    ImportReason refusal{};
     // Two root files and four files per Air10 session, at most 1000 parts.
     static constexpr unsigned MaxSessions = 249;
     std::unique_ptr<ExportUuid[], decltype(&Memory::free)> sessions{nullptr, Memory::free};
@@ -40,7 +41,7 @@ public:
     bool precheck(const char *token, const Head *heads, size_t count, bool *existing,
                   const BackgroundOperationControl &operation);
 
-    bool upload_oximetry(const char *token, const ExportUploadFiles &files, char (&rejection)[48],
+    bool upload_oximetry(const char *token, const ExportUploadFiles &files, ImportReason &rejection,
                          const BackgroundOperationControl &operation);
 
 private:

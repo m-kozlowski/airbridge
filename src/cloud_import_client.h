@@ -1,13 +1,34 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <mbedtls/sha256.h>
+#include <string.h>
 
 #include "export_http_client.h"
 #include "hex_util.h"
 #include "json_util.h"
 
 namespace aircannect {
+
+// Check the complete server message before fitting it into a journal row.
+struct ImportReason {
+    char text[48];
+
+    static ImportReason from(const char *message, const char *key) {
+        if (!message || !*message || strchr(message, '@') || strcasestr(message, "avu_") ||
+            strcasestr(message, "slp_") || (key && *key && strstr(message, key))) message = "refused";
+
+        ImportReason result{};
+        size_t n = std::min(strlen(message), sizeof(result.text) - 1);
+        while (n && (message[n] & 0xc0) == 0x80) --n;
+        for (size_t i = 0; i < n; ++i)
+            result.text[i] = static_cast<unsigned char>(message[i]) < 32 ? ' ' : message[i];
+        return result;
+    }
+
+    explicit operator bool() const { return text[0] != 0; }
+};
 
 struct ExportAccount {
     std::array<uint8_t, 32> fingerprint{};
@@ -71,6 +92,11 @@ public:
 protected:
     CloudImportClient(const char *host, ExportSync::Engine engine, const char *header = nullptr, const char *version = nullptr)
         : http_(host, engine, header, version) {}
+    bool upload_refused(ImportReason &reason) const {
+        if (upload_active() || strcmp(last_error(), "http_413")) return false;
+        reason = {"file_too_large"};
+        return true;
+    }
     ExportHttpClient http_;
 };
 

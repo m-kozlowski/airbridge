@@ -218,16 +218,15 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
 
         phase("upload", reader.path);
         aircannect::ExportUploadFiles files{1, &body, Recording::describe, file.version.hash};
-        char refusal[48]{};
+        Batch::Reason refusal{};
         if (!send([&] { return client.upload_oximetry(key, files, refusal, run.operation); })) {
             if (client.upload_active()) return Step::Next;
-            if (!strcmp(error, "http_413")) return settle("file_too_large");
             if (strcmp(error, "http_402")) return Step::Failed;
             profile.state.premium(run.selection_revision, true);
             if (after_batch != Work::Recover) after_batch = Work::Done;
             return next(Work::Clear);
         }
-        return settle(*refusal ? refusal : nullptr);
+        return settle(refusal);
     }
 
     struct Parts {
@@ -263,11 +262,10 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         if (!batch.signature(files.selection)) return fail("hash_failed");
         phase("upload");
         aircannect::BreathingRoomUpload result;
-        if (!send([&] { return client.upload(key, files, result, run.operation); })) {
-            if (client.upload_active()) return Step::Next;
-            if (!strcmp(error, "http_413")) return settle("file_too_large");
-            return Step::Failed;
-        }
+        if (!send([&] { return client.upload(key, files, result, run.operation); }))
+            return client.upload_active() ? Step::Next : Step::Failed;
+        if (result.refusal) return settle(result.refusal);
+
         Log::logf(log_category(profile.id), LOG_INFO,
                   "day=%s files=%u bytes=%llu created=%u skipped=%lu deferred=%lu\n",
                   batch.header.day, files.count, (unsigned long long)bytes, result.count,
@@ -298,11 +296,7 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         aircannect::BreathingRoomStatus result;
         if (!send([&] { return client.status(key, batch.sessions.get(), batch.group.count,
                                              result, &run.operation); }, true)) return Step::Failed;
-        if (result.waiting) {
-            if (!poll_started) poll_started = millis();
-            if (millis() - poll_started >= 60000) return fail("import_pending");
-            return next(Work::Wait);
-        }
+        if (result.waiting) return poll_import();
         if (result.failed) return settle("session_parse_failed");
         if (result.total != batch.group.count) return fail("session_status_missing");
         return result.completed == primaries() && !batch.group.deferred ? settle() : verify_missing();
@@ -356,14 +350,16 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         return settle(batch.group.deferred ? "import_deferred" : "missing_session");
     }
 
-    Step settle(const char *reason = nullptr) {
+    Step settle(const char *code) { return settle(Batch::Reason::from(code, nullptr)); }
+
+    Step settle(const Batch::Reason &reason = {}) {
         for (unsigned i = 0; i < batch.header.count; ++i) {
             auto &file = batch.files[i];
             auto &outcome = file.version.outcome;
             if (outcome != Outcome::Pending && outcome != Outcome::Stored) continue;
             if (!reason) outcome = Outcome::Confirmed;
             else if (batch.group.deferred) outcome = Outcome::Retry;
-            else if (!batch.reject(file, batch.oximetry() ? Outcome::Refused : Outcome::Failed, reason, key))
+            else if (!batch.reject(file, batch.oximetry() ? Outcome::Refused : Outcome::Failed, reason))
                 return fail("allocation_failed");
         }
         batch.group = {};

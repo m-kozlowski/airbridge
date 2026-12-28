@@ -24,7 +24,7 @@ public:
                        const BackgroundOperationControl *operation) override;
     bool create(const char *key, ExportUuid &id, const BackgroundOperationControl &operation);
     bool upload(const char *key, const ExportUuid &id,
-                const ExportUpload &request, const char *&rejection);
+                const ExportUpload &request, ImportReason &rejection);
     bool process(const char *key, const ExportUuid &id, const BackgroundOperationControl &operation);
     bool status(const char *key, const ExportUuid &id,
                 AerivueImportResult &result, const BackgroundOperationControl &operation);

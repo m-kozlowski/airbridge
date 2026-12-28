@@ -36,15 +36,15 @@ struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
             auto &outcome = file.version.outcome;
             if (outcome != Outcome::Stored && outcome != Outcome::Pending) continue;
             const char *why = nullptr;
-            switch (result.verdict(outcome == Outcome::Stored,
-                                   batch.oximetry() ? file.remote_name().c_str() : nullptr, why)) {
+            const auto verdict = result.verdict(outcome == Outcome::Stored,
+                                                batch.oximetry() ? file.remote_name().c_str() : nullptr, why);
+            switch (verdict) {
             case Verdict::Confirmed: outcome = Outcome::Confirmed; break;
             case Verdict::Retry: outcome = Outcome::Retry; break;
             case Verdict::Refused:
-                if (!batch.reject(file, Outcome::Refused, why, key)) return false;
-                break;
             case Verdict::Failed:
-                if (!batch.reject(file, Outcome::Failed, why, key)) return false;
+                if (!batch.reject(file, verdict == Verdict::Refused ? Outcome::Refused : Outcome::Failed,
+                                  Batch::Reason::from(why, key))) return false;
                 break;
             }
         }
@@ -82,11 +82,11 @@ struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
                                     digest, sizeof(digest), aircannect::HexCase::Lower)) return fail("hash_failed");
         const aircannect::ExportUpload payload{name.c_str(), folder, digest, file.length(), reader.read,
                                                &reader, &run.operation, &reader.offset};
-        const char *refusal = nullptr;
+        Batch::Reason refusal{};
         if (!send([&] { return client.upload(key, batch.id, payload, refusal); }))
             return client.upload_active() ? Step::Next : Step::Failed;
         if (refusal) {
-            if (!batch.reject(file, Outcome::Refused, refusal, key)) return fail("allocation_failed");
+            if (!batch.reject(file, Outcome::Refused, refusal)) return fail("allocation_failed");
         } else {
             file.version.outcome = Outcome::Stored;
             stored = true;
@@ -98,9 +98,8 @@ struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
     Step process() {
         phase("process");
         if (!send([&] { return client.process(key, batch.id, run.operation); })) return Step::Failed;
-        if (!poll_started) poll_started = millis();
         publish("importing");
-        return next(Work::Wait);
+        return poll_import();
     }
 
     Step status() {
@@ -110,12 +109,10 @@ struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
         switch (result.state) {
         case Result::State::Missing: return next(Work::Missing);
         case Result::State::Importing:
-            if (!poll_started) poll_started = millis();
             publish("importing");
-            if (millis() - poll_started >= 60000) return fail("import_pending");
-            return next(Work::Wait);
+            return poll_import();
         case Result::State::Receiving:
-            if (poll_started && millis() - poll_started >= 60000) return fail("import_pending");
+            if (poll_expired(millis())) return fail("import_pending");
             batch.header.phase = Batch::Phase::Receiving;
             return check_files(true);
         case Result::State::Done:

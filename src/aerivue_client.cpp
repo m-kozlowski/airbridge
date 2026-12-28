@@ -97,18 +97,14 @@ bool AerivueClient::create(const char *key, ExportUuid &id,
 }
 
 bool AerivueClient::upload(const char *key, const ExportUuid &id,
-                           const ExportUpload &request, const char *&rejection) {
+                           const ExportUpload &request, ImportReason &rejection) {
     char path[64];
     snprintf(path, sizeof(path), "/api/v1/imports/%s/files", id.text);
     ExportJsonReply reply;
     ExportUploadResult upload;
-    rejection = nullptr;
-
-    if (!http_.upload_file(path, key, request, upload, reply.response)) {
-        if (http_.upload_active() || strcmp(http_.last_error(), "http_413")) return false;
-        rejection = "http_413";
-        return true;
-    }
+    rejection = {};
+    if (!http_.upload_file(path, key, request, upload, reply.response))
+        return upload_refused(rejection);
 
     if (!reply.parse(http_, 201, "invalid_file_reply")) return false;
     const auto &doc = reply.document;
@@ -119,7 +115,7 @@ bool AerivueClient::upload(const char *key, const ExportUuid &id,
         return false;
     }
 
-    if (!doc["stored"].as<bool>()) rejection = "not_stored";
+    if (!doc["stored"].as<bool>()) rejection = {"not_stored"};
     return true;
 }
 

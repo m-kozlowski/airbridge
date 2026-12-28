@@ -143,6 +143,7 @@ struct TokenTransfer : TransferSteps {
     uint32_t edf_revision = 0;
     unsigned index = 0;
     uint32_t poll_started = 0;
+    bool polling = false;
     char error[96]{};
     bool hashing = false, recovering = false, changed = false, incomplete = false;
     bool stored = false, lost_reply = false, throttled = false;
@@ -233,6 +234,8 @@ struct TokenTransfer : TransferSteps {
         return ok;
     }
     Step verify_account();
+    bool poll_expired(uint32_t now) const;
+    Step poll_import();
     Step wait_status();
     Step confirm();
     uint32_t count_results(bool skipped);

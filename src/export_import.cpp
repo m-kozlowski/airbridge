@@ -375,6 +375,7 @@ uint32_t firmware_id() {
 }
 
 constexpr uint32_t PollMs = 2000;
+constexpr uint32_t ImportTimeoutMs = 60000;
 
 }  // namespace
 
@@ -939,7 +940,7 @@ Step TokenTransfer::scan_file() {
             v.outcome = Outcome::Skipped;
             warn(refusal.reason, &file);
         } else if (!converted && file.length() > batch.file_limit(account)) {
-            if (!batch.reject(file, Outcome::Refused, "file_too_large", key)) return fail("allocation_failed");
+            if (!batch.reject(file, Outcome::Refused, {"file_too_large"})) return fail("allocation_failed");
             changed = true;
         } else if (!batch.oximetry() && file.root()) {
             if (!changed && !root_changed(account, file.name, v.hash, changed)) return fail("receipt_read");
@@ -988,6 +989,19 @@ Step TokenTransfer::verify_account() {
     verified(profile, result, run.config_revision);
     account = profile.state.account;
     return next(Work::Recover);
+}
+
+bool TokenTransfer::poll_expired(uint32_t now) const {
+    return polling && now - poll_started >= ImportTimeoutMs;
+}
+
+Step TokenTransfer::poll_import() {
+    const uint32_t now = millis();
+    if (!polling) {
+        poll_started = now;
+        polling = true;
+    }
+    return poll_expired(now) ? fail("import_pending") : next(Work::Wait);
 }
 
 Step TokenTransfer::wait_status() {
@@ -1101,7 +1115,7 @@ Step TokenTransfer::complete_batch(bool skipped) {
     clear_request();
     batch = {};
     index = 0;
-    poll_started = 0;
+    polling = false;
     refused_batch = false;
     if (after_batch == Work::Recover) {
         // A restart may have interrupted both the fresh date and its predecessor.

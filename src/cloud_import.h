@@ -56,9 +56,9 @@ struct Batch {
     // Split on session boundaries to bound the active list to 4 KiB.
     static constexpr unsigned Sessions = 4, Recordings = 24;
     static constexpr unsigned Limit = RecordingFiles::RootCount + Sessions * RecordingFiles::PerSession;
-    // CPAP can report file_too_large, http_413, not_stored and one
-    // import-wide error. Every oximeter recording can have its own error.
-    struct Reason { char text[48]; };
+    // Reserve room for all distinct CPAP refusals in a saved batch.
+    // Every oximeter recording can have its own error.
+    using Reason = aircannect::ImportReason;
     static constexpr unsigned CpapReasons = 4;
     static_assert(Limit * sizeof(File) + CpapReasons * sizeof(Reason) <= 4096);
     static_assert(Recordings * (sizeof(File) + sizeof(Reason)) <= 4096);
@@ -103,7 +103,7 @@ struct Batch {
     unsigned reason_limit() const { return oximetry() ? header.count : CpapReasons; }
     bool reserve_reasons();
     size_t retained_bytes() const;
-    bool reject(File &file, Outcome outcome, const char *message, const char *key);
+    bool reject(File &file, Outcome outcome, const Reason &reason);
 
     bool load(const Session &sd, const Account &account, Slot slot);
     bool save(const Session &sd, const Account &account, Slot slot) const;

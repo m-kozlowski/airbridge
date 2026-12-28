@@ -104,23 +104,14 @@ size_t Batch::retained_bytes() const {
            (sessions ? group.count * sizeof(aircannect::ExportUuid) : 0);
 }
 
-bool Batch::reject(File &file, Outcome outcome, const char *message, const char *key) {
+bool Batch::reject(File &file, Outcome outcome, const Reason &reason) {
     if (!reserve_reasons()) return false;
 
-    Reason detail{};
-    auto &reason = detail.text;
-    if (!message || !*message || strchr(message, '@') || strcasestr(message, "avu_") || strcasestr(message, "slp_") ||
-        (*key && strstr(message, key))) message = "refused";
-    size_t n = std::min(strlen(message), sizeof(reason) - 1);
-    while (n && (message[n] & 0xc0) == 0x80) --n;
-    for (size_t i = 0; i < n; ++i)
-        reason[i] = static_cast<unsigned char>(message[i]) < 32 ? ' ' : message[i];
-
     unsigned index = 0;
-    while (index < header.reasons && strcmp(reasons[index].text, reason)) ++index;
+    while (index < header.reasons && strcmp(reasons[index].text, reason.text)) ++index;
     if (index == header.reasons) {
         if (index >= reason_limit()) return false;
-        reasons[header.reasons++] = detail;
+        reasons[header.reasons++] = reason;
     }
     file.version.reason = index + 1;
     file.version.outcome = outcome;

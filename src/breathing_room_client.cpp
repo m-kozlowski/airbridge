@@ -129,8 +129,9 @@ bool BreathingRoomClient::upload(const char *token, const ExportUploadFiles &fil
     // Only the bytes received are allocated, including for large nights.
     reply.response.limit += 160 * std::min<unsigned>(files.count / 4, BreathingRoomUpload::MaxSessions);
     ExportUploadResult sent;
-    if (!http_.upload_files("/api/imports/upload", token, files, operation, sent, reply.response) ||
-        !reply.parse(http_, 201, "invalid_upload_reply")) return false;
+    if (!http_.upload_files("/api/imports/upload", token, files, operation, sent, reply.response))
+        return upload_refused(out.refusal);
+    if (!reply.parse(http_, 201, "invalid_upload_reply")) return false;
 
     const auto &doc = reply.document;
     const auto sessions = doc["sessions"].as<JsonArrayConst>();
@@ -155,17 +156,18 @@ bool BreathingRoomClient::upload(const char *token, const ExportUploadFiles &fil
 }
 
 bool BreathingRoomClient::upload_oximetry(const char *token, const ExportUploadFiles &files,
-                                          char (&rejection)[48],
+                                          ImportReason &rejection,
                                           const BackgroundOperationControl &operation) {
-    rejection[0] = 0;
+    rejection = {};
     ExportUpload file;
     if (files.count != 1 || !files.describe || !files.describe(files.ctx, 0, file) || !file.name)
         return error("bad_upload_request");
 
     ExportJsonReply reply;
     ExportUploadResult sent;
-    if (!http_.upload_files("/api/oximetry/upload", token, files, operation, sent, reply.response) ||
-        !reply.parse(http_, 200, "invalid_oximetry_reply")) return false;
+    if (!http_.upload_files("/api/oximetry/upload", token, files, operation, sent, reply.response))
+        return upload_refused(rejection);
+    if (!reply.parse(http_, 200, "invalid_oximetry_reply")) return false;
 
     const auto rows = reply.document["results"].as<JsonArrayConst>();
     if (rows.size() != 1 || rows[0]["filename"] != file.name)
@@ -177,8 +179,7 @@ bool BreathingRoomClient::upload_oximetry(const char *token, const ExportUploadF
     if (result != "rejected" || !reason || !*reason) return error("invalid_oximetry_reply");
     if (!strcmp(reason, "storage error")) return error("remote_storage_error");
 
-    if (strchr(reason, '@') || strcasestr(reason, "slp_") || strstr(reason, token)) reason = "refused";
-    copy_cstr(rejection, sizeof(rejection), reason);
+    rejection = ImportReason::from(reason, token);
     return true;
 }
 
