@@ -146,12 +146,23 @@ esp_err_t ExportHttpClient::http_event(esp_http_client_event_t *event) {
         ++self->tls_connections_;
     }
     if (event->event_id == HTTP_EVENT_HEADERS_SENT) ++self->requests_sent_;
-    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value &&
-        !strcasecmp(event->header_key, "Retry-After")) {
+    if (event->event_id == HTTP_EVENT_ON_HEADER && event->header_key && event->header_value) {
         const char *value = event->header_value;
-        copy_cstr(self->retry_after_, sizeof(self->retry_after_),
-                  strlen(value) < sizeof(self->retry_after_) ? value : "");
+        if (!strcasecmp(event->header_key, "Retry-After")) {
+            copy_cstr(self->retry_after_, sizeof(self->retry_after_),
+                      strlen(value) < sizeof(self->retry_after_) ? value : "");
+        } else if (!strcasecmp(event->header_key, "Content-Type")) {
+            // Keep only the media type, without parameters or control characters.
+            value += strspn(value, " \t");
+            const auto n = std::min(sizeof(self->media_type_) - 1,
+                strspn(value, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$&^_.+-/"));
+            memcpy(self->media_type_, value, n);
+            self->media_type_[n] = 0;
+        }
     }
+    // IDF can receive body bytes while fetching headers, before the first read.
+    if (event->event_id == HTTP_EVENT_ON_DATA && event->data_len > 0)
+        self->received_ += event->data_len;
     if (!self->operation_) return ESP_OK;
 
     if (event->event_id == HTTP_EVENT_ON_CONNECTED ||
@@ -200,6 +211,8 @@ bool ExportHttpClient::open_request(
     snprintf(last_request_, sizeof(last_request_), "%s %s",
              method ? method : "GET", path ? path : "/");
     last_http_status_ = 0;
+    received_ = 0;
+    media_type_[0] = 0;
     retry_after_[0] = 0;
     // A cooperative SD yield here precedes the request. The previous response is drained.
     if (!operation_allows(operation, "prepare")) return false;
@@ -362,33 +375,6 @@ bool ExportHttpClient::write_bytes(
     return true;
 }
 
-bool ExportHttpClient::append_body(ExportHttpResponse &out,
-                                   const char *data,
-                                   size_t len) {
-    if (out.body.length() + len > out.limit) {
-        set_error("response_too_large");
-        return false;
-    }
-    if (out.body.append(data, len)) return true;
-    set_error("response_alloc_failed");
-    return false;
-}
-
-bool ExportHttpClient::consume_body(
-    ExportHttpResponse &out,
-    const uint8_t *data,
-    size_t len,
-    ExportHttpBodyCallback body_callback,
-    void *body_ctx,
-    bool buffer_body) {
-    if (body_callback && !body_callback(body_ctx, data, len)) {
-        set_error("response_body_callback_failed");
-        return false;
-    }
-    if (!buffer_body) return true;
-    return append_body(out, reinterpret_cast<const char *>(data), len);
-}
-
 bool ExportHttpClient::request(const char *method, const char *path, const char *body,
                                const char *content_type, const char *bearer,
                                ExportHttpResponse &out, const BackgroundOperationControl *operation,
@@ -447,17 +433,22 @@ bool ExportHttpClient::read_response(ExportHttpResponse &out,
     out.status = esp_http_client_get_status_code(client_);
     last_http_status_ = out.status;
     const bool successful_status = out.status >= 200 && out.status < 300;
-    const bool buffer_body = body_callback == nullptr;
-    const bool body_too_large =
-        static_cast<uint64_t>(content_length) > out.limit;
-
-    if (buffer_body &&
-        (body_too_large ||
-         !out.body.reserve(RESPONSE_BODY_INITIAL_RESERVE))) {
-        set_error(body_too_large ? "response_too_large"
-                                 : "response_alloc_failed");
+    const auto reject = [&](const char *error) {
+        set_error(error);
         disconnect();
         return false;
+    };
+    const auto oversized = [&] {
+        // fetch_headers returns zero for an unknown or chunked length.
+        Log::logf(category_, LOG_WARN,
+                  "response_too_large status=%d type=%s length=%lld received=%lu limit=%u reused=%u\n",
+                  out.status, media_type_[0] ? media_type_ : "-", content_length ? (long long)content_length : -1LL,
+                  (unsigned long)received_, unsigned(out.limit), unsigned(reused_));
+        return reject("response_too_large");
+    };
+    if (!body_callback) {
+        if (uint64_t(content_length) > out.limit) return oversized();
+        if (!out.body.reserve(RESPONSE_BODY_INITIAL_RESERVE)) return reject("response_alloc_failed");
     }
 
     progress_ms = millis();
@@ -477,11 +468,12 @@ bool ExportHttpClient::read_response(ExportHttpResponse &out,
             return false;
         }
         if (count > 0) {
-            if (!consume_body(out, buf, static_cast<size_t>(count),
-                              successful_status ? body_callback : nullptr,
-                              body_ctx, buffer_body)) {
-                disconnect();
-                return false;
+            if (!body_callback) {
+                if (out.body.length() + count > out.limit) return oversized();
+                if (!out.body.append(reinterpret_cast<const char *>(buf), count))
+                    return reject("response_alloc_failed");
+            } else if (successful_status && !body_callback(body_ctx, buf, count)) {
+                return reject("response_body_callback_failed");
             }
 
             note_operation_progress(operation);

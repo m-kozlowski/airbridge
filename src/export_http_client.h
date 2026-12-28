@@ -119,10 +119,6 @@ private:
                    const BackgroundOperationControl *operation);
     bool write_bytes(const uint8_t *data, size_t len,
                      const BackgroundOperationControl *operation);
-    bool consume_body(ExportHttpResponse &out, const uint8_t *data,
-                      size_t len, ExportHttpBodyCallback body_callback,
-                      void *body_ctx, bool buffer_body);
-    bool append_body(ExportHttpResponse &out, const char *data, size_t len);
 
     struct Multipart {
         char route[64]{};
@@ -149,6 +145,8 @@ private:
     char last_error_[96] = {};
     char last_request_[128] = {};
     int last_http_status_ = 0;
+    uint32_t received_ = 0;
+    char media_type_[25] = {};
     char retry_after_[40] = {};
 };
 
