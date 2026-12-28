@@ -683,7 +683,7 @@ bool ExportHttpClient::write_part(const ExportUpload &request, ExportUploadResul
     const bool hash_precomputed = !metadata || (request.content_hash && *request.content_hash);
     // Keep the smaller oximetry working set while its catalog is open.
     size_t block = std::min<uint64_t>(request.size ? request.size : 1,
-        metadata && hash_precomputed ? UPLOAD_CHUNK : WRITE_CHUNK);
+        metadata && (hash_precomputed || request.large_blocks) ? UPLOAD_CHUNK : WRITE_CHUNK);
     auto *buffer = static_cast<uint8_t *>(Memory::alloc_large(block, false));
     if (!buffer && block > WRITE_CHUNK) {
         block = WRITE_CHUNK;

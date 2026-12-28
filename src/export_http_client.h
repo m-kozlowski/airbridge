@@ -29,6 +29,8 @@ struct ExportUpload {
     // A resumable source may return success with zero bytes to yield.
     // Rebind its local reader to the bytes already sent on this POST.
     uint64_t *offset = nullptr;
+    // Allow CPAP-sized reads even when hashing the body as it is sent.
+    bool large_blocks = false;
 };
 
 // Describe a part by index without opening its source. A POST can span
