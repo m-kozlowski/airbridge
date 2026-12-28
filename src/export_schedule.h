@@ -475,66 +475,67 @@ struct Coordinator {
 
     // A queued report with no reader must not extend the recording's
     // deadline. Keep real readers and recording ahead of it.
-    bool can_start(const Request &request, TaskCoordination::Conditions state,
-                   uint32_t now, uint32_t *wait_ms = nullptr) const {
+    const char *start_blocked(const Request &request, TaskCoordination::Conditions state,
+                              uint32_t now, uint32_t *wait_ms = nullptr) const {
         auto &reports = state.tasks.reports;
         if (request.kind == RequestKind::PostTherapy) {
             const uint32_t elapsed = now - request.queued_ms;
-            if (reports.reading) return false;
+            if (reports.reading) return "foreground";
             if (reports.foreground_pending && elapsed < TaskCoordination::ReportSettleMs) {
                 if (wait_ms) *wait_ms = std::min(*wait_ms, TaskCoordination::ReportSettleMs - elapsed);
-                return false;
+                return "foreground";
             }
             if (reports.quiet_ms) {
                 if (wait_ms) *wait_ms = std::min(*wait_ms, reports.quiet_ms);
-                return false;
+                return "foreground";
             }
             reports.foreground_pending = false;
         }
-        return can_start(request.priority, state, now, wait_ms, request.network_only,
-                         request.kind == RequestKind::Startup);
+        return start_blocked(request.priority, state, now, wait_ms, request.network_only,
+                             request.kind == RequestKind::Startup);
     }
 
     // A receipt download can defer a new pass. Once a transfer has started,
     // SdStorage holds its next grant until the protected file closes. Keep
     // the network operation and the cursor across that wait.
-    bool can_continue(const Request &request, TaskCoordination::Conditions state,
-                      uint32_t now, uint32_t *wait_ms = nullptr) const {
+    const char *resume_blocked(const Request &request, TaskCoordination::Conditions state,
+                               uint32_t now, uint32_t *wait_ms = nullptr) const {
         state.readers = false;
-        return can_start(request, state, now, wait_ms);
+        return start_blocked(request, state, now, wait_ms);
     }
 
     // Test a new operation before it consumes a retry or replaces a peer.
     bool can_start(const Operation &rule, const Schedule &schedule, uint32_t revision,
                    const TaskCoordination::Conditions &state, uint32_t now, uint32_t *wait_ms = nullptr) const {
         return schedule.server_ready(revision, now, wait_ms) &&
-            can_start(rule.priority, state, now, wait_ms, rule.network_only,
-                      rule.reason == RequestKind::Startup);
+            !start_blocked(rule.priority, state, now, wait_ms, rule.network_only,
+                           rule.reason == RequestKind::Startup);
     }
 
     // Check at selection and again when the SD owner answers. An explicit
     // request can share the card with report readers. Passive work gives
     // way to OTA, whereas a ready command or retry can interrupt a check.
-    bool can_start(Priority priority, const TaskCoordination::Conditions &state,
-                   uint32_t now, uint32_t *wait_ms = nullptr, bool network_only = false,
-                   bool startup_check = false) const {
-        if (!state.can_sync(network_only)) return false;
-        if (priority == Priority::Interactive) return true;
+    const char *start_blocked(Priority priority, const TaskCoordination::Conditions &state,
+                              uint32_t now, uint32_t *wait_ms = nullptr, bool network_only = false,
+                              bool startup_check = false) const {
+        if (const auto *reason = state.blocked(true, network_only)) return reason;
+        if (priority == Priority::Interactive) return nullptr;
         constexpr uint32_t settle_ms = 15000;
         const uint32_t delay = startup_check ? state.tasks.clock_wait_ms(now) :
             state.online_ms < settle_ms ? settle_ms - state.online_ms : 0;
         if (delay) {
             if (wait_ms) *wait_ms = std::min(*wait_ms, delay);
-            return false;
+            return startup_check ? "queued" : "network";
         }
-        if (foreground_busy(state.tasks, now, wait_ms)) return false;
-        if (priority == Priority::Urgent) return true;
-        if (state.tasks.updating) return false;
-        if (priority == Priority::Maintenance) {
-            const auto &reports = state.tasks.reports;
-            return (network_only || !state.readers) && !reports.background && !reports.recent_request;
-        }
-        return priority != Priority::Idle || network_only || !state.readers;
+        if (foreground_busy(state.tasks, now, wait_ms)) return "foreground";
+        if (priority == Priority::Urgent) return nullptr;
+        if (state.tasks.updating) return "firmware";
+        if (priority != Priority::Maintenance && priority != Priority::Idle) return nullptr;
+        if (!network_only && state.readers) return "sd_reader_wait";
+        const auto &reports = state.tasks.reports;
+        if (priority == Priority::Maintenance && (reports.background || reports.recent_request))
+            return "storage_busy";
+        return nullptr;
     }
 
     // A report can publish Ready between GC turns. Wait for actual work

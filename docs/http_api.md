@@ -93,6 +93,10 @@ your snapshot with the new one. Events missed while disconnected are not replaye
 | `ssid`, `rssi`, `ip`, `ap_ip` | Wi-Fi network, signal strength and station/access point addresses. |
 | `config_revision` | Changes when AirBridge configuration is updated. |
 
+In `report_error`, `sync_blocked` and `activity.wait`, `usb_storage_active`
+means USB has control of the card. `sd_unavailable` means the card is
+missing or could not be mounted.
+
 For a sensor based on the latest night or week, subscribe first and request
 its summary on the initial snapshot. Request it again when
 `report_data_revision` changes. If a change arrives during the request,
@@ -371,6 +375,11 @@ Read `activity.phase`, `activity.wait` and `activity.file` for progress,
 `check_error` for the outcome of a destination check. A nonempty
 `check_blocked` gives the reason a check cannot start. Connection checks work when the SD card is absent or in use by USB.
 File transfers require local access to the card.
+
+When `activity.wait` is nonempty and differs from `working`, the sync
+is waiting at the indicated phase. For example, `foreground` means another
+operation has priority, `not_idle` means AirSense must return to standby,
+and `offline` means WiFi is disconnected.
 
 Use `POST /api/export/{destination}` with no body. The destination is
 `smb`, `nfs`, `sleephq`, `aerivue` or `breathingroom`.

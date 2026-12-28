@@ -141,20 +141,18 @@ struct Conditions {
     }
 
     const char *blocked(bool configured, bool network_only = false) const {
-        if (!network_only && !local) return "usb_storage_active";
-        if (!network_only && !mounted) return "sd_unavailable";
+        if (!network_only) {
+            if (const auto *reason = storage_blocked()) return reason;
+        }
         if (!configured) return "not_configured";
         if (!standby) return "not_idle";
-        if (tasks.foreground(false)) return "busy";
+        if (tasks.foreground(false)) return "foreground";
         return online ? nullptr : "offline";
     }
 
     const char *wait(bool network_only, const char *operation = nullptr, bool backoff = false) const {
-        if (!standby) return "standby";
-        if (!network_only && !local) return "usb";
-        if (tasks.foreground(false)) return "foreground";
+        if (const auto *reason = blocked(true, network_only)) return reason;
         if (operation) return operation;
-        if (!online) return "network";
         if (backoff) return "retry_backoff";
         return !network_only && readers ? "sd_reader_wait" : nullptr;
     }

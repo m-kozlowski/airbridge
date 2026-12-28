@@ -86,7 +86,7 @@ void note_export_progress(ExportProgress &progress, const char *phase,
     using Event = aircannect::JobProgressWatch::Event;
     if (event == Event::None) return;
     Log::logf(log_category(progress.engine), event == Event::Resumed ? LOG_INFO : LOG_WARN,
-        "Sync %s task=%lu phase=%.20s wait=%.16s idle=%lus tries=%lu\n",
+        "Sync %s task=%lu phase=%.20s wait=%.23s idle=%lus tries=%lu\n",
         event == Event::Resumed ? "resumed" : "stalled",
         (unsigned long)progress.queued_ms,
         phase, reason, (unsigned long)(progress.watch.notice_ms() / 1000),
@@ -142,8 +142,11 @@ static void check_waiting_exports(const TaskCoordination::Conditions &conditions
             progress.active = false;
             continue;
         }
-        const bool backoff = !engine.schedule.server_ready(progress.config_revision, millis());
+        const auto now = millis();
+        const bool backoff = !engine.schedule.server_ready(progress.config_revision, now);
         const char *wait = conditions.wait(progress.network_only, nullptr, backoff);
+        const auto &slot = transfers[size_t(progress.engine)];
+        if (!wait && slot.pending) wait = coordinator.start_blocked(slot.request, conditions, now);
         note_export_progress(progress, "admission", wait ? wait : "export_queue", wait != nullptr);
     }
 }
@@ -157,16 +160,18 @@ void check_export_progress(RunContext &run, const char *wait_reason,
     // a reader. A loss of Wi-Fi cannot explain a stalled local operation.
     if (io_event) conditions.readers = *io_event == SdStorage::IoEvent::WaitingForReader;
     if (io_event && *io_event == SdStorage::IoEvent::Waiting) conditions.online = true;
+    const auto *blocked = run.storage_yielded && run.request
+        ? coordinator.resume_blocked(*run.request, conditions, millis()) : nullptr;
     // The address can change while the station remains online.
     if (!wait_reason && run.network_only && run.storage_yielded)
         wait_reason = run.yield_phase ? run.yield_phase : "export_queue";
-    const auto *reason = conditions.wait(run.network_only, wait_reason);
+    const auto *reason = blocked ? blocked : conditions.wait(run.network_only, wait_reason);
     aircannect::JobProgressPoint point;
     const auto *source = run.transfer_progress;
     if (source) point = {run.progress_step + source->checkpoint_step, source->checkpoint_units};
     note_export_progress(*run.progress, source && source->phase ? source->phase : run.progress->phase,
         reason ? reason : run.storage_yielded ? "storage_busy" : "working",
-        conditions.wait(run.network_only) != nullptr, source ? &point : nullptr,
+        blocked || conditions.wait(run.network_only), source ? &point : nullptr,
         source ? source->file : nullptr);
 }
 
@@ -285,9 +290,11 @@ bool run_aborted(void *context) {
         const auto state = TaskCoordination::conditions();
         const bool changed = !state.online || state.network_generation != run->network_generation;
         const bool interruptible = !network_request || run->transfer_progress->lookup;
-        if (changed || (interruptible && !coordinator.can_continue(*run->request, state, millis()))) {
+        const char *wait = changed ? state.wait(run->network_only, "network") :
+            interruptible ? coordinator.resume_blocked(*run->request, state, millis()) : nullptr;
+        if (wait) {
             run->storage_yielded = true;
-            run->yield_phase = changed ? "network" : "foreground";
+            run->yield_phase = wait;
         }
     }
     if (!run->storage_yielded && !run->network_only && !run->off_card && !network_request &&
@@ -346,7 +353,7 @@ static bool resume_export_storage(const Request *request, RunContext &run, bool 
     // this transfer. A routine SD handoff must preserve its writer.
     if (current() && (run.off_card || !request ||
         (committing && !TaskCoordination::runtime.activity().foreground(false)) ||
-        coordinator.can_continue(*request, TaskCoordination::conditions(), millis()))) {
+        !coordinator.resume_blocked(*request, TaskCoordination::conditions(), millis()))) {
         check_export_progress(run);
         if (!storage.valid() && !storage.begin()) {
             run.awaiting_sd = true;
@@ -1816,7 +1823,7 @@ struct Dispatcher {
         // A voluntary SD handoff is part of the same walk. Foreground
         // work or a higher priority destination ends the quiet interval.
         if (slot.request.kind == RequestKind::Maintenance &&
-            (wait || !coordinator.can_continue(slot.request, TaskCoordination::conditions(), millis())) &&
+            (wait || coordinator.resume_blocked(slot.request, TaskCoordination::conditions(), millis())) &&
             (!slot.cursor || !slot.cursor->durable_state_pending())) return discard(slot);
         const bool deferred = slot.cursor->deferred();
         slot.paused_at = millis();
@@ -1858,9 +1865,10 @@ struct Dispatcher {
         return false;
     }
 
-    bool can_run(const TransferSlot &slot, const TaskCoordination::Conditions &state, uint32_t &wait_ms) const {
-        return slot.cursor ? coordinator.can_continue(slot.request, state, millis(), &wait_ms)
-                           : coordinator.can_start(slot.request, state, millis(), &wait_ms);
+    const char *blocked(const TransferSlot &slot, const TaskCoordination::Conditions &state,
+                        uint32_t &wait_ms) const {
+        return slot.cursor ? coordinator.resume_blocked(slot.request, state, millis(), &wait_ms)
+                           : coordinator.start_blocked(slot.request, state, millis(), &wait_ms);
     }
 
     // Re-evaluate the grants after SD answers. A denied ticket stays in
@@ -1905,7 +1913,7 @@ struct Dispatcher {
             }
         }
         const auto admitted = TaskCoordination::conditions();
-        if (!current(slot) || !can_run(slot, admitted, wait_ms)) {
+        if (!current(slot) || blocked(slot, admitted, wait_ms)) {
             if (!run.network_only) storage.end();
             return Grant::None;
         }
@@ -1964,12 +1972,10 @@ struct Dispatcher {
             run.reply_ready = true;
         } else if (slot.cursor && !slot.cursor->durable_state_pending()) {
             const auto state = TaskCoordination::conditions();
-            if (run.network_generation != state.network_generation) return park(slot, "network");
-            if (!coordinator.can_continue(slot.request, state, millis())) {
-                const auto *reason = state.wait(run.network_only,
-                    state.tasks.reports.foreground_pending ? "foreground" : nullptr);
-                return park(slot, reason ? reason : "queued");
-            }
+            if (run.network_generation != state.network_generation)
+                return park(slot, state.wait(run.network_only, "network"));
+            if (const auto *reason = coordinator.resume_blocked(slot.request, state, millis()))
+                return park(slot, reason);
         }
         const auto result = adapter.run(slot);
         run.reply_ready = false;
@@ -2092,17 +2098,17 @@ struct Dispatcher {
                                  request.engine, request.shares_turn())) continue;
             const auto &policy = engine_adapter(request.engine)->schedule;
             if (!policy.server_ready(request.config_revision, millis(), &wait_ms)) continue;
-            bool ready = can_run(slot, state, wait_ms);
+            const char *reason = blocked(slot, state, wait_ms);
             if (!active && request.action == Action::Check && request.kind == RequestKind::Manual)
-                ready = !state.tasks.foreground(false);
-            if (!active && !ready && (request.kind == RequestKind::Maintenance ||
+                reason = state.tasks.foreground(false) ? "foreground" : nullptr;
+            if (!active && reason && (request.kind == RequestKind::Maintenance ||
                 (!slot.cursor && (request.kind == RequestKind::IdleBackfill || request.kind == RequestKind::Startup)))) {
                 return &slot;
             }
             choice.pending = true;
-            if (!ready && slot.cursor) slot.cursor->release_buffers();
+            if (reason && slot.cursor) slot.cursor->release_buffers();
             if (slot.cursor && slot.cursor->deferred()) {
-                if (!ready || state.tasks.updating) slot.cursor->release_transport();
+                if (reason || state.tasks.updating) slot.cursor->release_transport();
                 if (slot.cursor->wait_for_count && coordinator.backfill[size_t(request.engine)].recount)
                     continue;
                 const uint32_t elapsed = millis() - slot.paused_at;
@@ -2111,7 +2117,13 @@ struct Dispatcher {
                     continue;
                 }
             }
-            if (!ready) continue;
+            if (reason) {
+                // A report may outlast the other transfer that first took our turn.
+                auto *progress = slot.context.progress;
+                if (progress && strcmp(progress->reason, reason))
+                    note_export_progress(*progress, progress->phase, reason, true);
+                continue;
+            }
             // Preparing a report may submit work. Release the old grants first.
             if (!active && request.kind == RequestKind::PostTherapy) {
                 const auto *prefix = request.entry.file_prefix;
@@ -2181,7 +2193,7 @@ struct Dispatcher {
         choice.off_card = returning != Engine::Count;
         const auto &state = choice.state;
         if (history_owner != Engine::Count &&
-            can_run(transfers[size_t(history_owner)], state, wait_ms)) {
+            !blocked(transfers[size_t(history_owner)], state, wait_ms)) {
             choice.owner = history_owner;
             choice.rotate = checked - history_started >= History::SliceMs;
         }
@@ -2630,11 +2642,12 @@ uint32_t revision() {
 }
 
 PublicationStamp publication_stamp() {
+    const auto state = TaskCoordination::runtime.snapshot().state;
     PublicationStamp stamp{revision(), EdfCatalog::revision(),
         SdStorage::files_revision(SdStorage::FileScope::Export), WiFiSetup::station().generation,
-        {}, Arbiter::get_state(), AirSenseState::rop(), SdStorage::mounted(), SdStorage::local_access_allowed(),
+        {}, Arbiter::get_state(), AirSenseState::rop(), state.mounted, state.local, state.media_lost,
         __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE),
-        TaskCoordination::runtime.activity().foreground(false)};
+        state.tasks.foreground(false)};
     for (const auto &engine : engines)
         stamp.config[size_t(engine.id)] = Config::revision(engine.section) + Config::selection_revision(engine.section);
     return stamp;

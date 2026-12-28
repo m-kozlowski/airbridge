@@ -6662,6 +6662,16 @@ let exportsFresh = false;
 const syncRequests = new Set();
 const syncRequestErrors = new Map();
 
+const syncWaitLabels = {
+  offline:'sync.waitingWifi', network:'sync.waitingWifi', not_idle:'sync.waitingStandby',
+  usb_storage_active:'sync.waitingUsb', sd_unavailable:'error.sd_unavailable', unavailable:'sync.unavailable',
+  queued:'sync.state.pending', export_queue:'sync.waitingExport', foreground:'error.foreground',
+  storage_busy:'sync.waitingStorage', sd_write_wait:'sync.waitingStorage',
+  sd_io_wait:'sync.waitingStorage', sd_reader_wait:'sync.waitingDownload',
+  firmware:'sync.waitingFirmware', backlog:'sync.waitingBacklog', retry_backoff:'sync.waitingRetry',
+  rate_limit:'sync.waitingLimit', import_status:'sync.processing'
+};
+
 function syncCardStatus(id, state, fresh, requestError) {
   const syncError = requestError?.check ? null : requestError?.error ?? requestError;
   const errors = [syncError, state.error,
@@ -6679,18 +6689,13 @@ function syncCardStatus(id, state, fresh, requestError) {
   if (state.state === 'unsupported') return result('sync.state.unsupported');
   if (state.state === 'error' || state.error || state.backlog_state === 'error')
     return result('sync.failed', 'error');
-  const waits = {offline:'sync.waitingWifi', not_idle:'sync.waitingStandby',
-    usb_storage_active:'sync.waitingUsb', sd_unavailable:'error.sd_unavailable', unavailable:'sync.unavailable'};
-  if (waits[state.sync_blocked]) return result(waits[state.sync_blocked]);
+  if (Object.hasOwn(syncWaitLabels, state.sync_blocked)) return result(syncWaitLabels[state.sync_blocked]);
   if (['working','pending'].includes(state.state)) {
     const activity = state.activity || {};
-    const waiting = {queued:'sync.state.pending', export_queue:'sync.waitingExport',
-      storage_busy:'sync.waitingStorage', sd_write_wait:'sync.waitingStorage',
-      sd_io_wait:'sync.waitingStorage', sd_reader_wait:'sync.waitingDownload',
-      network:'sync.waitingWifi', standby:'sync.waitingStandby', usb:'sync.waitingUsb',
-      retry_backoff:'sync.waitingRetry', rate_limit:'sync.waitingLimit',
-      import_status:'sync.processing'};
-    if (waiting[activity.wait]) return result(waiting[activity.wait], '', {}, activity.file || '');
+    if (activity.wait && activity.wait !== 'working') {
+      const label = Object.hasOwn(syncWaitLabels, activity.wait) ? syncWaitLabels[activity.wait] : 'sync.state.pending';
+      return result(label, '', {}, activity.file || '');
+    }
     if (state.state === 'working') {
       const phase = 'sync.phase.' + activity.phase;
       return result(Object.hasOwn(UI_CATALOGS.en, phase) ? phase : 'sync.state.working',

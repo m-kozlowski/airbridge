@@ -144,13 +144,13 @@ struct PublicationStamp {
     uint32_t exports, catalog, files, network;
     std::array<uint32_t, unsigned(Engine::Count)> config;
     int system, rop;
-    bool mounted, local, backlog_pending, foreground;
+    bool mounted, local, media_lost, backlog_pending, foreground;
 
     bool operator==(const PublicationStamp &other) const {
         return exports == other.exports && config == other.config &&
             catalog == other.catalog && files == other.files &&
             network == other.network && system == other.system && rop == other.rop &&
-            mounted == other.mounted && local == other.local &&
+            mounted == other.mounted && local == other.local && media_lost == other.media_lost &&
             backlog_pending == other.backlog_pending &&
             foreground == other.foreground;
     }
