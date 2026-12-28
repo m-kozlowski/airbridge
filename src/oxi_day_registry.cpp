@@ -607,23 +607,24 @@ V6::DayReader::Lookup ReportDay::read(const Session &sd, const V6::DayReader::Mo
     return restore_block(row, row.stride ? &b : nullptr, out) ? Lookup::Found : Lookup::Error;
 }
 
-bool ExportCatalog::ensure_pages() {
-    if (pages_) return true;
-    auto *memory = aircannect::Memory::alloc_large(sizeof(Pages), false);
+bool ExportCatalog::ensure_page(PagePtr &page) {
+    if (page) return true;
+    auto *memory = aircannect::Memory::alloc_large(sizeof(V6::Page), false);
     if (!memory) return false;
-    pages_.reset(new (memory) Pages);
+    page.reset(new (memory) V6::Page);
     return true;
 }
 
 void ExportCatalog::release_pages(V6::UtcIndex::Cursor &cursor) {
-    pages_.reset();
+    path_page_.reset();
+    utc_page_.reset();
     cached_path_ = false;
     cursor.reload = true;
 }
 
 bool ExportCatalog::open(const Session &sd, Identity expected) {
     using namespace V6;
-    if (!expected.id || !expected.sequence || !ensure_pages()) return false;
+    if (!expected.id || !expected.sequence || !ensure_page(path_page_)) return false;
     archive_ = expected;
     cached_path_ = false;
     binding_key_ = 0;
@@ -632,9 +633,9 @@ bool ExportCatalog::open(const Session &sd, Identity expected) {
         if (!with_file(fs, PageSeal, O_RDONLY, [&](int fd) { return read_seals(fd, now, older) == Open::Ready; }) ||
             now.archive != expected.id || now.root.generation != expected.sequence || now.epoch != card_epoch()) return false;
         return with_file(fs, PageRoot, O_RDONLY, [&](int fd) {
-            return read_root(fd, now, pages_->path) && pages_->path.get(offsetof(Root, paths), &paths_, sizeof(paths_)) &&
-                   pages_->path.get(offsetof(Root, utc), &utc_, sizeof(utc_)) &&
-                   pages_->path.get(offsetof(Root, bindings), &bindings_, sizeof(bindings_)) &&
+            return read_root(fd, now, *path_page_) && path_page_->get(offsetof(Root, paths), &paths_, sizeof(paths_)) &&
+                   path_page_->get(offsetof(Root, utc), &utc_, sizeof(utc_)) &&
+                   path_page_->get(offsetof(Root, bindings), &bindings_, sizeof(bindings_)) &&
                    paths_.generation <= expected.sequence && utc_.generation <= expected.sequence &&
                    bindings_.generation <= expected.sequence && bool(paths_.generation) == bool(utc_.generation);
         });
@@ -648,7 +649,7 @@ bool ExportCatalog::resolve(fs::FS &fs, const V6::Interval &v, Original &out) {
         v.filename[sizeof(v.filename)-1] || live != !v.binding) return false;
     if (v.binding && v.binding != binding_key_) {
         cached_path_ = false;
-        if (!read_binding(bindings_, v.binding, pages_->path, binding_, [&](V6::Ref ref, V6::Page &page) {
+        if (!read_binding(bindings_, v.binding, *path_page_, binding_, [&](V6::Ref ref, V6::Page &page) {
             return load_binding(fs, ref, page);
         })) return false;
         binding_key_ = v.binding;
@@ -663,13 +664,13 @@ ExportCatalog::Lookup ExportCatalog::after(const Session &sd, V6::RecordingRow &
     if (!paths_.generation) return Lookup::Missing;
     if (through_source && key.folder_date < first && !strcmp(key.source, through_source))
         return Lookup::Missing;
-    if (!ensure_pages()) return Lookup::Error;
+    if (!ensure_page(path_page_)) return Lookup::Error;
     Lookup result = Lookup::Error;
     const bool ok = sd.run([&](fs::FS &fs) {
         return with_file(fs, PagePaths, O_RDONLY, [&](int fd) {
             auto row = key;
             auto seek = [&](bool earlier) {
-                result = V6::RecordingIndex::adjacent(fd, paths_, row, earlier, pages_->path, cached_path_);
+                result = V6::RecordingIndex::adjacent(fd, paths_, row, earlier, *path_page_, cached_path_);
                 return result == Lookup::Found;
             };
             bool found = false;
@@ -704,14 +705,14 @@ ExportCatalog::Lookup ExportCatalog::after(const Session &sd, V6::RecordingRow &
             return resolve(fs, V6::Interval::from(row), out);
         });
     });
-    if (!ok) ReportOximetry::index_damaged(archive_,pages_->path.invalid);
+    if (!ok) ReportOximetry::index_damaged(archive_,path_page_->invalid);
     return ok ? result : Lookup::Error;
 }
 
 ExportCatalog::Lookup ExportCatalog::in_day(const Session &sd, const OxiExport::Day &day,
                                             V6::RecordingRow &key, Original &out) {
     if (!paths_.generation) return Lookup::Missing;
-    if (!ensure_pages()) return Lookup::Error;
+    if (!ensure_page(path_page_)) return Lookup::Error;
     if (strcmp(key.source,day.source) || key.folder_date!=day.date) {
         key={}; strcpy(key.source,day.source); key.folder_date=day.date; cached_path_=false;
     }
@@ -719,30 +720,30 @@ ExportCatalog::Lookup ExportCatalog::in_day(const Session &sd, const OxiExport::
     const bool ok=sd.run([&](fs::FS &fs) {
         return with_file(fs,PagePaths,O_RDONLY,[&](int fd) {
             auto row=key;
-            result=V6::RecordingIndex::adjacent(fd,paths_,row,false,pages_->path,cached_path_);
+            result=V6::RecordingIndex::adjacent(fd,paths_,row,false,*path_page_,cached_path_);
             if (result!=Lookup::Found) return result==Lookup::Missing;
             if (strcmp(row.source,day.source) || row.folder_date!=day.date) { result=Lookup::Missing; return true; }
             key=row;
             return resolve(fs,V6::Interval::from(row),out);
         });
     });
-    if (!ok) ReportOximetry::index_damaged(archive_,pages_->path.invalid);
+    if (!ok) ReportOximetry::index_damaged(archive_,path_page_->invalid);
     return ok ? result : Lookup::Error;
 }
 
 ExportCatalog::Lookup ExportCatalog::overlap(const Session &sd, V6::UtcIndex::Cursor &cursor,
                                             int64_t from, int64_t to, Original &out, uint32_t &token) {
     if (!utc_.generation) return Lookup::Missing;
-    if (!ensure_pages()) return Lookup::Error;
+    if (!ensure_page(path_page_) || !ensure_page(utc_page_)) return Lookup::Error;
     Lookup result = Lookup::Error;
     const bool ok = sd.run([&](fs::FS &fs) {
         V6::Interval v;
-        result = next_interval(fs,utc_,from,to,cursor,pages_->utc,v);
+        result = next_interval(fs,utc_,from,to,cursor,*utc_page_,v);
         if (result != Lookup::Found) return result == Lookup::Missing;
         token = v.token;
         return resolve(fs,v,out);
     });
-    if (!ok) ReportOximetry::index_damaged(archive_,pages_->utc.invalid != V6::Kind{} ? pages_->utc.invalid : pages_->path.invalid);
+    if (!ok) ReportOximetry::index_damaged(archive_,utc_page_->invalid != V6::Kind{} ? utc_page_->invalid : path_page_->invalid);
     return ok ? result : Lookup::Error;
 }
 

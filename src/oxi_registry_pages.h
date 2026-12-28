@@ -73,6 +73,13 @@ struct RecordingRow {
     uint8_t content_crc_le[4], crc_valid;
     bool same_content(const RecordingRow &b) const;
 };
+struct PathKey {
+    uint32_t folder_date;
+    char source[33], filename[41];
+    uint8_t reserved[2];
+    void restore(RecordingRow &row) const;
+};
+PathKey path_key(const RecordingRow &row);
 struct MonthEntry {
     Ref month;
     uint32_t occupied_days;
@@ -219,17 +226,29 @@ class UtcIndex {
 public:
     using Lookup = RecordingIndex::Lookup;
     static constexpr unsigned Levels = 7;
-    struct Cursor {
+    struct Position {
         int64_t previous_end = INT64_MIN, next_start = INT64_MAX;
+        Ref page{}, root{};
+    };
+    struct Cursor : Position {
         // Keep the fences within the existing cursor budget by packing the
         // resume slots separately from the page references.
-        Ref page{}, root{}, parents[Levels]{};
+        Ref parents[Levels]{};
         uint8_t slots[Levels]{}, depth = 0, slot = 0;
         bool fresh = true, ended = false, reload = false, leaf = false;
 
         // Start another interval, even after an early match. Set reload
         // if the scratch page was released between calls.
         void restart() { fresh = true; ended = false; }
+        Position saved_leaf() const {
+            if (leaf) return *this;
+            return {};
+        }
+        void resume_leaf(const Position &saved, bool resident) {
+            *this = Cursor{saved};
+            leaf = page.generation != 0;
+            reload = !resident;
+        }
     };
     static_assert(sizeof(Cursor) <= 112);
     struct Reader {

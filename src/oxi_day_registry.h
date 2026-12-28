@@ -107,8 +107,11 @@ private:
 class ExportCatalog {
 public:
     using Lookup = V6::RecordingIndex::Lookup;
+    struct FreePage { void operator()(V6::Page *p) const { aircannect::Memory::free(p); } };
+    using PagePtr = std::unique_ptr<V6::Page, FreePage>;
     bool open(const SdStorage::Session &sd, ReportOximetry::Identity expected);
     void release_pages(V6::UtcIndex::Cursor &cursor);
+    void swap_utc_page(PagePtr &page) { utc_page_.swap(page); }
     // Resume with the last returned original. Order matches the export
     // receipts: source ascending, folder date descending, filename ascending.
     // Stop before crossing a source that still has older dates to visit.
@@ -119,10 +122,9 @@ public:
     Lookup overlap(const SdStorage::Session &sd, V6::UtcIndex::Cursor &cursor, int64_t from, int64_t to,
                    ReportOximetry::Original &out, uint32_t &token);
 private:
-    struct Pages { V6::Page path, utc; };
-    bool ensure_pages();
+    static bool ensure_page(PagePtr &page);
     bool resolve(fs::FS &fs, const V6::Interval &interval, ReportOximetry::Original &out);
-    std::unique_ptr<Pages, decltype(&aircannect::Memory::free)> pages_{nullptr, aircannect::Memory::free};
+    PagePtr path_page_, utc_page_;
     V6::Ref paths_{}, utc_{}, bindings_{};
     ReportOximetry::Identity archive_{};
     DeviceBinding binding_{};

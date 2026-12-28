@@ -14,24 +14,32 @@ enum class VisitResult { Confirmed, Rejected, Staged, Deferred, Error };
 // SD lease or receipt batch across a status wait.
 struct CatalogWork;
 struct Cursor {
-    struct Free { void operator()(CatalogWork *) const; };
-    std::unique_ptr<CatalogWork, Free> local;
-    OxiDayRegistry::V6::RecordingRow before{};
     using Checkpoint = OxiExport::Progress::Checkpoint;
-    std::unique_ptr<Checkpoint, decltype(&aircannect::Memory::free)> checkpoint{nullptr, aircannect::Memory::free};
+    struct Free {
+        void operator()(CatalogWork *) const;
+        void operator()(Checkpoint *) const;
+    };
+    std::unique_ptr<CatalogWork, Free> local;
+    std::unique_ptr<Checkpoint, Free> checkpoint;
+    OxiDayRegistry::V6::PathKey before{};
+    OxiDayRegistry::V6::UtcIndex::Position utc{};
     unsigned overlap = 0;
     bool checked = false, reserved = false, counterpart = false, remember = false;
     bool visiting = false, staging = false;
     uint64_t archive = 0;
-    uint32_t version = 0, files = 0, generation = 0;
+    uint32_t version = 0, files = 0, generation = 0, mount = 0, sequence = 0;
     unsigned date_index = 0;
     bool complete = true, full = false, restored = false;
     bool counting = false;
     char account[sizeof("/airbridge/xxx_00000000")]{};
 
-    // Keep the position but release the archive pages while a peer runs.
+    // Drop local scratch pages while a peer runs. A network wait may
+    // already have handed its last UTC leaf to the worker.
     void park();
 };
+
+// The export worker gives the shared upload page back before counting.
+void release_utc_page();
 
 // These views are valid only during the visit. The stamp and size cover
 // the whole original, even for a service that starts at the CSV columns.

@@ -8,6 +8,7 @@
 #include "export_import.h"
 #include "export_share.h"
 #include "export_sleephq.h"
+#include "oxi_export_plan.h"
 
 // Include only in the worker translation unit. Protocols depend on the
 // worker contract in export_backend.h, never on this list or each other.
@@ -213,6 +214,7 @@ static void discard_inventory() {
 }
 
 static Step refresh_backlog(LocalBudget &budget) {
+    OxiExport::Plan::release_utc_page();
     InventoryWalk local{};
     auto &walk = inventory ? *inventory : local;
     RunContext run{};

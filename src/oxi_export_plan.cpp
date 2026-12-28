@@ -236,8 +236,22 @@ struct Receipts {
     }
 };
 
+// Only the export worker touches this slot. A checkpoint stays at the
+// same address even if its cursor moves, and releases the page on cancel.
+struct ParkedLeaf {
+    const Cursor::Checkpoint *owner = nullptr;
+    OxiDayRegistry::ExportCatalog::PagePtr page;
+};
+static ParkedLeaf parked;
+
+void release_utc_page() { parked = {}; }
+
+void Cursor::Free::operator()(Checkpoint *p) const {
+    if (parked.owner == p) release_utc_page();
+    aircannect::Memory::free(p);
+}
+
 // Local slices retain the query position, never an SD session.
-// A network pause still saves only the current recording in Cursor.
 struct CatalogWork {
     OxiDayRegistry::ExportCatalog catalog;
     Counted counted;
@@ -258,7 +272,8 @@ struct CatalogWork {
     void checkpoint(Cursor &to, bool upload) const {
         const auto &c = candidate;
         const bool inspected = c.format == Candidate::Format::Done;
-        to.before = *c.source ? before : key;
+        to.before = path_key(*c.source ? before : key);
+        to.utc = utc.saved_leaf();
         to.date_index = *c.source ? before_index : date_index;
         to.complete = complete;
         *to.checkpoint = progress.checkpoint;
@@ -321,6 +336,8 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     using namespace OxiDayRegistry::V6;
     deadline = 0;
     if (pref.empty()) return true;
+    if (parked.owner && (!resume || parked.owner != resume->checkpoint.get())) release_utc_page();
+
     // Only a deferred remote operation needs a copy outside CatalogWork.
     // Reserve it before the first upload can change the remote account.
     if (resume && !count_only && !resume->checkpoint) {
@@ -376,6 +393,13 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
             resume->files == files && resume->generation == progress.generation &&
             resume->checkpoint && resume->checkpoint->policy == policy_key &&
             (progress.full || resume->checkpoint->crc == progress.checkpoint.crc);
+        if (work->restore && resume->utc.page.generation) {
+            // A wait can span several visits without another overlap query.
+            // Keep the position even if a recount took back the page.
+            work->utc.resume_leaf(resume->utc, bool(parked.page));
+            catalog.swap_utc_page(parked.page);
+        }
+        release_utc_page();
     }
     if (progress.view) {
         if (!progress.full) {
@@ -458,7 +482,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         if (!resume->restored) resume->staging = false;
     }
     if (restoring) {
-        key = resume->before;
+        resume->before.restore(key);
         progress.checkpoint = *resume->checkpoint;
         date_index = resume->date_index;
         complete = resume->complete;
@@ -472,6 +496,11 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     const auto take = [&] { return !resume || !budget || budget->take(); };
     const auto save_position = [&](bool upload) {
         work->checkpoint(*resume, upload);
+        if (work->utc.leaf && !work->utc.reload) {
+            catalog.swap_utc_page(parked.page);
+            parked.owner = resume->checkpoint.get();
+            work->utc.reload = true;
+        }
         resume->archive = id.id;
         resume->version = id.version;
         resume->files = files;
@@ -542,7 +571,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                 auto &other = work->peer;
                 auto &token = other.index;
                 // Local handoffs retain the UTC page and its exact position.
-                // A network wait retains just the ordinal and reopens the archive.
+                // A network wait restarts the query and skips checked peers.
                 for (; !visiting; other = {}, work->charged = false) {
                     if (receipts.stopped(stop)) return false;
                     if (!*other.source) {
@@ -634,18 +663,22 @@ bool walk(const SdStorage::Session &sd, const std::string &account, std::string_
     if (resume) {
         // A simulated confirmation or a saved upload belongs to one pass
         // on one account, even when two services use the same CSV policy.
-        if (account != resume->account || count_only != resume->counting) {
+        const auto mount = SdStorage::mount_revision();
+        if (account != resume->account || count_only != resume->counting ||
+            mount != resume->mount || archive.sequence != resume->sequence) {
             *resume = {};
             if (account.size() >= sizeof(resume->account)) return false;
             strcpy(resume->account, account.c_str());
             resume->counting = count_only;
+            resume->mount = mount;
+            resume->sequence = archive.sequence;
         }
         resume->restored = false;
     }
     const auto files = SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
     const auto stale = [&] {
         const auto current = ReportOximetry::export_identity();
-        return current.id != archive.id || current.version != archive.version ||
+        return current.id != archive.id || current.version != archive.version || current.sequence != archive.sequence ||
                files != SdStorage::files_revision(SdStorage::FileScope::OximetryExport);
     };
     const auto interrupted = [&] { return stop() || stale(); };

@@ -322,12 +322,22 @@ bool read_page(int fd, Kind kind, Ref ref, Page &page, bool *invalid) {
     return ok;
 }
 
+PathKey path_key(const RecordingRow &r) {
+    PathKey key{};
+    key.folder_date = r.folder_date;
+    memcpy(key.source, r.source, sizeof(key.source));
+    memcpy(key.filename, r.filename, sizeof(key.filename));
+    return key;
+}
+
+void PathKey::restore(RecordingRow &row) const {
+    row = {};
+    row.folder_date = folder_date;
+    memcpy(row.source, source, sizeof(source));
+    memcpy(row.filename, filename, sizeof(filename));
+}
+
 namespace {
-struct PathKey {
-    uint32_t folder_date;
-    char source[33], filename[41];
-    uint8_t reserved[2];
-};
 struct PathBranch {
     PathKey lower;
     Ref child;
@@ -340,13 +350,6 @@ template<class A, class B> int path_order(const A &a, const B &b) {
     if (int n = strncmp(a.source, b.source, sizeof(a.source))) return n;
     if (a.folder_date != b.folder_date) return a.folder_date < b.folder_date ? -1 : 1;
     return strncmp(a.filename, b.filename, sizeof(a.filename));
-}
-PathKey path_key(const RecordingRow &r) {
-    PathKey key{};
-    key.folder_date = r.folder_date;
-    memcpy(key.source, r.source, sizeof(key.source));
-    memcpy(key.filename, r.filename, sizeof(key.filename));
-    return key;
 }
 const PathKey &path_key(const PathBranch &b) { return b.lower; }
 
