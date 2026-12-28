@@ -27,6 +27,8 @@
 namespace SleepHqSync {
 namespace {
 
+constexpr auto SleepHqLog = log_category(ExportSync::Engine::SleepHq);
+
 using ExportSync::RecordingFiles;
 using aircannect::BackgroundOperationControl;
 using aircannect::BackgroundOperationStop;
@@ -882,10 +884,10 @@ static const char *log_rejection(const SleepHqImportInfo &info) {
     // Keep the rejection text and import ID within the 128-byte log records.
     size_t split = std::min<size_t>(80, length);
     while (split && split < length && (reason[split] & 0xc0) == 0x80) --split;
-    Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] import=%lu failed_reason=%.*s\n",
+    Log::logf(SleepHqLog, LOG_WARN, "import=%lu failed_reason=%.*s\n",
               (unsigned long)info.id, int(split), reason);
     if (length > split)
-        Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] import=%lu continued=%.*s\n",
+        Log::logf(SleepHqLog, LOG_WARN, "import=%lu continued=%.*s\n",
                   (unsigned long)info.id, int(length - split), reason + split);
     return reason;
 }
@@ -1530,7 +1532,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
         return progress.again();
     }
     if (!work.id) {
-        Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Oximetry %s resuming import=%lu phase=check_file files=1\n",
+        Log::logf(SleepHqLog, LOG_INFO, "Oximetry %s resuming import=%lu phase=check_file files=1\n",
                   progress.current_day, (unsigned long)previous.id);
         work.id = previous.id;
         work.phase = Phase::Inventory;
@@ -1992,7 +1994,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             return false;
         }
         if (state.import_id)
-            Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Day %s resuming import=%lu phase=%s files=%u\n",
+            Log::logf(SleepHqLog, LOG_INFO, "Day %s resuming import=%lu phase=%s files=%u\n",
                       day, (unsigned long)state.import_id, state.submitted() ? "process" : "files",
                       unsigned(snapshot.files.count));
         const auto kind = sleephq_classify_import_status(info.status);
@@ -2094,7 +2096,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             state.import_id = month_.id;
             work.shared_roots = true;
         } else if (!state.import_id) {
-            Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] Day %s creating import reason=%s%s%s\n",
+            Log::logf(SleepHqLog, LOG_DEBUG, "Day %s creating import reason=%s%s%s\n",
                       day, reason, filename ? " file=" : "", filename ? filename : "");
         }
         work.advance(complete ? Phase::Confirm : Phase::Destination);
@@ -2298,7 +2300,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         if (!verify_source(source, operation, error, error_size)) return false;
         if (work.grouping) {
             if (!work.stage(month_, error, error_size)) return false;
-            Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] Day %s staged import=%lu uploaded=%u attached=%u present=%u\n",
+            Log::logf(SleepHqLog, LOG_DEBUG, "Day %s staged import=%lu uploaded=%u attached=%u present=%u\n",
                       day, (unsigned long)state.import_id, progress.files_uploaded - work.uploaded_before,
                       progress.files_attached - work.attached_before, progress.files_skipped - work.present_before);
             return true;
@@ -2406,11 +2408,11 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     }
     if (changes) changes->day_confirmed = true;
     if (closing)
-        Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Day %s synchronized sessions=%lu import=%lu\n",
+        Log::logf(SleepHqLog, LOG_INFO, "Day %s synchronized sessions=%lu import=%lu\n",
                   day, (unsigned long)snapshot.count, (unsigned long)state.import_id);
     else
-        Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[SLEEPHQ] Day %s synchronized sessions=%lu import=%lu uploaded=%u attached=%u present=%u\n",
+        Log::logf(SleepHqLog, LOG_INFO,
+                  "Day %s synchronized sessions=%lu import=%lu uploaded=%u attached=%u present=%u\n",
                   day, (unsigned long)snapshot.count, (unsigned long)state.import_id,
                   progress.files_uploaded - work.uploaded_before, progress.files_attached - work.attached_before,
                   progress.files_skipped - work.present_before);

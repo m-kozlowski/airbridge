@@ -11,7 +11,7 @@
 
 namespace aircannect {
 
-void log_remote_field(log_level_t level, const char *tag, const char *key, const char *value) {
+void log_remote_field(log_level_t level, log_cat_t category, const char *key, const char *value) {
     // Leave room for the prefix, continuation sign, newline and terminator.
     if (!value) return;
     const char *end = value + strlen(value);
@@ -19,7 +19,7 @@ void log_remote_field(log_level_t level, const char *tag, const char *key, const
         const char *next = end - p > 104 ? p + 104 : end;
         while (next > p && (static_cast<unsigned char>(*next) & 0xc0) == 0x80) --next;
         if (next == p) next = p + 104; // Malformed input from the server.
-        Log::logf(CAT_EXPORT, level, "[%s] %s%s=%.*s\n", tag, key, p == value ? "" : "+",
+        Log::logf(category, level, "%s%s=%.*s\n", key, p == value ? "" : "+",
                   int(next - p), p);
         p = next;
     }
@@ -44,7 +44,7 @@ void StorageRemoteHost::reset() {
     address_[0] = '\0';
 }
 
-StorageRemoteResult StorageRemoteHost::step(const char *tag, const char *host,
+StorageRemoteResult StorageRemoteHost::step(log_cat_t category, const char *host,
                                             char *error, size_t size) {
     using Result = StorageRemoteResult;
     if (address_[0]) return Result::Ready;
@@ -55,7 +55,7 @@ StorageRemoteResult StorageRemoteHost::step(const char *tag, const char *host,
             return Result::Error;
         }
         started_ms_ = millis();
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] resolving host=%s\n", tag, host);
+        Log::logf(category, LOG_DEBUG, "resolving host=%s\n", host);
         auto complete = [](const char *, const ip_addr_t *ip, void *arg) {
             auto *lookup = static_cast<Lookup *>(arg);
             if (ip) lookup->address = *ip;
@@ -90,8 +90,8 @@ StorageRemoteResult StorageRemoteHost::step(const char *tag, const char *host,
         if (error && size) snprintf(error, size, "dns_lookup_failed:%d", rc);
         return Result::Error;
     }
-    Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] resolved address=%s ms=%lu\n",
-              tag, address_, (unsigned long)(millis() - started_ms_));
+    Log::logf(category, LOG_DEBUG, "resolved address=%s ms=%lu\n",
+              address_, (unsigned long)(millis() - started_ms_));
     return Result::Ready;
 }
 

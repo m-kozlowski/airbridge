@@ -25,7 +25,7 @@ struct BreathingRoomStatus {
 
 class BreathingRoomClient final : public CloudImportClient {
 public:
-    BreathingRoomClient() : CloudImportClient("breathingroom.io", "BR", "Breathing-Room-Version", "2026-09-28") {}
+    BreathingRoomClient() : CloudImportClient("breathingroom.io", ExportSync::Engine::BreathingRoom, "Breathing-Room-Version", "2026-09-28") {}
 
     bool check_account(const char *token, ExportAccount &account,
                        const BackgroundOperationControl *operation = nullptr) override;

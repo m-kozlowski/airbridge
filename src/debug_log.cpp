@@ -2,6 +2,9 @@
 #include "memory_manager.h"
 #include "build_info.h"
 #include "board.h"
+#if AB_STORAGE_HAS_SDCARD
+#include "export_log.h"
+#endif
 #include "wifi_setup.h"
 #include "usb_storage.h"
 #include <esp_system.h>
@@ -145,11 +148,18 @@ void Log::boot() {
     xSemaphoreGive(log_mutex);
 }
 
+static log_cat_t group(log_cat_t cat) {
+    return cat >= CAT_COUNT ? CAT_EXPORT : cat;
+}
+
 static size_t format_record(const SyslogRecord &record, char *line, size_t capacity) {
-    return snprintf(line, capacity, "[%s][%s]%s%s",
-        Log::level_name((log_level_t)record.level),
-        Log::cat_name((log_cat_t)record.cat),
-        record.text[0] == '[' ? "" : " ", record.text);
+    const auto cat = log_cat_t(record.cat);
+    const auto *level = Log::level_name(log_level_t(record.level));
+    const auto *name = Log::cat_name(cat);
+    if (group(cat) != cat)
+        return snprintf(line, capacity, "[%s][%s][%s] %s", level, Log::cat_name(group(cat)), name, record.text);
+    return snprintf(line, capacity, "[%s][%s]%s%s", level, name,
+                    record.text[0] == '[' ? "" : " ", record.text);
 }
 
 void Log::poll_local() {
@@ -412,7 +422,7 @@ void Log::poll() {
         char payload[320];
         int len = snprintf(payload, sizeof(payload),
                            "<%u>1 %s %s airbridge - %s - %s", pri, timestamp, hostname,
-                           cat_name((log_cat_t)record.cat), line);
+                           cat_name(group(log_cat_t(record.cat))), line);
 
         int error = 0;
         const char *operation = "socket";
@@ -480,7 +490,7 @@ void Log::set_cat_level(log_cat_t cat, log_level_t lvl) {
 }
 
 log_level_t Log::get_cat_level(log_cat_t cat) {
-    return (cat < CAT_COUNT) ? cat_levels[cat] : LOG_INFO;
+    return cat_levels[group(cat)];
 }
 
 const char *Log::level_name(log_level_t lvl) {
@@ -494,6 +504,10 @@ const char *Log::level_name(log_level_t lvl) {
 }
 
 const char *Log::cat_name(log_cat_t cat) {
+#if AB_STORAGE_HAS_SDCARD
+    const auto index = unsigned(cat) - CAT_COUNT;
+    if (index < unsigned(ExportSync::Engine::Count)) return ExportSync::destination_keys[index].log_tag;
+#endif
     switch (cat) {
         case CAT_GENERAL: return "GENERAL";
         case CAT_OXI:     return "OXI";
@@ -562,7 +576,7 @@ static void log_dispatch(log_cat_t cat, log_level_t lvl,
 }
 
 void Log::logf(log_cat_t cat, log_level_t lvl, const char *fmt, ...) {
-    if (cat < CAT_COUNT && lvl > cat_levels[cat]) return;
+    if (lvl > get_cat_level(cat)) return;
     va_list args;
     va_start(args, fmt);
     log_dispatch(cat, lvl, fmt, args);

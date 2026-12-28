@@ -376,11 +376,11 @@ struct ShareFile {
                     return Step::Failed;
                 }
                 if (strlen(path) <= 84) {
-                    Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] uploaded %s bytes=%llu\n", profile.tag(), path,
+                    Log::logf(profile.category(), LOG_DEBUG, "uploaded %s bytes=%llu\n", path,
                               static_cast<unsigned long long>(source.offset));
                 } else {
-                    aircannect::log_remote_field(LOG_DEBUG, profile.tag(), "uploaded", path);
-                    Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] bytes=%llu\n", profile.tag(), (unsigned long long)source.offset);
+                    aircannect::log_remote_field(LOG_DEBUG, profile.category(), "uploaded", path);
+                    Log::logf(profile.category(), LOG_DEBUG, "bytes=%llu\n", (unsigned long long)source.offset);
                 }
             } else if (!rewrite && match && (!root || root->confirmed) &&
                        (!archive || (run.request && run.request->action == Action::Reconcile))) {
@@ -625,8 +625,8 @@ struct ShareTransfer final : TransferSteps {
         std::unique_ptr<Month, decltype(&heap_caps_free)> months{nullptr, heap_caps_free};
         uint32_t capacity, count = 0, next = 0, sessions = 0;
 
-        const char *tag;
-        DayLog(uint32_t entries, const char *label) : capacity(std::min(entries, MaxMonths)), tag(label) {}
+        log_cat_t category;
+        DayLog(uint32_t entries, log_cat_t log) : capacity(std::min(entries, MaxMonths)), category(log) {}
 
         Month *month(const char *date) {
             auto *rows = months.get();
@@ -659,7 +659,7 @@ struct ShareTransfer final : TransferSteps {
             if (m) {
                 (ready ? m->confirmed : m->incomplete) |= 1u << (day - 1);
             } else if (ready) {
-                Log::logf(CAT_EXPORT, LOG_INFO, "[%s] DATALOG session complete day=%s session=%s\n", tag,
+                Log::logf(category, LOG_INFO, "DATALOG session complete day=%s session=%s\n",
                           date, row.file_prefix);
             }
         }
@@ -678,13 +678,13 @@ struct ShareTransfer final : TransferSteps {
                 if (!now.ready || now.generation != generation) break;
                 const unsigned day = 32 - __builtin_clz(complete);
                 m.confirmed &= ~(1u << (day - 1));
-                Log::logf(CAT_EXPORT, LOG_INFO, "[%s] DATALOG day complete day=%.6s%02u\n", tag, m.key, day);
+                Log::logf(category, LOG_INFO, "DATALOG day complete day=%.6s%02u\n", m.key, day);
                 return true;
             }
             months.reset();
             return false;
         }
-    } days{single ? 0u : catalog.entries, profile.tag()};
+    } days{single ? 0u : catalog.entries, profile.category()};
 
     ~ShareTransfer() override { release_transport(); }
 
@@ -849,12 +849,12 @@ struct ShareTransfer final : TransferSteps {
     void log_partial(uint32_t elapsed, bool interrupted) const override {
         const auto level = interrupted ? LOG_INFO : LOG_ERROR;
         const auto &status = profile.state.status;
-        Log::logf(CAT_EXPORT, level, "[%s] phase=%s elapsed=%lums seen=%u\n", profile.tag(),
+        Log::logf(profile.category(), level, "phase=%s elapsed=%lums seen=%u\n",
                   status.activity.phase, (unsigned long)elapsed, status.files_seen);
-        aircannect::log_remote_field(level, profile.tag(), "local", status.activity.file);
+        aircannect::log_remote_field(level, profile.category(), "local", status.activity.file);
         if (!interrupted && file.phase != ShareFile::Phase::Inspect)
-            aircannect::log_remote_field(level, profile.tag(), "remote", file.remote);
-        Log::logf(CAT_EXPORT, level, "[%s] Partial sessions=%u uploaded=%u skipped=%u bytes=%llu\n", profile.tag(),
+            aircannect::log_remote_field(level, profile.category(), "remote", file.remote);
+        Log::logf(profile.category(), level, "Partial sessions=%u uploaded=%u skipped=%u bytes=%llu\n",
                   days.sessions, status.files_uploaded, status.files_skipped,
                   (unsigned long long)status.bytes_uploaded);
     }
@@ -1006,7 +1006,7 @@ bool ShareInventory::configure() {
     account = endpoint_hash(config);
     if (!recordings_ready || !config.daily_verify) profile.state.verification = {};
     else if (!verification_stamp(profile.state.verification, config, total.config_revision))
-        Log::logf(CAT_EXPORT, LOG_WARN, "[%s] Could not read last verification time\n", profile.tag());
+        Log::logf(profile.category(), LOG_WARN, "Could not read last verification time\n");
     return true;
 }
 

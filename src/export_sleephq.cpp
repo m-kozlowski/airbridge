@@ -155,13 +155,13 @@ static void sleephq_failed(const SleepHqProfile &profile, const char *error, con
     set_import_retry(profile.state, delay_ms);
     retry.delay_source = server ? "Retry-After" : wait ? "tls_heap" : delay_ms ? "backoff" : "none";
     const auto level = delay_ms ? LOG_WARN : LOG_ERROR;
-    Log::logf(CAT_EXPORT, level, "[SLEEPHQ] Sync %s: %s\n", retry.deferred ? "deferred" : "failed", error);
-    Log::logf(CAT_EXPORT, level, "[SLEEPHQ] day=%s phase=%s import=%lu retry=%lus source=%s attempt=%u\n",
+    Log::logf(log_category(profile.id), level, "Sync %s: %s\n", retry.deferred ? "deferred" : "failed", error);
+    Log::logf(log_category(profile.id), level, "day=%s phase=%s import=%lu retry=%lus source=%s attempt=%u\n",
               progress.current_day[0] ? progress.current_day : "-", progress.phase ? progress.phase : "admission",
               (unsigned long)progress.import_id, (unsigned long)(delay_ms / 1000),
               retry.delay_source, unsigned(retry.attempt));
-    if (*request) Log::logf(CAT_EXPORT, level, "[SLEEPHQ] request=%s\n", request);
-    if (progress.file[0]) Log::logf(CAT_EXPORT, level, "[SLEEPHQ] file=%s\n", progress.file);
+    if (*request) Log::logf(log_category(profile.id), level, "request=%s\n", request);
+    if (progress.file[0]) Log::logf(log_category(profile.id), level, "file=%s\n", progress.file);
 }
 
 template<class Visit>
@@ -212,7 +212,7 @@ static bool shq_oximetry(uint32_t account, const char *source, bool prefer_bin, 
             if (progress.poll_delay_ms || progress.next_step) return VisitResult::Deferred;
             if (strcmp(error, "import_failed")) return VisitResult::Error;
             failed.add(progress.current_day);
-            Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Oximetry pending: %s import=%lu\n",
+            Log::logf(log_category(request.engine), LOG_WARN, "Oximetry pending: %s import=%lu\n",
                       f.relative.c_str(), (unsigned long)progress.import_id);
             error[0] = 0;
             return VisitResult::Rejected;
@@ -308,7 +308,7 @@ struct SleepHqTransfer final : TransferSteps {
         } else if (!strcmp(error, "import_failed")) {
             failed.add(progress.current_day);
         } else return false;
-        Log::logf(CAT_EXPORT, LOG_WARN, "[SLEEPHQ] Day %s pending: %s\n", progress.current_day, error);
+        Log::logf(log_category(profile.id), LOG_WARN, "Day %s pending: %s\n", progress.current_day, error);
         error[0] = 0;
         return true;
     }
@@ -441,8 +441,8 @@ struct SleepHqTransfer final : TransferSteps {
     }
 
     void log_partial(uint32_t, bool) const override {
-        Log::logf(CAT_EXPORT, run.storage_yielded ? LOG_DEBUG : LOG_INFO,
-                  "[SLEEPHQ] Partial days=%u uploaded=%u attached=%u present=%u bytes=%llu\n",
+        Log::logf(log_category(profile.id), run.storage_yielded ? LOG_DEBUG : LOG_INFO,
+                  "Partial days=%u uploaded=%u attached=%u present=%u bytes=%llu\n",
                   confirmed_days, progress.files_uploaded, progress.files_attached,
                   progress.files_skipped, (unsigned long long)progress.bytes_uploaded);
     }
@@ -522,7 +522,7 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     publish_change();
 
     if (request.kind == RequestKind::Retry && retry.delay_source)
-        Log::logf(CAT_EXPORT, LOG_INFO, "[SLEEPHQ] Retry attempt=%u source=%s\n",
+        Log::logf(log_category(profile.id), LOG_INFO, "Retry attempt=%u source=%s\n",
                   unsigned(retry.attempt), retry.delay_source);
 
     const uint32_t config_revision = run.config_revision;

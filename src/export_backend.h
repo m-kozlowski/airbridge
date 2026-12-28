@@ -7,6 +7,7 @@
 
 #include "app_config.h"
 #include "background_operation_control.h"
+#include "export_log.h"
 #include "export_progress.h"
 #include "export_schedule.h"
 #include "job_progress_watch.h"

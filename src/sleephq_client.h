@@ -123,7 +123,7 @@ private:
     static bool form_encode_append(LargeTextBuffer &out, const char *value);
     static bool parse_uint32_field(const char *text, uint32_t &out);
 
-    ExportHttpClient http_{"sleephq.com", "SLEEPHQ"};
+    ExportHttpClient http_{"sleephq.com", ExportSync::Engine::SleepHq};
     SleepHqConfig config_;
     LargeTextBuffer access_token_;
     bool next_step_ = false, refreshed_ = false;

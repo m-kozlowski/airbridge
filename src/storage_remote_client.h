@@ -19,7 +19,7 @@ struct StorageRemoteStat {
 
 enum class StorageRemoteResult : uint8_t { Waiting, Ready, Error };
 
-void log_remote_field(log_level_t level, const char *tag, const char *key, const char *value);
+void log_remote_field(log_level_t level, log_cat_t category, const char *key, const char *value);
 
 // A cancelled request detaches from its DNS result. The callback can
 // complete even after the export worker has discarded the entire client.
@@ -29,7 +29,7 @@ public:
     StorageRemoteHost(const StorageRemoteHost &) = delete;
     ~StorageRemoteHost() { reset(); }
     void reset();
-    StorageRemoteResult step(const char *tag, const char *host, char *error, size_t size);
+    StorageRemoteResult step(log_cat_t category, const char *host, char *error, size_t size);
     const char *address() const { return address_; }
 
 private:

@@ -60,7 +60,7 @@ struct ShareProfile {
         return !(cfg.*n.host).isEmpty() && !(cfg.*n.volume).isEmpty();
     }
     String address(const AirBridgeConfig &cfg) const;
-    const char *tag() const { return engine_name(id); }
+    log_cat_t category() const { return log_category(id); }
 };
 
 struct ShareInventory : MonthlyTarget {

@@ -69,8 +69,8 @@ extern "C" int __wrap_esp_transport_read(esp_transport_handle_t t, char *buf, in
 ExportHttpClient::~ExportHttpClient() {
     disconnect();
     if (tls_connections_ || requests_sent_)
-        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] HTTPS requests=%u tls_connections=%u\n",
-                  tag_, unsigned(requests_sent_), unsigned(tls_connections_));
+        Log::logf(category_, LOG_INFO, "HTTPS requests=%u tls_connections=%u\n",
+                  unsigned(requests_sent_), unsigned(tls_connections_));
 }
 
 void ExportHttpClient::set_error(const char *error) {
@@ -108,10 +108,10 @@ bool ExportHttpClient::tls_heap_available() {
     if (heap.available) return true;
 
     set_error("tls_heap_guard");
-    Log::logf(CAT_EXPORT, LOG_WARN,
-              "[%s] TLS heap guard free=%u max_alloc=%u min_free=%u "
+    Log::logf(category_, LOG_WARN,
+              "TLS heap guard free=%u max_alloc=%u min_free=%u "
               "min_max_alloc=%u psram_tls=%u\n",
-              tag_, static_cast<unsigned>(heap.internal_free),
+              static_cast<unsigned>(heap.internal_free),
               static_cast<unsigned>(heap.internal_largest),
               static_cast<unsigned>(heap.minimum_free),
               static_cast<unsigned>(heap.minimum_largest),
@@ -129,9 +129,9 @@ bool ExportHttpClient::operation_allows(
 
     // IDF callbacks close the transport. Log once when the blocking call returns.
     if (stage && reason == BackgroundOperationStop::Deadline) {
-        Log::logf(CAT_EXPORT, LOG_WARN,
-                  "[%s] timeout stage=%s elapsed_ms=%lu limit_ms=%lu\n",
-                  tag_, stage, (unsigned long)(now - operation->started_ms),
+        Log::logf(category_, LOG_WARN,
+                  "timeout stage=%s elapsed_ms=%lu limit_ms=%lu\n",
+                  stage, (unsigned long)(now - operation->started_ms),
                   (unsigned long)operation->timeout_ms);
     }
     set_error(background_operation_stop_error(reason));
@@ -237,7 +237,7 @@ bool ExportHttpClient::open_request(
         config.event_handler = http_event;
         config.user_data = this;
 #if AB_TLS_PROFILE_ENABLED
-        tls_measurement_.start(tag_);
+        tls_measurement_.start(Log::cat_name(category_));
 #endif
         client_ = esp_http_client_init(&config);
         if (!client_) {
@@ -309,13 +309,13 @@ bool ExportHttpClient::finish_open(esp_err_t opened, uint32_t connect_started_ms
             const esp_err_t tls_result =
                 esp_http_client_get_and_clear_last_tls_error(
                     client_, &tls_error, &tls_flags);
-            Log::logf(CAT_EXPORT, LOG_WARN,
-                      "[%s] connect failed esp=%s(0x%x) errno=%d/%.32s\n",
-                      tag_, esp_err_to_name(opened), static_cast<unsigned>(opened),
+            Log::logf(category_, LOG_WARN,
+                      "connect failed esp=%s(0x%x) errno=%d/%.32s\n",
+                      esp_err_to_name(opened), static_cast<unsigned>(opened),
                       socket_error, socket_error ? strerror(socket_error) : "none");
-            Log::logf(CAT_EXPORT, LOG_WARN,
-                      "[%s] tls=%s(0x%x) code=%d verify=0x%x elapsed_ms=%u\n",
-                      tag_, esp_err_to_name(tls_result),
+            Log::logf(category_, LOG_WARN,
+                      "tls=%s(0x%x) code=%d verify=0x%x elapsed_ms=%u\n",
+                      esp_err_to_name(tls_result),
                       static_cast<unsigned>(tls_result), tls_error,
                       static_cast<unsigned>(tls_flags),
                       static_cast<unsigned>(millis() - connect_started_ms));
@@ -502,8 +502,8 @@ bool ExportHttpClient::read_response(ExportHttpResponse &out,
 
     operation_ = nullptr;
     if (!esp_http_client_is_persistent_connection(client_)) {
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] HTTP response closed connection: %.*s status=%d\n",
-                  tag_, int(strcspn(last_request_, "?")), last_request_, out.status);
+        Log::logf(category_, LOG_DEBUG, "HTTP response closed connection: %.*s status=%d\n",
+                  int(strcspn(last_request_, "?")), last_request_, out.status);
         disconnect();
     }
     if (!successful_status) {
@@ -673,8 +673,8 @@ bool ExportHttpClient::multipart(const char *api_path, const char *bearer, const
     const bool ok = read_response(response, nullptr, nullptr, operation);
     const auto elapsed = millis() - u.started;
     if (ok && elapsed >= UPLOAD_PROGRESS_INTERVAL_MS) {
-        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] upload complete file=%s bytes=%llu elapsed_ms=%lu\n",
-                  tag_, u.name, static_cast<unsigned long long>(out.bytes), static_cast<unsigned long>(elapsed));
+        Log::logf(category_, LOG_INFO, "upload complete file=%s bytes=%llu elapsed_ms=%lu\n",
+                  u.name, static_cast<unsigned long long>(out.bytes), static_cast<unsigned long>(elapsed));
     }
     return ok;
 }
@@ -730,9 +730,9 @@ bool ExportHttpClient::write_part(const ExportUpload &request, ExportUploadResul
 
         const uint32_t now_ms = millis();
         if (static_cast<int32_t>(now_ms - next_progress_ms) >= 0) {
-            Log::logf(CAT_EXPORT, LOG_INFO,
-                      "[%s] upload progress %s %llu/%llu B %lums\n",
-                      tag_, request.name,
+            Log::logf(category_, LOG_INFO,
+                      "upload progress %s %llu/%llu B %lums\n",
+                      request.name,
                       static_cast<unsigned long long>(sent),
                       static_cast<unsigned long long>(request.size),
                       static_cast<unsigned long>(now_ms - upload_started_ms));

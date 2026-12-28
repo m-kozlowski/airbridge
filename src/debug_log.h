@@ -15,7 +15,7 @@ typedef enum {
     LOG_DEBUG = 3,
 } log_level_t;
 
-typedef enum {
+typedef enum : uint8_t {
     CAT_GENERAL = 0,
     CAT_OXI,
     CAT_TCP,

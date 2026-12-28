@@ -39,7 +39,7 @@ bool SleepHqClient::finish_request(bool ok, bool read_only) {
 
     // The failed transport was discarded. Recheck cancellation and TLS RAM
     // on the next open, without replaying a submitted write.
-    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SLEEPHQ] reconnecting for %.*s\n",
+    Log::logf(log_category(ExportSync::Engine::SleepHq), LOG_DEBUG, "reconnecting for %.*s\n",
               int(strcspn(last_request(), "?")), last_request());
     return defer();
 }

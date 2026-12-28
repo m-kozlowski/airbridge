@@ -13,12 +13,14 @@
 
 #include <nfsc/nfs3.h>
 
-#include "debug_log.h"
+#include "export_log.h"
 #include "memory_manager.h"
 #include "string_util.h"
 
 namespace aircannect {
 namespace {
+
+constexpr auto NfsLog = log_category(ExportSync::Engine::Nfs);
 
 using Result = StorageRemoteResult;
 
@@ -137,7 +139,7 @@ struct StorageNfsClient::Session {
 Result StorageNfsClient::Session::rpc_error(Step step, const char *label,
                                              const char *fallback) const {
     const char *reason = rpc_get_error(rpc);
-    Log::logf(CAT_EXPORT, LOG_DEBUG, "[NFS] %s: %s\n", label, reason && *reason ? reason : fallback);
+    Log::logf(NfsLog, LOG_DEBUG, "%s: %s\n", label, reason && *reason ? reason : fallback);
     return step.fail("nfs_transport");
 }
 
@@ -497,7 +499,7 @@ bool StorageNfsClient::configure(const NfsExportConfig &settings, char *error, s
 }
 
 Result StorageNfsClient::resolve_host(char *error, size_t size) {
-    return resolver_.step("NFS", session_->config.host, error, size);
+    return resolver_.step(NfsLog, session_->config.host, error, size);
 }
 
 Result StorageNfsClient::step_connect(char *error, size_t size,
@@ -522,7 +524,7 @@ Result StorageNfsClient::step_disconnect(const BackgroundOperationControl *contr
     const auto result = step_connect(error, sizeof(error), control);
     if (result == Result::Waiting) return result;
     if (result == Result::Error) {
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[NFS] unmount failed error=%s\n", error);
+        Log::logf(NfsLog, LOG_DEBUG, "unmount failed error=%s\n", error);
     }
 
     abort_connection();

@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
+#include <string_view>
 
 namespace ExportSync {
 
@@ -23,6 +24,7 @@ struct DestinationKey {
     // also have partially received files and unprocessed sessions.
     bool whole_session = false;
     bool catalog = prefix[0] != 0;
+    const char *log_tag = name;
 };
 
 inline constexpr DestinationKey destination_keys[] = {
@@ -30,13 +32,19 @@ inline constexpr DestinationKey destination_keys[] = {
     {Engine::SleepHq, "SLEEPHQ", "shq", true, LegacyReceipts::ImportJournals},
     {Engine::Nfs, "NFS", "nfs", false, LegacyReceipts::None, true},
     {Engine::Aerivue, "AERIVUE", "aer"},
-    {Engine::BreathingRoom, "BREATHINGROOM", "brr"},
+    {Engine::BreathingRoom, "BREATHINGROOM", "brr", false, LegacyReceipts::None, false, true, "BR"},
 };
 
 static_assert([] {
     if (sizeof(destination_keys) / sizeof(*destination_keys) != unsigned(Engine::Count)) return false;
     for (const auto &key : destination_keys) {
         if (&destination_keys[unsigned(key.id)] != &key) return false;
+        // Leave space for the full message and newline in the local log buffer.
+        if (!key.log_tag[0] || std::string_view(key.log_tag).size() > 8) return false;
+        for (const auto &prior : destination_keys) {
+            if (prior.id == key.id) break;
+            if (std::string_view(prior.log_tag) == key.log_tag) return false;
+        }
         if (!key.prefix[0]) {
             if (key.legacy != LegacyReceipts::None) return false;
             continue;
@@ -51,7 +59,7 @@ static_assert([] {
         }
     }
     return true;
-}(), "Register destinations in Engine order with unique optional receipt prefixes");
+}(), "Register destinations in Engine order with unique log tags and optional receipt prefixes");
 
 // Only catalog participants need a column for every session. Positions
 // are private to RAM. An account on the card is always addressed by prefix.

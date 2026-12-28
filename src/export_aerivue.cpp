@@ -57,7 +57,7 @@ struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
         if (!send([&] { return client.create(key, batch.id, run.operation); })) return Step::Failed;
         batch.header.phase = Batch::Phase::Receiving;
         publish("receiving");
-        Log::logf(CAT_EXPORT, LOG_INFO, "[AERIVUE] created id=%s day=%s files=%u\n",
+        Log::logf(log_category(profile.id), LOG_INFO, "created id=%s day=%s files=%u\n",
                   batch.id.text, batch.header.day, unsigned(batch.header.count));
         return checkpoint(Work::Upload);
     }

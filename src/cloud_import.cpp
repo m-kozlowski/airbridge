@@ -5,6 +5,7 @@
 #include "cloud_import.h"
 #include "crc.h"
 #include "edf_source_observations.h"
+#include "export_log.h"
 #include "oxi_export.h"
 
 namespace CloudImport {
@@ -277,8 +278,7 @@ bool Batch::load(const Session &sd, const Account &account, Slot slot) {
         snprintf(suffix, sizeof(suffix), "-%lu-%lu", (unsigned long)time(nullptr), (unsigned long)millis());
         bad += suffix;
     }
-    Log::logf(CAT_EXPORT, LOG_WARN, "[%s] Damaged import journal\n",
-              ExportSync::destination_keys[unsigned(account.destination)].name);
+    Log::logf(log_category(account.destination), LOG_WARN, "Damaged import journal\n");
     return sd.mutate(path.c_str(), bad.c_str(), [&](fs::FS &fs) {
         return fs.rename(path.c_str(), bad.c_str());
     });

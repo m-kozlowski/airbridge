@@ -268,8 +268,8 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
             if (!strcmp(error, "http_413")) return settle("file_too_large");
             return Step::Failed;
         }
-        Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[BR] day=%s files=%u bytes=%llu created=%u skipped=%lu deferred=%lu\n",
+        Log::logf(log_category(profile.id), LOG_INFO,
+                  "day=%s files=%u bytes=%llu created=%u skipped=%lu deferred=%lu\n",
                   batch.header.day, files.count, (unsigned long long)bytes, result.count,
                   (unsigned long)result.skipped, (unsigned long)result.deferred);
         if (send_roots || !batch.header.day[0]) return settle();

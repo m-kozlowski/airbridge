@@ -68,8 +68,8 @@ public:
     bool upload_active() const { return http_.upload_active(); }
 
 protected:
-    CloudImportClient(const char *host, const char *tag, const char *header = nullptr, const char *version = nullptr)
-        : http_(host, tag, header, version) {}
+    CloudImportClient(const char *host, ExportSync::Engine engine, const char *header = nullptr, const char *version = nullptr)
+        : http_(host, engine, header, version) {}
     ExportHttpClient http_;
 };
 

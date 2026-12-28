@@ -18,7 +18,7 @@ struct AerivueImportResult {
 
 class AerivueClient final : public CloudImportClient {
 public:
-    AerivueClient() : CloudImportClient("aerivue.app", "AERIVUE") {}
+    AerivueClient() : CloudImportClient("aerivue.app", ExportSync::Engine::Aerivue) {}
 
     bool check_account(const char *key, ExportAccount &account,
                        const BackgroundOperationControl *operation) override;

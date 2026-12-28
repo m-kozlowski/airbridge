@@ -13,7 +13,7 @@
 #include <netinet/tcp.h>
 #include <new>
 
-#include "debug_log.h"
+#include "export_log.h"
 #include "string_util.h"
 
 extern "C" {
@@ -38,6 +38,8 @@ struct StorageSmbPendingOperation {
 };
 
 namespace {
+
+constexpr auto SmbLog = log_category(ExportSync::Engine::Smb);
 
 static constexpr int SMB_COMMAND_TIMEOUT_SECONDS = 15;
 static constexpr size_t SMB_TEMPORARY_PATH_MAX =
@@ -207,7 +209,7 @@ void StorageSmbClient::set_smb_error(char *error_out,
         case SMB2_STATUS_ACCOUNT_EXPIRED:
         case SMB2_STATUS_PASSWORD_EXPIRED:
         case SMB2_STATUS_PASSWORD_MUST_CHANGE:
-            log_remote_field(LOG_DEBUG, "SMB", operation,
+            log_remote_field(LOG_DEBUG, SmbLog, operation,
                              raw_status ? nterror_to_str(raw_status) : last_error());
             set_error(error_out, error_out_size, "smb_access_denied");
             return;
@@ -327,7 +329,7 @@ StorageRemoteResult StorageSmbClient::resolve_host(char *error, size_t size) {
         set_error(error, size, "bad_smb_host");
         return StorageRemoteResult::Error;
     }
-    const auto result = resolver_.step("SMB", host, error, size);
+    const auto result = resolver_.step(SmbLog, host, error, size);
     if (result != StorageRemoteResult::Ready) return result;
 
     const char *address = resolver_.address();
@@ -351,9 +353,9 @@ bool StorageSmbClient::configure_socket_options(
     if (flags < 0 || (!(flags & O_NONBLOCK) &&
                       fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)) {
         set_error(error_out, error_out_size, "socket_nonblocking_failed");
-        Log::logf(CAT_EXPORT,
+        Log::logf(SmbLog,
                   LOG_ERROR,
-                  "[SMB] failed to configure nonblocking socket fd=%d "
+                  "failed to configure nonblocking socket fd=%d "
                   "errno=%d\n",
                   fd,
                   errno);
@@ -363,9 +365,9 @@ bool StorageSmbClient::configure_socket_options(
 
     const int one = 1;
     if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one)) != 0) {
-        Log::logf(CAT_EXPORT,
+        Log::logf(SmbLog,
                   LOG_WARN,
-                  "[SMB] setsockopt(TCP_NODELAY) errno=%d\n",
+                  "setsockopt(TCP_NODELAY) errno=%d\n",
                   errno);
     }
 
@@ -496,8 +498,8 @@ StorageRemoteResult StorageSmbClient::step_connect(
         ctx_ = smb2_init_context();
         if (!ctx_) {
             set_error(error_out, error_out_size, "smb_context_alloc");
-            Log::logf(CAT_EXPORT, LOG_ERROR,
-                      "[SMB] context allocation failed\n");
+            Log::logf(SmbLog, LOG_ERROR,
+                      "context allocation failed\n");
             return StorageRemoteResult::Error;
         }
 
@@ -515,8 +517,8 @@ StorageRemoteResult StorageSmbClient::step_connect(
             return StorageRemoteResult::Error;
         }
 
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] connecting server=%s\n", server_);
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] share=%s\n", share_);
+        Log::logf(SmbLog, LOG_DEBUG, "connecting server=%s\n", server_);
+        Log::logf(SmbLog, LOG_DEBUG, "share=%s\n", share_);
 
         const int rc = smb2_connect_share_async(
             ctx_, resolved_server_, share_, nullptr,
@@ -538,8 +540,8 @@ StorageRemoteResult StorageSmbClient::step_connect(
         char error[AC_STORAGE_ERROR_MAX] = {};
         set_smb_error(error, sizeof(error), "connect", status);
         set_error(error_out, error_out_size, error);
-        Log::logf(CAT_EXPORT, LOG_DEBUG,
-                  "[SMB] connect failed error=%s\n", error);
+        Log::logf(SmbLog, LOG_DEBUG,
+                  "connect failed error=%s\n", error);
         smb2_destroy_context(ctx_);
         ctx_ = nullptr;
         return StorageRemoteResult::Error;
@@ -713,9 +715,9 @@ StorageRemoteResult StorageSmbClient::step_mkdir(
 
     set_smb_error(error_out, error_out_size, "mkdir", status);
     clear_operation();
-    Log::logf(CAT_EXPORT, LOG_DEBUG, "[SMB] mkdir failed error=%s\n",
+    Log::logf(SmbLog, LOG_DEBUG, "mkdir failed error=%s\n",
               error_out && error_out[0] ? error_out : "mkdir_failed");
-    log_remote_field(LOG_DEBUG, "SMB", "directory", remote_path);
+    log_remote_field(LOG_DEBUG, SmbLog, "directory", remote_path);
     return StorageRemoteResult::Error;
 }
 

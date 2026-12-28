@@ -396,7 +396,7 @@ void failed(const TokenProfile &profile, const char *error, bool lost_reply = fa
     if (delay && !retry.deferred && retry.attempt < UINT8_MAX) ++retry.attempt;
     engine_adapter(profile.id)->set_state(State::Error, error);
     set_import_retry(profile.state, delay);
-    Log::logf(CAT_EXPORT, LOG_WARN, "[%s] %s retry_ms=%lu\n", profile.name, error, (unsigned long)delay);
+    Log::logf(log_category(profile.id), LOG_WARN, "%s retry_ms=%lu\n", error, (unsigned long)delay);
 }
 
 }  // namespace
@@ -525,7 +525,7 @@ Step TokenTransfer::recover() {
     if (unrelated) return Step::Done;
 
     after_batch = Work::Recover;
-    Log::logf(CAT_EXPORT, LOG_INFO, "[%s] resume id=%s day=%s\n", profile.name, batch.id.text, batch.header.day);
+    Log::logf(log_category(profile.id), LOG_INFO, "resume id=%s day=%s\n", batch.id.text, batch.header.day);
     publish("resuming");
     if (batch.terminal() || !batch.id.text[0]) return check_files(true);
     return next(Work::Status);

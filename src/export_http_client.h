@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 #include "background_operation_control.h"
+#include "export_log.h"
 #include "large_text_buffer.h"
 #include "tls_memory.h"
 
@@ -62,8 +63,8 @@ public:
 
     static constexpr size_t ResponseLimit = ExportHttpResponse::DefaultLimit;
 
-    ExportHttpClient(const char *host, const char *tag, const char *header = nullptr, const char *version = nullptr)
-        : host_(host), tag_(tag), version_header_(header), version_(version) {}
+    ExportHttpClient(const char *host, ExportSync::Engine engine, const char *header = nullptr, const char *version = nullptr)
+        : host_(host), category_(log_category(engine)), version_header_(header), version_(version) {}
     ~ExportHttpClient();
     ExportHttpClient(const ExportHttpClient &) = delete;
     ExportHttpClient &operator=(const ExportHttpClient &) = delete;
@@ -132,7 +133,7 @@ private:
         md5_context_t md5;
     } upload_;
     const char *host_;
-    const char *tag_;
+    log_cat_t category_;
     const char *version_header_;
     const char *version_;
     esp_http_client_handle_t client_ = nullptr;

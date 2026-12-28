@@ -85,9 +85,9 @@ void note_export_progress(ExportProgress &progress, const char *phase,
                        : progress.watch.check(millis(), paused);
     using Event = aircannect::JobProgressWatch::Event;
     if (event == Event::None) return;
-    Log::logf(CAT_EXPORT, event == Event::Resumed ? LOG_INFO : LOG_WARN,
-        "[%s] Sync %s task=%lu phase=%.20s wait=%.16s idle=%lus tries=%lu\n",
-        engine_name(progress.engine), event == Event::Resumed ? "resumed" : "stalled",
+    Log::logf(log_category(progress.engine), event == Event::Resumed ? LOG_INFO : LOG_WARN,
+        "Sync %s task=%lu phase=%.20s wait=%.16s idle=%lus tries=%lu\n",
+        event == Event::Resumed ? "resumed" : "stalled",
         (unsigned long)progress.queued_ms,
         phase, reason, (unsigned long)(progress.watch.notice_ms() / 1000),
         (unsigned long)progress.watch.attempts());
@@ -449,8 +449,8 @@ static bool run_check(TransferSlot &slot) {
     }
     set_check(request.engine, request.generation, success ? CheckState::Passed : CheckState::Failed,
               request.config_revision, success ? "" : error[0] ? error : "check_failed");
-    Log::logf(CAT_EXPORT, success ? LOG_INFO : LOG_ERROR, "[%s] Check %s%s%s\n",
-              engine_name(request.engine), success ? "passed" : "failed",
+    Log::logf(log_category(request.engine), success ? LOG_INFO : LOG_ERROR, "Check %s%s%s\n",
+              success ? "passed" : "failed",
               error[0] ? ": " : "", error);
     return true;
 }
@@ -687,18 +687,18 @@ bool skip_complete_month(uint32_t &remaining, uint32_t &first, Engine id,
     return complete;
 }
 
-static void log_backlog_result(const char *destination, const Backlog &previous,
+static void log_backlog_result(Engine destination, const Backlog &previous,
                                const Backlog &current) {
     const auto failed = [](const Backlog &value) {
         return value.error[0] &&
             strcmp(value.error, "endpoint_missing") && strcmp(value.error, "credentials_missing");
     };
     if (failed(current) && (!failed(previous) || strcmp(previous.error, current.error)))
-        Log::logf(CAT_EXPORT, LOG_WARN, "[%s] Backlog failed generation=%lu: %s\n",
-            destination, (unsigned long)current.catalog_generation, current.error);
+        Log::logf(log_category(destination), LOG_WARN, "Backlog failed generation=%lu: %s\n",
+            (unsigned long)current.catalog_generation, current.error);
     else if (current.known && !failed(current) && failed(previous))
-        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Backlog recovered files=%lu\n",
-            destination, (unsigned long)current.files);
+        Log::logf(log_category(destination), LOG_INFO, "Backlog recovered files=%lu\n",
+            (unsigned long)current.files);
 }
 
 static void retain_backlog_counts(Backlog &current, const Backlog &previous) {
@@ -753,7 +753,7 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
             }
         }
     }
-    log_backlog_result(engine_name(engine.id), previous, total);
+    log_backlog_result(engine.id, previous, total);
     if (engine.inventory_current) publish_change();
 }
 
@@ -1140,10 +1140,10 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
     work.completed(engine.schedule, request, success, interrupted, error, millis());
     if (success || interrupted) return;
     if (work.transfer.blocked)
-        Log::logf(CAT_EXPORT, LOG_WARN, "[%s] Backfill blocked: access denied\n", engine_name(engine.id));
+        Log::logf(log_category(engine.id), LOG_WARN, "Backfill blocked: access denied\n");
     else if ((work.pending || work.retry_supplement) && work.transfer.delay_ms)
-        Log::logf(CAT_EXPORT, LOG_WARN, "[%s] Backfill retry=%lus attempt=%u\n",
-                  engine_name(engine.id), (unsigned long)(work.transfer.delay_ms / 1000),
+        Log::logf(log_category(engine.id), LOG_WARN, "Backfill retry=%lus attempt=%u\n",
+                  (unsigned long)(work.transfer.delay_ms / 1000),
                   unsigned(work.transfer.attempts));
 }
 
@@ -1152,7 +1152,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
                             const T &status, bool generic_error) {
     const auto &request = slot.request;
     auto &context = slot.context;
-    const char *name = engine_name(request.engine);
+    const auto category = log_category(request.engine);
     const auto &engine = *engine_adapter(request.engine);
     const auto section = engine.section;
     const uint32_t config_revision = request.config_revision;
@@ -1170,7 +1170,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
             slot.request.recordings_deferred = true;
         }
         slot.started = millis();
-        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync started reason=%s wait=%lums\n", name,
+        Log::logf(category, LOG_INFO, "Sync started reason=%s wait=%lums\n",
                   request.action == Action::Repair ? "repair" : request.kind == RequestKind::Retry ? "retry" :
                   request.kind == RequestKind::PostTherapy ? "post_therapy" :
                   request.kind == RequestKind::Supplement ? "supplement" :
@@ -1206,8 +1206,8 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
         retry->job.recent = request.history.first != 0;
     }
     if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG)
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] network without SD=%llums attempt=%lums\n",
-            name, (unsigned long long)(context.network_us / 1000), (unsigned long)(millis() - started));
+        Log::logf(category, LOG_DEBUG, "network without SD=%llums attempt=%lums\n",
+            (unsigned long long)(context.network_us / 1000), (unsigned long)(millis() - started));
     storage.set_io_observer(nullptr, nullptr);
     check_export_progress(context);
     T result;
@@ -1229,28 +1229,28 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
         context.progress->active = false;
     if (!success && (generation_aborted(request.generation) || (!context.network_only && !storage.valid()) ||
                      Config::revision(section) != config_revision)) {
-        Log::logf(CAT_EXPORT, LOG_INFO, "[%s] Sync interrupted: %s\n", name,
+        Log::logf(category, LOG_INFO, "Sync interrupted: %s\n",
                   Config::revision(section) != config_revision ? "configuration changed" :
                   generation_aborted(request.generation) ? "therapy started" : "storage changed");
     } else if (!success) {
         if (generic_error)
-            Log::logf(CAT_EXPORT, LOG_ERROR, "[%s] Sync failed: %s\n", name,
+            Log::logf(category, LOG_ERROR, "Sync failed: %s\n",
                       !strncmp(result.last_error, "local_open:", 11) ? "local_open" : result.last_error);
     } else if (result.state == State::Disabled) {
-        Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync skipped: disabled\n", name);
+        Log::logf(category, LOG_DEBUG, "Sync skipped: disabled\n");
     } else {
         char reused[64];
         if constexpr (std::is_base_of<ImportStatus, T>::value)
             snprintf(reused, sizeof(reused), "attached=%u present=%u", result.files_attached, result.files_skipped);
         else
             snprintf(reused, sizeof(reused), "skipped=%u", result.files_skipped);
-        Log::logf(CAT_EXPORT, LOG_INFO,
-                  "[%s] Sync complete uploaded=%u %s bytes=%llu ms=%u\n",
-                  name, result.files_uploaded, reused,
+        Log::logf(category, LOG_INFO,
+                  "Sync complete uploaded=%u %s bytes=%llu ms=%u\n",
+                  result.files_uploaded, reused,
                   (unsigned long long)result.bytes_uploaded, (unsigned)(millis() - started));
     }
-    Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Worker stack minimum free=%u/%u bytes\n",
-              name, (unsigned)uxTaskGetStackHighWaterMark(nullptr),
+    Log::logf(category, LOG_DEBUG, "Worker stack minimum free=%u/%u bytes\n",
+              (unsigned)uxTaskGetStackHighWaterMark(nullptr),
               (unsigned)EXPORT_TASK_STACK);
     return RunResult::Finished;
 }
@@ -1833,8 +1833,8 @@ struct Dispatcher {
         } else {
             check_export_progress(run);
             if (run.network_only) return;
-            Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] Sync paused for storage phase=%s reason=%s client=%s\n",
-                      engine_name(slot.request.engine), run.yield_phase ? run.yield_phase : run.progress->phase,
+            Log::logf(log_category(slot.request.engine), LOG_DEBUG, "Sync paused for storage phase=%s reason=%s client=%s\n",
+                      run.yield_phase ? run.yield_phase : run.progress->phase,
                       run.yield_reason.reason ? run.yield_reason.reason : "-",
                       run.yield_reason.client[0] ? run.yield_reason.client : "-");
         }
