@@ -762,6 +762,7 @@ namespace {
 // The lower fence is the first (start, token) in the subtree; end is the
 // greatest exclusive end, not necessarily the end of that first interval.
 struct UtcBranch { int64_t start, end; uint32_t token, reserved; Ref child; };
+static_assert(PriorOffset / sizeof(UtcBranch) <= UINT8_MAX && PriorOffset / sizeof(Interval) <= UINT8_MAX);
 template<class T> unsigned utc_lower(const Page &p, const Interval &key, bool &equal) {
     T entry;
     return lower_slot(p, entry, [&](const T &v) {
@@ -800,7 +801,7 @@ template<class T> void remove_utc(Page &page, unsigned slot) {
 
 bool UtcIndex::update(int fd, uint32_t gen, Ref &head, const Interval &v, bool remove) {
     if (!gen || head.generation > gen || !*v.source || !*v.filename || v.end < v.start) return false;
-    Trail t;
+    RecordingIndex::Ancestors<Levels> t;
     Ref ref = head;
     if (!ref.generation) {
         if (ref.address || remove || !new_path_slot(fd, gen, ref)) return false;
@@ -858,42 +859,73 @@ bool UtcIndex::update(int fd, uint32_t gen, Ref &head, const Interval &v, bool r
     return true;
 }
 
-UtcIndex::Lookup UtcIndex::next(int fd, Ref head, int64_t start, int64_t end, Cursor &c, Page &p, Interval &out) {
+UtcIndex::Lookup UtcIndex::next(Reader &reader, Ref head, int64_t start, int64_t end,
+                                Cursor &c, Page &p, Interval &out) {
     if (end < start || (!head.generation && head.address)) return Lookup::Error;
     if (c.ended || !head.generation || end == start) return Lookup::Missing;
-    if (!c.root.generation) {
-        c.root = c.page = head;
-        if (!utc_load(fd, head, p)) return Lookup::Error;
+    auto load = [&](Ref ref) {
+        if (reader.fd < 0 && reader.open) reader.fd = reader.open(reader.context);
+        c.page = ref;
+        c.reload = reader.fd < 0 || !utc_load(reader.fd, ref, p);
+        c.leaf = !c.reload && p.header().kind == Kind::UtcLeaves;
+        return !c.reload;
+    };
+    if (c.fresh) {
+        // The first and last starts in the leaf alone cannot exclude a
+        // longer recording in an earlier subtree, or equal starts in the next.
+        c.depth = c.slot = 0;
+        c.fresh = false;
+        if (!c.leaf || !same(head,c.root) || start < c.previous_end || end > c.next_start) {
+            c.root = c.page = head;
+            c.previous_end = INT64_MIN;
+            c.next_start = INT64_MAX;
+            c.reload = true;
+        }
     } else if (!same(head,c.root)) return Lookup::Error;
-    else if (c.reload && !utc_load(fd,c.page,p)) return Lookup::Error;
-    c.reload = false;
-    auto &t = c.trail;
+    if (c.reload && !load(c.page)) return Lookup::Error;
+
     for (;;) {
-        auto h = p.header();
-        if (!same(h.self,c.page)) return Lookup::Error;
+        const auto h = p.header();
+        if (!same(h.self,c.page) || p.invalid != Kind{}) return Lookup::Error;
         if (c.slot < h.count && h.kind == Kind::UtcLeaves) {
             p.get(c.slot++ * sizeof(out), &out, sizeof(out));
-            if (out.start >= end) c.slot = h.count;
-            else if (out.start < out.end && out.end > start) return Lookup::Found;
+            if (out.start >= end) break;
+            if (out.start < out.end && out.end > start) return Lookup::Found;
             continue;
         }
         if (c.slot < h.count) {
             UtcBranch b;
             p.get(c.slot++ * sizeof(b), &b, sizeof(b));
-            if (b.start >= end) c.slot = h.count;
-            else if (b.end > start) {
-                if (!b.child.generation || b.child.generation > h.self.generation ||
-                    t.depth == sizeof(t.parents)/sizeof(t.parents[0]) || !utc_load(fd, b.child, p)) return Lookup::Error;
-                t.parents[t.depth++] = {h.self,c.slot};
-                c.page = b.child; c.slot = 0;
+            if (b.start >= end) break;
+            if (b.end <= start) {
+                c.previous_end = std::max(c.previous_end,b.end);
+                continue;
             }
+            if (!b.child.generation || b.child.generation > h.self.generation || c.depth == Levels)
+                return Lookup::Error;
+            if (c.slot < h.count) {
+                UtcBranch next;
+                p.get(c.slot * sizeof(next), &next, sizeof(next));
+                c.next_start = next.start;
+            }
+            c.parents[c.depth] = h.self;
+            c.slots[c.depth++] = c.slot;
+            c.slot = 0;
+            if (!load(b.child)) return Lookup::Error;
             continue;
         }
-        if (!t.depth) { c.ended = true; return Lookup::Missing; }
-        auto parent = t.parents[--t.depth];
-        c.page = parent.ref; c.slot = parent.slot;
-        if (!utc_load(fd, c.page, p)) return Lookup::Error;
+        if (!c.depth || end <= c.next_start) break;
+        c.slot = c.slots[--c.depth];
+        if (!load(c.parents[c.depth])) return Lookup::Error;
+        // Include the entire subtree just visited in the left fence.
+        // Below the root the right fence is unknown until another split.
+        UtcBranch previous;
+        p.get((c.slot-1) * sizeof(previous), &previous, sizeof(previous));
+        c.previous_end = std::max(c.previous_end,previous.end);
+        c.next_start = c.depth ? INT64_MIN : INT64_MAX;
     }
+    c.ended = true;
+    return Lookup::Missing;
 }
 
 Root::Install stage_day_link(int fd, const Root &current, const Root &previous, Root &staging,

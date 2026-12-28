@@ -338,15 +338,28 @@ constexpr char PageBindings[] = "/airbridge/oxi-index/bind.v6";
 constexpr char PageWindows[] = "/airbridge/oxi-index/edf.v6";
 constexpr unsigned BindingsPerPage = V6::PayloadBytes / sizeof(DeviceBinding);
 
-template<class F> bool with_file(fs::FS &fs, const char *path, int flags, F op) {
+int open_index(fs::FS &fs, const char *path, int flags) {
 #ifdef AB_OXI_RESTART_PROBE
     if (auto *p = OxiRestartProbe::current()) ++p->opens;
 #endif
-    int fd = open_file(fs, path, flags);
+    return open_file(fs, path, flags);
+}
+template<class F> bool with_file(fs::FS &fs, const char *path, int flags, F op) {
+    int fd = open_index(fs, path, flags);
     if (fd < 0) return false;
     const bool ok = op(fd);
     return !::close(fd) && ok;
 }
+V6::UtcIndex::Lookup next_interval(fs::FS &fs, V6::Ref utc, int64_t from, int64_t to,
+                                   V6::UtcIndex::Cursor &cursor, V6::Page &page, V6::Interval &out) {
+    V6::UtcIndex::Reader reader{-1, [](void *ctx) {
+        return open_index(*static_cast<fs::FS *>(ctx), PageUtc, O_RDONLY);
+    }, &fs};
+    const auto result = V6::UtcIndex::next(reader,utc,from,to,cursor,page,out);
+    if (reader.fd >= 0 && ::close(reader.fd)) return V6::UtcIndex::Lookup::Error;
+    return result;
+}
+
 template<class F> bool with_month(fs::FS &fs, unsigned number, int flags, F op) {
     char path[48];
     snprintf(path, sizeof(path), "/airbridge/oxi-index/m%04u.v6", number);
@@ -605,7 +618,7 @@ bool ExportCatalog::ensure_pages() {
 void ExportCatalog::release_pages(V6::UtcIndex::Cursor &cursor) {
     pages_.reset();
     cached_path_ = false;
-    cursor.reload = cursor.root.generation && !cursor.ended;
+    cursor.reload = true;
 }
 
 bool ExportCatalog::open(const Session &sd, Identity expected) {
@@ -723,13 +736,11 @@ ExportCatalog::Lookup ExportCatalog::overlap(const Session &sd, V6::UtcIndex::Cu
     if (!ensure_pages()) return Lookup::Error;
     Lookup result = Lookup::Error;
     const bool ok = sd.run([&](fs::FS &fs) {
-        return with_file(fs, PageUtc, O_RDONLY, [&](int fd) {
-            V6::Interval v;
-            result = V6::UtcIndex::next(fd,utc_,from,to,cursor,pages_->utc,v);
-            if (result != Lookup::Found) return result == Lookup::Missing;
-            token = v.token;
-            return resolve(fs,v,out);
-        });
+        V6::Interval v;
+        result = next_interval(fs,utc_,from,to,cursor,pages_->utc,v);
+        if (result != Lookup::Found) return result == Lookup::Missing;
+        token = v.token;
+        return resolve(fs,v,out);
     });
     if (!ok) ReportOximetry::index_damaged(archive_,pages_->utc.invalid != V6::Kind{} ? pages_->utc.invalid : pages_->path.invalid);
     return ok ? result : Lookup::Error;
@@ -1440,10 +1451,8 @@ static bool select_ring_window(OxiArchive::Turn &sd, V6::Ref utc, V6::Page &page
         Interval v{};
         UtcIndex::Lookup found;
         if (!sd.run([&](fs::FS &fs) {
-            return with_file(fs, PageUtc, O_RDONLY, [&](int fd) {
-                found = UtcIndex::next(fd, utc, a.first*1000, a.end*1000, cursor, page, v);
-                return found != UtcIndex::Lookup::Error;
-            });
+            found = next_interval(fs,utc,a.first*1000,a.end*1000,cursor,page,v);
+            return found != UtcIndex::Lookup::Error;
         })) return false;
         if (found == UtcIndex::Lookup::Missing) return true;
         if (v.type != RecordingType::Bin) continue;

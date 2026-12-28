@@ -394,7 +394,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                     progress.add(d);
                     if (progress.full) break;
                 }
-                work->utc = {};
+                work->utc.restart();
             }
             if (progress.count > 1) {
                 std::sort(progress.days,progress.days+progress.count,[](const auto &a,const auto &b) {
@@ -511,7 +511,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                 if (!d || !receipts.inspect(c)) return false;
                 folder = *d;
                 c.format = Candidate::Format::Done;
-                work->utc = {};
+                work->utc.restart();
                 work->peer = {};
                 work->charged = false;
                 ordinal = work->skip = 0;
