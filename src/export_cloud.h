@@ -88,10 +88,10 @@ struct DateMasks : MonthRows<MonthMask> {
         if (!month.mask) ++index;
     }
 
-    void insert(const char *day, bool unique) {
+    void insert(const char *day, bool unique, uint32_t days = 0) {
         const TherapyDate date(day);
         if (date.valid() && date.month <= UINT16_MAX)
-            append({uint16_t(date.month), 1u << (date.day - 1)}, unique);
+            append({uint16_t(date.month), days ? days : 1u << (date.day - 1)}, unique);
         else incomplete = true;
     }
 };

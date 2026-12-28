@@ -50,6 +50,8 @@ using StorageAccessCallback = bool (*)(void *context, bool acquire);
 struct BacklogChanges {
     bool day_confirmed;
     bool other_entries;
+    // Unconfirmed members of the uploading and processing imports.
+    struct { char date[9]; uint32_t days; } recheck[2]{};
 };
 
 bool configured(const Config &config);

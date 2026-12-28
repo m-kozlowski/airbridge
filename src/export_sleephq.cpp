@@ -295,11 +295,14 @@ struct SleepHqTransfer final : TransferSteps {
         // Keep the selected date across yields and earlier confirmations.
         const bool history = (scope == SyncScope::Full || scope == SyncScope::Range) &&
             request.action == Action::Sync;
-        if (phase == Phase::Catalog && !remaining && month_index < pending.used) {
-            pending.take(month_index, date);
-            ++selected_days;
-            run.progress_step += uint64_t(1) << 32;
-            phase = Phase::Day;
+        if (phase == Phase::Catalog && !remaining) {
+            while (month_index < pending.used && !pending.rows[month_index].mask) ++month_index;
+            if (month_index < pending.used) {
+                pending.take(month_index, date);
+                ++selected_days;
+                run.progress_step += uint64_t(1) << 32;
+                phase = Phase::Day;
+            }
         }
         const bool end = phase == Phase::Catalog && !remaining;
         const char *closing = history && (end || phase == Phase::Day) ?
@@ -334,12 +337,22 @@ struct SleepHqTransfer final : TransferSteps {
                 ok = sync.sync_day(storage, closing ? closing : date, request.action == Action::Repair,
                     run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes, history);
             }
+            backlog_changed |= changes.other_entries;
+            if (changes.recheck[0].days) {
+                // take() may have selected the next date before the earlier import
+                // finished. All dates already have a row in this plan.
+                if (phase == Phase::Day) pending.insert(date, true);
+                for (const auto &month : changes.recheck)
+                    if (month.days) pending.insert(month.date, true, month.days);
+                month_index = 0;
+                phase = Phase::Catalog;
+                return Step::Next;
+            }
             if (!ok) profile.state.retry_after(run.config_revision, sync.retry_after_ms());
             if (changes.day_confirmed) {
                 ++confirmed_days;
                 profile.state.retry.attempt = 0;
             }
-            backlog_changed |= changes.other_entries;
             if (progress.next_step) return Step::Next;
             if (progress.poll_delay_ms) {
                 if (closing && !end && sync.overlap_month(date, progress)) return Step::Next;

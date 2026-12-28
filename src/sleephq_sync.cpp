@@ -1678,6 +1678,25 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     const bool submitting = month_.step == Step::Submit || resuming_month;
     const auto &batch = month_.id ? month_ : parked_;
     if (batch.id && (batch.catalog != work.catalog_revision || batch.files != work.files_revision)) {
+        if (history && changes) {
+            // The journals still own the import IDs. Discard only the in-memory
+            // proof that these dates can be confirmed together.
+            auto *out = changes->recheck;
+            for (auto *month : {&month_, &parked_}) {
+                if (month->days) {
+                    copy_cstr(out->date, sizeof(out->date), month->date);
+                    out->days = month->days;
+                    ++out;
+                }
+                *month = {};
+            }
+            if (client_.upload_active()) client_.disconnect();
+            progress.pending_status = {};
+            // refresh() already reset the day plan. Keep its revision-aware index.
+            work.day[0] = 0;
+            work.previous.clear();
+            changes->other_entries = true;
+        }
         set_error(error, error_size, "source_changed");
         return false;
     }
