@@ -11,6 +11,7 @@
 #include <new>
 #include <memory>
 #include <algorithm>
+#include <string_view>
 
 #include "crc.h"
 #include "export_files.h"
@@ -250,14 +251,35 @@ static bool marker_valid(SdStorage::Session &storage, const StatePaths &paths,
     return valid && (!include_str || !changed);
 }
 
-static bool write_marker(SdStorage::Session &access, const StatePaths &paths,
-                         const EdfCatalog::Entry &entry, bool external_details) {
-    char path[80];
-    if (!marker_path(paths, entry, path, sizeof(path))) return false;
-    uint8_t data[MARKER_SIZE];
-    encode_marker(entry, data, external_details);
-    return ExportRecords::write(access, path, data, sizeof(data));
-}
+// snapshot_day sorts by file prefix. Stream one calendar month's slice
+// directly into the bank writer without allocating a second session list.
+struct SessionMarkers {
+    const EdfCatalog::Entry *first, *last;
+    bool external;
+
+    bool write(SdStorage::Session &storage, const char *path,
+               const uint8_t *journal = nullptr, size_t size = 0) {
+        using Row = ExportRecords::Table::Row;
+        auto keep = [](const Row &row, void *ctx) {
+            const auto &s = *static_cast<SessionMarkers *>(ctx);
+            const auto prefix = ExportRecords::session_key(row.key, strlen(row.key));
+            if (prefix.size() != 15) return true;
+            const auto *match = std::lower_bound(s.first, s.last, prefix,
+                [](const auto &entry, std::string_view key) { return entry.file_prefix < key; });
+            return match == s.last || match->file_prefix != prefix;
+        };
+        auto append = [](uint32_t index, Row &row, void *ctx) {
+            const auto &s = *static_cast<SessionMarkers *>(ctx);
+            const auto &entry = s.first[index];
+            snprintf(row.key, sizeof(row.key), "%s.done", entry.file_prefix);
+            row.present = true;
+            row.size = MARKER_SIZE;
+            encode_marker(entry, row.data, s.external);
+            return true;
+        };
+        return ExportRecords::confirm_month(storage, path, journal, size, keep, this, append, last - first);
+    }
+};
 
 static bool status_needs_process(const char *status) {
     return !status || !status[0] || strcasecmp(status, "created") == 0 ||
@@ -514,6 +536,15 @@ struct DaySnapshot {
     DayFiles files;
     ~DaySnapshot() { free(entries); }
 
+    SessionMarkers markers(const char *month, bool external) const {
+        const auto end = entries + count;
+        const auto first = std::lower_bound(entries, end, month,
+            [](const auto &entry, const char *date) { return strncmp(entry.file_prefix, date, 6) < 0; });
+        const auto last = std::upper_bound(first, end, month,
+            [](const char *date, const auto &entry) { return strncmp(date, entry.file_prefix, 6) < 0; });
+        return {first, last, external};
+    }
+
     uint32_t catalog_fingerprint(uint32_t version = CpapSubmissionVersion) const {
         uint32_t crc = crc32_ieee_initial() ^ version;
         for (uint32_t i = 0; i < count; ++i) {
@@ -641,9 +672,8 @@ static bool day_confirmed(SdStorage::Session &storage, const StatePaths &account
         state.phase == 0 && state.team_id;
 }
 
-static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
-                      const char *day, const DayState &state, const char *note = nullptr) {
-    uint8_t b[DAY_JOURNAL_SIZE] = {};
+static void encode_day(const char *day, const DayState &state, uint8_t (&b)[DAY_JOURNAL_SIZE]) {
+    memset(b, 0, sizeof(b));
     memcpy(b, "ABHD", 4);
     b[4] = 1;
     b[5] = state.phase;
@@ -656,6 +686,12 @@ static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
     memcpy(b + 20, state.revision, sizeof(state.revision));
     memcpy(b + 52, day, 8);
     SdStorage::put_le32(b + 60, crc32_ieee(b, 60));
+}
+
+static bool save_day(SdStorage::Session &storage, const StatePaths &paths,
+                      const char *day, const DayState &state, const char *note = nullptr) {
+    uint8_t b[DAY_JOURNAL_SIZE];
+    encode_day(day, state, b);
     return ExportRecords::write(storage, paths.journal, b, sizeof(b), true, note);
 }
 
@@ -2338,16 +2374,29 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         if (!progress.budget.take()) return progress.again();
         checkpoint(progress, WorkStage::Confirm, "confirm", i + 1);
         if (!verify_source(source, operation, error, error_size)) return false;
-        if (!write_marker(storage, legacy_paths, snapshot.entries[i], !state.import_id)) {
+        // A session after midnight can belong to the next calendar month.
+        // Commit each such group before the bank that confirms the date.
+        const auto &entry = snapshot.entries[i];
+        if (!strncmp(entry.file_prefix, day, 6) ||
+            (i + 1 < snapshot.count && !strncmp(entry.file_prefix, snapshot.entries[i + 1].file_prefix, 6)))
+            continue;
+        char path[80];
+        auto group = snapshot.markers(entry.file_prefix, !state.import_id);
+        if (changes) changes->other_entries = true;
+        if (!marker_path(legacy_paths, entry, path, sizeof(path)) || !group.write(storage, path)) {
             set_error(error, error_size, "done_marker_write");
             return false;
         }
     }
-    if (changes) changes->other_entries = true;
+    if (!verify_source(source, operation, error, error_size)) return false;
     state.phase = 0;
     state.fingerprint = work.fingerprint;
     state.set_processed_at(state.import_id ? info.processed_at : "");
-    if (!save_day(storage, paths, day, state)) {
+    auto group = snapshot.markers(day, !state.import_id);
+    uint8_t journal[DAY_JOURNAL_SIZE];
+    encode_day(day, state, journal);
+    if (changes) changes->other_entries = true;
+    if (!group.write(storage, paths.journal, journal, sizeof(journal))) {
         set_error(error, error_size, "inflight_write");
         return false;
     }

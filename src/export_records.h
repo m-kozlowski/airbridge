@@ -162,22 +162,24 @@ inline bool replace_journal(const SdStorage::Session &session, const Address &wh
                              append, (detail.length + chunk - 1) / chunk);
 }
 
+// A failed readback can leave a new bank on disk.
+inline void mark_write(const Address &where) {
+    ++writes;
+    if (where.changes) where.changes->mark(where.index);
+    else if (where.supplement) changes_for(where.destination->id).mark_supplement();
+    else {
+        changes_for(where.destination->id).recount = true;
+        if (!strcmp(where.key, "inflight.bin")) ++inflight_writes;
+    }
+}
+
 inline bool raw_write(const SdStorage::Session &session, const Address &where,
                       const char *key, const uint8_t *bytes, size_t size, bool present, Table::Work &work,
                       const char *note = nullptr) {
     bool unchanged = false;
     const bool ok = note ? replace_journal(session, where, bytes, size, work, note) :
         Table::put_on(session, where.month, key, bytes, size, present, work, nullptr, nullptr, &unchanged);
-    // A failed readback can leave a new bank on disk.
-    if (!unchanged) {
-        ++writes;
-        if (where.changes) where.changes->mark(where.index);
-        else if (where.supplement) changes_for(where.destination->id).mark_supplement();
-        else {
-            changes_for(where.destination->id).recount = true;
-            if (!strcmp(where.key, "inflight.bin")) ++inflight_writes;
-        }
-    }
+    if (!unchanged) mark_write(where);
     return ok;
 }
 inline State raw_read(const SdStorage::Session &session, const Address &where,
@@ -305,6 +307,31 @@ inline bool write(const SdStorage::Session &session, const char *legacy,
     return owned.value && address(legacy, where) && prepare(session, legacy, *owned.value) &&
         raw_write(session, where, where.key, bytes, size, present, *owned.value, note);
 }
+
+// A completed day replaces its journal and session rows in one generation.
+// Sessions after midnight may have a separate bank without that journal.
+inline bool confirm_month(const SdStorage::Session &session, const char *legacy,
+                          const uint8_t *journal, size_t size, Table::Visitor keep, void *context,
+                          Table::Engine::Append append, uint32_t count) {
+    StorageMonths::Owned<Table> owned;
+    Address where;
+    if (!owned.value || !address(legacy, where) || !where.changes ||
+        !prepare(session, legacy, *owned.value)) return false;
+    auto &work = *owned.value;
+    if (journal) {
+        if (!Table::stage(where.key, journal, size, true, work)) return false;
+    } else {
+        // The day owner already persisted its journal. Only an adjacent
+        // month may need the recoverable empty generation before first use.
+        if (!Table::Traits::path(where.month, 0, work.reader.path) ||
+            !session.ensure_parent(work.reader.path, false) ||
+            !Table::initialize_on(session, where.month, work)) return false;
+    }
+    mark_write(where);
+    return Table::rewrite_on(session, where.month, work, keep, context,
+                             journal ? &work.added : nullptr, append, count);
+}
+
 inline bool erase(const SdStorage::Session &session, const char *legacy) {
     return write(session, legacy, nullptr, 0, false);
 }
