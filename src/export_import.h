@@ -113,7 +113,6 @@ private:
     bool count_roots(RunContext &run, Roots &roots);
 };
 
-uint32_t token_retry_delay(const char *error, uint8_t attempt);
 void reset_token_retry(TokenState &state, uint32_t revision);
 bool start_aerivue(const TokenProfile &profile, TransferSlot &slot);
 bool start_breathing_room(const TokenProfile &profile, TransferSlot &slot);

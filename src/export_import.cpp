@@ -98,11 +98,6 @@ Step TokenCheck::check(aircannect::CloudImportClient &client) {
     return Step::Done;
 }
 
-uint32_t token_retry_delay(const char *error, uint8_t attempt) {
-    if (import_account_error(error)) return 0;
-    return export_retry_delay(attempt);
-}
-
 void reset_token_retry(TokenState &state, uint32_t revision) {
     auto &retry = state.retry;
     const auto mount = SdStorage::mount_revision();

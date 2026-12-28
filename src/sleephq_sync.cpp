@@ -1494,7 +1494,9 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     SleepHqOximetry::Journal previous{};
     const auto saved = previous.read(storage, journal);
     if (saved != ExportRecords::State::Missing && saved != ExportRecords::State::Ready) {
-        set_error(error, error_size, "oximetry_journal_read"); return false;
+        set_error(error, error_size, saved == ExportRecords::State::Invalid
+            ? "oximetry_journal_invalid" : "oximetry_journal_read");
+        return false;
     }
     const bool same = previous.matches(size, modified, prefix);
     using Phase = OximetryWork::Phase;

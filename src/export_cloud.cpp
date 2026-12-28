@@ -38,10 +38,16 @@ uint32_t cloud_resource_wait(const char *error) {
     return !strcmp(error, "tls_heap_guard") ? ImportRetry::HeapCheckMs : 0;
 }
 
-bool import_account_error(const char *error) {
+static bool import_account_error(const char *error) {
     return !strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
         !strcmp(error, "configuration_too_long") || !strcmp(error, "account_changed") ||
+        !strcmp(error, "invalid_team_or_device_id") || !strcmp(error, "device_not_in_team") ||
         !strcmp(error, "http_401") || !strcmp(error, "http_403");
+}
+
+uint32_t import_retry_delay(const char *error, uint8_t attempt) {
+    if (import_account_error(error)) return 0;
+    return export_retry_delay(attempt);
 }
 
 void fail_import(Engine id, ImportState &state, const ImportFailure &failure) {

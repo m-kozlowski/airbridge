@@ -74,28 +74,21 @@ static bool snapshot_sleephq_config(const SleepHqProfile &profile, SleepHqSync::
 }
 
 uint32_t sleephq_retry_delay(const char *error, uint8_t attempt) {
-    bool retryable = false;
-    if (strncmp(error, "http_", 5) == 0) {
-        unsigned code = 0;
-        char extra = 0;
-        retryable = sscanf(error, "http_%u%c", &code, &extra) == 1 &&
-            (code == 404 || code == 408 || code == 429 || (code >= 500 && code <= 599));
-    } else {
-        static const char *const transient[] = {
-            "connect_failed", "write_failed", "response_header_failed",
-            "response_incomplete", "operation_timeout", "import_process_timeout",
-            "import_missing", "import_closed_before_upload",
-            "http_client_alloc_failed", "request_alloc_failed", "token_alloc_failed",
-            "request_header_alloc_failed", "response_alloc_failed", "upload_buffer_alloc",
-            "catalog_not_ready", "catalog_read", "storage_unavailable", "state_directory",
-            "local_open", "local_read_short", "inflight_write", "inflight_remove",
-            "done_marker_write", "source_changed", "source_read_failed", "day_not_ready",
-            "remote_inventory_changed", "hash_buffer_alloc", "day_inventory_alloc", "file_list_item_alloc",
-        };
-        for (const char *value : transient)
-            if (strcmp(error, value) == 0) { retryable = true; break; }
-    }
-    return retryable ? export_retry_delay(attempt) : 0;
+    // A named transport error such as http_client_alloc_failed is not a status code.
+    unsigned code;
+    char extra;
+    if (sscanf(error, "http_%u%c", &code, &extra) == 1 &&
+        code != 404 && code != 408 && code != 429 && !(code >= 500 && code <= 599)) return 0;
+
+    static const char *const terminal[] = {
+        "day_not_found", "invalid_day_or_config", "invalid_filename", "import_team_changed",
+        "inflight_invalid", "oximetry_journal_invalid", "oximetry_device_invalid", "oximetry_device_missing",
+        "request_too_large", "request_url_too_long", "response_too_large", "file_list_item_too_large",
+        "tls_allocator_install",
+    };
+    for (const char *name : terminal)
+        if (!strcmp(error, name)) return 0;
+    return import_retry_delay(error, attempt);
 }
 
 void restore_sleephq_repair(const SleepHqProfile &profile) {
@@ -138,9 +131,7 @@ static void sleephq_failed(const SleepHqProfile &profile, const char *error, con
     snprintf(number, sizeof(number), "%lu", (unsigned long)progress.import_id);
     ImportFailure failure{error, &progress, progress.current_day, number, request};
     // A terminal result for one file must not block other recordings.
-    failure.block_account = !strcmp(error, "invalid_team_or_device_id") ||
-        !strcmp(error, "device_not_in_team") ||
-        (!strcmp(error, "http_400") && !strcmp(request, "POST /oauth/token"));
+    failure.block_account = !strcmp(error, "http_400") && !strcmp(request, "POST /oauth/token");
     fail_import(profile.id, profile.state, failure);
 }
 
