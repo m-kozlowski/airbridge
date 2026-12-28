@@ -831,7 +831,7 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
             if (target->file_versions) {
                 for (uint32_t i = keep_counts; i < backlog_entry_count; ++i) target->set(i, Receipt::Unknown);
             }
-            months_changed |= target->changes.months.any();
+            months_changed |= target->changes.has_months();
         }
     }
     for (uint32_t i = keep_counts; i < backlog_entry_count; ++i)
@@ -1028,7 +1028,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     }
     if (!pass.row && backlog_entry_count >= catalog.entries) {
         for (auto *target : targets)
-            if (!target->changes.recount) target->changes.months.reset();
+            if (!target->changes.recount) target->changes.clear_months();
     }
 
     SdStorage::Reader observations;

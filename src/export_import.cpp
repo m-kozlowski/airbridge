@@ -35,7 +35,7 @@ void verified(const TokenProfile &profile, const aircannect::ExportAccount &acco
         state.verified_revision = revision;
         state.verified = true;
         auto &changes = ExportRecords::changes_for(profile.id);
-        changes.months.set();
+        changes.mark_all();
         changes.mark_supplement();
     }
 }

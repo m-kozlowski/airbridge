@@ -15,16 +15,10 @@
 namespace ExportRecords {
 using State = StorageMonths::State;
 using Table = StorageMonths::Table<80, 64, StorageBanks::SessionIo, SdStorage::FileScope::ReceiptBanks>;
-// One bit per month in the recorder's uint32_t epoch range. An out-of-range
-// date conservatively invalidates this exporter alone.
+
 struct ChangedMonths {
+    // SleepHQ counts distinct therapy months over the full recorder calendar.
     static constexpr unsigned Count = (2106 - 1970 + 1) * 12;
-    std::bitset<Count> months;
-    bool recount = false; // Also includes root files and oximetry outside the session months.
-    bool supplement = false;
-
-    void mark_supplement() { supplement = recount = true; }
-
     static unsigned index(const char *date) {
         unsigned year = 0;
         for (unsigned i = 0; i < 4; ++i) year = year * 10 + date[i] - '0';
@@ -33,16 +27,47 @@ struct ChangedMonths {
         return (year - 1970) * 12 + month - 1;
     }
 
+    bool recount = false; // Also includes root files and oximetry outside the session months.
+    bool supplement = false;
+
+    void mark_supplement() { supplement = recount = true; }
+    void mark_all() { first = Count; recount = true; }
+
     void mark(unsigned month) {
+        if (first == Count || month >= Count) return mark_all();
         recount = true;
-        if (month == Count) months.set();
-        else months[month] = true;
+        if (months.none()) first = month;
+        if (month < first) {
+            // An older receipt can arrive last. Never shift a pending change out.
+            const auto shift = first - month;
+            const auto moved = months << shift;
+            if ((moved >> shift) != months) return mark_all();
+            months = moved;
+            first = month;
+        }
+        const auto offset = month - first;
+        if (offset >= months.size()) return mark_all();
+        months[offset] = true;
     }
 
+    bool has_months() const { return first == Count || months.any(); }
+
     bool contains(const char *date) const {
+        if (first == Count) return true;
         const auto month = index(date);
-        return month == Count ? months.all() : months[month];
+        const auto offset = month - first;
+        return month < Count && offset < months.size() && months[offset];
     }
+
+    void clear_months() {
+        first = 0;
+        months.reset();
+    }
+
+private:
+    // Five years fit in one 64-bit window. Count means recheck this entire account.
+    uint16_t first = 0;
+    std::bitset<64> months;
 };
 inline ChangedMonths changed_months[ExportSync::receipt_columns.count];
 inline ChangedMonths &changes_for(ExportSync::Engine id) { return changed_months[ExportSync::receipt_columns[id]]; }
