@@ -593,7 +593,7 @@ static void __attribute__((noinline)) command_log(
     sub.trim();
 
     if (sub.length() == 0) {
-        for (int i = 0; i < CAT_COUNT; i++) {
+        for (int i = 0; i < Log::category_count(); i++) {
             response += String(Log::cat_name((log_cat_t)i)) + "=" +
                        String(Log::level_name(Log::get_cat_level((log_cat_t)i))) + "\n";
         }
@@ -626,7 +626,7 @@ static void __attribute__((noinline)) command_log(
         response = "OK: all categories set to " + String(Log::level_name(lvl)) + "\n";
     } else {
         bool found = false;
-        for (int i = 0; i < CAT_COUNT; i++) {
+        for (int i = 0; i < Log::category_count(); i++) {
             if (cat_str.equalsIgnoreCase(Log::cat_name((log_cat_t)i))) {
                 Log::set_cat_level((log_cat_t)i, lvl);
                 response = "OK: " + String(Log::cat_name((log_cat_t)i)) +
@@ -637,7 +637,7 @@ static void __attribute__((noinline)) command_log(
         }
         if (!found) {
             response = "ERR: unknown category '" + cat_str + "'. Valid: ";
-            for (int i = 0; i < CAT_COUNT; i++) {
+            for (int i = 0; i < Log::category_count(); i++) {
                 if (i > 0) response += " ";
                 response += Log::cat_name((log_cat_t)i);
             }

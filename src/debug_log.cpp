@@ -15,6 +15,7 @@
 #include <lwip/inet.h>
 #include <Preferences.h>
 #include "nvs_optional.h"
+#include <atomic>
 #include <stdarg.h>
 #include <sys/time.h>
 #include <time.h>
@@ -27,7 +28,13 @@ static int output_count = 0;
 // Output lifetime and configuration can wait; producers use only queue_mux.
 static SemaphoreHandle_t log_mutex = nullptr;
 static portMUX_TYPE queue_mux = portMUX_INITIALIZER_UNLOCKED;
-static log_level_t cat_levels[CAT_COUNT];
+#if AB_STORAGE_HAS_SDCARD
+static constexpr int CATEGORY_COUNT = CAT_COUNT + int(ExportSync::Engine::Count);
+#else
+static constexpr int CATEGORY_COUNT = CAT_COUNT;
+#endif
+static_assert(CATEGORY_COUNT <= 256);
+static std::atomic<log_level_t> cat_levels[CATEGORY_COUNT];
 
 static constexpr size_t LOCAL_QUEUE_DEPTH = 8;
 // Network startup/reconnect can outlast several local sink drains.
@@ -96,14 +103,15 @@ void Log::init() {
     local_queue = static_cast<SyslogRecord *>(aircannect::Memory::alloc_large(
         LOCAL_QUEUE_DEPTH * sizeof(SyslogRecord)));
     bool stored = open_optional_preferences(log_prefs, "log_levels");
-    for (int i = 0; i < CAT_COUNT; i++) {
+    for (int i = 0; i < CATEGORY_COUNT; i++) {
         log_level_t fallback = LOG_INFO;
         if (i == CAT_STORAGE || i == CAT_TIME) fallback = cat_levels[CAT_GENERAL];
         if (i == CAT_TIME && cat_levels[CAT_WIFI] < fallback) fallback = cat_levels[CAT_WIFI];
         if (i == CAT_CONFIG || i == CAT_REPORT) fallback = cat_levels[CAT_WEB];
-        cat_levels[i] = stored ? (log_level_t)log_prefs.getUChar(
+        if (i >= CAT_COUNT) fallback = cat_levels[CAT_EXPORT];
+        const auto value = stored ? log_prefs.getUChar(
             Log::cat_name((log_cat_t)i), fallback) : fallback;
-        if (cat_levels[i] > LOG_DEBUG) cat_levels[i] = fallback;
+        cat_levels[i] = value <= LOG_DEBUG ? log_level_t(value) : fallback;
     }
     log_prefs.end();
 }
@@ -463,34 +471,37 @@ void Log::poll() {
     }
 }
 
-static void save_levels() {
+int Log::category_count() {
+    return CATEGORY_COUNT;
+}
+
+static void set_levels(log_level_t level, int selected = -1) {
+    if (!log_mutex || xSemaphoreTake(log_mutex, portMAX_DELAY) != pdTRUE) return;
     log_prefs.begin("log_levels", false);
-    for (int i = 0; i < CAT_COUNT; i++)
-        log_prefs.putUChar(Log::cat_name((log_cat_t)i), (uint8_t)cat_levels[i]);
+    for (int i = 0; i < CATEGORY_COUNT; ++i) {
+        const auto cat = log_cat_t(i);
+        if (selected >= 0 && cat != selected && group(cat) != selected) continue;
+        cat_levels[i] = level;
+        log_prefs.putUChar(Log::cat_name(cat), uint8_t(level));
+    }
     log_prefs.end();
+    xSemaphoreGive(log_mutex);
 }
 
 void Log::set_level(log_level_t lvl) {
-    for (int i = 0; i < CAT_COUNT; i++)
-        cat_levels[i] = lvl;
-    save_levels();
+    set_levels(lvl);
 }
 
 log_level_t Log::get_level() {
-    return cat_levels[CAT_GENERAL];
+    return get_cat_level(CAT_GENERAL);
 }
 
 void Log::set_cat_level(log_cat_t cat, log_level_t lvl) {
-    if (cat < CAT_COUNT) {
-        cat_levels[cat] = lvl;
-        log_prefs.begin("log_levels", false);
-        log_prefs.putUChar(Log::cat_name(cat), (uint8_t)lvl);
-        log_prefs.end();
-    }
+    if (cat < CATEGORY_COUNT) set_levels(lvl, cat);
 }
 
 log_level_t Log::get_cat_level(log_cat_t cat) {
-    return cat_levels[group(cat)];
+    return cat < CATEGORY_COUNT ? cat_levels[cat].load(std::memory_order_relaxed) : LOG_INFO;
 }
 
 const char *Log::level_name(log_level_t lvl) {

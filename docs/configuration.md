@@ -233,4 +233,8 @@ All commands are prefixed with `$`. Anything without `$` is sent to the AirSense
 | `$REBOOT` | Restart device |
 
 Log categories: `GENERAL`, `OXI`, `TCP`, `WIFI`, `OTA`, `WEB`, `ARB`, `HEALTH`,
-`EXPORT`, `EDF`, `STREAM`, `STORAGE`, `TIME`, `CONFIG`, `REPORT`, `ALL`
+`EXPORT`, `EDF`, `STREAM`, `STORAGE`, `TIME`, `CONFIG`, `REPORT`, `ALL`.
+
+`$LOG EXPORT INFO` sets the level for all exporters and shared export messages.
+Use `$LOG BR DEBUG` to change only Breathing Room. The other exporter categories
+are `SMB`, `NFS`, `SLEEPHQ` and `AERIVUE`. Levels survive a restart.

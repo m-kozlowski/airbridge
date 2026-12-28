@@ -1178,7 +1178,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
                   request.action == Action::Reconcile ? "reconcile" :
                   request.kind == RequestKind::IdleBackfill ? "idle_backfill" : "manual",
                   (unsigned long)(slot.started - request.queued_ms));
-        context.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
+        context.trace_sd = Log::get_cat_level(category) >= LOG_DEBUG;
         context.generation = request.generation;
         context.request = &request;
         context.history = request.history;
@@ -1205,7 +1205,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
         retry->job.mount = request.mount;
         retry->job.recent = request.history.first != 0;
     }
-    if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG)
+    if (context.trace_sd)
         Log::logf(category, LOG_DEBUG, "network without SD=%llums attempt=%lums\n",
             (unsigned long long)(context.network_us / 1000), (unsigned long)(millis() - started));
     storage.set_io_observer(nullptr, nullptr);
