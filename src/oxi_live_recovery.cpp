@@ -8,17 +8,7 @@
 namespace {
 using namespace OxiArchive;
 using namespace OximetryCsv;
-struct RecoveryTurn : Session {
-    ~RecoveryTurn() { end(); }
-    bool acquire() {
-        const auto start = millis();
-        while (TaskCoordination::local_scan() == TaskCoordination::Scan::Ready && millis() - start < 1500) {
-            if (begin()) return TaskCoordination::local_scan() == TaskCoordination::Scan::Ready;
-            vTaskDelay(pdMS_TO_TICKS(100));
-        }
-        return false;
-    }
-};
+
 bool partial_name(std::string_view s) {
     return s.size() == 45 && s.substr(40) == ".part" && live_file(s.substr(0, 40));
 }
@@ -68,9 +58,9 @@ bool publish_partial(Session &sd, const std::string &part, const std::string &so
 }
 
 bool drain_directory(const std::string &directory, const std::string &legacy_source) {
-    RecoveryTurn sd;
+    Turn sd;
     return sd.acquire() && entries(sd, directory, [&](const Reader::Entry &e) {
-        if (TaskCoordination::local_scan() != TaskCoordination::Scan::Ready || sd.yield_requested()) return false;
+        if (sd.yield_requested()) return false;
         if (e.directory) return true;
         std::string_view name(e.name), source(legacy_source);
         if (source.empty()) {
