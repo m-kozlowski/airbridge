@@ -112,11 +112,12 @@ public:
     bool open(const SdStorage::Session &sd, ReportOximetry::Identity expected);
     void release_pages(V6::UtcIndex::Cursor &cursor);
     void swap_utc_page(PagePtr &page) { utc_page_.swap(page); }
-    // Resume with the last returned original. Order matches the export
-    // receipts: source ascending, folder date descending, filename ascending.
-    // Stop before crossing a source that still has older dates to visit.
+    // Inventories can drain a source's receipt bank. For transfers,
+    // merge sources by decreasing date, then source and filename.
+    enum class Order { Source, Newest };
     Lookup after(const SdStorage::Session &sd, V6::RecordingRow &key, ReportOximetry::Original &out,
-                 uint32_t first = 0, uint32_t last = UINT32_MAX, const char *through_source = nullptr);
+                 uint32_t first = 0, uint32_t last = UINT32_MAX, const char *through_source = nullptr,
+                 Order order = Order::Source);
     Lookup in_day(const SdStorage::Session &sd, const OxiExport::Day &day,
                   V6::RecordingRow &key, ReportOximetry::Original &out);
     Lookup overlap(const SdStorage::Session &sd, V6::UtcIndex::Cursor &cursor, int64_t from, int64_t to,

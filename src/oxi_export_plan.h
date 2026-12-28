@@ -78,5 +78,5 @@ bool walk(const SdStorage::Session &sd, const std::string &account, std::string_
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
           const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin = false,
           uint32_t download_policy = 0, const Imports *imports = nullptr, Cursor *resume = nullptr,
-          ExportSync::LocalBudget *budget = nullptr, const Staged &staged = {});
+          ExportSync::LocalBudget *budget = nullptr, const Staged &staged = {}, uint32_t first_date = 0);
 }

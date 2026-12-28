@@ -338,7 +338,10 @@ returns a string-valued `ok` and a `result`.
 status objects on SD builds and `{"supported":false}` on builds without SD. On SD builds, the `exports` event on
 `/events` gives the initial export state and then patches to each destination. Each destination reports `name`, `state`, `last_sync_epoch`,
 `backlog_state`, `backlog_sessions`, `backlog_files` and `error`. Read backlog
-counts when `backlog_state` is `"ready"`. SleepHQ, Aerivue and Breathing Room can finish with dates pending.
+counts when `backlog_state` is `"ready"`. For automatic destinations these
+counts cover recordings up to 90 days old. Manual sync can upload older
+recordings even when both counts are zero.
+SleepHQ, Aerivue and Breathing Room can finish with dates pending.
 
 | `warning` | Detail | First affected date (`YYYYMMDD`) or filename |
 |---|---|---|
@@ -349,7 +352,7 @@ counts when `backlog_state` is `"ready"`. SleepHQ, Aerivue and Breathing Room ca
 | `oximetry_import_failed` | `failed_oximetry_files` rejected oximetry files | `first_failed_oximetry_day` |
 
 When several warnings apply, `warning` reports the first match in table order.
-Rejected oximetry files remain in `backlog_files` while other uploads continue.
+Rejected oximetry files within the counted dates remain in `backlog_files` while other uploads continue.
 SleepHQ REPAIR also skips dates with damaged import progress.
 
 SleepHQ uses a numeric `import_id`. Aerivue and Breathing Room use a UUID

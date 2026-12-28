@@ -534,7 +534,8 @@ static bool walk_share_recordings(Engine id, uint32_t endpoint, bool count_only,
         if (!visit(file) || !current()) return false;
         ++pending;
         return true;
-    }, stop, cursor, &run.budget, saved, !count_only && run.request->action == Action::Reconcile)) return true;
+    }, stop, cursor, &run.budget, saved, !count_only && run.request->action == Action::Reconcile,
+        run.history.first)) return true;
     if (run.storage_yielded && storage.valid()) run.budget.more = true;
     if (stale && cursor) *cursor = {};
     if (!stale || !storage.valid() || run_interrupted(run)) return false;
@@ -606,6 +607,7 @@ struct ShareTransfer final : TransferSteps {
     ShareFile file;
     ShareRecordings recordings;
     EdfCatalog::Entry entry{};
+    EdfCatalog::DayIndex order;
     RootFileState root;
     char path[128]{};
     RecordingFiles files;
@@ -796,14 +798,25 @@ struct ShareTransfer final : TransferSteps {
             closing = true;
             return Step::Next;
         }
-        if (!single && !verifying &&
-            skip_complete_month(remaining, first, request.engine, account, catalog.generation, receipts)) {
-            remaining = first;
-            return Step::Next;
-        }
         uint32_t ordinal = remaining - 1;
-        entry = {};
         run.progress_step = uint64_t(single ? 1 : catalog.entries - ordinal) << 32;
+        if (!single) {
+            bool ordered = false;
+            const auto selected = order.newest(catalog.generation, request.history.first, entry, ordinal, ordered);
+            if (selected == EdfCatalog::Lookup::Unavailable) {
+                copy_text(error, sizeof(error), "catalog_read");
+                return Step::Failed;
+            }
+            if (selected == EdfCatalog::Lookup::Missing) {
+                remaining = 0;
+                return Step::Next;
+            }
+            if (ordered && !verifying &&
+                skip_complete_month(remaining, first, request.engine, account, catalog.generation, receipts)) {
+                remaining = first;
+                return Step::Next;
+            }
+        }
         if (!storage.run([&](fs::FS &) {
             if (!single) return EdfCatalog::read(ordinal, entry);
             return EdfCatalog::lookup(request.entry.file_prefix, &entry, &ordinal) != EdfCatalog::Lookup::Unavailable;

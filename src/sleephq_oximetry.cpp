@@ -46,10 +46,10 @@ bool sync(const SdStorage::Session &sd, const std::string &account, std::string_
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
           const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin,
           uint32_t download_policy, const CheckUpload &check_upload, Cursor *resume,
-          ExportSync::LocalBudget *budget) {
+          ExportSync::LocalBudget *budget, uint32_t first_date) {
     Imports imports(check_upload);
     return OxiExport::Plan::walk(sd, account, preference, from, to, count_only, visit, stop, downloads,
-                                now, deadline, ready, prefer_bin, download_policy, &imports, resume, budget);
+                                now, deadline, ready, prefer_bin, download_policy, &imports, resume, budget, {}, first_date);
 }
 }
 #endif

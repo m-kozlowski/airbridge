@@ -330,7 +330,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                   const Visit &visit, const Stop &stop, const Stop &stale,
                   const Downloads &downloads, time_t now, time_t &deadline, bool prefer_bin, uint32_t download_policy,
                   const Imports *imports, Cursor *resume, uint32_t files, ExportSync::LocalBudget *budget,
-                  const Staged &staged) {
+                  const Staged &staged, uint32_t first_date) {
     using Catalog = OxiDayRegistry::ExportCatalog;
     using Lookup = Catalog::Lookup;
     using namespace OxiDayRegistry::V6;
@@ -376,12 +376,13 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
     auto &catalog = work->catalog;
     auto &progress=work->progress;
     const auto policy_key = selection_key(pref, from, to, prefer_bin, download_policy);
-    if (continuing && progress.checkpoint.policy != policy_key) return false;
+    if (continuing && (progress.checkpoint.policy != policy_key || progress.checkpoint.first_date != first_date))
+        return false;
     if (!continuing) {
         // A date repair has no evidence about the rest of the account.
         // Neither restrict it to the saved dates nor replace their checkpoint.
         if (*from) progress.checkpoint.policy = policy_key;
-        else progress.begin(sd,account,policy_key);
+        else progress.begin(sd,account,policy_key,first_date);
         if (!progress.full && !progress.count && !progress.pending_from) return !stop();
         // A newly resolved source can select older recordings, too.
         if (pref != "auto" && !*progress.checkpoint.device) progress.full = true;
@@ -392,6 +393,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         work->restore = resume && resume->archive == id.id && resume->version == id.version &&
             resume->files == files && resume->generation == progress.generation &&
             resume->checkpoint && resume->checkpoint->policy == policy_key &&
+            resume->checkpoint->first_date == first_date &&
             (progress.full || resume->checkpoint->crc == progress.checkpoint.crc);
         if (work->restore && resume->utc.page.generation) {
             // A wait can span several visits without another overlap query.
@@ -420,12 +422,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                 }
                 work->utc.restart();
             }
-            if (progress.count > 1) {
-                std::sort(progress.days,progress.days+progress.count,[](const auto &a,const auto &b) {
-                    const auto order=strcmp(a.source,b.source);
-                    return order ? order<0 : a.date>b.date;
-                });
-            }
+            progress.order_days(count_only);
         }
         progress.release_changes();
     }
@@ -439,7 +436,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
             Original o;
             if (stop()) return false;
             if (resume && budget && !budget->take()) return suspend();
-            const auto got = catalog.after(sd,key,o);
+            const auto got = catalog.after(sd,key,o,first_date);
             if (got == Lookup::Error) return false;
             if (got == Lookup::Missing) break;
             const bool exact = pref == o.device;
@@ -488,7 +485,7 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
         complete = resume->complete;
     }
     if (resume) resume->archive = 0;
-    const uint32_t first = *from ? strtoul(from,nullptr,10) : 0;
+    const uint32_t first = *from ? strtoul(from,nullptr,10) : first_date;
     const uint32_t last = *from ? strtoul(to,nullptr,10) : UINT32_MAX;
     auto &c = work->candidate;
     auto &visiting = work->visiting;
@@ -513,12 +510,14 @@ bool sync_catalog(const Session &sd, const std::string &account, ReportOximetry:
                 work->before = key;
                 work->before_index = date_index;
                 auto got = Lookup::Missing;
-                // Keep the full walk's overlap precedence. For each source,
-                // visit the recent range before its older individual dates.
+                // The folded range contains the newest pending dates.
+                // Exact exceptions precede it in time.
                 const auto *older = date_index < progress.count ? &progress.days[date_index] : nullptr;
-                if (progress.full) got = catalog.after(sd,key,c,first,last);
+                const auto order = count_only ? Catalog::Order::Source : Catalog::Order::Newest;
+                if (progress.full) got = catalog.after(sd,key,c,first,last,nullptr,order);
                 else if (progress.pending_from)
-                    got = catalog.after(sd,key,c,progress.pending_from,UINT32_MAX,older ? older->source : nullptr);
+                    got = catalog.after(sd,key,c,progress.pending_from,UINT32_MAX,
+                                        count_only && older ? older->source : nullptr,order);
                 if (got == Lookup::Missing && older) {
                     got = catalog.in_day(sd,*older,key,c);
                     if (got == Lookup::Missing) {
@@ -656,7 +655,7 @@ bool walk(const SdStorage::Session &sd, const std::string &account, std::string_
           const char *from, const char *to, bool count_only, const Visit &visit, const Stop &stop,
           const Downloads &downloads, time_t now, time_t &deadline, bool &ready, bool prefer_bin, uint32_t download_policy,
           const Imports *imports, Cursor *resume, ExportSync::LocalBudget *budget,
-          const Staged &staged) {
+          const Staged &staged, uint32_t first_date) {
     const auto archive = ReportOximetry::export_identity();
     ready = archive.id != 0;
     if (!ready) return false;
@@ -683,7 +682,7 @@ bool walk(const SdStorage::Session &sd, const std::string &account, std::string_
     };
     const auto interrupted = [&] { return stop() || stale(); };
     return sync_catalog(sd,account,archive,preference,from,to,count_only,visit,interrupted,stale,
-                        downloads,now,deadline,prefer_bin,download_policy,imports,resume,files,budget,staged);
+                        downloads,now,deadline,prefer_bin,download_policy,imports,resume,files,budget,staged,first_date);
 }
 }
 #endif

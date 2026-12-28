@@ -206,31 +206,42 @@ struct CalendarCursor {
     uint8_t count = 0;
 };
 
+// A sender merges the newest nonempty month of each source. Counts
+// instead drain a source in order, reusing its open month of receipts.
+struct NewestMonth {
+    uint32_t before;
+    bool found = false;
+};
+
 // Calendar traversal closes each listing before descending or calling an
 // owner. The largest list is one month, independent of history length.
 template<class Visit>
 bool calendar_months(const std::string &root, bool sorted, bool *capacity_failed, Visit visit,
                      const Session *inherited = nullptr, uint32_t first_date = 0,
-                     CalendarCursor *saved = nullptr) {
+                     CalendarCursor *saved = nullptr, NewestMonth *newest = nullptr) {
     Items<Name> years;
     auto list = [&](const std::string &dir, Items<Name> &items, auto *slot, size_t width) {
         return list_names(items, slot, [&] {
             if (!names(dir, items, true, [=](auto n) { return digits(n, width); }, capacity_failed, "", inherited))
                 return false;
             if (sorted) sort_names(items);
+            if (newest && items.count > 1) std::reverse(items.p, items.p + items.count);
             return true;
         });
     };
     if (!list(root, years, saved ? &saved->years : nullptr, 4)) return false;
     for (size_t y = 0; y < years.count; ++y) {
         if (first_date && unsigned(atoi(years.p[y].text)) < first_date / 10000) continue;
+        if (newest && unsigned(atoi(years.p[y].text)) > newest->before / 100) continue;
         const auto year = root + "/" + years.p[y].text;
         Items<Name> months;
         if (!list(year, months, saved ? &saved->months : nullptr, 2)) return false;
         for (size_t m = 0; m < months.count; ++m) {
             const auto month = year + "/" + months.p[m].text;
             const uint32_t ym = atoi(years.p[y].text)*100 + atoi(months.p[m].text);
+            if (newest && ym >= newest->before) continue;
             if (ym >= first_date / 100 && !visit(month, ym)) return false;
+            if (newest && newest->found) return true;
         }
         if (saved) saved->months.count = 0;
     }
@@ -277,7 +288,8 @@ bool clock_files(const std::string &root, bool *capacity_failed, Visit visit) {
 template<class Visit>
 bool recording_days_with_revisions(const std::string &root, const char *day,
                                     bool *capacity_failed, Visit visit, const Session *inherited = nullptr,
-                                    uint32_t first_date = 0, CalendarCursor *saved = nullptr) {
+                                    uint32_t first_date = 0, CalendarCursor *saved = nullptr,
+                                    NewestMonth *newest = nullptr) {
     if (*day) {
         Turn owned;
         const Session &sd = inherited ? *inherited : owned;
@@ -330,6 +342,7 @@ bool recording_days_with_revisions(const std::string &root, const char *day,
         for (size_t i=0;i<dates.count;++i) {
             const auto &d=dates.p[i];
             if (!d.directory || (first_date && strtoul(d.text,nullptr,10) < first_date)) continue;
+            if (newest) newest->found = true;
             const auto revision=i+1<dates.count && !strcmp(d.text,dates.p[i+1].text)
                 ? dates.p[i+1].revision : d.revision;
             if (!saved || !saved->count) {
@@ -343,7 +356,7 @@ bool recording_days_with_revisions(const std::string &root, const char *day,
             saved->days[saved->count++] = {uint32_t(strtoul(d.text, nullptr, 10)), revision};
         }
         return !saved || !saved->count;
-    }, inherited, first_date, saved);
+    }, inherited, first_date, saved, newest);
 }
 
 template<class Visit>

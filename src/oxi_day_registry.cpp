@@ -660,8 +660,10 @@ bool ExportCatalog::resolve(fs::FS &fs, const V6::Interval &v, Original &out) {
 }
 
 ExportCatalog::Lookup ExportCatalog::after(const Session &sd, V6::RecordingRow &key, Original &out,
-                                          uint32_t first, uint32_t last, const char *through_source) {
+                                          uint32_t first, uint32_t last, const char *through_source, Order order) {
     if (!paths_.generation) return Lookup::Missing;
+    const bool newest = order == Order::Newest;
+    if (newest && *key.source && key.folder_date < first) return Lookup::Missing;
     if (through_source && key.folder_date < first && !strcmp(key.source, through_source))
         return Lookup::Missing;
     if (!ensure_page(path_page_)) return Lookup::Error;
@@ -677,28 +679,43 @@ ExportCatalog::Lookup ExportCatalog::after(const Session &sd, V6::RecordingRow &
             if (*key.source && key.folder_date >= first) {
                 if (seek(false) && !strcmp(row.source,key.source) && row.folder_date == key.folder_date) found = true;
                 if (result == Lookup::Error) return false;
-                if (!found && key.folder_date > first) {
+                if (!found && !newest && key.folder_date > first) {
                     row = key; row.filename[0] = 0;
                     found = seek(true) && !strcmp(row.source,key.source) && row.folder_date >= first;
                     if (result == Lookup::Error) return false;
                     if (found) row.filename[0] = 0;
                 }
             }
-            if (!found) row = key;
+            if (!found) row = newest ? V6::RecordingRow{} : key;
+            V6::RecordingRow best{};
             while (!found) {
                 row.folder_date = UINT32_MAX;
-                if (!seek(false)) return result == Lookup::Missing;
+                if (!seek(false)) {
+                    if (result == Lookup::Error || !*best.source) return result == Lookup::Missing;
+                    row = best;
+                    break;
+                }
                 if (through_source && strcmp(row.source, through_source) > 0) {
                     result = Lookup::Missing;
                     return true;
                 }
                 const auto next_source = row;
-                row.folder_date = last == UINT32_MAX ? last : last+1;
+                // In date order only later sources may still have files
+                // on the cursor date. Seek by folder, not by recording.
+                const uint32_t limit = newest && *key.source
+                    ? key.folder_date - (strcmp(row.source, key.source) <= 0) : last;
+                row.folder_date = limit == UINT32_MAX ? limit : limit+1;
                 row.filename[0] = 0;
                 if (!seek(true) && result == Lookup::Error) return false;
                 found = result == Lookup::Found && !strcmp(next_source.source,row.source) && row.folder_date >= first;
-                if (found) row.filename[0] = 0;
-                else row = next_source;
+                if (found) {
+                    row.filename[0] = 0;
+                    if (!newest) break;
+                    if (row.folder_date > best.folder_date) best = row;
+                    if (row.folder_date == key.folder_date || row.folder_date == last) break;
+                }
+                found = false;
+                row = next_source;
             }
             if (!*row.filename && !seek(false)) return false;
             key = row;

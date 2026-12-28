@@ -124,6 +124,13 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
     selected.priority = rule->priority;
     selected.network_only = rule->network_only;
     if (request.engine != engine.id) return false;
+    if (destination_keys[size_t(engine.id)].catalog &&
+        (request.kind == RequestKind::IdleBackfill || request.kind == RequestKind::Supplement ||
+         request.kind == RequestKind::Maintenance ||
+         (request.kind == RequestKind::Retry && engine.schedule.retry && engine.schedule.retry->job.recent))) {
+        selected.history = coordinator.history;
+        if (!selected.history.available()) return false;
+    }
     return coordinator.backfill[size_t(engine.id)].allows(engine.schedule, selected.kind, selected.config_revision);
 }
 
@@ -482,7 +489,8 @@ struct SupplementQueue {
                uint32_t &wait_ms, bool *recount) const {
         auto &work = coordinator.backfill[size_t(engine.id)];
         const auto settings = engine.settings();
-        if (!settings.scheduled() || !work.ready(settings.revision) ||
+        if ((destination_keys[size_t(engine.id)].catalog && !coordinator.history.available()) ||
+            !settings.scheduled() || !work.ready(settings.revision) ||
             !work.allows(engine.schedule, kind, settings.revision) ||
             !work.transfer.due(millis(), wait_ms)) return false;
         if (work.recount || ((recount || kind == RequestKind::Supplement) && unseen(engine, work.inventory))) {
@@ -559,12 +567,13 @@ static Step advance_transfer(TransferSlot &slot) {
 
 static bool take_supplement(Request &request, uint32_t &wait_ms, InventoryPlan plan = InventoryPlan(),
                             const Selection &choice = Selection(), bool *recount = nullptr) {
-    for (const auto &engine : engines) {
+    for (size_t index = choice.begin_index(); index < choice.end_index(); ++index) {
+        const auto &engine = engines[index];
         const auto i = size_t(engine.id);
         auto &work = coordinator.backfill[i];
         if (!plan.includes(engine)) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::Supplement);
-        if (!choice.accepts(rule) ||
+        if (!choice.accepts(rule, engine.id) ||
             !coordinator.can_start(*rule, engine.schedule, work.revision, choice.state, millis(), &wait_ms)) continue;
         if ((!recount && !supplements.pending[i]) ||
             (choice.verification != engine.id && occupied(engine)) ||
@@ -749,7 +758,11 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
 }
 
 void CatalogTarget::publish() {
-    const auto deadline = reuse_supplement ? supplements.deadline[size_t(engine.id)] : next_supplement();
+    auto deadline = reuse_supplement ? supplements.deadline[size_t(engine.id)] : next_supplement();
+    if (automatic && total.known && (total.sessions || total.waiting_sessions || supplement_files)) {
+        const auto midnight = (coordinator.today + 1) * 86400;
+        if (!deadline || deadline > midnight) deadline = midnight;
+    }
     publish_inventory(engine, total, supplement_files, deadline);
     // The recorder can finish checking this mount after the first count.
     // A ready file must then rearm history even with the same catalog.
@@ -832,11 +845,16 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
     backlog_session_files_revision = session_files;
 }
 
-static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Reader &observations) {
+static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Reader &observations, bool recent) {
     auto &row = backlog_entries[index];
     bool read = false;
     for (auto *target : targets) {
         if (!target->total.known) continue;
+        if (target->automatic && !recent) {
+            // A narrower pass cannot certify skipped rows in ready.chk.
+            target->set(index, Receipt::Unknown);
+            continue;
+        }
         if (target->at(index) == Receipt::Unknown) target->restore(index);
         const auto receipt = target->at(index);
         read |= receipt == Receipt::Unknown || receipt == Receipt::Partial ||
@@ -851,7 +869,7 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
     bool observed = false;
     for (auto *target : targets) {
         auto &total = target->total;
-        if (!total.known) continue;
+        if (!total.known || (target->automatic && !recent)) continue;
         auto receipt = target->at(index);
         // A partial import needs the destination's per-file mask again.
         // The shared file count describes all files on the card.
@@ -900,9 +918,10 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
         const auto settings = engine.settings();
         enabled |= settings.enabled;
         if (!pass.active) {
+            target->automatic = settings.automatic;
             target->total.config_revision = settings.revision;
             target->total.selection_revision = Config::selection_revision(engine.section);
-            target->total.known = settings.enabled;
+            target->total.known = settings.enabled && (!settings.automatic || coordinator.history.available());
             const auto i = size_t(engine.id);
             target->requested = target->changes.recount ||
                 settings.revision != backlog_revisions[i] ||
@@ -1020,6 +1039,15 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             for (auto *target : targets) target->retain_month(recent, available);
         return more();
     };
+    // Test the cutoff against the loaded projection before inspecting a
+    // receipt bank or an EDF. Manual-only accounts still count all rows.
+    CatalogWindow window;
+    const auto history = std::any_of(targets.begin(), targets.end(), [](auto *t) {
+        return t->automatic && t->total.known;
+    }) ? coordinator.history : History{};
+    if (pass.row < catalog.entries &&
+        !window.load(history, catalog.generation, pass.row, std::min(catalog.entries, pass.row + run.budget.left)))
+        return interrupted();
     for (auto &i = pass.row; i < catalog.entries && counting(); ++i) {
         if (!run.budget.take()) {
             observations.close();
@@ -1035,7 +1063,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             observations.close();
             return run.storage_yielded && storage.valid() ? more_rows() : interrupted();
         }
-        count_session(targets, i, observations);
+        count_session(targets, i, observations, window.includes(i));
         const bool aborted = run_aborted(&run);
         if (aborted && !storage.valid()) backlog_entries[i].clear_receipts();
         for (auto *target : targets) target->seal(i, aborted);
@@ -1055,6 +1083,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
         if (!target->total.known || !target->current()) continue;
         run.section = target->engine.section;
         run.config_revision = target->total.config_revision;
+        run.history = target->automatic ? coordinator.history : History{};
         target->finish(run, pass.identification_crc);
         if (run.budget.more && storage.valid()) return more();
         if (run.storage_yielded || !storage.valid()) break;
@@ -1152,6 +1181,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
         context.trace_sd = Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG;
         context.generation = request.generation;
         context.request = &request;
+        context.history = request.history;
         context.section = section;
         context.config_revision = config_revision;
         context.progress = &begin_export_progress(request);
@@ -1171,7 +1201,10 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
         slot.cursor.reset();
     }
     const auto started = slot.started;
-    if (retry && (retry->job.pending || retry->job.blocked)) retry->job.mount = request.mount;
+    if (retry && (retry->job.pending || retry->job.blocked)) {
+        retry->job.mount = request.mount;
+        retry->job.recent = request.history.first != 0;
+    }
     if (Log::get_cat_level(CAT_EXPORT) >= LOG_DEBUG)
         Log::logf(CAT_EXPORT, LOG_DEBUG, "[%s] network without SD=%llums attempt=%lums\n",
             name, (unsigned long long)(context.network_us / 1000), (unsigned long)(millis() - started));
@@ -1256,24 +1289,29 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan p
             return false;
         }
         budget.more = false;
-        const auto step = catalog ? refresh_backlog(budget) : engine.inventory(engine, budget);
+        bool counting[size_t(Engine::Count)]{};
+        const auto step = catalog ? refresh_backlog(budget, counting) : engine.inventory(engine, budget);
         catalog_visited |= catalog;
         // Only catalog targets share a walk. A paused count holds its
         // own work, but gives other ready sources another selection.
-        const auto record = [&](Engine id) {
+        const auto record = [&](Engine id, Step result) {
             auto &work = coordinator.backfill[size_t(id)];
             const auto &cursor = transfers[size_t(id)].cursor;
-            work.inventory = step;
-            if (work.recount && step != Step::Next &&
-                (step != Step::Paused || !cursor || !cursor->wait_for_count)) {
+            work.inventory = result;
+            if (work.recount && result != Step::Next &&
+                (result != Step::Paused || !cursor || !cursor->wait_for_count)) {
                 work.recount = false;
                 wait_ms = 0;
             }
         };
         if (catalog) {
-            for (const auto &dest : destination_keys)
-                if (dest.catalog) record(dest.id);
-        } else record(engine.id);
+            // A receipt recount for a busy account must not make every
+            // other destination wait for a new walk of the catalog.
+            for (const auto &dest : destination_keys) {
+                if (!dest.catalog) continue;
+                record(dest.id, step == Step::Next && !counting[size_t(dest.id)] ? Step::Done : step);
+            }
+        } else record(engine.id, step);
         if (step == Step::Next) {
             wait_ms = 0;
             settled = false;
@@ -1312,12 +1350,14 @@ static void refresh_retries() {
 
 static bool take_retry(Request &request, uint32_t &wait_ms,
                        const Selection &choice = Selection()) {
-    for (const auto &engine : engines) {
+    for (size_t index = choice.begin_index(); index < choice.end_index(); ++index) {
+        const auto &engine = engines[index];
         if (!engine.schedule.retry_pending()) continue;
         const auto &retry = *engine.schedule.retry;
         const auto &job = retry.job;
+        if (job.recent && !coordinator.history.available()) continue;
         const auto *rule = engine.operations.find(job.action, RequestKind::Retry);
-        if (!choice.accepts(rule)) continue;
+        if (!choice.accepts(rule, engine.id, job.recent)) continue;
         const auto remaining = int32_t(job.due_ms - millis());
         if (remaining > 0) {
             wait_ms = std::min(wait_ms, uint32_t(remaining));
@@ -1423,6 +1463,37 @@ static bool retire_legacy_receipts() {
 }
 
 static void schedule_destinations(bool startup = false) {
+    // Both the NTP callback and the AirSense fallback wake this worker.
+    // Do not mistake an unset clock for permission to upload the entire SD.
+    const auto now = time(nullptr);
+    const uint32_t today = now < MaintenanceStamp::MinEpoch ? UINT32_MAX : now / 86400;
+    if (coordinator.today != today) {
+        const bool changed = coordinator.today != 0;
+        coordinator.today = today;
+        coordinator.history.first = UINT32_MAX;
+        if (today != UINT32_MAX) {
+            const time_t first = int64_t(today - History::Days) * 86400;
+            tm t{};
+            if (gmtime_r(&first, &t))
+                coordinator.history.first = (t.tm_year + 1900) * 10000 + (t.tm_mon + 1) * 100 + t.tm_mday;
+        }
+        if (changed) {
+            discard_inventory();
+            for (const auto &engine : engines) {
+                const auto i = size_t(engine.id);
+                if (!destination_keys[i].catalog || !engine.settings().scheduled()) continue;
+                // An unchanged card no longer proves the backlog across a
+                // date boundary. Do not retain it if the next count fails.
+                portENTER_CRITICAL(engine.published.mux);
+                engine.published.value.backlog = {};
+                portEXIT_CRITICAL(engine.published.mux);
+                request_target_count(engine.id, true);
+                coordinator.backfill[i].counted = false;
+                coordinator.backfill[i].recount = true;
+                supplements.sent[i] = supplements.counted[i] = false;
+            }
+        }
+    }
     // Includes a USB round trip even if the worker missed the unmount.
     const auto mount = SdStorage::mount_revision();
     const bool remounted = mount != coordinator.mount;
@@ -1459,11 +1530,12 @@ static void schedule_destinations(bool startup = false) {
 
 static bool take_startup_check(Request &request, uint32_t &wait_ms,
                                const Selection &choice = Selection()) {
-    for (const auto &engine : engines) {
+    for (size_t index = choice.begin_index(); index < choice.end_index(); ++index) {
+        const auto &engine = engines[index];
         auto &work = coordinator.backfill[size_t(engine.id)];
         if (!work.check.required) continue;
         const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
-        if (!choice.accepts(rule) || work.revision != Config::revision(engine.section)) continue;
+        if (!choice.accepts(rule, engine.id) || work.revision != Config::revision(engine.section)) continue;
         if (!work.allows(engine.schedule, RequestKind::Startup, work.revision) ||
             !work.check.due(millis(), wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
@@ -1511,19 +1583,20 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
     const auto &state = choice.state;
     const uint32_t now = millis();
     bool eligible = false;
-    for (const auto &engine : engines) {
+    for (size_t index = choice.begin_index(); index < choice.end_index(); ++index) {
+        const auto &engine = engines[index];
         auto &work = coordinator.backfill[size_t(engine.id)];
         if (!plan.includes(engine)) continue;
         const bool compare = recount && engine.inventory_current;
         if ((!work.pending || work.counting()) && !compare) continue;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::IdleBackfill);
-        if (!choice.accepts(rule) || (choice.verification != engine.id && occupied(engine)) ||
+        if (!choice.accepts(rule, engine.id) || (choice.verification != engine.id && occupied(engine)) ||
             !coordinator.can_start(*rule, engine.schedule, work.revision, state, now, &wait_ms)) continue;
         // A new revision may have arrived after the last empty count.
         // Compare before waiting for a quiet interval on a busy worker.
         if (compare && !supplements.ready(engine, rule->reason, choice, wait_ms, recount)) continue;
         if (!work.pending || work.counting()) continue;
-        if (rule->priority == Priority::Idle && !eligible &&
+        if (rule->priority == Priority::Idle && !eligible && (!choice.rotate || state.tasks.reports.recent_request) &&
             !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) {
             if (settling) *settling = true;
             return false;
@@ -1623,6 +1696,8 @@ static uint32_t backlog_wait(uint32_t wait_ms, InventoryPlan plan = InventoryPla
 struct Dispatcher {
     Engine running = Engine::Count;
     Engine returning = Engine::Count;
+    Engine history_owner = Engine::Count;
+    uint32_t history_started = 0;
     Grant waiting = Grant::None;
     size_t next = 0, next_inventory = 0;
 
@@ -1694,6 +1769,7 @@ struct Dispatcher {
 
     void discard(TransferSlot &slot) {
         const auto &request = slot.request;
+        if (history_owner == request.engine) history_owner = Engine::Count;
         slot.context.release_receipt();
         if (returning == request.engine) {
             returning = Engine::Count;
@@ -1794,14 +1870,21 @@ struct Dispatcher {
         auto &request = slot.request;
         const auto grant = [&](bool ready) {
             if (!runtime.try_export(ready, request.network_only)) return false;
+            // Until the successor actually owns the network, a processing
+            // pause can reuse the same HTTPS connection.
+            for (auto &peer : transfers) {
+                if (peer.cursor && peer.cursor->deferred() && &peer != &slot) peer.cursor->release_transport();
+            }
+            if (!request.shares_turn()) history_owner = Engine::Count;
+            else if (history_owner != request.engine) {
+                history_owner = request.engine;
+                history_started = millis();
+            }
             running = request.engine;
             coordinator.idle = false;
             coordinator.interrupt_maintenance();
             return true;
         };
-        for (auto &peer : transfers) {
-            if (peer.cursor && peer.cursor->deferred() && &peer != &slot) peer.cursor->release_transport();
-        }
         if (request.action == Action::Check) {
             if (returning == Engine::Count) storage.end();
             if (!grant(TaskCoordination::conditions().can_sync(request.network_only))) return Grant::Network;
@@ -1971,14 +2054,22 @@ struct Dispatcher {
     bool take_automatic(Request &request, uint32_t &wait_ms, Selection choice, InventoryPlan plan,
                         bool *recount = nullptr, bool *settling = nullptr) const {
         for (const auto rank : {Priority::Interactive, Priority::Urgent, Priority::Normal, Priority::Idle}) {
-            if (choice.ready && choice.ready->priority <= rank) break;
+            const bool rotate = choice.rotate && rank == Priority::Idle;
+            if (choice.ready && choice.rank(choice.ready->priority, choice.ready->shares_turn()) <= rank &&
+                !(rotate && choice.ready->shares_turn())) break;
             choice.round = &rank;
-            if (take_retry(request, wait_ms, choice) || take_startup_check(request, wait_ms, choice)) return true;
-            // With no cursor to displace, refresh counts before idle work.
-            if (plan.deferred || (rank == Priority::Idle && recount && !choice.active && !choice.ready))
-                continue;
-            if (take_supplement(request, wait_ms, plan, choice, recount) ||
-                take_idle_backfill(request, wait_ms, plan, choice, settling, recount)) return true;
+            for (size_t i = 0; i < (rotate ? engines.size() : 1); ++i) {
+                if (rotate) {
+                    if (choice.ready && choice.distance(choice.ready->engine) <= i) break;
+                    choice.candidate = Engine((size_t(choice.owner) + i + 1) % engines.size());
+                }
+                if (take_retry(request, wait_ms, choice) || take_startup_check(request, wait_ms, choice)) return true;
+                // With no cursor to displace, refresh counts before idle work.
+                if (plan.deferred || (rank == Priority::Idle && recount && !choice.active && !choice.ready))
+                    continue;
+                if (take_supplement(request, wait_ms, plan, choice, recount) ||
+                    take_idle_backfill(request, wait_ms, plan, choice, settling, recount)) return true;
+            }
             if (recount && *recount) break;
         }
         return false;
@@ -1996,9 +2087,9 @@ struct Dispatcher {
                 choice.pending = true;
                 continue;
             }
-            if (active && (request.engine == running || !current(slot) ||
-                !choice.eligible(engine_adapter(request.engine)->operations.find(request.action, request.kind))))
-                continue;
+            if (active && (request.engine == running || !current(slot))) continue;
+            if (!choice.eligible(engine_adapter(request.engine)->operations.find(request.action, request.kind),
+                                 request.engine, request.shares_turn())) continue;
             const auto &policy = engine_adapter(request.engine)->schedule;
             if (!policy.server_ready(request.config_revision, millis(), &wait_ms)) continue;
             bool ready = can_run(slot, state, wait_ms);
@@ -2089,6 +2180,11 @@ struct Dispatcher {
         Selection choice{active};
         choice.off_card = returning != Engine::Count;
         const auto &state = choice.state;
+        if (history_owner != Engine::Count &&
+            can_run(transfers[size_t(history_owner)], state, wait_ms)) {
+            choice.owner = history_owner;
+            choice.rotate = checked - history_started >= History::SliceMs;
+        }
         if (!active) publish_slots(state);
         if (auto *expired = select_ready(choice, wait_ms)) return discard(*expired);
         check_waiting_exports(state);
@@ -2105,6 +2201,7 @@ struct Dispatcher {
         if (changed && !automatic && !active && choice.verification != Engine::Count) return discard(*chosen);
         if (active) {
             if (!chosen && !automatic && !changed) return advance();
+            if (!choice.rotate) history_owner = Engine::Count;
             park(transfers[size_t(running)], "export_queue");
         }
         if (automatic) return submit(request);
@@ -2143,6 +2240,8 @@ struct Dispatcher {
             // A cooperative SD wait may have consumed the reconnect signal.
             Selection idle;
             idle.off_card = !plan.card;
+            idle.owner = choice.owner;
+            idle.rotate = choice.rotate;
             bool settling = false;
             if (pending && (!state.online || !state.standby) && idle.state.can_sync(true)) return;
             if (take_automatic(request, wait_ms, idle, plan, nullptr, &settling))

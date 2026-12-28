@@ -213,14 +213,20 @@ static void discard_inventory() {
     inventory.reset();
 }
 
-static Step refresh_backlog(LocalBudget &budget) {
+static Step refresh_backlog(LocalBudget &budget, bool *counting) {
     OxiExport::Plan::release_utc_page();
     InventoryWalk local{};
     auto &walk = inventory ? *inventory : local;
     RunContext run{};
     run.budget = budget;
     const auto result = walk.with_targets([&](CatalogTargets targets) {
-        return refresh_catalog(targets, walk.pass, run);
+        const auto step = refresh_catalog(targets, walk.pass, run);
+        if (step == Step::Next) {
+            for (const auto *target : targets)
+                counting[size_t(target->engine.id)] = (walk.pass.active && target->requested) ||
+                    target->changes.recount;
+        }
+        return step;
     });
     budget = run.budget;
     if (!walk.pass.active) inventory.reset();

@@ -143,7 +143,7 @@ bool RecordingSelection::walk(const CloudImport::Account &account, RunContext &r
     const auto policy = OxiBle::recordings_revision();
     const auto ok = OxiExport::Plan::walk(storage, account.directory(), source, "", "", count, visit,
         [&] { return stop_recording_walk(run, policy); }, OxiBle::recordings_enabled,
-        time(nullptr), due, ready, prefer_bin, policy, nullptr, &cursor, &run.budget, staged);
+        time(nullptr), due, ready, prefer_bin, policy, nullptr, &cursor, &run.budget, staged, run.history.first);
     if (ok) next = static_cast<uint32_t>(due);
     return ok;
 }
@@ -518,9 +518,13 @@ Step TokenTransfer::inventory() {
         return next(Work::Day);
     }
     SdStorage::Reader observations;
+    CatalogWindow window;
+    if (!window.tail(request.history, catalog_generation, remaining, run.budget))
+        return fail("catalog_read");
     while (remaining && run.budget.take() && !run_aborted(&run)) {
-        EdfCatalog::Entry entry{};
         const auto ordinal = --remaining;
+        if (!window.includes(ordinal)) continue;
+        EdfCatalog::Entry entry{};
         if (!storage.run([&](fs::FS &) { return EdfCatalog::read(ordinal, entry); })) return fail("catalog_read");
         if (!entry.recording_ready()) continue;
         if (!need_rows()) return fail("allocation_failed");
@@ -626,7 +630,8 @@ Step TokenTransfer::plan_day() {
     for (; session < count && selected < Batch::Sessions && !bundle.full(); ++session) {
         if (!run.budget.take()) return Step::Next;
         const auto &entry = entries.get()[session];
-        if (!entry.recording_ready()) continue;
+        // A bundled noon continuation can select the preceding date.
+        if (!request.history.includes(entry.therapy_day) || !entry.recording_ready()) continue;
         if (!need_rows()) return fail("allocation_failed");
         CloudImport::Receipt saved{};
         if (const auto *why = saved.read(storage, account, entry, *rows, observations)) {

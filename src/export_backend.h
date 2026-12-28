@@ -54,6 +54,7 @@ struct RunContext {
     SdStorage::Session::YieldReason yield_reason;
     const char *sd_phase, *yield_phase;
     LocalBudget budget{};
+    History history;
     uint32_t selection_revision = 0;
     bool selecting = false, shared_catalog = false;
 

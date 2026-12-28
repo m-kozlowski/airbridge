@@ -68,7 +68,16 @@ struct DateMasks : MonthRows<MonthMask> {
         }
         // A plan has one row per month. A warning can refer to
         // multiple recordings per day and keeps at most 768 B.
-        if ((!unique && used == 128) || !push(next)) incomplete = true;
+        if ((!unique && used == 128) || !push(next)) {
+            incomplete = true;
+            return;
+        }
+        // The last catalog row may be an older recording appended by
+        // an audit. Order the distinct months, not the catalog ordinals.
+        if (unique) {
+            for (auto i = used - 1; i && rows[i - 1].key < rows[i].key; --i)
+                std::swap(rows[i - 1], rows[i]);
+        }
     }
 
     void take(uint16_t &index, char (&date)[9]) {
@@ -99,11 +108,11 @@ struct WarningDates : DateMasks {
 
     void replace(WarningDates &pass, const Request &request, const char *group_day = nullptr) {
         const auto scope = request.scope();
-        if (count && (scope == SyncScope::Range || scope == SyncScope::Recording)) {
+        if (count && (scope == SyncScope::Range || scope == SyncScope::Recording || request.history.first)) {
             const char *one = scope == SyncScope::Recording ?
                 (group_day ? group_day : request.entry.therapy_day) : nullptr;
-            const auto from = strtoul(one ? one : request.from_day, nullptr, 10);
-            const auto to = strtoul(one ? one : request.to_day, nullptr, 10);
+            const auto from = request.history.first ? request.history.first : strtoul(one ? one : request.from_day, nullptr, 10);
+            const auto to = request.history.first ? UINT32_MAX : strtoul(one ? one : request.to_day, nullptr, 10);
             // Without all dates, keep the last proven total until a full
             // pass. A single warning is always known, even without PSRAM.
             if (incomplete && count > 1) return;

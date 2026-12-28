@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <stdlib.h>
 #include <string.h>
 
 #include "export_sync.h"
@@ -55,7 +56,7 @@ struct Operation {
         return false;
     }
 
-    // Both operations must allow sharing to alternate at equal priority.
+    // Outside history rotation, both operations must opt in to share a priority.
     // The active protocol can still veto a switch until its next checkpoint.
     constexpr bool yields_to(const Operation &incoming) const {
         return (preemptible && incoming.priority < priority) ||
@@ -93,6 +94,26 @@ enum class SyncScope : uint8_t { Full, Recording, Range, Supplement };
 // and hands the original one to the transfer, even if more files arrive.
 using SourceWindow = std::array<uint32_t, 3>;
 
+// Zero selects the whole archive. A scheduled pass keeps one lower
+// bound for both DATALOG and oximetry, even if it runs across midnight.
+struct History {
+    static constexpr uint32_t Days = 90;
+    static constexpr uint32_t SliceMs = 5 * 60 * 1000;
+
+    uint32_t first = 0;
+    bool available() const { return first != UINT32_MAX; }
+
+    bool includes(const char *date) const {
+        return !first || strtoul(date, nullptr, 10) >= first;
+    }
+
+    static bool shared(RequestKind kind, Priority priority, bool recent) {
+        return (kind == RequestKind::Retry && recent) ||
+            (priority >= Priority::Normal &&
+             (kind == RequestKind::IdleBackfill || kind == RequestKind::Supplement));
+    }
+};
+
 struct Request {
     uint32_t mount;
     RequestKind kind;
@@ -109,6 +130,9 @@ struct Request {
     bool retry_supplement;
     bool recordings_deferred;
     SourceWindow window;
+    History history;
+
+    bool shares_turn() const { return History::shared(kind, priority, history.first != 0); }
 
     SyncScope scope() const {
         if (recordings_deferred || kind == RequestKind::Supplement || (kind == RequestKind::Retry && retry_supplement))
@@ -121,7 +145,7 @@ struct Request {
 };
 
 // Compare both admitted and newly due operations before consuming any
-// request. A resumed transfer wins ties with new automatic work.
+// request. A resumed transfer wins ties except at a history handoff.
 struct Selection {
     const Operation *active = nullptr;
     const Request *ready = nullptr;
@@ -132,19 +156,49 @@ struct Selection {
     bool off_card = false;
     Engine verification = Engine::Count;
     const Priority *round = nullptr;
+    Engine owner = Engine::Count;
+    bool rotate = false;
+    Engine candidate = Engine::Count;
 
-    void consider(const Request &candidate) {
-        if (!ready || candidate.priority < ready->priority) ready = &candidate;
-        if (candidate.network_only && (!network || candidate.priority < network->priority)) network = &candidate;
+    size_t begin_index() const { return candidate == Engine::Count ? 0 : size_t(candidate); }
+    size_t end_index() const { return candidate == Engine::Count ? size_t(Engine::Count) : size_t(candidate) + 1; }
+
+    // At a handoff, scheduled retries, new batches and history compete in
+    // destination order, including peers that have no transfer cursor yet.
+    size_t distance(Engine id) const {
+        return (size_t(id) + size_t(Engine::Count) - size_t(owner) - 1) % size_t(Engine::Count);
     }
 
-    bool eligible(const Operation *incoming) const {
-        return incoming && (!off_card || incoming->network_only) && (!active || active->yields_to(*incoming));
+    Priority rank(Priority priority, bool shared) const {
+        return rotate && shared ? Priority::Idle : priority;
     }
 
-    bool accepts(const Operation *incoming) const {
-        return eligible(incoming) && (!round || *round == incoming->priority) &&
-            (!ready || incoming->priority < ready->priority);
+    bool precedes(Engine id, Priority priority, bool shared, const Request *other) const {
+        if (!other) return true;
+        if (rotate && shared && other->shares_turn()) return distance(id) < distance(other->engine);
+        return rank(priority, shared) < rank(other->priority, other->shares_turn());
+    }
+
+    void consider(const Request &request) {
+        const bool shared = request.shares_turn();
+        if (precedes(request.engine, request.priority, shared, ready)) ready = &request;
+        if (request.network_only && precedes(request.engine, request.priority, shared, network)) network = &request;
+    }
+
+    bool eligible(const Operation *incoming, Engine id, bool shared) const {
+        if (!incoming || (off_card && !incoming->network_only)) return false;
+        if (owner != Engine::Count && shared) return id == owner || rotate;
+        return !active || active->yields_to(*incoming);
+    }
+
+    bool accepts(const Operation *incoming, Engine id, bool recent = false) const {
+        if (!incoming) return false;
+        const bool shared = History::shared(incoming->reason, incoming->priority, recent);
+        // A newly published batch can still preempt running history. A
+        // parked batch already had its turn and waits like every other peer.
+        const bool fresh = incoming->reason == RequestKind::Supplement && active && !rotate;
+        return eligible(incoming, id, shared && !fresh) && (!round || *round == rank(incoming->priority, shared)) &&
+            precedes(id, incoming->priority, shared, ready);
     }
 };
 
@@ -178,6 +232,7 @@ struct ExportRetry {
     bool blocked;
     bool deferred;
     bool selecting;
+    bool recent;
     uint32_t selection_revision;
 };
 
@@ -378,6 +433,8 @@ struct IdleBackfill {
 // wakes it or how many destinations are enabled.
 struct Coordinator {
     IdleBackfill backfill[size_t(Engine::Count)]{};
+    History history{};
+    uint32_t today = 0;
     uint32_t mount = 0;
     uint32_t startup_until = 0;
     uint32_t idle_since = 0;

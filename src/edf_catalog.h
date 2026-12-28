@@ -152,6 +152,12 @@ public:
     DayIndex(const DayIndex &) = delete;
     DayIndex &operator=(const DayIndex &) = delete;
 
+    // Merge monotone runs newest first. Pass the last visited entry
+    // (initially empty) and the next reverse ordinal. Only an ordered
+    // catalog can skip a contiguous block covered by a month receipt.
+    Lookup newest(uint32_t generation, uint32_t first_date, const Entry &previous,
+                  uint32_t &ordinal, bool &ordered);
+
 private:
     friend bool snapshot_day(const char *, Entry *&, uint32_t &, DayIndex *);
     bool prepare();

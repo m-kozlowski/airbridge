@@ -736,6 +736,52 @@ uint32_t DayIndex::run_end(uint32_t first) const {
     return ends ? i * 32 + __builtin_ctz(ends) + 1 : count_;
 }
 
+Lookup DayIndex::newest(uint32_t generation, uint32_t first_date, const Entry &cursor,
+                        uint32_t &index, bool &ordered) {
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return Lookup::Unavailable;
+    const auto row = [](uint32_t i) { return entries + size_t(i) * entry_stride; };
+    const auto select = [&] {
+        // Tie-break equal dates by run, then by position within that run.
+        // No array of ordinals, or second snapshot of the session list.
+        uint32_t best = count_;
+        for (uint32_t first = 0, end; first < count_; first = end) {
+            end = run_end(first);
+            const bool reverse = memcmp(row(first), row(end - 1), 8) > 0;
+            const auto ordinal = [&](uint32_t n) { return reverse ? first + n : end - 1 - n; };
+            const auto size = end - first;
+            uint32_t lo = 0, hi = size;
+            if (*cursor.therapy_day) {
+                if (cursor.ordinal >= first && cursor.ordinal < end) {
+                    lo = reverse ? cursor.ordinal - first + 1 : end - cursor.ordinal;
+                } else while (lo < hi) {
+                    const auto mid = (lo + hi) / 2;
+                    const int cmp = memcmp(row(ordinal(mid)), cursor.therapy_day, 8);
+                    if (cmp > 0 || (!cmp && first > cursor.ordinal)) lo = mid + 1;
+                    else hi = mid;
+                }
+            }
+            if (lo == size) continue;
+            const auto candidate = ordinal(lo);
+            if (best == count_ || memcmp(row(candidate), row(best), 8) >= 0) best = candidate;
+        }
+        return best;
+    };
+    Lookup result = Lookup::Unavailable;
+    Status loaded;
+    get_status(loaded);
+    if (loaded.ready && loaded.generation == generation && index < loaded.entries && prepare()) {
+        ordered = !ends_ && memcmp(row(0), row(count_ - 1), 8) <= 0;
+        if (!ordered) index = select();
+        if (index < count_) {
+            char date[9]{};
+            memcpy(date, row(index), 8);
+            result = !first_date || strtoul(date, nullptr, 10) >= first_date ? Lookup::Found : Lookup::Missing;
+        }
+    }
+    xSemaphoreGive(mutex);
+    return result;
+}
+
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
     return snapshot_day(day, out, count, nullptr);
 }

@@ -24,6 +24,7 @@ struct CatalogTarget {
     const bool journal_dates, file_versions;
     bool invalidate = false, requested = false, reuse_supplement = false;
     bool recordings_ready = false;
+    bool automatic = false;
 
     explicit CatalogTarget(Engine id, bool track_versions = false)
         : engine(*engine_adapter(id)), changes(ExportRecords::changes_for(id)),
@@ -84,6 +85,29 @@ struct CatalogPass {
     uint32_t invalidate_row = 0;
     int identification_crc = -1;
     bool active = false, rows_done = false;
+};
+
+// One bit per loaded row in this turn. Retirements can move a recent
+// session anywhere in the catalog, including before a run of old rows.
+struct CatalogWindow {
+    uint32_t first = UINT32_MAX, mask = UINT32_MAX;
+
+    bool load(History history, uint32_t generation, uint32_t begin, uint32_t end) {
+        static_assert(LocalBudget::Limit <= 32);
+        first = begin;
+        if (!history.first) return true;
+        mask = 0;
+        return EdfCatalog::visit_loaded(generation, [&](uint32_t i, const EdfCatalog::Entry &entry) {
+            if (history.includes(entry.therapy_day)) mask |= 1u << (i - first);
+            return true;
+        }, first, end);
+    }
+
+    bool tail(History history, uint32_t generation, uint32_t end, const LocalBudget &budget) {
+        return load(history, generation, end - std::min<uint32_t>(end, budget.left), end);
+    }
+
+    bool includes(uint32_t i) const { return (mask & (1u << (i - first))) != 0; }
 };
 
 using CatalogTargets = std::initializer_list<CatalogTarget *>;

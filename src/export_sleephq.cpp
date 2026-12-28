@@ -176,7 +176,8 @@ static bool selected_oximetry(const std::string &account, const char *preference
     const auto policy = OxiBle::recordings_revision();
     const auto ok = SleepHqOximetry::sync(storage, account, preference, from, to, count_only, visit,
         [&] { return stop_recording_walk(run, policy); },
-        OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy, check_upload, cursor, &run.budget);
+        OxiBle::recordings_enabled, time(nullptr), deadline, ready, prefer_bin, policy, check_upload, cursor,
+        &run.budget, run.history.first);
     if (!ready && error) copy_text(error, error_size, "catalog_not_ready");
     if (ok && next_check) *next_check = static_cast<uint32_t>(deadline);
     return ok;
@@ -238,6 +239,7 @@ struct SleepHqTransfer final : TransferSteps {
     const uint32_t files_revision;
     ExportRecords::SessionReceipts receipts;
     uint32_t first = catalog.entries, waiting_sessions = 0;
+    CatalogWindow window;
     const uint32_t account;
     char source[sizeof(SleepHqSync::Config::oximetry_source)]{};
     bool prefer_bin = false;
@@ -392,6 +394,14 @@ struct SleepHqTransfer final : TransferSteps {
             }
             phase = Phase::Catalog;
             return scope == SyncScope::Recording ? Step::Done : Step::Next;
+        }
+        if (request.history.first) {
+            if (remaining <= window.first && !window.tail(request.history, catalog.generation, remaining, run.budget)) {
+                copy_text(error, sizeof(error), "catalog_read");
+                return Step::Failed;
+            }
+            while (remaining > window.first && !window.includes(remaining - 1)) --remaining;
+            if (remaining == window.first) return Step::Next;
         }
         if (request.action != Action::Repair && skip_complete_month(remaining, first, request.engine,
                 account, catalog.generation, receipts)) {
