@@ -105,9 +105,9 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
     using TokenClientTransfer::TokenClientTransfer;
     bool send_roots = false;
 
-    Step resume_request() override {
+    Work resume_request() const override {
         // A planned request might already have reached the server.
-        return next(batch.oximetry() || !batch.header.day[0] ? Work::Create : Work::Process);
+        return batch.oximetry() || !batch.header.day[0] ? Work::Create : Work::Process;
     }
 
     void clear_request() override {

@@ -194,11 +194,11 @@ struct TokenTransfer : TransferSteps {
     Step checkpoint(Work phase);
     Step start_plan();
     bool load_journal(Batch::Slot slot);
-    virtual bool select_journal() { return load_journal(Batch::Slot::Main); }
+    bool select_journal();
     Step recover();
     virtual aircannect::CloudImportClient &api() = 0;
     virtual Step remote() = 0;
-    virtual Step resume_request() = 0;
+    virtual Work resume_request() const = 0;
     virtual void clear_request() {}
     Step inventory();
     bool roots();
@@ -209,7 +209,7 @@ struct TokenTransfer : TransferSteps {
     Step check_files(bool replay);
     void warn_root(const File &file, const char *reason);
     void warn(const char *reason, const File *item);
-    Step missing(File &file);
+    Step missing(File &file, bool refresh = false);
     bool check_recording(const File &file, const char *path, bool &matches);
     Step scan_file();
     Step scanned();

@@ -492,6 +492,24 @@ bool TokenTransfer::load_journal(Batch::Slot slot) {
     return true;
 }
 
+bool TokenTransfer::select_journal() {
+    // Both uploads can survive a restart. Reuse one file list and finish
+    // the post-therapy journal before returning to history.
+    if (journal != Batch::Slot::PostTherapy) {
+        if (!load_journal(Batch::Slot::PostTherapy)) return false;
+        if (batch.header.count) return true;
+    }
+    if (!load_journal(Batch::Slot::Main)) return false;
+
+    // Another session on the same date must reconcile the existing batch.
+    if (scope == SyncScope::Recording && batch.header.count &&
+        (batch.oximetry() || strcmp(batch.header.day, date) < 0)) {
+        journal = Batch::Slot::PostTherapy;
+        batch = {};
+    }
+    return true;
+}
+
 Step TokenTransfer::recover() {
     phase("existing_import");
     if (const auto *error = account.bind(storage)) return fail(error);
@@ -802,9 +820,9 @@ void TokenTransfer::warn(const char *reason, const File *item) {
     }
 }
 
-Step TokenTransfer::missing(File &file) {
+Step TokenTransfer::missing(File &file, bool refresh) {
     if (hashing) return fail("source_changed");
-    if (recovering) {
+    if (recovering && !refresh) {
         if (!batch.terminal()) return next(Work::Clear);
         // A recovery walk will select the new version from scratch
         // after committing the other files. A live walk must retry.
@@ -815,6 +833,7 @@ Step TokenTransfer::missing(File &file) {
     }
     if (batch.oximetry()) return fail("source_changed");
     if (!file.root() && !RecordingFiles{file.version.index}.optional_crc()) return fail("local_missing");
+    if (refresh) changed = true;
     const auto left = --batch.header.count - index;
     memmove(&file, &file + 1, left * sizeof(File));
     return Step::Next;
@@ -842,11 +861,11 @@ Step TokenTransfer::scan_file() {
     if (index == batch.header.count) return scanned();
     auto &file = batch.files[index];
     auto &v = file.version;
-    // A receiving Aerivue import already has this copy of the cumulative
-    // STR. Recheck it against the card only when issuing the final receipt.
-    // A lost upload reply leaves the file Pending and cannot prove storage.
-    if (batch.header.phase == Batch::Phase::Receiving && !batch.oximetry() &&
-        batch.header.day[0] && v.index == RecordingFiles::Str && v.outcome == Outcome::Stored) {
+    // A later therapy rewrites STR independently of this date's EDFs.
+    // Keep an acknowledged copy until the final check against the card.
+    const bool dated_str = recovering && !batch.terminal() && !batch.oximetry() &&
+                           batch.header.day[0] && v.index == RecordingFiles::Str;
+    if (dated_str && v.outcome == Outcome::Stored) {
         stored = true;
         ++index;
         return Step::Next;
@@ -860,11 +879,19 @@ Step TokenTransfer::scan_file() {
     batch.path(file, path);
     phase("hash", path);
     SdStorage::Reader reader;
-    if (!reader.open(storage, path, false, true)) return reader.missing() ? missing(file) : fail("local_open");
+    // Before an import ID is known, STR can be reselected without losing
+    // the record of a possible POST. Never replace a file under a live ID.
+    const bool refresh = dated_str && batch.header.phase == Batch::Phase::Planned &&
+                         v.outcome == Outcome::Pending;
+    if (!reader.open(storage, path, false, true))
+        return reader.missing() ? missing(file, refresh) : fail("local_open");
     if (reader.size() > UINT32_MAX) return fail("file_too_large");
     const int64_t modified = batch.oximetry() ? reader.modified() : reader.fat_stamp();
     if ((recovering || batch.oximetry() || hashing) &&
-        (reader.size() != v.size || modified != v.modified)) return missing(file);
+        (reader.size() != v.size || modified != v.modified)) {
+        if (!refresh || hashing) return missing(file);
+        changed = true;
+    }
     // A Breathing Room CSV is limited by the converted bytes.
     const bool converted = batch.oximetry() && profile.bundled && v.offset;
     if (!hashing) {
@@ -893,10 +920,11 @@ Step TokenTransfer::scan_file() {
             if (!matches) return missing(file);
         }
     }
-    if (recovering) {
-        if (bytes != v.hash) return missing(file);
+    if (recovering && bytes == v.hash) {
         stored |= v.outcome == Outcome::Stored;
     } else {
+        if (recovering && !refresh) return missing(file);
+        if (refresh) changed = true;
         v.hash = bytes;
         Refusal refusal{};
         bool match;
@@ -918,7 +946,10 @@ Step TokenTransfer::scan_file() {
 Step TokenTransfer::scanned() {
     index = 0;
     if (batch.terminal()) return next(Work::Confirm);
-    if (recovering) return resume_request();
+    if (recovering) {
+        const auto resume = resume_request();
+        return changed ? checkpoint(resume) : next(resume);
+    }
     bool skip = !changed;
     unsigned pending_files = 0;
     for (unsigned i = 0; i < batch.header.count; ++i)

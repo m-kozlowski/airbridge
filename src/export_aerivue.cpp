@@ -15,27 +15,8 @@ using CloudImport::Outcome;
 struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
     using TokenClientTransfer::TokenClientTransfer;
 
-    bool select_journal() override {
-        // Resume an interrupted fresh date first. Only one selection needs
-        // to be resident, even if another therapy interrupted both uploads.
-        if (journal != Batch::Slot::PostTherapy) {
-            if (!load_journal(Batch::Slot::PostTherapy)) return false;
-            if (batch.header.count) return true;
-        }
-        if (!load_journal(Batch::Slot::Main)) return false;
-
-        // A new session on the same date must reconcile the previous files
-        // before selecting more. A newer date can leave that UUID untouched.
-        if (scope == SyncScope::Recording && batch.header.count &&
-            (batch.oximetry() || strcmp(batch.header.day, date) < 0)) {
-            journal = Batch::Slot::PostTherapy;
-            batch = {};
-        }
-        return true;
-    }
-
-    Step resume_request() override {
-        return next(batch.id.text[0] ? Work::Upload : Work::Create);
+    Work resume_request() const override {
+        return batch.id.text[0] ? Work::Upload : Work::Create;
     }
 
     Step remote() override {
