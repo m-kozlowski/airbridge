@@ -299,27 +299,26 @@ bool ExportHttpClient::open_request(
     return false;
 }
 
+void ExportHttpClient::log_transport_error(const char *stage, int result, uint32_t started_ms) {
+    // Cleanup releases the socket and its last TLS error.
+    if (!strcmp(last_error_, "preempted")) return;
+    const int socket_error = esp_http_client_get_errno(client_);
+    int tls_error = 0, tls_flags = 0;
+    const esp_err_t tls_result = esp_http_client_get_and_clear_last_tls_error(client_, &tls_error, &tls_flags);
+    // Only open returns an ESP error code. Reads and writes return byte counts.
+    const char *name = result > 0 ? esp_err_to_name(result) : "";
+    Log::logf(category_, LOG_WARN, "stage=%s result=%d%s%.28s errno=%d/%.24s elapsed_ms=%lu\n",
+              stage, result, *name ? "/" : "", name, socket_error,
+              socket_error ? strerror(socket_error) : "none", (unsigned long)(millis() - started_ms));
+    if (tls_result || tls_error || tls_flags)
+        Log::logf(category_, LOG_WARN, "tls=%s(0x%x) code=%d verify=0x%x\n",
+                  esp_err_to_name(tls_result), unsigned(tls_result), tls_error, unsigned(tls_flags));
+}
+
 bool ExportHttpClient::finish_open(esp_err_t opened, uint32_t connect_started_ms) {
     if (!operation_allows(operation_, "open") || opened != ESP_OK || last_error_[0]) {
         if (!last_error_[0]) set_error("connect_failed");
-        if (strcmp(last_error_, "preempted") != 0) {
-            const int socket_error = esp_http_client_get_errno(client_);
-            int tls_error = 0;
-            int tls_flags = 0;
-            const esp_err_t tls_result =
-                esp_http_client_get_and_clear_last_tls_error(
-                    client_, &tls_error, &tls_flags);
-            Log::logf(category_, LOG_WARN,
-                      "connect failed esp=%s(0x%x) errno=%d/%.32s\n",
-                      esp_err_to_name(opened), static_cast<unsigned>(opened),
-                      socket_error, socket_error ? strerror(socket_error) : "none");
-            Log::logf(category_, LOG_WARN,
-                      "tls=%s(0x%x) code=%d verify=0x%x elapsed_ms=%u\n",
-                      esp_err_to_name(tls_result),
-                      static_cast<unsigned>(tls_result), tls_error,
-                      static_cast<unsigned>(tls_flags),
-                      static_cast<unsigned>(millis() - connect_started_ms));
-        }
+        log_transport_error("open", opened, connect_started_ms);
         disconnect();
         return false;
     }
@@ -345,12 +344,14 @@ bool ExportHttpClient::write_bytes(
         if (!operation_allows(operation, "write")) return false;
 
         const size_t chunk = std::min(len - offset, WRITE_CHUNK);
+        const auto started = millis();
         const int written = esp_http_client_write(
             client_, reinterpret_cast<const char *>(data + offset), chunk);
         if (!operation_allows(operation, "write")) return false;
         if (written <= 0) {
             // A failed IDF write may already have sent part of this chunk.
             set_error("write_failed");
+            log_transport_error("write", written, started);
             return false;
         }
 
@@ -433,6 +434,7 @@ bool ExportHttpClient::read_response(ExportHttpResponse &out,
             static_cast<uint32_t>(millis() - progress_ms) >=
                 HTTP_TIMEOUT_MS) {
             set_error("response_header_failed");
+            log_transport_error("headers", int(content_length), progress_ms);
             if (reused_ && first < 0 && first != ERR_TCP_TRANSPORT_NO_MEM)
                 drop_ = Drop::BeforeReply;
             disconnect();
@@ -493,6 +495,7 @@ bool ExportHttpClient::read_response(ExportHttpResponse &out,
             static_cast<uint32_t>(millis() - progress_ms) >=
                 HTTP_TIMEOUT_MS) {
             set_error("response_incomplete");
+            log_transport_error("body", count, progress_ms);
             disconnect();
             return false;
         }

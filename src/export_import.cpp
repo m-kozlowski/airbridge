@@ -41,7 +41,7 @@ void verified(const TokenProfile &profile, const aircannect::ExportAccount &acco
 }
 
 void record_backoff(const TokenProfile &profile, aircannect::CloudImportClient &client, uint32_t revision) {
-    if (const auto wait = client.retry_after_ms()) profile.state.server = {revision, millis(), wait};
+    profile.state.retry_after(revision, client.retry_after_ms());
     if (!strcmp(client.last_error(), "http_401") || !strcmp(client.last_error(), "http_403"))
         profile.state.verified = false;
 }
@@ -99,9 +99,7 @@ Step TokenCheck::check(aircannect::CloudImportClient &client) {
 }
 
 uint32_t token_retry_delay(const char *error, uint8_t attempt) {
-    if (!strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
-        !strcmp(error, "http_401") || !strcmp(error, "http_403") ||
-        !strcmp(error, "account_changed") || !strcmp(error, "configuration_too_long")) return 0;
+    if (import_account_error(error)) return 0;
     return export_retry_delay(attempt);
 }
 
@@ -382,22 +380,6 @@ uint32_t firmware_id() {
 }
 
 constexpr uint32_t PollMs = 2000;
-
-void failed(const TokenProfile &profile, const char *error, bool lost_reply = false) {
-    auto &retry = profile.state.retry;
-    const auto wait = cloud_resource_wait(error);
-    const auto server = profile.state.server.remaining(retry.config_revision, millis());
-    const bool retry_soon = !retry.attempt && (lost_reply || !strcmp(error, "response_header_failed") ||
-        !strcmp(error, "response_incomplete") || !strcmp(error, "http_404"));
-    const uint32_t delay = server ? server : wait ? wait :
-        retry_soon ? PollMs : token_retry_delay(error, retry.attempt);
-    retry.deferred = wait != 0;
-    retry.blocked = delay == 0;
-    if (delay && !retry.deferred && retry.attempt < UINT8_MAX) ++retry.attempt;
-    engine_adapter(profile.id)->set_state(State::Error, error);
-    set_import_retry(profile.state, delay);
-    Log::logf(log_category(profile.id), LOG_WARN, "%s retry_ms=%lu\n", error, (unsigned long)delay);
-}
 
 }  // namespace
 
@@ -1196,7 +1178,13 @@ bool TokenTransfer::finish(bool success) {
         return false;
     }
     if (!success) {
-        failed(profile, *error ? error : "import_result_incomplete", lost_reply);
+        ImportFailure failure{*error ? error : "import_result_incomplete", &progress,
+                              batch.header.day, batch.id.text, api().last_request()};
+        // Recover an uncertain submission from its journal before a normal backoff.
+        if (lost_reply || !strcmp(error, "response_header_failed") ||
+            !strcmp(error, "response_incomplete") || !strcmp(error, "http_404"))
+            failure.recheck_ms = PollMs;
+        fail_import(profile.id, profile.state, failure);
         return false;
     }
     auto &status = profile.state.status;
@@ -1232,6 +1220,7 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
     auto &retry = profile.state.retry;
     if (request.kind != RequestKind::Retry || retry.config_revision != run.config_revision)
         reset_token_retry(profile.state, run.config_revision);
+    log_import_retry(profile.id, request.kind, retry);
     retry.supplement = request.scope() == SyncScope::Supplement;
     retry.window = request.window;
     retry.selecting = retry.deferred = false;
@@ -1258,7 +1247,7 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
     if (error) {
         run.transfer_progress = nullptr;
         delete transfer;
-        failed(profile, error);
+        fail_import(profile.id, profile.state, {error});
         return false;
     }
     memcpy(transfer->date, retry.therapy_day, sizeof(transfer->date));

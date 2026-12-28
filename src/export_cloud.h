@@ -153,7 +153,25 @@ struct ImportState {
     ImportRetry retry{};
     ServerDelay server;
     WarningDates failed, oximetry;
+
+    void retry_after(uint32_t revision, uint32_t delay_ms) {
+        if (delay_ms) server = {revision, millis(), delay_ms};
+    }
 };
+
+struct ImportFailure {
+    const char *error;
+    const TransferProgress *progress = nullptr;
+    const char *day = "";
+    const char *import_id = "";
+    const char *request = "";
+    bool block_account = false;
+    uint32_t recheck_ms = 0;
+};
+
+bool import_account_error(const char *error);
+void fail_import(Engine id, ImportState &state, const ImportFailure &failure);
+void log_import_retry(Engine id, RequestKind kind, const ImportRetry &retry);
 
 SourceWindow cloud_recordings();
 uint32_t cloud_resource_wait(const char *error);

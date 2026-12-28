@@ -38,6 +38,64 @@ uint32_t cloud_resource_wait(const char *error) {
     return !strcmp(error, "tls_heap_guard") ? ImportRetry::HeapCheckMs : 0;
 }
 
+bool import_account_error(const char *error) {
+    return !strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
+        !strcmp(error, "configuration_too_long") || !strcmp(error, "account_changed") ||
+        !strcmp(error, "http_401") || !strcmp(error, "http_403");
+}
+
+void fail_import(Engine id, ImportState &state, const ImportFailure &failure) {
+    const auto &engine = *engine_adapter(id);
+    auto &retry = state.retry;
+    const auto *error = failure.error;
+    const auto server = state.server.remaining(retry.config_revision, millis());
+    const auto wait = cloud_resource_wait(error);
+    retry.blocked = failure.block_account || import_account_error(error);
+    retry.deferred = wait != 0;
+    uint32_t delay = 0;
+    retry.delay_source = "none";
+    if (!retry.blocked) {
+        if (server) {
+            delay = server;
+            retry.delay_source = "Retry-After";
+        } else if (wait) {
+            delay = wait;
+            retry.delay_source = "tls_heap";
+        } else if (!retry.attempt && failure.recheck_ms) {
+            delay = failure.recheck_ms;
+            retry.delay_source = "recheck";
+        } else {
+            delay = engine.schedule.retry_delay(error, retry.attempt);
+            if (delay) retry.delay_source = "backoff";
+        }
+    }
+    if (delay && !retry.deferred && retry.attempt < UINT8_MAX) ++retry.attempt;
+
+    const auto *progress = failure.progress;
+    const char *phase = progress && progress->phase ? progress->phase : "admission";
+    auto &diagnostics = export_progress[size_t(id)];
+    if (diagnostics.active)
+        note_export_progress(diagnostics, phase, delay ? "retry_backoff" : "failed", delay != 0);
+    engine.set_state(State::Error, error);
+    set_import_retry(state, delay);
+
+    const auto cat = log_category(id);
+    const auto level = delay ? LOG_WARN : LOG_ERROR;
+    Log::logf(cat, level, "Sync %s: %s\n", retry.deferred ? "deferred" : "failed", error);
+    Log::logf(cat, level, "day=%s phase=%s import=%s\n",
+              *failure.day ? failure.day : "-", phase, *failure.import_id ? failure.import_id : "-");
+    Log::logf(cat, level, "retry=%lus source=%s attempt=%u\n",
+              (unsigned long)(delay / 1000), retry.delay_source, unsigned(retry.attempt));
+    if (*failure.request) Log::logf(cat, level, "request=%.118s\n", failure.request);
+    if (progress && progress->file[0]) Log::logf(cat, level, "file=%.121s\n", progress->file);
+}
+
+void log_import_retry(Engine id, RequestKind kind, const ImportRetry &retry) {
+    if (kind == RequestKind::Retry && retry.delay_source)
+        Log::logf(log_category(id), LOG_INFO, "Retry attempt=%u source=%s\n",
+                  unsigned(retry.attempt), retry.delay_source);
+}
+
 uint32_t prepare_import_retry(ImportState &state, Request &request) {
     const auto &job = state.retry;
     if (job.deferred && !aircannect::TlsMemory::admission().available) {

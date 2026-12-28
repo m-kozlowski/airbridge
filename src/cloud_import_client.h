@@ -63,6 +63,7 @@ public:
 
     void disconnect() { http_.disconnect(); }
     const char *last_error() const { return http_.last_error(); }
+    const char *last_request() const { return http_.last_request(); }
     uint32_t retry_after_ms() const { return http_.retry_after_ms(); }
     bool dropped() const { return http_.drop() != ExportHttpClient::Drop::None; }
     bool upload_active() const { return http_.upload_active(); }

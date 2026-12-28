@@ -134,34 +134,14 @@ void reset_sleephq_retry(const SleepHqProfile &profile, uint32_t revision) {
 
 static void sleephq_failed(const SleepHqProfile &profile, const char *error, const SleepHqSync::Progress &progress = {},
                            const char *request = "") {
-    auto &retry = profile.state.retry;
-    const auto wait = cloud_resource_wait(error);
-    retry.deferred = wait != 0;
-    const auto server = profile.state.server.remaining(retry.config_revision, millis());
-    const uint32_t delay_ms = server ? server : wait ? wait : sleephq_retry_delay(error, retry.attempt);
-    if (delay_ms && !retry.deferred && retry.attempt < UINT8_MAX)
-        ++retry.attempt;
-    // A terminal result for one command or file says nothing about the
-    // next recording. Only explicit account failures apply across scopes.
-    retry.blocked = !strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
-        !strcmp(error, "configuration_too_long") || !strcmp(error, "invalid_team_or_device_id") ||
-        !strcmp(error, "device_not_in_team") || !strcmp(error, "http_401") || !strcmp(error, "http_403") ||
+    char number[11];
+    snprintf(number, sizeof(number), "%lu", (unsigned long)progress.import_id);
+    ImportFailure failure{error, &progress, progress.current_day, number, request};
+    // A terminal result for one file must not block other recordings.
+    failure.block_account = !strcmp(error, "invalid_team_or_device_id") ||
+        !strcmp(error, "device_not_in_team") ||
         (!strcmp(error, "http_400") && !strcmp(request, "POST /oauth/token"));
-    auto &diagnostics = export_progress[size_t(profile.id)];
-    if (diagnostics.active)
-        note_export_progress(diagnostics, progress.phase ? progress.phase : "admission",
-                             delay_ms ? "retry_backoff" : "failed", delay_ms != 0);
-    engine_adapter(profile.id)->set_state(State::Error, error);
-    set_import_retry(profile.state, delay_ms);
-    retry.delay_source = server ? "Retry-After" : wait ? "tls_heap" : delay_ms ? "backoff" : "none";
-    const auto level = delay_ms ? LOG_WARN : LOG_ERROR;
-    Log::logf(log_category(profile.id), level, "Sync %s: %s\n", retry.deferred ? "deferred" : "failed", error);
-    Log::logf(log_category(profile.id), level, "day=%s phase=%s import=%lu retry=%lus source=%s attempt=%u\n",
-              progress.current_day[0] ? progress.current_day : "-", progress.phase ? progress.phase : "admission",
-              (unsigned long)progress.import_id, (unsigned long)(delay_ms / 1000),
-              retry.delay_source, unsigned(retry.attempt));
-    if (*request) Log::logf(log_category(profile.id), level, "request=%s\n", request);
-    if (progress.file[0]) Log::logf(log_category(profile.id), level, "file=%s\n", progress.file);
+    fail_import(profile.id, profile.state, failure);
 }
 
 template<class Visit>
@@ -363,10 +343,7 @@ struct SleepHqTransfer final : TransferSteps {
                 ok = sync.sync_day(storage, closing ? closing : date, request.action == Action::Repair,
                     run.operation, progress, publish_sleephq_progress, &run, error, sizeof(error), &changes, history);
             }
-            if (!ok) {
-                if (auto delay = sync.retry_after_ms())
-                    profile.state.server = {run.config_revision, millis(), delay};
-            }
+            if (!ok) profile.state.retry_after(run.config_revision, sync.retry_after_ms());
             if (changes.day_confirmed) {
                 ++confirmed_days;
                 profile.state.retry.attempt = 0;
@@ -521,10 +498,7 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     portEXIT_CRITICAL(&profile.state.mux);
     publish_change();
 
-    if (request.kind == RequestKind::Retry && retry.delay_source)
-        Log::logf(log_category(profile.id), LOG_INFO, "Retry attempt=%u source=%s\n",
-                  unsigned(retry.attempt), retry.delay_source);
-
+    log_import_retry(profile.id, request.kind, retry);
     const uint32_t config_revision = run.config_revision;
     // A repair cannot be inferred from inventory. Only another explicit
     // repair replaces its range. A newer sync has its own retry interval.
@@ -602,8 +576,7 @@ struct SleepHqCheck final : ConnectionCheck {
             return Step::Failed;
         bool done;
         if (!account.step(config, run.operation, error, sizeof(error), done)) {
-            if (auto delay = account.client.retry_after_ms())
-                profile.state.server = {run.config_revision, millis(), delay};
+            profile.state.retry_after(run.config_revision, account.client.retry_after_ms());
             return Step::Failed;
         }
         return done ? Step::Done : Step::Next;

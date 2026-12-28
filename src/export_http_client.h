@@ -113,6 +113,7 @@ private:
                       const BackgroundOperationControl *operation);
     static esp_err_t http_event(esp_http_client_event_t *event);
     bool tls_heap_available();
+    void log_transport_error(const char *stage, int result, uint32_t started_ms);
     bool finish_open(esp_err_t result, uint32_t started_ms);
     bool write_all(const char *data, size_t len,
                    const BackgroundOperationControl *operation);
