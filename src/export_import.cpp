@@ -442,7 +442,7 @@ Step TokenTransfer::fail(const char *why) {
 void TokenTransfer::phase(const char *name, const char *file) {
     progress.phase = name;
     copy_text(progress.file, sizeof(progress.file), file);
-    advance_export(run, progress.checkpoint_units, name, file);
+    check_export_progress(run);
 }
 
 void TokenTransfer::publish(const char *state) {
@@ -1082,6 +1082,12 @@ Step TokenTransfer::complete_batch(bool skipped) {
     // Finish the receipts and close the journal before stopping. A
     // recovery must not submit the same selection again in this run.
     if (incomplete) return fail("import_result_incomplete");
+    if (!skipped && batch.terminal()) {
+        // The journal and its receipts are settled. A retry of the next
+        // import will start here, without replaying earlier imports.
+        run.progress->watch.rebase();
+        progress.checkpoint_step = 0;
+    }
     clear_request();
     batch = {};
     index = 0;
@@ -1097,9 +1103,22 @@ Step TokenTransfer::complete_batch(bool skipped) {
 }
 
 Step TokenTransfer::step() {
+    const auto previous = work;
+    const auto file = index;
+    const auto result = advance();
+    // Polling an unchanged import and waiting for SD do not advance the
+    // cursor. Within a file the reader reports the actual byte offset.
+    if (result == Step::Next && work != Work::Wait &&
+        (work != previous || index != file || run.budget.more)) {
+        ++progress.checkpoint_step;
+        progress.checkpoint_units = 0;
+    }
+    return result;
+}
+
+Step TokenTransfer::advance() {
     progress.waiting_sd = false;
     error[0] = 0;
-    ++progress.checkpoint_step;
     if (batch.oximetry() && (work == Work::Create || work == Work::Upload || work == Work::Process) &&
         batch.header.policy != selection.policy()) return fail("source_changed");
     if (batch.header.count && !batch.files) {

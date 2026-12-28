@@ -239,6 +239,7 @@ struct TokenTransfer : TransferSteps {
     void count_results(bool skipped);
     Step complete_batch(bool skipped = false);
     Step step() override;
+    Step advance();
     void warnings(bool ox);
     bool finish(bool success) override;
 };
