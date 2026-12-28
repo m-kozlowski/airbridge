@@ -35,6 +35,7 @@
 #include "edf_report.h"
 #include "edf_pending_store.h"
 #include "edf_sample_clock.h"
+#include "edf_session_name.h"
 #include "crc.h"
 #include "debug_log.h"
 #include "edf_catalog.h"
@@ -380,12 +381,7 @@ static bool write_synced(int fd, const uint8_t *bytes, size_t size);
 
 static bool segment_name_valid(const SegmentState &s) {
     if (!s.prefix[0]) return !s.day[0];
-    if (s.prefix[15] || s.day[8] || s.prefix[8] != '_') return false;
-    for (size_t i = 0; i < 15; ++i) {
-        if (i < 8 && (s.day[i] < '0' || s.day[i] > '9')) return false;
-        if (i != 8 && (s.prefix[i] < '0' || s.prefix[i] > '9')) return false;
-    }
-    return true;
+    return EdfSessionName::valid(s.day, s.prefix);
 }
 
 static bool load_segment_state(uint64_t epoch) {
@@ -1888,14 +1884,7 @@ static bool parse_brp_file_prefix(const char *path, char *prefix,
     if (!path || !prefix || prefix_size < 16) return false;
     const char *name = strrchr(path, '/');
     name = name ? name + 1 : path;
-    if (strlen(name) != 23 || strcmp(name + 15, "_BRP.edf") != 0 ||
-        name[8] != '_') {
-        return false;
-    }
-    for (size_t i = 0; i < 15; i++) {
-        if (i == 8) continue;
-        if (name[i] < '0' || name[i] > '9') return false;
-    }
+    if (!EdfSessionName::has_prefix(name) || strcmp(name + 15, "_BRP.edf")) return false;
     memcpy(prefix, name, 15);
     prefix[15] = 0;
     return true;

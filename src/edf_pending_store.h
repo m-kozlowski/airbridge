@@ -17,7 +17,7 @@ constexpr const char *Import = "/airbridge/strjobs/import";
 inline bool import(fs::FS &fs);
 
 inline bool prefix(const char *key, char (&out)[160]) {
-    return key && strlen(key) >= 15 && valid_name(key, 16, true) && Table::path(Root, key, out);
+    return key && EdfSessionName::prefix(key) && Table::path(Root, key, out);
 }
 // Preserve unreadable metadata before replacing it. Evidence uses independent
 // chains, never rename; existing evidence is immutable. A bounded set of 128

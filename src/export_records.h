@@ -1,6 +1,7 @@
 #pragma once
 
 #include "storage_month.h"
+#include "edf_session_name.h"
 #include "export_destination.h"
 #include "oxi_export_path.h"
 #include "debug_log.h"
@@ -96,10 +97,9 @@ inline bool address(const char *legacy, Address &out) {
 // session markers, inflight journal and per-day journal. Keep retirement and
 // import on the same grammar; arbitrary .done names are not owner records.
 inline std::string_view session_key(const char *name, size_t length) {
-    if (length == 20 && strspn(name, "0123456789") == 8 && name[8] == '_' &&
-        strspn(name + 9, "0123456789") == 6 && !strncmp(name + 15, ".done", 5))
+    if (length == 20 && EdfSessionName::prefix({name, 15}) && !strncmp(name + 15, ".done", 5))
         return {name, 15};
-    if (length == 16 && !strncmp(name, "day_", 4) && strspn(name + 4, "0123456789") == 8 &&
+    if (length == 16 && !strncmp(name, "day_", 4) && EdfSessionName::day({name + 4, 8}) &&
         !strncmp(name + 12, ".bin", 4)) return {name + 4, 8};
     return {};
 }

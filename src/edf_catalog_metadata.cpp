@@ -13,6 +13,7 @@
 
 #include "air10_clock.h"
 #include "edf_clock_stamp.h"
+#include "edf_session_name.h"
 #include "edf_source_observations.h"
 #include "crc.h"
 #include "memory_manager.h"
@@ -86,7 +87,7 @@ static bool valid_day(const char *day) {
 }
 
 static bool parse_prefix(const char *prefix, int64_t &seconds) {
-    if (strnlen(prefix, 16) != 15 || prefix[8] != '_') return false;
+    if (!EdfSessionName::prefix({prefix, strnlen(prefix, 16)})) return false;
     const char date[] = {prefix[6], prefix[7], prefix[4], prefix[5],
                          prefix[0], prefix[1], prefix[2], prefix[3], 0};
     Air10Clock::Calendar calendar;

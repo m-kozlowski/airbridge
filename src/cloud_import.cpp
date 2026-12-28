@@ -4,6 +4,7 @@
 
 #include "cloud_import.h"
 #include "crc.h"
+#include "edf_session_name.h"
 #include "edf_source_observations.h"
 #include "export_log.h"
 #include "oxi_export.h"
@@ -154,8 +155,7 @@ struct Journal {
             strncmp(file.name + 8, "_120000_", 8))) return false;
         RecordingFiles cursor{v.index};
         if (cursor.root()) return !strcmp(cursor.root_path() + 1, file.name);
-        if (cursor.done(1) || !*batch.header.day || strspn(file.name, "0123456789") != 8 ||
-            file.name[8] != '_' || strspn(file.name + 9, "0123456789") != 6) return false;
+        if (cursor.done(1) || !*batch.header.day || !EdfSessionName::has_prefix(file.name)) return false;
         EdfCatalog::Entry entry{};
         memcpy(entry.file_prefix, file.name, 15);
         char name[RecordingFiles::NameSize];
@@ -176,7 +176,7 @@ struct Journal {
             h.count = 0;
             return (h.phase <= Batch::Phase::Terminal || h.phase == Batch::Phase::Preparing ||
                     (bundled && h.phase == Batch::Phase::Verifying)) && !h.source[sizeof(h.source)-1] && !h.day[8] &&
-                   (!h.day[0] || strspn(h.day, "0123456789") == 8);
+                   (!h.day[0] || EdfSessionName::day(h.day));
         }
         if (index == 1 && bundled) {
             auto &group = batch.group;

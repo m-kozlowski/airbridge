@@ -2,6 +2,7 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "report_artifact_builder.h"
 #include "crc.h"
+#include "edf_session_name.h"
 #include "debug_log.h"
 #include "hex_util.h"
 #include "memory_manager.h"
@@ -95,8 +96,7 @@ bool row_identity(const char *prefix, bool document, DayRecord &row) {
         (!name[used] || !strcmp(name + used, ".refused"))) {
         row.tag = DayRecord::Period; row.clock = period; return true;
     }
-    if (length < 15 || strspn(name, "0123456789") != 8 || name[8] != '_' ||
-        strspn(name + 9, "0123456789") != 6) return document;
+    if (!EdfSessionName::has_prefix({name, length})) return document;
     for (unsigned i = 0; i < 8; ++i) row.date = row.date * 10 + name[i] - '0';
     for (unsigned i = 9; i < 15; ++i) row.clock = row.clock * 10 + name[i] - '0';
     const char *tail = name + 15;

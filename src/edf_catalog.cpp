@@ -16,6 +16,7 @@
 
 #include "crc.h"
 #include "edf_clock_stamp.h"
+#include "edf_session_name.h"
 #include "debug_log.h"
 #include "memory_manager.h"
 #include "sd_storage.h"
@@ -72,23 +73,8 @@ static void set_error(const char *message) {
               message ? message : "catalog error");
 }
 
-static bool digits_only(const char *text, size_t size) {
-    if (!text) return false;
-    for (size_t i = 0; i < size; i++)
-        if (text[i] < '0' || text[i] > '9') return false;
-    return true;
-}
-
-static bool valid_digits(const char *text, size_t size) {
-    return digits_only(text, size) && text[size] == 0;
-}
-
-static bool valid_prefix(const char *prefix) {
-    return strlen(prefix) == 15 && digits_only(prefix, 8) &&
-        prefix[8] == '_' && valid_digits(prefix + 9, 6);
-}
 static bool valid_entry(const Entry &entry) {
-    return valid_digits(entry.therapy_day, 8) && valid_prefix(entry.file_prefix);
+    return EdfSessionName::valid(entry.therapy_day, entry.file_prefix);
 }
 
 static void encode_header(const Header &header, uint8_t *out) {
@@ -250,7 +236,7 @@ static bool finish_retirement(Months::Work &work, const uint8_t *intent) {
     const char *victim = reinterpret_cast<const char *>(intent + 12);
     const char *tail = victim + 16;
     if (!count || count > MAX_ENTRIES || ordinal >= count || !gen || gen == UINT32_MAX ||
-        victim[15] || tail[15] || !valid_prefix(victim) || !valid_prefix(tail) ||
+        victim[15] || tail[15] || !EdfSessionName::prefix(victim) || !EdfSessionName::prefix(tail) ||
         (ordinal == count - 1) != !strcmp(victim, tail)) return false;
     char path[160], tail_path[160];
     if (!Months::path(MONTHS_ROOT, victim, path) || !Months::path(MONTHS_ROOT, tail, tail_path))
@@ -789,7 +775,7 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index) {
     out = nullptr;
     count = 0;
-    if (!mutex || !day || !valid_digits(day, 8) ||
+    if (!mutex || !day || !EdfSessionName::day(day) ||
         xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
 
     uint32_t capacity = 0;

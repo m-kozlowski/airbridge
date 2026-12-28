@@ -74,6 +74,7 @@ Result::Result(Result &&other) noexcept
 #include "air10_str_timeline.h"
 #include "airsense_state.h"
 #include "edf_catalog.h"
+#include "edf_session_name.h"
 #include "edf_source_observations.h"
 #include "storage_cleanup.h"
 #include "debug_log.h"
@@ -4976,8 +4977,7 @@ struct DayCleanup : DayInventory {
             if (!strcmp(file.name, "daytab0.bin") || !strcmp(file.name, "daytab1.bin")) return true;
             if (strlen(file.name) == 12 && strspn(file.name, "0123456789abcdef") == 8)
                 return !strcmp(file.name + 8, ".abt") || !strcmp(file.name + 8, ".abp");
-            if (strspn(file.name, "0123456789") != 8 || file.name[8] != '_' ||
-                strspn(file.name + 9, "0123456789") != 6) return false;
+            if (!EdfSessionName::has_prefix(file.name)) return false;
         } else if (!entry) return false;
         const char *tail = file.name + 15;
         int kind = -1;

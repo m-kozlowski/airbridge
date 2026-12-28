@@ -14,6 +14,7 @@
 #include <string_view>
 
 #include "crc.h"
+#include "edf_session_name.h"
 #include "export_files.h"
 #include "export_records.h"
 #include "export_upload.h"
@@ -177,10 +178,8 @@ static bool decode_journal(const uint8_t *data, Journal &journal) {
         !SdStorage::get_le32(data + 16) ||
         SdStorage::get_le32(data + JOURNAL_CRC_OFFSET) !=
             crc32_ieee(data, JOURNAL_CRC_OFFSET) ||
-        !valid_digits(reinterpret_cast<const char *>(data + 24), 8) ||
-        !valid_digits(reinterpret_cast<const char *>(data + 32), 8) ||
-        data[40] != '_' ||
-        !valid_digits(reinterpret_cast<const char *>(data + 41), 6)) {
+        !EdfSessionName::day({reinterpret_cast<const char *>(data + 24), 8}) ||
+        !EdfSessionName::prefix({reinterpret_cast<const char *>(data + 32), 15})) {
         return false;
     }
 
@@ -628,7 +627,7 @@ struct DayState {
 };
 
 static bool day_paths(const StatePaths &account, const char *day, StatePaths &paths) {
-    if (!day || strlen(day) != 8 || !valid_digits(day, 8)) return false;
+    if (!day || !EdfSessionName::day(day)) return false;
     paths = account;
     const int n = snprintf(paths.journal, sizeof(paths.journal), "%s/day_%s.bin", paths.directory, day);
     return n > 0 && static_cast<size_t>(n) < sizeof(paths.journal);
