@@ -132,8 +132,9 @@ static void accept_read(const char *text, Arbiter::VarResult result,
         case ReadStep::Rop:
             accept_rop(text, result, trace);
             break;
-        case ReadStep::Stk:
-            if (ok && DeviceUptime::parse(text, raw) && device_uptime.observe(raw, millis())) {
+        case ReadStep::Stk: {
+            const bool valid = ok && DeviceUptime::parse(text, raw);
+            if (valid && device_uptime.observe(raw, trace.received_ms)) {
                 Log::logf(CAT_HEALTH, LOG_INFO, "AirSense restart detected\n");
                 invalidate_identity();
                 Air10Clock::invalidate();
@@ -145,10 +146,12 @@ static void accept_read(const char *text, Arbiter::VarResult result,
                 read_step = ReadStep::None;
                 break;
             }
+            if (valid) EdfRecorder::observe_stk(raw, trace.received_ms);
             identity(identity_read);
             read_step = !identity_read.valid ? ReadStep::Srn :
                 !identity_read.pna[0] ? ReadStep::Pna : ReadStep::Mop;
             break;
+        }
         case ReadStep::Srn:
             read_step = accept_identity_field("SRN", text, result, trace,
                 identity_read.srn, sizeof(identity_read.srn)) ? ReadStep::Mid : ReadStep::Mop;

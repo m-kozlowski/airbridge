@@ -30,6 +30,8 @@ struct Status {
 void init();
 // Signal the catalog worker on changes in standby access or file revisions.
 void tick_metadata();
+// Successful health probe, timestamped by the arbiter at the matching reply.
+void observe_stk(uint32_t ticks, uint32_t received_ms);
 // Detailed capture follows ZLE; system standby/connection loss can also stop it.
 void therapy_started();
 void request_stop();
