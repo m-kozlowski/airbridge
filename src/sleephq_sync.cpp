@@ -877,17 +877,18 @@ static bool missing_import(const SleepHqClient &client) {
         id[0] && valid_digits(id, strlen(id));
 }
 
-static const char *log_rejection(const SleepHqImportInfo &info) {
+static const char *log_rejection(const SleepHqClient &client, const SleepHqImportInfo &info) {
     const char *reason = info.failed_reason ? info.failed_reason.get() : "";
-    const size_t length = std::min<size_t>(160, strcspn(reason, "\r\n"));
     // Keep the rejection text and import ID within the 128-byte log records.
-    size_t split = std::min<size_t>(80, length);
-    while (split && split < length && (reason[split] & 0xc0) == 0x80) --split;
+    constexpr size_t line = 80;
+    char message[2 * line + 1];
+    const auto length = client.rejection_text(message, reason);
+    const auto split = aircannect::ImportMessage::prefix(message, line);
     Log::logf(SleepHqLog, LOG_WARN, "import=%lu failed_reason=%.*s\n",
-              (unsigned long)info.id, int(split), reason);
+              (unsigned long)info.id, int(split), message);
     if (length > split)
         Log::logf(SleepHqLog, LOG_WARN, "import=%lu continued=%.*s\n",
-                  (unsigned long)info.id, int(length - split), reason + split);
+                  (unsigned long)info.id, int(length - split), message + split);
     return reason;
 }
 
@@ -1541,7 +1542,7 @@ bool Run::sync_oximetry_file(SdStorage::Session &storage, const char *path, uint
     progress.import_id = previous.id;
     auto reject = [&] {
         previous.rejected = 1;
-        const bool saved = previous.save(storage, journal, log_rejection(info));
+        const bool saved = previous.save(storage, journal, log_rejection(client_, info));
         work = {};
         set_error(error, error_size, saved ? "import_failed" : "oximetry_journal_write");
         return false;
@@ -1715,13 +1716,13 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     };
     auto remember_result = [&](ProcessResult result, const char *reason) {
         if (result == ProcessResult::Rejected && processing_previous()) {
-            log_rejection(info);
+            log_rejection(client_, info);
             return reprobe();
         }
         if (result == ProcessResult::Rejected && submitting && state.grouped() && !state.single) {
             // A failed batch says nothing about which date was rejected.
             // Reconcile each member before attempting it on its own.
-            log_rejection(info);
+            log_rejection(client_, info);
             month_.step = Step::Split;
             work.finished = true;
             return progress.again();
@@ -1733,7 +1734,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             if (state.grouped()) state.phase = PHASE_PROCESSING;
             state.rejected_roots = submitting ? month_.roots : snapshot.files.root_mask();
         }
-        const char *note = result == ProcessResult::Rejected ? log_rejection(info) : nullptr;
+        const char *note = result == ProcessResult::Rejected ? log_rejection(client_, info) : nullptr;
         const bool saved = save_day(storage, paths, day, state, note);
         if (changes && saved) changes->other_entries = true;
         set_error(error, error_size, saved ? reason : "inflight_write");

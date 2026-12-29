@@ -1,6 +1,7 @@
 #pragma once
 
 #include "export_http_client.h"
+#include "import_reason.h"
 #include "sleephq_protocol.h"
 
 namespace aircannect {
@@ -50,6 +51,12 @@ public:
     const char *last_request() const { return http_.last_request(); }
     int last_http_status() const { return http_.last_http_status(); }
     uint32_t retry_after_ms() const { return http_.retry_after_ms(); }
+
+    template<size_t N>
+    size_t rejection_text(char (&out)[N], const char *message) const {
+        return ImportMessage::copy(out, message,
+            {config_.client_id, config_.client_secret, access_token_.c_str()}, "\r\n");
+    }
 
     bool authenticate(const BackgroundOperationControl *operation = nullptr);
     bool resolve_team_id(

@@ -1,12 +1,12 @@
 #pragma once
 
-#include <algorithm>
 #include <array>
 #include <mbedtls/sha256.h>
 #include <string.h>
 
 #include "export_http_client.h"
 #include "hex_util.h"
+#include "import_reason.h"
 #include "json_util.h"
 
 namespace aircannect {
@@ -16,14 +16,8 @@ struct ImportReason {
     char text[48];
 
     static ImportReason from(const char *message, const char *key) {
-        if (!message || !*message || strchr(message, '@') || strcasestr(message, "avu_") ||
-            strcasestr(message, "slp_") || (key && *key && strstr(message, key))) message = "refused";
-
         ImportReason result{};
-        size_t n = std::min(strlen(message), sizeof(result.text) - 1);
-        while (n && (message[n] & 0xc0) == 0x80) --n;
-        for (size_t i = 0; i < n; ++i)
-            result.text[i] = static_cast<unsigned char>(message[i]) < 32 ? ' ' : message[i];
+        ImportMessage::copy(result.text, message, {key});
         return result;
     }
 
