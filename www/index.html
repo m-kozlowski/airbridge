@@ -2639,7 +2639,7 @@ async function reportWindowPlan(prefix, mask, bounds, signals, decode) {
 }
 
 // RAW windows share the device's 32768-sample budget across signals and sessions.
-async function reportRawSegments(manifest, exact, mask, request, signal) {
+async function reportRawSegments(manifest, exact, mask, request, signal, failed) {
   const segments = new Map(), signals = new Map(), tails = new Map();
   const visible=[Math.max(0,Math.floor(request.view[0])),Math.ceil(request.view[1])];
   const bounds={first:Infinity,last:-Infinity};
@@ -2733,7 +2733,13 @@ async function reportRawSegments(manifest, exact, mask, request, signal) {
         throw new DOMException('Aborted','AbortError');
       }
       if (!data.error) { append(data); continue; }
-      if (data.error.message!=='window_too_large' || part.first===part.last) throw data.error;
+      if (data.error.message!=='window_too_large' || part.first===part.last) {
+        if (!failed || data.error.name==='AbortError') throw data.error;
+        // A missing span affects just its requested signals. The next valid
+        // block starts a separate segment if the native indices have a gap.
+        for (const [id,channel] of signals) if (part.mask & channel.bit) failed.set(id,data.error);
+        continue;
+      }
       // Overlapping sessions can exceed the budget. Split only the rejected
       // range, keeping a lookahead that finished before the rejection.
       if (next) {
@@ -2773,13 +2779,11 @@ async function reportArtifactSeries(request, px, signal, publish) {
   data.eventsLoading = wanted('Events') && !!manifest.event_groups?.length;
   const exact = new Map();
   const full = reportPlot.fullSeries;
+  const overview = full?.complete && !full.tileError && full.excluded===request.excluded &&
+    full.from_ms<=request.view[0] && full.to_ms>=request.view[1] ? full.channels : [];
   const reusable = new Map();
-  if (full?.complete && !full.tileError && full.excluded===request.excluded &&
-      full.from_ms<=request.view[0] && full.to_ms>=request.view[1]) {
-    for (const c of full.channels) {
-      if (c.loaded && c.segments.length && c.segments.every(s=>s.raw)) reusable.set(c.id,c.segments);
-    }
-  }
+  for (const c of overview)
+    if (c.loaded && c.segments.length && c.segments.every(s=>s.raw)) reusable.set(c.id,c.segments);
   let mask=0;
   const artifacts = manifest.artifacts.filter(a=>!reportPlot.hiddenSessions.has(a.session));
   // StorageBrowser admits two reads. Keep one following file in flight while
@@ -2833,7 +2837,8 @@ async function reportArtifactSeries(request, px, signal, publish) {
     }
     if (!previous) publish(data);
   }
-  const raw = mask && reportRawSegments(manifest,exact,mask,request,signal)
+  const failed=new Map();
+  const raw = mask && reportRawSegments(manifest,exact,mask,request,signal,failed)
     .then(segments=>({segments}),error=>({error}));
   if (wanted('Events')) {
     data.events=[]; data.eventError=null;
@@ -2856,15 +2861,22 @@ async function reportArtifactSeries(request, px, signal, publish) {
   if (raw) {
     if (!previous) publish(data);
     const {segments,error}=await raw;
-    if (error) {
-      if (signal.aborted || error.name==='AbortError') throw error;
-      for (const track of exact.values()) channels.get(track.id).error=error;
-    } else {
-      for (const [id,parts] of segments) {
-        const channel=channels.get(id);
-        channel.segments=parts;
-        delete channel.error;
-      }
+    if (signal.aborted) throw new DOMException('Aborted','AbortError');
+    if (error?.name==='AbortError') throw error;
+    if (error) for (const {id} of exact.values()) failed.set(id,error);
+    for (const [id,parts] of segments || []) {
+      if (failed.has(id)) continue;
+      const channel=channels.get(id);
+      channel.segments=parts;
+      delete channel.error;
+    }
+    for (const [id,failure] of failed) {
+      const channel=channels.get(id), parts=segments?.get(id);
+      channel.error=failure;
+      // Keep a PLD preview intact until all its samples arrive. At zoom,
+      // show the available runs, falling back to the overview if empty.
+      if (!channel.segments.length)
+        channel.segments=parts?.length ? parts : overview.find(c=>c.id===id)?.segments || [];
     }
   }
   for (const c of channels.values()) if (wanted(c.id)) {
