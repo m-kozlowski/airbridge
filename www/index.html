@@ -2339,14 +2339,19 @@ async function reportArtifactRanges(dataset, artifact, document, owner, requeste
     }
     return out.buffer;
   });
-  if (!decode) return buffers;
-  try { return buffers.map(buffer=>decode(buffer,artifact.bytes)); }
-  catch (error) {
-    // A response can have the expected length and still fail the header CRC.
-    // Remove its contributing ranges from both caches so Retry can fetch them.
-    for (const part of parts) await reportStoreBinary(prefix+part.first+'-'+part.last,null);
-    throw error;
+  if (decode) for (const [i,buffer] of buffers.entries()) {
+    try { buffers[i]=decode(buffer,artifact.bytes); }
+    catch (error) {
+      // Discard only the extents supplying the rejected document, header or cell.
+      const range=requested[i];
+      const first=range.first+(error.cellOffset ?? 0);
+      const last=error.cellWidth ? first+error.cellWidth-1 : range.last;
+      for (const part of parts) if (part.first<=last && part.last>=first)
+        await reportStoreBinary(prefix+part.first+'-'+part.last,null);
+      throw error;
+    }
   }
+  return buffers;
 }
 
 async function reportArtifactBytes(dataset, artifact, document, signal, first = null, last = null, needed = null, decode = null) {
@@ -2495,7 +2500,7 @@ function reportTrackRead(manifest, tracks, visible, range, px) {
 async function reportArtifactTrackBlocks(manifest, artifact, tracks, visible, range, px, signal) {
   const read = reportTrackRead(manifest,tracks,visible,range,px);
   if (!read) return [];
-  const {plans,closure,rec,before,base,first,last} = read;
+  const {plans,first,last} = read;
   const needed = (view,batch) => {
     if (reportPlot.summary?.artifact_manifest !== manifest || reportPlot.hiddenSessions.has(artifact.session)) return false;
     const coarse = visible.filter(t=>reportTrackVisible(t) && !reportExactTrack(t,view,px));
@@ -2504,7 +2509,18 @@ async function reportArtifactTrackBlocks(manifest, artifact, tracks, visible, ra
   };
   const key=plans[0].level.cacheKey;
   const packed=key && await reportCachedBinary(key);
-  const bytes=new DataView(packed || await reportArtifactBytes(manifest.dataset,artifact,false,signal,first,last,needed));
+  if (!packed) return reportArtifactBytes(manifest.dataset,artifact,false,signal,first,last,needed,
+    buffer=>decodeReportCells(read,tracks,buffer,false));
+  try { return decodeReportCells(read,tracks,packed,true); }
+  catch (error) {
+    reportTrackHeaders.delete(artifact);
+    await reportStoreBinary(key,null);
+    throw error;
+  }
+}
+
+function decodeReportCells(read,tracks,buffer,packed) {
+  const {plans,closure,rec,before,base}=read, bytes=new DataView(buffer);
   for (const p of plans) {
     const {track,level,first,last}=p, levels=track.levels, points=[];
     let priorRecord=-1, start=0;
@@ -2530,7 +2546,8 @@ async function reportArtifactTrackBlocks(manifest, artifact, tracks, visible, ra
       const low=bytes.getInt16(at,true), high=bytes.getInt16(at+2,true);
       const n=level.width===5 ? bytes.getUint8(at+4) : level.width===6 ? bytes.getUint16(at+4,true) : bytes.getUint32(at+4,true);
       const expected=Math.min(level.factor,track.samples-i*level.factor);
-      if (n>expected || (n && low>high)) throw new Error('Invalid artifact cell');
+      if (n>expected || (n && low>high))
+        throw Object.assign(new Error('Invalid artifact cell'),{cellOffset:at,cellWidth:level.width});
       points.push(n ? [low*track.scale+track.bias,high*track.scale+track.bias,n,expected] : null);
     }
     p.segment={from_ms:track.origin+first*p.step,step_ms:p.step,raw:false,
@@ -2823,13 +2840,8 @@ async function reportArtifactSeries(request, px, signal, publish) {
     for (const group of manifest.event_groups || []) {
       if (reportPlot.hiddenSessions.has(group.session)) continue;
       try {
-        const events = await reportArtifactBytes(manifest.dataset,group,true,signal,null,null,
-          () => reportPlot.summary?.artifact_manifest === manifest && !reportPlot.hiddenSessions.has(group.session),
-          bytes=>{
-            const list=JSON.parse(new TextDecoder().decode(bytes)).events;
-            if (!Array.isArray(list)) throw new Error('Invalid event group');
-            return list;
-          });
+        const events=await reportJsonDocument(manifest.dataset,group,signal,decodeReportEvents,
+          () => reportPlot.summary?.artifact_manifest === manifest && !reportPlot.hiddenSessions.has(group.session));
         data.events.push(...events);
       } catch(e) {
         if (signal.aborted || e.name === 'AbortError') {
@@ -3437,6 +3449,29 @@ async function savedReportDates(day, full, period) {
   return fallback;
 }
 
+function reportJsonDocument(dataset,ref,signal,decode,needed) {
+  return reportArtifactBytes(dataset,ref,true,signal,null,null,needed,
+    bytes=>decode(JSON.parse(new TextDecoder().decode(bytes))));
+}
+
+function decodeReportEvents(data) {
+  if (!Array.isArray(data?.events)) throw new Error('Invalid event group');
+  return data.events;
+}
+
+function reportNightMatches(data,dataset,day) {
+  return data?.dataset===dataset && data.day===day && data.tile_format===2 && data.histogram_format===2 &&
+    Array.isArray(data.artifacts) && Array.isArray(data.summary?.sessions);
+}
+
+function reportPublishedNight(dataset,row,signal) {
+  return reportJsonDocument(dataset,row.publication,signal,data=>{
+    if (!reportNightMatches(data,dataset,row.day) || data.identity!==row.identity)
+      throw new Error('report_publication_unavailable');
+    return data;
+  });
+}
+
 async function loadArtifactReport(view, selection, generation, signal) {
   const epoch = reportDataEpoch;
   const offline = lastStatus.report_available !== true;
@@ -3482,11 +3517,14 @@ async function loadArtifactReport(view, selection, generation, signal) {
     const publication = days.periods?.find(p => p.period === span && p.day===reportDate(end).replaceAll('-','') && !p.stale);
     const proof=publication?.digest || days.window_key || null;
     if (proof!==null && cached?.proof===proof && matches(cached.summary) && Array.isArray(cached.summary.nights)) return cached.summary;
+    const checked=data=>{
+      if (!matches(data)) throw new Error('edf_request_failed');
+      return data;
+    };
     const data = publication
-      ? JSON.parse(new TextDecoder().decode(await reportArtifactBytes(days.dataset,publication,true,signal)))
-      : await edfReportRequest('summary','action=summary&view=period&period='+selection+'&day='+end,generation,signal);
+      ? await reportJsonDocument(days.dataset,publication,signal,checked)
+      : checked(await edfReportRequest('summary','action=summary&view=period&period='+selection+'&day='+end,generation,signal));
     if (signal.aborted || generation!==reportGeneration || epoch!==reportDataEpoch) throw new DOMException('Aborted','AbortError');
-    if (!matches(data)) throw new Error('edf_request_failed');
     if (!data.partial) await reportStoreBinary(key,{summary:data,proof});
     return data;
   }
@@ -3499,18 +3537,17 @@ async function loadArtifactReport(view, selection, generation, signal) {
       artifact_manifest:{dataset:days.dataset,artifacts:[],event_groups:[]}};
   }
   let manifest = null, stale = !!chosen?.stale || !!days.stale || offline;
-  const saved = await reportCachedBinary('tile2-day:'+days.dataset+':'+day);
+  const cached = await reportCachedBinary('tile2-day:'+days.dataset+':'+day);
+  const saved = reportNightMatches(cached,days.dataset,day) ? cached : null;
   if (saved && (offline || saved.identity === chosen?.identity)) manifest = saved;
   if (!manifest && chosen?.publication) {
     try {
-      const bytes = await reportArtifactBytes(days.dataset,chosen.publication,true,signal);
-      manifest = JSON.parse(new TextDecoder().decode(bytes));
+      manifest = await reportPublishedNight(days.dataset,chosen,signal);
     } catch (error) {
       if (error.name === 'AbortError') throw error;
       manifest = saved; stale = true;
     }
   }
-  if (manifest?.tile_format !== 2 || manifest.histogram_format !== 2) manifest = null;
   // Only the matching published night can use the key from the date lookup.
   // A fresh prepare supplies its own key, even before the full card scan ends.
   if (manifest && !stale && chosen?.window_key && manifest.day === day &&
@@ -3526,7 +3563,7 @@ async function loadArtifactReport(view, selection, generation, signal) {
       stale = true;
     }
   }
-  if (manifest?.tile_format !== 2 || manifest.histogram_format !== 2 || manifest.dataset !== days.dataset || !Array.isArray(manifest.artifacts)) throw new Error('report_publication_unavailable');
+  if (!reportNightMatches(manifest,days.dataset,day)) throw new Error('report_publication_unavailable');
   if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
   await reportStoreBinary('tile2-day:'+manifest.dataset+':'+manifest.day,manifest);
   reportPlot.selection = 'view=day&day='+manifest.day;
@@ -4071,9 +4108,8 @@ async function readSessionHistograms(summary,manifest,hidden,signal) {
     if (!reportHasChart(session) || hidden.has(session.id)) continue;
     const hist=groups.get(session.id);
     if (!hist) throw Error('report_histogram_missing');
-    const bytes=await reportArtifactBytes(manifest.dataset,hist,true,signal);
+    await reportArtifactBytes(manifest.dataset,hist,true,signal,null,null,null,bytes=>addReportHistogram(totals,bytes));
     signal.throwIfAborted();
-    addReportHistogram(totals,bytes);
   }
   return selectedReportChannels(summary.channels,totals);
 }
@@ -4232,11 +4268,7 @@ async function loadSelectionHistory() {
         const index=await edfReportRequest('historySelection','action=days&publications=night&day='+day,reportGeneration,signal);
         const row=index.days?.find(d=>d.day===day);
         if (index.dataset!==dataset || !row?.publication || row.stale) continue;
-        if (manifest?.identity!==row.identity) {
-          const bytes=await reportArtifactBytes(dataset,row.publication,true,signal);
-          manifest=JSON.parse(new TextDecoder().decode(bytes));
-          if (manifest.identity!==row.identity) continue;
-        }
+        if (manifest?.identity!==row.identity) manifest=await reportPublishedNight(dataset,row,signal);
       }
       if (manifest?.dataset!==dataset || manifest.day!==day || manifest.histogram_format!==2) continue;
       const summary=manifest.summary, ids=new Set(summary.sessions.filter(s=>hidden.has(s.prefix)).map(s=>s.id));
@@ -5042,11 +5074,10 @@ async function prefetchReportPublications(request, parent) {
     for (const item of selected) {
       if (signal.aborted || request.generation !== reportGeneration || request.serial !== reportPlot.serial
           || reportPlot.gesture || reportLoading || lastStatus.report_available !== true) return;
-      const buffer = await reportArtifactBytes(dataset,item.publication,true,signal);
-      const manifest = JSON.parse(new TextDecoder().decode(buffer));
-      if (manifest.dataset !== dataset) return;
+      const manifest=await reportPublishedNight(dataset,item,signal);
       await reportStoreBinary('tile2-day:'+dataset+':'+manifest.day,manifest);
-      for (const group of manifest.event_groups || []) await reportArtifactBytes(dataset,group,true,signal);
+      for (const group of manifest.event_groups || [])
+        await reportJsonDocument(dataset,group,signal,decodeReportEvents);
       const sessions = manifest.summary.sessions.filter(s => Number.isFinite(s.start_ms) && Number.isFinite(s.end_ms));
       if (!sessions.length) continue;
       const range = [Math.min(...sessions.map(s => s.start_ms)),Math.max(...sessions.map(s => s.end_ms))];
