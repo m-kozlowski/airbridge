@@ -20,7 +20,6 @@ struct TherapyDate {
 };
 
 struct ImportRetry : ExportRetry {
-    const char *delay_source;
     uint8_t attempt;
     bool supplement;
     SourceWindow window;
@@ -178,7 +177,6 @@ void log_import_retry(Engine id, RequestKind kind, const ImportRetry &retry);
 
 SourceWindow cloud_recordings();
 uint32_t cloud_resource_wait(const char *error);
-void publish_import_retry(ImportState &state);
 void set_import_retry(ImportState &state, uint32_t delay_ms = 0);
 uint32_t prepare_import_retry(ImportState &state, Request &request);
 bool stop_recording_walk(RunContext &run, uint32_t policy);

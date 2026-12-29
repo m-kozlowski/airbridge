@@ -229,6 +229,7 @@ struct ExportRetry {
     uint32_t config_revision;
     uint32_t mount;
     uint32_t due_ms;
+    const char *delay_source;
     Action action;
     bool pending;
     bool deferred;
@@ -349,10 +350,14 @@ struct Schedule {
     }
 };
 
-struct RetryDelay {
-    uint32_t delay_ms = 0;
+struct RetryDelay : RetryPlan {
     uint32_t since_ms = 0;
     uint8_t attempts = 0;
+
+    void start(RetryPlan plan, uint32_t now) {
+        static_cast<RetryPlan &>(*this) = plan;
+        since_ms = now;
+    }
 
     bool due(uint32_t now, uint32_t &wait_ms) const {
         const uint32_t elapsed = now - since_ms;
@@ -421,6 +426,21 @@ struct IdleBackfill {
         if (access.denied()) pending = true;
     }
 
+    RetryPlan waiting(const Schedule &policy, uint32_t now) const {
+        if (access.credentials) return {0, "credentials"};
+        if (access.write) return {0, "write_access"};
+        if (const auto left = policy.server_wait(revision, now)) return {left, "Retry-After"};
+        uint32_t left = UINT32_MAX;
+        if (check.required && !check.due(now, left)) return {left, check.source};
+        const auto *job = policy.job();
+        if (job && job->pending && job->config_revision == revision) {
+            const int32_t remaining = int32_t(job->due_ms - now);
+            if (remaining > 0) return {uint32_t(remaining), job->delay_source ? job->delay_source : "backoff"};
+        }
+        if ((pending || retry_supplement) && !transfer.due(now, left)) return {left, transfer.source};
+        return {0, ""};
+    }
+
     void checked(const Schedule &policy, const Request &request, bool success,
                  bool online, ExportFailure failure, uint32_t now) {
         if (revision != request.config_revision) return;
@@ -432,8 +452,7 @@ struct IdleBackfill {
         if (!online || failure.kind == FailureKind::Interrupted) return;
         deny(failure.kind);
         if (access.denied() || !check.required || request.kind != RequestKind::Startup) return;
-        check.since_ms = now;
-        check.delay_ms = RetryPlan::decide(failure, check.attempts, policy.server_wait(revision, now)).delay_ms;
+        check.start(RetryPlan::decide(failure, check.attempts, policy.server_wait(revision, now)), now);
         check.terminal = !check.delay_ms;
     }
 
@@ -478,13 +497,12 @@ struct IdleBackfill {
         if (supplement && policy.supplement && request.window == policy.supplement())
             retry_supplement = !success && policy.retry_pending();
         else if (full && success) retry_supplement = false;
-        transfer.since_ms = now;
         if (!success && !policy.retry) {
-            transfer.delay_ms = RetryPlan::decide(failure, transfer.attempts, 0).delay_ms;
+            transfer.start(RetryPlan::decide(failure, transfer.attempts, 0), now);
             if (supplement) retry_supplement = transfer.delay_ms != 0;
             else pending = transfer.delay_ms != 0;
         } else {
-            transfer.delay_ms = transfer.attempts = 0;
+            transfer = {};
         }
     }
 };

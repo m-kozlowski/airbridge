@@ -345,6 +345,10 @@ status objects on SD builds and `{"supported":false}` on builds without SD. On S
 counts when `backlog_state` is `"ready"`. For automatic destinations these
 counts cover recordings up to 90 days old. Manual sync can upload older
 recordings even when both counts are zero.
+When `retry_pending` is true, `retry_at_epoch` is the scheduled retry time
+in Unix seconds (zero if unavailable or already due). `retry_reason`
+identifies the wait. The previous attempt's error is in `last_run.error`.
+
 SleepHQ, Aerivue and Breathing Room can finish with dates pending.
 
 | `warning` | Detail | First affected date (`YYYYMMDD`) or filename |

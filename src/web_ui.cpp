@@ -1436,6 +1436,9 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
     }
     if (fields & EXPORT_RUN) {
         jsonAddBool(json, "has_files", status.has_files);
+        jsonAddBool(json, "retry_pending", status.retry_pending);
+        jsonAddUInt32(json, "retry_at_epoch", status.retry_at_epoch);
+        jsonAddString(json, "retry_reason", status.retry_reason);
         jsonAddUInt32(json, "files_uploaded", status.files_uploaded);
         jsonAddUInt32(json, "files_skipped", status.files_skipped);
         jsonAddUInt32(json, "last_sync_epoch", status.last_sync_epoch);
@@ -1500,8 +1503,6 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
             jsonAddBool(json, "oximetry_requires_premium", imports.oximetry_requires_premium);
         }
         jsonAddString(json, "import_status", imports.import_status);
-        jsonAddBool(json, "retry_pending", imports.retry_pending);
-        jsonAddUInt32(json, "retry_at_epoch", imports.retry_at_epoch);
     }
 }
 

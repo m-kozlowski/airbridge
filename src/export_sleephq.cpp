@@ -98,7 +98,6 @@ void restore_sleephq_repair(const SleepHqProfile &profile) {
         saved.mount == SdStorage::mount_revision() &&
         (!saved.selecting || saved.selection_revision == Config::selection_revision(profile.section))) {
         profile.state->retry = saved;
-        publish_import_retry(*profile.state);
     }
     saved = {};
 }

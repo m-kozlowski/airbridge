@@ -72,6 +72,7 @@ struct RunFields {
     bool supported;
     State state;
     bool maintenance;
+    bool retry_pending;
     uint32_t files_seen;
     bool has_files;
     uint32_t files_uploaded;
@@ -83,6 +84,14 @@ struct RunFields {
     CheckStatus check;
     Backlog backlog;
     uint32_t result_revision;
+    uint32_t retry_at_epoch;
+    const char *retry_reason = "";
+
+    void clear_retry() {
+        retry_pending = false;
+        retry_at_epoch = 0;
+        retry_reason = "";
+    }
 
     bool occupied(bool manual = false) const {
         return check.state == CheckState::Pending || check.state == CheckState::Working ||
@@ -90,6 +99,7 @@ struct RunFields {
     }
 
     void start_transfer() {
+        clear_retry();
         files_seen = files_uploaded = files_skipped = 0;
         bytes_uploaded = 0;
         current_day[0] = 0;
@@ -137,8 +147,6 @@ struct ImportStatus {
     char first_invalid_day[9];
     uint32_t failed_oximetry_files;
     char first_failed_oximetry_day[9];
-    bool retry_pending;
-    uint32_t retry_at_epoch;
 
     const char *warning() const {
         if (invalid_journals) return "day_journal_invalid";

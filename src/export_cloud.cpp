@@ -14,24 +14,10 @@ SourceWindow cloud_recordings() {
             ReportOximetry::export_identity().version, OxiBle::recordings_revision()};
 }
 
-void publish_import_retry(ImportState &state) {
-    const auto &retry = state.retry;
-    auto &status = state.status;
-    const int32_t left = int32_t(retry.due_ms - millis());
-    const uint32_t retry_at = retry.pending
-        ? static_cast<uint32_t>(time(nullptr)) + (left > 0 ? left / 1000 : 0) : 0;
-    portENTER_CRITICAL(&state.mux);
-    status.retry_pending = retry.pending;
-    status.retry_at_epoch = retry_at;
-    portEXIT_CRITICAL(&state.mux);
-    publish_change();
-}
-
 void set_import_retry(ImportState &state, uint32_t delay_ms) {
     auto &retry = state.retry;
     retry.pending = delay_ms != 0;
     retry.due_ms = millis() + delay_ms;
-    publish_import_retry(state);
 }
 
 bool reset_import_retry(ImportState &state, uint32_t revision) {

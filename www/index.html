@@ -6687,6 +6687,14 @@ function syncCardStatus(id, state, fresh, requestError) {
   if (state.backlog_state === 'unconfigured' || state.sync_blocked === 'not_configured')
     return result('sync.configureFirst');
   if (state.state === 'unsupported') return result('sync.state.unsupported');
+  if (state.retry_reason === 'credentials') return result('sync.checkCredentials', 'error');
+  if (state.retry_reason === 'write_access') return result('sync.checkWriteAccess', 'error');
+  if (state.retry_pending) {
+    if (state.retry_reason === 'tls_heap') return result('sync.waitingMemory');
+    if (state.retry_at_epoch) return result('sync.retryAt', '', {time:syncStorageTimestamp(state.retry_at_epoch).slice(11, 16)});
+    if (Object.hasOwn(syncWaitLabels, state.sync_blocked)) return result(syncWaitLabels[state.sync_blocked]);
+    return result('sync.waitingRetry');
+  }
   if (state.state === 'error' || state.error || state.backlog_state === 'error')
     return result('sync.failed', 'error');
   if (Object.hasOwn(syncWaitLabels, state.sync_blocked)) return result(syncWaitLabels[state.sync_blocked]);
@@ -6702,7 +6710,6 @@ function syncCardStatus(id, state, fresh, requestError) {
         'active', {}, activity.file || '');
     }
   }
-  if (state.retry_pending) return result('sync.waitingRetry');
   if (state.state === 'idle' && state.warning) {
     const warnings = [];
     if (state.invalid_journals)

@@ -473,6 +473,27 @@ bool export_storage_access(void *context, bool acquire) {
     return false;
 }
 
+// Only the worker reads the retry schedules. Publish an absolute wall-clock
+// time at the transition, keeping millis() as the sole scheduling clock.
+void EngineAdapter::publish_retry() const {
+    const auto plan = work().backfill.waiting(schedule, millis());
+    const auto epoch = plan.delay_ms ? time(nullptr) : 0;
+    const bool queued = !*plan.source && schedule.retry_pending();
+    const auto *reason = queued ? "queued" : plan.source;
+    const auto due = WiFiSetup::plausible_epoch(epoch) ? uint32_t(epoch) + (plan.delay_ms + 999) / 1000 : 0;
+    const bool pending = plan.delay_ms != 0 || queued;
+
+    portENTER_CRITICAL(&published.owner.mux);
+    auto &out = *published.get();
+    const bool changed = out.retry_pending != pending || out.retry_at_epoch != due ||
+        strcmp(out.retry_reason, reason);
+    out.retry_reason = reason;
+    out.retry_pending = pending;
+    out.retry_at_epoch = due;
+    portEXIT_CRITICAL(&published.owner.mux);
+    if (changed) publish_change();
+}
+
 static bool run_check(TransferSlot &slot) {
     const auto &request = slot.request;
     const auto &engine = *engine_adapter(request.engine);
@@ -525,8 +546,12 @@ static bool run_check(TransferSlot &slot) {
         copy_text(error, sizeof(error), "preempted");
     } else {
         const auto failure = success ? ExportFailure{} : engine.schedule.failure(error, run.authenticating);
-        engine.work().backfill.checked(engine.schedule, request, success,
-                                       TaskCoordination::conditions().online, failure, millis());
+        auto &work = engine.work().backfill;
+        const bool denied = work.access.denied();
+        work.checked(engine.schedule, request, success,
+                     TaskCoordination::conditions().online, failure, millis());
+        if (success && denied && !work.access.denied()) engine.set_state(State::Idle);
+        engine.publish_retry();
     }
     set_check(request.engine, request.generation, success ? CheckState::Passed : CheckState::Failed,
               request.config_revision, success ? "" : error[0] ? error : "check_failed");
@@ -1295,6 +1320,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     const auto failure = success || retry ? ExportFailure{} :
         engine.schedule.failure(result.last_error, context.authenticating);
     record_backfill_outcome(request, success, run_interrupted(context), failure, result.files_uploaded != 0);
+    engine.publish_retry();
     const bool retry_pending = job && job->pending;
     if (!success && !run_interrupted(context) && result.state == State::Error &&
         !(retry_pending && job->deferred))
@@ -1402,15 +1428,24 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan p
     return settled;
 }
 
-static void refresh_retries() {
+static void refresh_retries(uint32_t *wait_ms = nullptr) {
     for (const auto &engine : engines) {
         if (transfers[size_t(engine.id)]) continue;
+        const auto *status = engine.published.get();
+        if (status && status->retry_pending) {
+            const auto delay = engine.work().backfill.waiting(engine.schedule, millis()).delay_ms;
+            if (wait_ms && delay) *wait_ms = std::min(*wait_ms, delay);
+            if (!delay) engine.publish_retry();
+        }
         const auto *retry = engine.schedule.retry;
         auto *retained = engine.schedule.job();
         if (!retained) continue;
         const auto revision = Config::revision(engine.section);
         auto &job = *retained;
-        if (!job.pending && !engine.work().backfill.access.denied() && retry->restore) retry->restore();
+        if (!job.pending && !engine.work().backfill.access.denied() && retry->restore) {
+            retry->restore();
+            if (job.pending) engine.publish_retry();
+        }
         const bool network_only = engine.network_only(job.action, RequestKind::Retry);
         if (job.config_revision != revision ||
             (job.mount != coordinator.mount && !network_only) ||
@@ -1419,6 +1454,7 @@ static void refresh_retries() {
             const bool failed = job.pending;
             retry->reset(revision);
             job.mount = coordinator.mount;
+            engine.publish_retry();
             if (failed && __atomic_load_n(&engine.published.get()->state, __ATOMIC_ACQUIRE) == State::Error)
                 engine.set_state(State::Idle, nullptr);
         }
@@ -1458,6 +1494,7 @@ static bool take_retry(Request &request, uint32_t &wait_ms,
         if (retry.prepare) {
             const uint32_t delay = retry.prepare(request);
             if (delay) {
+                engine.publish_retry();
                 wait_ms = std::min(wait_ms, delay);
                 continue;
             }
@@ -1654,12 +1691,12 @@ static uint32_t schedule_destinations(bool startup = false) {
         auto &state = engine.published.get()->state;
         if (startup || __atomic_load_n(&state, __ATOMIC_ACQUIRE) == State::Error)
             engine.set_state(State::Idle);
-        if (!settings.scheduled()) continue;
-        const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
-        work.pending = engine.supports(Action::Sync, RequestKind::IdleBackfill);
+        const auto *rule = settings.scheduled() ? engine.operations.find(Action::Check, RequestKind::Startup) : nullptr;
+        work.pending = settings.scheduled() && engine.supports(Action::Sync, RequestKind::IdleBackfill);
         if (rule && rule->network_only && same_profile) work.check = previous;
         else work.check.required = rule != nullptr;
-        if (startup && !coordinator.startup_until) coordinator.start(millis());
+        engine.publish_retry();
+        if (startup && settings.scheduled() && !coordinator.startup_until) coordinator.start(millis());
     }
     if (!catalog_enabled) release_backlog();
     return wait_ms;
@@ -1749,14 +1786,15 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
             // An unavailable catalog or a pending SD turn will wake us.
             if (counts.error[0]) {
                 request_target_count(engine.id);
-                work.transfer.since_ms = now;
-                work.transfer.delay_ms = export_retry_delay(0);
+                work.transfer.start({export_retry_delay(0), "backoff"}, now);
+                engine.publish_retry();
                 wait_ms = std::min(wait_ms, work.transfer.delay_ms);
             }
             continue;
         }
         if (!counts.outstanding()) {
             work.pending = false;
+            engine.publish_retry();
             continue;
         }
         if (!reserve_transfer(engine.id, Action::Sync, wait_ms)) continue;
@@ -2316,7 +2354,7 @@ struct Dispatcher {
                 !current(*transfers[size_t(running)])) return advance();
         }
         uint32_t wait_ms = schedule_destinations();
-        refresh_retries();
+        refresh_retries(&wait_ms);
         if (!active) {
             for (auto &slot : transfers) {
                 if (slot && !current(*slot)) discard(*slot);
@@ -2855,6 +2893,8 @@ static const char *backlog_state(const Backlog &backlog, bool configured) {
 static uint8_t status_changes(const Status &a, const Status &b) {
     uint8_t fields = 0;
     if (a.state != b.state || a.has_files != b.has_files ||
+        a.retry_pending != b.retry_pending || a.retry_at_epoch != b.retry_at_epoch ||
+        strcmp(a.retry_reason, b.retry_reason) ||
         a.files_uploaded != b.files_uploaded || a.files_skipped != b.files_skipped ||
         a.last_sync_epoch != b.last_sync_epoch ||
         strcmp(a.last_error, b.last_error)) fields |= EXPORT_RUN;
@@ -2889,8 +2929,7 @@ static bool import_changes(const ImportStatus &a, const ImportStatus &b) {
         a.failed_oximetry_files != b.failed_oximetry_files ||
         strcmp(a.first_failed_oximetry_day, b.first_failed_oximetry_day) ||
         a.files_attached != b.files_attached || a.import_id != b.import_id ||
-        strcmp(a.import_status, b.import_status) || a.retry_pending != b.retry_pending ||
-        a.retry_at_epoch != b.retry_at_epoch;
+        strcmp(a.import_status, b.import_status);
 }
 
 bool Snapshot::capture(Fields *delta) {

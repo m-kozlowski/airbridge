@@ -285,6 +285,7 @@ struct EngineAdapter {
 
     ProfileRuntime &work() const { return *published.runtime(); }
 
+    void publish_retry() const;
     void set_state(State state, const char *error = nullptr, const Request *pending = nullptr) const;
 
     struct Settings {
