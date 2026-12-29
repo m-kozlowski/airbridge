@@ -82,6 +82,9 @@ bool matches(const uint8_t *row, const Entry &entry) {
     return intact(row, ROW) && !memcmp(row, entry.therapy_day, 8) &&
         !memcmp(row + 8, entry.file_prefix, 15);
 }
+Coverage numeric_coverage(const uint8_t *row) {
+    return {SdStorage::get_le32(row + START), SdStorage::get_le32(row + END)};
+}
 bool load(const SdStorage::Session &session, uint64_t at,
           uint8_t *bytes, size_t size, bool &missing, SdStorage::Reader &reader) {
     if (!reader && !reader.open(session, PATH)) {
@@ -376,8 +379,7 @@ bool record(const SdStorage::Session &session, const Entry &entry,
     // The final eight reserved bytes contain the numeric EDF time bounds.
     // Compare the entire source identity before carrying them across boots.
     if (reuse && coverage_epoch == scan.epoch && !memcmp(row, old, START)) {
-        coverage.start = SdStorage::get_le32(old + START);
-        coverage.end = SdStorage::get_le32(old + END);
+        coverage = numeric_coverage(old);
         memcpy(row + START, old + START, 8);
     }
     seal(row, ROW);
@@ -596,10 +598,12 @@ void save_coverage(const SdStorage::Session &session, uint32_t index,
 }
 
 bool read(const SdStorage::Session &session, uint32_t index,
-          const Entry &entry, Key &key, SdStorage::Reader *shared, uint32_t date, bool *absent) {
+          const Entry &entry, Key &key, SdStorage::Reader *shared, uint32_t date, bool *absent,
+          Coverage *coverage) {
     uint8_t row[ROW] = {};
     SdStorage::Reader local;
     if (!read_row(session, index, entry, row, shared ? *shared : local, date, absent)) return false;
+    if (coverage) *coverage = numeric_coverage(row);
     key.present = SdStorage::get_le16(row + 24) & 31;
     key.checksums = row[26];
     for (size_t i = 0; i < 5; ++i) {
@@ -642,6 +646,7 @@ uint32_t append_dates(uint32_t, size_t, uint32_t, EdfDaySet &) { return 0; }
 uint32_t retained_prefix(uint32_t) { return 0; }
 bool sidecar_count(const SdStorage::Session &, uint32_t, const Entry &, SdStorage::Reader &, uint8_t &) { return false; }
 bool file_versions(const SdStorage::Session &, const Entry &, SdStorage::Reader &, Observation &) { return false; }
-bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &, SdStorage::Reader *, uint32_t, bool *) { return false; }
+bool read(const SdStorage::Session &, uint32_t, const Entry &, Key &, SdStorage::Reader *,
+          uint32_t, bool *, Coverage *) { return false; }
 }
 #endif

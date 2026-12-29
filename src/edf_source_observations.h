@@ -82,6 +82,6 @@ bool file_versions(const SdStorage::Session &session, const Entry &entry,
                    SdStorage::Reader &reader, Observation &out);
 bool read(const SdStorage::Session &session, uint32_t index,
           const Entry &entry, Key &key, SdStorage::Reader *shared = nullptr, uint32_t date = 0,
-          bool *absent = nullptr);
+          bool *absent = nullptr, Coverage *coverage = nullptr);
 
 }  // namespace EdfCatalog::Sources

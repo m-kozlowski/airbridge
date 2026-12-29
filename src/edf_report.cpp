@@ -150,6 +150,15 @@ constexpr ChannelSpec CHANNELS[] = {
 };
 constexpr size_t CHANNEL_COUNT = sizeof(CHANNELS) / sizeof(CHANNELS[0]);
 
+struct SampleRange {
+    uint32_t start_seconds = 0, duration_ms = 0;
+
+    bool outside(const Request &request) const {
+        const uint64_t start = start_seconds * 1000ull;
+        return duration_ms && (request.to_ms <= start || request.from_ms >= start + duration_ms);
+    }
+};
+
 // Sidecar bytes contribute to source identity. Only reclaim_oldest_tiles
 // recomputes the EDF checksums to verify tiles can be rebuilt before deletion.
 using SourceKey = EdfCatalog::Sources::Key;
@@ -157,14 +166,32 @@ struct IndexedSession {
     EdfCatalog::Entry entry = {};
     // Fill the gap after Entry so the day-order vector fits in the former padding.
     uint16_t day = 0;
-    // A read failure belongs to this indexed recording only, for the current pass.
-    uint8_t bounds_known : 1;
-    uint8_t unreadable_file : 3; // One plus the EDF suffix index, zero when readable.
+    // One plus the failed EDF suffix index for this pass, zero when readable.
+    uint8_t unreadable_file = 0;
     bool absent = false;
-    IndexedSession() : bounds_known(false), unreadable_file(0) {}
     SourceKey key;
-    int64_t start_ms = 0, end_ms = 0;
-    int64_t event_from_ms = 0, event_to_ms = 0;
+    // The report worker refines the audited interval on reading each numeric header.
+    mutable std::array<SampleRange, 3> samples{};
+
+    bool read_sources(const SdStorage::Session &session, uint32_t ordinal,
+                      SdStorage::Reader &reader, uint32_t date = 0) {
+        SourceKey current;
+        EdfCatalog::Sources::Coverage bounds;
+        bool missing = false;
+        if (!EdfCatalog::Sources::read(session, ordinal, entry, current, &reader, date, &missing, &bounds))
+            return false;
+        absent = missing;
+        // A focused night can be requested repeatedly before the full audit finishes.
+        if (date && key == current) return true;
+        key = current;
+
+        // The audit truncates the end to whole seconds. Keep the final fraction.
+        SampleRange range;
+        if (bounds.start && bounds.end >= bounds.start && bounds.end - bounds.start <= 86400)
+            range = {bounds.start, (bounds.end - bounds.start + 1) * 1000};
+        samples.fill(range);
+        return true;
+    }
 };
 struct Event {
     int64_t time_ms = 0, duration_ms = 0;
@@ -1322,7 +1349,7 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
         bool inputs_changed = changed || summary_update;
         if (index_scan.full || changed) {
             index_error = "source_fingerprint";
-            if (!EdfCatalog::Sources::read(session, i, next.entry, next.key, &source_reader, 0, &next.absent)) return false;
+            if (!next.read_sources(session, i, source_reader)) return false;
             const bool key_changed = !(index[i].key == next.key) || next.absent != index[i].absent;
             if (changed || key_changed) {
                 if (i + 1 != index_count) index_scan.append_only = false;
@@ -1334,21 +1361,10 @@ bool refresh_index(const SdStorage::Session &session, const Job *job = nullptr) 
             // the old cache. Its header rejects mismatches; retain the bytes
             // until a validated replacement is available.
             index_scan.detail_changed |= changed || key_changed;
-            if (!changed && !key_changed && !index_scan.new_dataset) {
-                next.start_ms = index[i].start_ms;
-                next.end_ms = index[i].end_ms;
-                next.event_from_ms = index[i].event_from_ms;
-                next.event_to_ms = index[i].event_to_ms;
-                next.bounds_known = index[i].bounds_known;
-            }
         } else {
             next.key = index[i].key;
             next.absent = index[i].absent;
-            next.start_ms = index[i].start_ms;
-            next.end_ms = index[i].end_ms;
-            next.event_from_ms = index[i].event_from_ms;
-            next.event_to_ms = index[i].event_to_ms;
-            next.bounds_known = index[i].bounds_known;
+            next.samples = index[i].samples;
         }
         if (inputs_changed && !index_scan.full) {
             recheck_date(next.day, changed);
@@ -1434,6 +1450,9 @@ struct Input {
         }
         return count;
     }
+
+    uint64_t record_us() const { return llround(header->record_seconds * 1000000); }
+
     bool open(const SdStorage::Session &session, const IndexedSession &entry, uint8_t kind) {
         char source[96];
         source_path(entry, kind, "edf", source);
@@ -1447,6 +1466,15 @@ struct Input {
         const bool parsed = ReportEdf::read_header(reader, *header);
         reading_header = false;
         if (!parsed) return note_issue(*job, "source_header", path);
+        if (kind < entry.samples.size()) {
+            auto &range = entry.samples[kind];
+            range = {};
+            if (header->start_seconds > 0 && header->start_seconds <= UINT32_MAX &&
+                header->records && header->record_seconds * header->records <= 86400) {
+                const uint64_t duration = record_us() * header->records;
+                range = {uint32_t(header->start_seconds), uint32_t((duration + 999) / 1000)};
+            }
+        }
         header_ready = prepare_record();
         return header_ready;
     }
@@ -2666,8 +2694,8 @@ bool refresh_calendar(const SdStorage::Session &session, const Job &job) {
     for (auto i : sessions_between(first, last)) {
         auto &entry = index[i];
         const auto scope = dates[entry.day - first];
-        bool absent = false;
-        if (!EdfCatalog::Sources::read(session, i, entry.entry, entry.key, &reader, scope, &absent)) {
+        const bool was_absent = entry.absent;
+        if (!entry.read_sources(session, i, reader, scope)) {
             if (EdfCatalog::Sources::ready(scope)) {
                 index_failure = IndexFailure::Error;
                 index_error = "source_fingerprint";
@@ -2675,8 +2703,7 @@ bool refresh_calendar(const SdStorage::Session &session, const Job &job) {
             }
             return false;
         }
-        membership_changed |= absent != entry.absent;
-        entry.absent = absent;
+        membership_changed |= was_absent != entry.absent;
     }
     if (membership_changed) order_index();
     return true;
@@ -4003,9 +4030,9 @@ struct SummaryWork : ReportWork {
         if (!h && !day) return;
         body.print("%s{\"id\":%u,\"day\":%u,\"prefix\":\"%s\",\"start_ms\":",
                    session_comma ? "," : "", id, entry.day, entry.entry.file_prefix);
-        if (h && entry.bounds_known)
-            body.print("%lld,\"end_ms\":%lld", static_cast<long long>(entry.start_ms),
-                       static_cast<long long>(entry.end_ms));
+        if (h && h->chart_end_ms > h->chart_start_ms)
+            body.print("%lld,\"end_ms\":%lld", static_cast<long long>(h->chart_start_ms),
+                       static_cast<long long>(h->chart_end_ms));
         else body.print("null,\"end_ms\":null");
         if (day) {
             if (!data || data->chart_partial)
@@ -4060,7 +4087,7 @@ bool start_summary(Job &job, Payload &body, uint16_t first, uint16_t last) {
 
 bool add_summary_session(Job &job, Payload &body, unsigned id, const SessionData *data) {
     auto &work = *job.summary;
-    auto &entry = index[id];
+    const auto &entry = index[id];
     if (!(entry.key.present & 7)) {
         note_issue(job, "numeric_files_missing", entry.entry.file_prefix);
         data = nullptr;
@@ -4068,11 +4095,6 @@ bool add_summary_session(Job &job, Payload &body, unsigned id, const SessionData
     if (data) {
         if (!work.aggregate.merge(*data, work.partial)) return false;
         work.partial |= data->header.partial;
-        entry.bounds_known = data->header.chart_end_ms > data->header.chart_start_ms;
-        entry.start_ms = data->header.chart_start_ms;
-        entry.end_ms = data->header.chart_end_ms;
-        entry.event_from_ms = data->header.event_from_ms;
-        entry.event_to_ms = data->header.event_to_ms;
     } else {
         job.accepted_issue.capture(job);
         work.partial = true;
@@ -4606,8 +4628,8 @@ bool window_binary(const SdStorage::Session &session, Job &job) {
     for (; work.session < range.size(); ++work.session, work.kind = 0) {
         const auto ordinal = range.first[work.session];
         const auto &entry = index[ordinal];
-        for (; work.kind < 3; ++work.kind, work.started = false) {
-            if (!(entry.key.present & (1u << work.kind))) continue;
+        for (; work.kind < entry.samples.size(); ++work.kind, work.started = false) {
+            if (!(entry.key.present & (1u << work.kind)) || entry.samples[work.kind].outside(request)) continue;
             uint16_t mask = 0;
             for (size_t c = 0; c <= CHANNEL_COUNT; ++c)
                 if ((!c ? 0 : CHANNELS[c - 1].file) == work.kind) mask |= (1u << c);
@@ -4616,14 +4638,14 @@ bool window_binary(const SdStorage::Session &session, Job &job) {
             if (!input.open(session, entry, work.kind)) return false;
             const auto &h = *input.header;
             const uint64_t origin = h.start_seconds * 1000ull;
-            const uint64_t us = llround(h.record_seconds * 1000000);
-            if (!us || request.to_ms <= origin || !h.records ||
-                (request.from_ms > origin && request.from_ms - origin >= (us * h.records + 999) / 1000)) {
+            const uint64_t us = input.record_us();
+            const uint64_t from = request.from_ms > origin ? (request.from_ms - origin) * 1000 : 0;
+            const uint64_t to = request.to_ms > origin ?
+                std::min<uint64_t>((request.to_ms - origin) * 1000, us * h.records) : 0;
+            if (from >= to) {
                 input.file.close();
                 continue;
             }
-            const uint64_t from = request.from_ms > origin ? (request.from_ms - origin) * 1000 : 0;
-            const uint64_t to = std::min<uint64_t>((request.to_ms - origin) * 1000, us * h.records);
             if (!work.started) {
                 work.record = from / us;
                 work.started = true;
