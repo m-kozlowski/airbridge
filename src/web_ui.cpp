@@ -1406,7 +1406,7 @@ static void handlePostConfig(AsyncWebServerRequest *request) {
 static void appendExportStatus(String &json, const ExportSync::Destination &target,
                                bool full, uint8_t fields) {
     using namespace ExportSync;
-    const auto &status = target.status;
+    const auto &status = target.status();
     json += '{';
     jsonAddString(json, "state", ExportSync::state_name(status.state), false);
     if (full) {
@@ -1479,7 +1479,7 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         jsonAddString(json, "backlog_error", status.backlog.error);
     }
     if ((fields & EXPORT_RUN) && target.has_imports) {
-        const auto &imports = target.imports;
+        const auto &imports = target.imports();
         jsonAddUInt32(json, "failed_days", imports.failed_days);
         jsonAddString(json, "first_failed_day", imports.first_failed_day);
         jsonAddUInt32(json, "invalid_journals", imports.invalid_journals);
@@ -1538,8 +1538,7 @@ static String buildExportsJson(bool full = true) {
     void *memory = aircannect::Memory::alloc_large(sizeof(Snapshot), sizeof(Snapshot) <= 4096);
     if (!memory) return {};
     auto *snapshot = new (memory) Snapshot;
-    snapshot->capture();
-    auto json = exportsJson(*snapshot, full);
+    auto json = snapshot->capture() ? exportsJson(*snapshot, full) : String{};
     snapshot->~Snapshot();
     aircannect::Memory::free(memory);
     return json;
@@ -1577,14 +1576,22 @@ static void handleExportStatus(AsyncWebServerRequest *request) {
 }
 
 #if AB_STORAGE_HAS_SDCARD
-static void publishExports() {
+static void publishExports(bool connected = true) {
     static ExportSync::Publication *last = nullptr;
+    if (!connected) {
+        if (last) {
+            last->~Publication();
+            aircannect::Memory::free(last);
+            last = nullptr;
+        }
+        return;
+    }
     if (!last) {
         void *memory = aircannect::Memory::alloc_large(sizeof(ExportSync::Publication));
         if (!memory) return;
         last = new (memory) ExportSync::Publication;
     }
-    last->refresh();
+    if (!last->refresh()) return;
     publishState(EventTopic::Exports, last->revision, "exports", [&](bool full) {
         return exportsJson(last->snapshot, false, full ? nullptr : &last->fields);
     });
@@ -3351,7 +3358,12 @@ static void publishStatus() {
 
 void WebUI::handle() {
     serviceWebCommands();
-    if (!events || events->count() == 0) return;
+    if (!events || events->count() == 0) {
+#if AB_STORAGE_HAS_SDCARD
+        publishExports(false);
+#endif
+        return;
+    }
     static uint32_t last_check = 0;
     uint32_t now = millis();
     if (uint32_t(now - last_check) < 100) return;

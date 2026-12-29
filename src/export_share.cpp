@@ -127,22 +127,22 @@ struct ShareConnection {
 
 static void note_seen(const ShareProfile &profile) {
     portENTER_CRITICAL(&profile.state.mux);
-    profile.state.status.files_seen++;
+    profile.state->status.files_seen++;
     portEXIT_CRITICAL(&profile.state.mux);
     publish_change();
 }
 
 static void note_skipped(const ShareProfile &profile) {
     portENTER_CRITICAL(&profile.state.mux);
-    profile.state.status.files_skipped++;
+    profile.state->status.files_skipped++;
     portEXIT_CRITICAL(&profile.state.mux);
     publish_change();
 }
 
 static void note_uploaded(const ShareProfile &profile, uint64_t bytes) {
     portENTER_CRITICAL(&profile.state.mux);
-    profile.state.status.files_uploaded++;
-    profile.state.status.bytes_uploaded += bytes;
+    profile.state->status.files_uploaded++;
+    profile.state->status.bytes_uploaded += bytes;
     portEXIT_CRITICAL(&profile.state.mux);
     publish_change();
 }
@@ -406,7 +406,7 @@ struct ShareFile {
                 if (result == Result::Error) return Step::Failed;
             }
             // Invalidate before opening the writer, including a failed overwrite.
-            if (root) profile.state.roots_cached = false;
+            if (root) profile.state->roots_cached = false;
             if (root && !ExportRecords::erase(storage, root->path)) {
                 copy_text(error, n, "state_marker_remove");
                 return Step::Failed;
@@ -838,7 +838,7 @@ struct ShareTransfer final : TransferSteps {
             invalidate_backlog_entry(ordinal, request.engine);
         }
         portENTER_CRITICAL(&profile.state.mux);
-        copy_text(profile.state.status.current_day, sizeof(profile.state.status.current_day), entry.therapy_day);
+        copy_text(profile.state->status.current_day, sizeof(profile.state->status.current_day), entry.therapy_day);
         portEXIT_CRITICAL(&profile.state.mux);
         publish_change();
         files = RecordingFiles::details();
@@ -849,10 +849,11 @@ struct ShareTransfer final : TransferSteps {
 
     void log_partial(uint32_t elapsed, bool interrupted) const override {
         const auto level = interrupted ? LOG_INFO : LOG_ERROR;
-        const auto &status = profile.state.status;
+        const auto &status = profile.state->status;
+        const auto &activity = profile.state->diagnostics->activity;
         Log::logf(profile.category(), level, "phase=%s elapsed=%lums seen=%u\n",
-                  status.activity.phase, (unsigned long)elapsed, status.files_seen);
-        aircannect::log_remote_field(level, profile.category(), "local", status.activity.file);
+                  activity.phase, (unsigned long)elapsed, status.files_seen);
+        aircannect::log_remote_field(level, profile.category(), "local", activity.file);
         if (!interrupted && file.phase != ShareFile::Phase::Inspect)
             aircannect::log_remote_field(level, profile.category(), "remote", file.remote);
         Log::logf(profile.category(), level, "Partial sessions=%u uploaded=%u skipped=%u bytes=%llu\n",
@@ -861,7 +862,7 @@ struct ShareTransfer final : TransferSteps {
     }
 
     bool finish(bool success) override {
-        auto &status = profile.state.status;
+        auto &status = profile.state->status;
         const auto &engine = *engine_adapter(request.engine);
         if (!success && connection) connection->client().abort_connection();
         if (!success || run_interrupted(run)) {
@@ -884,7 +885,7 @@ struct ShareTransfer final : TransferSteps {
                 engine.set_state(State::Error, "source_changed");
                 return false;
             }
-            if (!epoch || !verification_stamp(profile.state.verification, config, request.config_revision, epoch)) {
+            if (!epoch || !verification_stamp(profile.state->verification, config, request.config_revision, epoch)) {
                 engine.set_state(State::Error, "state_marker_write");
                 return false;
             }
@@ -901,10 +902,10 @@ struct ShareTransfer final : TransferSteps {
         status.last_error[0] = 0;
         portEXIT_CRITICAL(&profile.state.mux);
         if (!verifying && request.scope() != SyncScope::Supplement) {
-            profile.state.roots_pending = 0;
-            profile.state.roots_cached = completed.known;
-            profile.state.roots_endpoint = endpoint_hash(config);
-            profile.state.roots_catalog_generation = catalog.generation;
+            profile.state->roots_pending = 0;
+            profile.state->roots_cached = completed.known;
+            profile.state->roots_endpoint = endpoint_hash(config);
+            profile.state->roots_catalog_generation = catalog.generation;
         }
         publish_change();
         return true;
@@ -912,7 +913,7 @@ struct ShareTransfer final : TransferSteps {
 };
 
 bool start_share(const ShareProfile &profile, TransferSlot &slot) {
-    auto &status = profile.state.status;
+    auto &status = profile.state->status;
     const auto &request = slot.request;
     auto &run = slot.context;
     const auto &engine = *engine_adapter(request.engine);
@@ -997,16 +998,17 @@ uint32_t share_retry_delay(const char *error, uint8_t attempt) {
 }
 
 void ShareInventory::invalidate_files() {
-    profile.state.roots_cached = false;
-    profile.state.verification = {};
+    if (!profile.state.data) return;
+    profile.state->roots_cached = false;
+    profile.state->verification = {};
 }
 
 bool ShareInventory::configure() {
     ShareConfig config{};
     if (!snapshot_share_config(profile, config, total.config_revision, total.error, sizeof(total.error), false)) return false;
     account = endpoint_hash(config);
-    if (!recordings_ready || !config.daily_verify) profile.state.verification = {};
-    else if (!verification_stamp(profile.state.verification, config, total.config_revision))
+    if (!recordings_ready || !config.daily_verify) profile.state->verification = {};
+    else if (!verification_stamp(profile.state->verification, config, total.config_revision))
         Log::logf(profile.category(), LOG_WARN, "Could not read last verification time\n");
     return true;
 }
@@ -1016,7 +1018,7 @@ Receipt ShareInventory::inspect(const EdfCatalog::Entry &entry, SdStorage::Reade
 }
 
 bool ShareInventory::roots(RunContext &run, int &identification_crc) {
-    auto &state = profile.state;
+    auto &state = *profile.state;
     if (state.roots_cached && state.roots_endpoint == account && state.roots_catalog_generation == total.catalog_generation)
         return true;
     run.sd_phase = "share_roots";
@@ -1061,7 +1063,7 @@ void ShareInventory::finish(RunContext &run, int &identification_crc) {
         return;
     }
     cursor = {};
-    total.files += (recordings_ready ? profile.state.roots_pending : 0) + supplement_files;
+    total.files += (recordings_ready ? profile.state->roots_pending : 0) + supplement_files;
 }
 
 }  // namespace ExportSync::Worker

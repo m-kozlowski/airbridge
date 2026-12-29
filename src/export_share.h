@@ -32,9 +32,8 @@ struct RootFileState {
     uint32_t crc = 0;
 };
 
-struct ShareState {
-    Status status{true, State::Disabled};
-    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+struct ShareState : ProfileRuntime {
+    RunStatus<RunTotals> status{true, State::Disabled};
     MaintenanceStamp verification;
     bool roots_cached = false;
     uint32_t roots_pending = 0, roots_endpoint = 0, roots_catalog_generation = 0;
@@ -43,7 +42,7 @@ struct ShareState {
 struct ShareProfile {
     Engine id;
     Config::Section section;
-    ShareState &state;
+    ProfileOwner<ShareState> &state;
     bool AirBridgeConfig::*enabled, AirBridgeConfig::*automatic, AirBridgeConfig::*daily_verify;
     struct Smb {
         EndpointStatus::Field endpoint, user, password;

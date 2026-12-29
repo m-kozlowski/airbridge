@@ -15,7 +15,9 @@ struct TokenState : ImportState {
     bool verified = false;
     uint32_t limited_selection = 0;
     void premium(uint32_t selection, bool required);
+};
 
+struct TokenOwner : ImportOwner<TokenState> {
     // The test, sync and recovery requests all use the same API key.
     uint32_t last_call_ms = 0, debt_ms = 0;
     uint32_t request_wait(uint32_t now);
@@ -25,7 +27,7 @@ struct TokenProfile {
     using Entries = std::unique_ptr<EdfCatalog::Entry, decltype(&aircannect::Memory::free)>;
     Engine id;
     Config::Section section;
-    TokenState &state;
+    TokenOwner &state;
     bool AirBridgeConfig::*enabled, AirBridgeConfig::*automatic;
     String AirBridgeConfig::*key, AirBridgeConfig::*source;
     bool AirBridgeConfig::*prefer_bin;

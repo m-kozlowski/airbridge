@@ -2,6 +2,7 @@
 
 #include <Arduino.h>
 #include <array>
+#include <atomic>
 #include <memory>
 #include <type_traits>
 
@@ -114,27 +115,147 @@ struct TransferSlot {
     std::unique_ptr<TransferSteps> cursor;
     uint32_t started = 0, preparation = 0, paused_at = 0;
     uint64_t epoch = 0;
-    bool pending = false;
 };
 
-// Bind all publication fields and their lock as one unit. An adapter
-// cannot accidentally report a failed run in another destination's slot.
-struct EndpointStatus {
-    Status &value;
-    portMUX_TYPE *mux;
-    ImportStatus *imports = nullptr;
+// These fields have a single writer on the export worker. Selection and
+// server deadlines survive a cooperative pause without keeping a client.
+struct ProfileRuntime {
+    portMUX_TYPE &mux;
+    IdleBackfill backfill{};
+    struct Supplement {
+        SourceWindow observed{};
+        uint32_t pending = 0, generation = 0, selection = 0, deadline = 0;
+        bool sent = false, counted = false;
+    } supplement;
+    // Keep diagnostics across a scheduled retry, never the SD context.
+    struct Diagnostics {
+        ExportProgress progress;
+        Activity activity{};
+    };
+    std::unique_ptr<Diagnostics> diagnostics;
+    bool enabled = false;
 
+    bool begin_diagnostics() {
+        if (diagnostics) return true;
+        std::unique_ptr<Diagnostics> next(new (std::nothrow) Diagnostics{});
+        if (!next) return false;
+        portENTER_CRITICAL(&mux);
+        diagnostics.swap(next);
+        portEXIT_CRITICAL(&mux);
+        return true;
+    }
+
+    void end_diagnostics() {
+        if (!diagnostics) return;
+        std::unique_ptr<Diagnostics> old;
+        portENTER_CRITICAL(&mux);
+        diagnostics.swap(old);
+        portEXIT_CRITICAL(&mux);
+    }
+};
+
+struct Registration {
+    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    std::unique_ptr<CheckStatus> checked;
+    uint32_t revision = 0;
+    std::atomic<bool> allocation_failed{false};
+};
+
+// Bind all publication fields and their lock as one unit. Profile data
+// is owned by the worker. Other tasks may copy it only under this stable
+// lock. Config::Guard serializes activation with command producers.
+template<class State>
+struct ProfileOwner : Registration {
+    std::atomic<State *> data{nullptr};
+
+    ~ProfileOwner() { delete data.load(std::memory_order_relaxed); }
+
+    State *operator->() const { return data.load(std::memory_order_acquire); }
+    State &operator*() const { return *operator->(); }
+
+    bool open(bool enabled) {
+        const bool retain_check = !enabled;
+        if (data && bool(checked) == retain_check) return true;
+        std::unique_ptr<State> next;
+        std::unique_ptr<CheckStatus> result;
+        if (!data) {
+            next.reset(new (std::nothrow) State{mux});
+            if (!next) return false;
+        }
+        // A disabled manual check must outlive the temporary account.
+        if (retain_check && !checked) {
+            result.reset(new (std::nothrow) CheckStatus{});
+            if (!result) return false;
+        }
+        portENTER_CRITICAL(&mux);
+        if (next) data.store(next.release(), std::memory_order_release);
+        if (result || enabled) checked.swap(result);
+        portEXIT_CRITICAL(&mux);
+        return true;
+    }
+
+    bool close(uint32_t revision) {
+        std::unique_ptr<CheckStatus> stale;
+        portENTER_CRITICAL(&mux);
+        auto *retired = data.exchange(nullptr);
+        if (checked) {
+            if (retired) *checked = retired->status.check;
+            if (checked->config_revision != revision || checked->state == CheckState::NotRun)
+                stale = std::move(checked);
+        }
+        portEXIT_CRITICAL(&mux);
+        const bool changed = retired || stale;
+        delete retired;
+        return changed;
+    }
+};
+
+struct EndpointStatus {
     using Field = String AirBridgeConfig::*;
     using Address = String (*)(const AirBridgeConfig &);
+    Registration &owner;
+    bool (*open)(bool enabled);
+    bool (*close)(uint32_t revision);
+    RunFields *(*get)();
+    void (*copy)(Status &out, ImportStatus *imports);
+    void (*bind_results)(uint32_t revision);
+    ProfileRuntime *(*runtime)();
+    ImportStatus *(*imports)();
     Address endpoint;
     Field team, device;
     bool uuid_imports = false;
 
-    template<class T>
-    constexpr EndpointStatus(T &owner, portMUX_TYPE &lock, Address address = nullptr,
-                             Field team_id = nullptr, Field device_id = nullptr)
-        : value(owner), mux(&lock), endpoint(address), team(team_id), device(device_id) {
-        if constexpr (std::is_base_of_v<ImportStatus, T>) imports = &owner;
+    // Use only under owner.mux. A disabled check can finish as the
+    // worker switches from the live profile to its retained result.
+    CheckStatus *check() const {
+        auto *live = get();
+        return live ? &live->check : owner.checked.get();
+    }
+
+    template<auto &owner>
+    static constexpr EndpointStatus bind(Address address = nullptr,
+                                         Field team_id = nullptr, Field device_id = nullptr) {
+        EndpointStatus fields{
+            owner, [](bool enabled) { return owner.open(enabled); },
+            [](uint32_t revision) { return owner.close(revision); },
+            []() -> RunFields * { return owner.data ? &owner->status : nullptr; },
+            [](Status &out, ImportStatus *imports) {
+                auto &state = *owner;
+                static_cast<RunFields &>(out) = state.status;
+                static_cast<decltype(state.status.last_run) &>(out.last_run) = state.status.last_run;
+                if (state.diagnostics) out.activity = state.diagnostics->activity;
+                if constexpr (std::is_base_of_v<ImportStatus, decltype(state.status)>)
+                    if (imports) *imports = state.status;
+            },
+            [](uint32_t revision) {
+                if (!owner->status.bind_results(revision)) return;
+                if constexpr (std::is_base_of_v<ImportStatus, decltype(owner->status)>)
+                    static_cast<ImportStatus &>(owner->status) = {};
+            },
+            []() -> ProfileRuntime * { return owner.data; }, nullptr, address, team_id, device_id};
+        if constexpr (std::is_base_of_v<ImportStatus, decltype(owner->status)>)
+            fields.imports = []() -> ImportStatus * { return &owner->status; };
+        return fields;
     }
 };
 
@@ -160,6 +281,8 @@ struct EngineAdapter {
     // Independent memory sources keep their cursor and revision across
     // card handoffs. They cannot register operations that access SD.
     bool card_inventory = true;
+
+    ProfileRuntime &work() const { return *published.runtime(); }
 
     void set_state(State state, const char *error = nullptr, const Request *pending = nullptr) const;
 
@@ -231,7 +354,7 @@ struct EngineAdapter {
         }
         return enabled && automatic && configured && check == bool(check_connection) &&
             (!transfer || run) && (!delay || schedule.retry_delay) &&
-            retry == bool(schedule.retry) && (!retry || schedule.retry->reset);
+            retry == bool(schedule.retry) && (!retry || (schedule.retry->job && schedule.retry->reset));
     }
 };
 
@@ -243,7 +366,6 @@ inline const EngineAdapter *engine_adapter(Engine id) {
 // Only the export worker calls backend operations. A request never owns
 // the storage session past its turn.
 extern SdStorage::Session storage;
-extern ExportProgress export_progress[size_t(Engine::Count)];
 
 void note_export_progress(ExportProgress &progress, const char *phase,
                           const char *reason, bool paused = false,

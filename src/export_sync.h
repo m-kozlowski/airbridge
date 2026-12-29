@@ -51,21 +51,24 @@ struct Activity {
     char file[128];
 };
 
-struct RunOutcome {
+struct RunTotals {
     bool available;
     bool success;
     uint32_t finished_epoch;
     uint32_t files_uploaded;
     uint32_t files_skipped;
-    uint32_t files_attached;
     uint64_t bytes_uploaded;
-    uint32_t import_id;
-    char import_status[32];
-    char import_uuid[37];
     char error[96];
 };
 
-struct Status {
+struct RunOutcome : RunTotals {
+    uint32_t files_attached;
+    uint32_t import_id;
+    char import_status[32];
+    char import_uuid[37];
+};
+
+struct RunFields {
     bool supported;
     State state;
     bool maintenance;
@@ -77,8 +80,6 @@ struct Status {
     uint32_t last_sync_epoch;
     char current_day[9];
     char last_error[96];
-    Activity activity;
-    RunOutcome last_run;
     CheckStatus check;
     Backlog backlog;
     uint32_t result_revision;
@@ -93,6 +94,13 @@ struct Status {
         bytes_uploaded = 0;
         current_day[0] = 0;
     }
+};
+
+// Shares retain just the file totals. Expand into the common public
+// snapshot when a caller asks for it.
+template<class Outcome>
+struct RunStatus : RunFields {
+    Outcome last_run;
 
     bool bind_results(uint32_t revision) {
         if (result_revision == revision) return false;
@@ -103,10 +111,13 @@ struct Status {
         start_transfer();
         last_sync_epoch = 0;
         last_error[0] = 0;
-        activity = {};
         state = State::Idle;
         return true;
     }
+};
+
+struct Status : RunStatus<RunOutcome> {
+    Activity activity;
 };
 
 struct ImportStatus {
@@ -138,7 +149,7 @@ struct ImportStatus {
     }
 };
 
-struct CloudStatus : Status, ImportStatus {};
+struct CloudStatus : RunStatus<RunOutcome>, ImportStatus {};
 
 struct PublicationStamp {
     uint32_t exports, catalog, files, network;

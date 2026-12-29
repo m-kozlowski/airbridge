@@ -222,7 +222,7 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         if (!send([&] { return client.upload_oximetry(key, files, refusal, run.operation); })) {
             if (client.upload_active()) return Step::Next;
             if (strcmp(error, "http_402")) return Step::Failed;
-            profile.state.premium(run.selection_revision, true);
+            profile.state->premium(run.selection_revision, true);
             if (after_batch != Work::Recover) after_batch = Work::Done;
             return next(Work::Clear);
         }

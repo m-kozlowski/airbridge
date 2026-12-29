@@ -129,8 +129,8 @@ bool skip_complete_month(uint32_t &remaining, uint32_t &first, Engine id,
                          uint32_t account, uint32_t generation,
                          ExportRecords::SessionReceipts &receipts);
 
-template <typename T>
-static void capture_run_outcome(RunOutcome &finished, const T &result,
+template <typename T, typename Outcome>
+static void capture_run_outcome(Outcome &finished, const T &result,
                                 bool success, uint32_t epoch) {
     finished = {};
     finished.available = true;

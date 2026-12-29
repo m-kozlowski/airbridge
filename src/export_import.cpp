@@ -27,7 +27,7 @@ const char *snapshot_key(const TokenProfile &profile, Key &out, uint32_t revisio
 }
 
 void verified(const TokenProfile &profile, const aircannect::ExportAccount &account, uint32_t revision) {
-    auto &state = profile.state;
+    auto &state = *profile.state;
     if (!state.verified || state.account.owner.fingerprint != account.fingerprint ||
         state.verified_revision != revision) {
         state.premium(0, false);
@@ -43,7 +43,7 @@ void verified(const TokenProfile &profile, const aircannect::ExportAccount &acco
 void record_backoff(const TokenProfile &profile, aircannect::CloudImportClient &client, uint32_t revision) {
     profile.state.retry_after(revision, client.retry_after_ms());
     if (!strcmp(client.last_error(), "http_401") || !strcmp(client.last_error(), "http_403"))
-        profile.state.verified = false;
+        profile.state->verified = false;
 }
 
 bool root_changed(const CloudImport::Account &account, const char *name, const CloudImport::Digest &hash, bool &changed) {
@@ -66,7 +66,7 @@ void TokenState::premium(uint32_t selection, bool required) {
     publish_change();
 }
 
-uint32_t TokenState::request_wait(uint32_t now) {
+uint32_t TokenOwner::request_wait(uint32_t now) {
     // At most 120 requests in a burst, then 4800 per hour.
     constexpr uint32_t interval = 750, burst = 120 * interval;
     debt_ms -= std::min(debt_ms, uint32_t(now - last_call_ms));
@@ -93,8 +93,8 @@ Step TokenCheck::check(aircannect::CloudImportClient &client) {
     }
     if (run_aborted(&run)) return Step::Failed;
     verified(profile, account, run.config_revision);
-    profile.state.premium(0, false);
-    if (profile.state.retry.blocked) reset_token_retry(profile.state, run.config_revision);
+    profile.state->premium(0, false);
+    if (profile.state->retry.blocked) reset_token_retry(*profile.state, run.config_revision);
     return Step::Done;
 }
 
@@ -183,20 +183,20 @@ unsigned SessionBundle::take(uint16_t *out) {
 }
 
 bool TokenInventory::configure() {
-    if (!profile.state.verified || profile.state.verified_revision != total.config_revision) return false;
-    if (const auto *error = profile.state.account.bind(storage)) {
+    if (!profile.state->verified || profile.state->verified_revision != total.config_revision) return false;
+    if (const auto *error = profile.state->account.bind(storage)) {
         fail(error);
         return false;
     }
-    account = profile.state.account.key();
-    if (profile.state.limited_selection != total.selection_revision)
-        profile.state.premium(0, false);
+    account = profile.state->account.key();
+    if (profile.state->limited_selection != total.selection_revision)
+        profile.state->premium(0, false);
     return selection.load(profile);
 }
 
 Receipt TokenInventory::inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &observations) {
     CloudImport::Receipt saved{};
-    if (const auto *why = saved.read(storage, profile.state.account, entry, monthly_rows(), observations)) {
+    if (const auto *why = saved.read(storage, profile.state->account, entry, monthly_rows(), observations)) {
         fail(strcmp(why, "catalog_not_ready") ? why : nullptr);
         return Receipt::Unknown;
     }
@@ -332,7 +332,7 @@ bool TokenInventory::count_roots(RunContext &run, Roots &roots) {
             roots.hash.offset = 0;
             CloudImport::Digest hash;
             memcpy(hash.data(), digest, sizeof(digest));
-            if (!root_changed(profile.state.account, path + 1, hash, roots.changed)) {
+            if (!root_changed(profile.state->account, path + 1, hash, roots.changed)) {
                 fail("receipt_read");
                 return false;
             }
@@ -358,7 +358,7 @@ void TokenInventory::finish(RunContext &run, int &) {
         ++supplement_files;
         return OxiExport::Plan::VisitResult::Confirmed;
     };
-    if (!reuse_supplement && !selection.walk(profile.state.account, run, true,
+    if (!reuse_supplement && !selection.walk(profile.state->account, run, true,
             std::get<OxiExport::Plan::Cursor>(work), pending, deadline, ready)) {
         if (!run.budget.more) fail(ready ? "oximetry_inventory" : "catalog_not_ready");
         return;
@@ -442,7 +442,7 @@ void TokenTransfer::phase(const char *name, const char *file) {
 }
 
 void TokenTransfer::publish(const char *state) {
-    auto &status = profile.state.status;
+    auto &status = profile.state->status;
     portENTER_CRITICAL(&profile.state.mux);
     copy_text(status.current_day, sizeof(status.current_day), batch.header.day);
     copy_text(status.import_uuid, sizeof(status.import_uuid), batch.id.text);
@@ -515,7 +515,7 @@ Step TokenTransfer::inventory() {
         // All batches of the previous night have been checked. A single
         // recording request instead clears its retry state in finish().
         if (confirmed_batch_day[0]) {
-            profile.state.retry.attempt = 0;
+            profile.state->retry.attempt = 0;
             confirmed_batch_day[0] = 0;
         }
         rows.reset();
@@ -690,7 +690,7 @@ Step TokenTransfer::plan_day() {
 
 bool TokenTransfer::select_recordings() {
     if (!run.selecting) {
-        auto &job = profile.state.retry;
+        auto &job = profile.state->retry;
         run.selection_revision = job.selection_revision = Config::selection_revision(profile.section);
         run.selecting = job.selecting = true;
         if (!selection.load(profile)) return false;
@@ -702,9 +702,9 @@ Step TokenTransfer::recordings() {
     using Visit = OxiExport::Plan::VisitResult;
     phase("oximetry");
     if (!select_recordings()) return fail("configuration_changed");
-    if (profile.state.status.oximetry_requires_premium &&
-        run.selection_revision == profile.state.limited_selection) return Step::Done;
-    profile.state.premium(0, false);
+    if (profile.state->status.oximetry_requires_premium &&
+        run.selection_revision == profile.state->limited_selection) return Step::Done;
+    profile.state->premium(0, false);
     bool ready = true, boundary = false, first_visit = true;
     uint32_t next_check = 0;
     // A replacement archive or a newer checkpoint can invalidate a
@@ -981,13 +981,13 @@ Step TokenTransfer::verify_account() {
     if (!send([&] { return api().check_account(key, result, &run.operation); }, true)) return Step::Failed;
     if (work == Work::Missing) {
         if (account.owner.fingerprint != result.fingerprint) {
-            profile.state.verified = false;
+            profile.state->verified = false;
             return fail("account_changed");
         }
         return next(Work::Clear);
     }
     verified(profile, result, run.config_revision);
-    account = profile.state.account;
+    account = profile.state->account;
     return next(Work::Recover);
 }
 
@@ -1073,7 +1073,7 @@ uint32_t TokenTransfer::count_results(bool skipped) {
             bytes += batch.group.csv_bytes ? batch.group.csv_bytes : file.length();
         }
     }
-    auto &status = profile.state.status;
+    auto &status = profile.state->status;
     portENTER_CRITICAL(&profile.state.mux);
     status.files_seen += batch.header.count;
     status.files_skipped += ignored;
@@ -1107,7 +1107,7 @@ Step TokenTransfer::complete_batch(bool skipped) {
         run.progress->watch.rebase();
         progress.checkpoint_step = 0;
     }
-    if (profile.state.retry.attempt && batch.header.day[0] && !batch.oximetry()) {
+    if (profile.state->retry.attempt && batch.header.day[0] && !batch.oximetry()) {
         if (confirmed && confirmed == batch.header.count && strcmp(batch.header.day, last_refused))
             memcpy(confirmed_batch_day, batch.header.day, sizeof(confirmed_batch_day));
         else confirmed_batch_day[0] = 0;
@@ -1192,14 +1192,14 @@ Step TokenTransfer::advance() {
 }
 
 void TokenTransfer::warnings(bool ox) {
-    auto &dates = ox ? profile.state.oximetry : profile.state.failed;
+    auto &dates = ox ? profile.state->oximetry : profile.state->failed;
     auto &pass = ox ? oximetry : cpap;
     auto &text = ox ? ox_reason : cpap_reason;
     char observed[9];
     memcpy(observed, pass.first, sizeof(observed));
     const bool observed_failure = pass.count;
     dates.replace(pass, request, date);
-    auto &status = profile.state.status;
+    auto &status = profile.state->status;
     portENTER_CRITICAL(&profile.state.mux);
     auto &reason = ox ? status.failed_oximetry_reason : status.failed_reason;
     auto &first_day = ox ? status.first_failed_oximetry_day : status.first_failed_day;
@@ -1227,12 +1227,12 @@ bool TokenTransfer::finish(bool success) {
         if (lost_reply || !strcmp(error, "response_header_failed") ||
             !strcmp(error, "response_incomplete") || !strcmp(error, "http_404"))
             failure.recheck_ms = PollMs;
-        fail_import(profile.id, profile.state, failure);
+        fail_import(profile.id, *profile.state, failure);
         return false;
     }
-    auto &status = profile.state.status;
+    auto &status = profile.state->status;
     if (unrelated || (request.recordings_deferred && !status.files_seen)) {
-        reset_token_retry(profile.state, run.config_revision);
+        reset_token_retry(*profile.state, run.config_revision);
         engine.set_state(State::Idle);
         return true;
     }
@@ -1252,7 +1252,7 @@ bool TokenTransfer::finish(bool success) {
     status.last_error[0] = 0;
     capture_run_outcome(status.last_run, status, true, now);
     portEXIT_CRITICAL(&profile.state.mux);
-    reset_token_retry(profile.state, run.config_revision);
+    reset_token_retry(*profile.state, run.config_revision);
     engine.set_state(State::Idle);
     return true;
 }
@@ -1260,17 +1260,17 @@ bool TokenTransfer::finish(bool success) {
 bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, TokenTransfer *transfer) {
     const auto &request = slot.request;
     auto &run = slot.context;
-    auto &retry = profile.state.retry;
+    auto &retry = profile.state->retry;
     if (request.kind != RequestKind::Retry || retry.config_revision != run.config_revision)
-        reset_token_retry(profile.state, run.config_revision);
+        reset_token_retry(*profile.state, run.config_revision);
     log_import_retry(profile.id, request.kind, retry);
     retry.supplement = request.scope() == SyncScope::Supplement;
     retry.window = request.window;
     retry.selecting = retry.deferred = false;
     // A retry carries only the date. Resolve the noon prefix while we still have it.
     const bool valid_day = profile.day(request.entry, retry.therapy_day);
-    set_import_retry(profile.state);
-    auto &status = profile.state.status;
+    set_import_retry(*profile.state);
+    auto &status = profile.state->status;
     portENTER_CRITICAL(&profile.state.mux);
     status.start_transfer();
     status.import_uuid[0] = status.import_status[0] = 0;
@@ -1290,12 +1290,12 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
     if (error) {
         run.transfer_progress = nullptr;
         delete transfer;
-        fail_import(profile.id, profile.state, {error});
+        fail_import(profile.id, *profile.state, {error});
         return false;
     }
     memcpy(transfer->date, retry.therapy_day, sizeof(transfer->date));
-    if (profile.state.verified && profile.state.verified_revision == run.config_revision) {
-        transfer->account = profile.state.account;
+    if (profile.state->verified && profile.state->verified_revision == run.config_revision) {
+        transfer->account = profile.state->account;
         transfer->work = TokenTransfer::Work::Recover;
     }
     run.operation.started_ms = run.operation.last_progress_ms = millis();

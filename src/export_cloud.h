@@ -20,7 +20,6 @@ struct TherapyDate {
 };
 
 struct ImportRetry : ExportRetry {
-    static constexpr uint32_t HeapCheckMs = 10000;
     const char *delay_source;
     uint8_t attempt;
     bool supplement;
@@ -147,13 +146,16 @@ struct WarningDates : DateMasks {
     }
 };
 
-struct ImportState {
+struct ImportState : ProfileRuntime {
     CloudStatus status{{true, State::Disabled}, {}};
-    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     ImportRetry retry{};
-    ServerDelay server;
     WarningDates failed, oximetry;
+};
 
+// A server deadline also applies to the next test on a disabled profile.
+template<class State>
+struct ImportOwner : ProfileOwner<State> {
+    ServerDelay server;
     void retry_after(uint32_t revision, uint32_t delay_ms) {
         if (delay_ms) server = {revision, millis(), delay_ms};
     }

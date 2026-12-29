@@ -54,7 +54,7 @@ void fail_import(Engine id, ImportState &state, const ImportFailure &failure) {
     const auto &engine = *engine_adapter(id);
     auto &retry = state.retry;
     const auto *error = failure.error;
-    const auto server = state.server.remaining(retry.config_revision, millis());
+    const auto server = engine.schedule.server_wait(retry.config_revision, millis());
     const auto wait = cloud_resource_wait(error);
     retry.blocked = failure.block_account || import_account_error(error);
     retry.deferred = wait != 0;
@@ -79,9 +79,8 @@ void fail_import(Engine id, ImportState &state, const ImportFailure &failure) {
 
     const auto *progress = failure.progress;
     const char *phase = progress && progress->phase ? progress->phase : "admission";
-    auto &diagnostics = export_progress[size_t(id)];
-    if (diagnostics.active)
-        note_export_progress(diagnostics, phase, delay ? "retry_backoff" : "failed", delay != 0);
+    if (state.diagnostics)
+        note_export_progress(state.diagnostics->progress, phase, delay ? "retry_backoff" : "failed", delay != 0);
     engine.set_state(State::Error, error);
     set_import_retry(state, delay);
 

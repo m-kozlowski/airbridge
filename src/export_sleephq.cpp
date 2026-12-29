@@ -23,18 +23,20 @@ static void publish_sleephq_progress(
     void *context, const SleepHqSync::Progress &progress) {
     auto *run = static_cast<RunContext *>(context);
     const auto &published = engine_adapter(run->request->engine)->published;
-    portENTER_CRITICAL(published.mux);
-    published.value.files_seen = progress.files_seen;
-    published.value.files_uploaded = progress.files_uploaded;
-    published.value.files_skipped = progress.files_skipped;
-    published.imports->files_attached = progress.files_attached;
-    published.value.bytes_uploaded = progress.bytes_uploaded;
-    published.imports->import_id = progress.import_id;
-    copy_text(published.value.current_day,
-              sizeof(published.value.current_day), progress.current_day);
-    copy_text(published.imports->import_status,
-              sizeof(published.imports->import_status), progress.import_status);
-    portEXIT_CRITICAL(published.mux);
+    auto &status = *published.get();
+    auto &imports = *published.imports();
+    portENTER_CRITICAL(&published.owner.mux);
+    status.files_seen = progress.files_seen;
+    status.files_uploaded = progress.files_uploaded;
+    status.files_skipped = progress.files_skipped;
+    imports.files_attached = progress.files_attached;
+    status.bytes_uploaded = progress.bytes_uploaded;
+    imports.import_id = progress.import_id;
+    copy_text(status.current_day,
+              sizeof(status.current_day), progress.current_day);
+    copy_text(imports.import_status,
+              sizeof(imports.import_status), progress.import_status);
+    portEXIT_CRITICAL(&published.owner.mux);
     publish_change();
     if (run->progress) {
         run->progress->phase = progress.phase ? progress.phase : "inventory";
@@ -92,24 +94,24 @@ uint32_t sleephq_retry_delay(const char *error, uint8_t attempt) {
 }
 
 void restore_sleephq_repair(const SleepHqProfile &profile) {
-    auto &saved = profile.state.suspended_repair;
+    auto &saved = profile.state->suspended_repair;
     if (!saved.pending) return;
     if (saved.config_revision == Config::revision(profile.section) &&
         saved.mount == SdStorage::mount_revision() &&
         (!saved.selecting || saved.selection_revision == Config::selection_revision(profile.section))) {
-        profile.state.retry = saved;
-        publish_import_retry(profile.state);
+        profile.state->retry = saved;
+        publish_import_retry(*profile.state);
     }
     saved = {};
 }
 
 void reset_sleephq_retry(const SleepHqProfile &profile, uint32_t revision) {
-    auto &retry = profile.state.retry;
-    auto &status = profile.state.status;
+    auto &retry = profile.state->retry;
+    auto &status = profile.state->status;
     if (retry.config_revision != revision || retry.mount != SdStorage::mount_revision()) {
-        profile.state.failed = {};
-        profile.state.invalid = {};
-        profile.state.oximetry = {};
+        profile.state->failed = {};
+        profile.state->invalid = {};
+        profile.state->oximetry = {};
         portENTER_CRITICAL(&profile.state.mux);
         status.failed_days = 0;
         status.first_failed_day[0] = 0;
@@ -122,7 +124,7 @@ void reset_sleephq_retry(const SleepHqProfile &profile, uint32_t revision) {
     retry = {};
     retry.config_revision = revision;
     retry.mount = SdStorage::mount_revision();
-    set_import_retry(profile.state);
+    set_import_retry(*profile.state);
 }
 
 static void sleephq_failed(const SleepHqProfile &profile, const char *error, const SleepHqSync::Progress &progress = {},
@@ -132,7 +134,7 @@ static void sleephq_failed(const SleepHqProfile &profile, const char *error, con
     ImportFailure failure{error, &progress, progress.current_day, number, request};
     // A terminal result for one file must not block other recordings.
     failure.block_account = !strcmp(error, "http_400") && !strcmp(request, "POST /oauth/token");
-    fail_import(profile.id, profile.state, failure);
+    fail_import(profile.id, *profile.state, failure);
 }
 
 template<class Visit>
@@ -323,8 +325,8 @@ struct SleepHqTransfer final : TransferSteps {
                         return Step::Failed;
                     copy_text(source, sizeof(source), config.oximetry_source);
                     prefer_bin = config.prefer_bin;
-                    run.selecting = profile.state.retry.selecting = true;
-                    run.selection_revision = profile.state.retry.selection_revision = revision;
+                    run.selecting = profile.state->retry.selecting = true;
+                    run.selection_revision = profile.state->retry.selection_revision = revision;
                     if (run.selection_changed()) return Step::Failed;
                 }
                 receipts.clear();
@@ -351,7 +353,7 @@ struct SleepHqTransfer final : TransferSteps {
             if (!ok) profile.state.retry_after(run.config_revision, sync.retry_after_ms());
             if (changes.day_confirmed) {
                 ++confirmed_days;
-                profile.state.retry.attempt = 0;
+                profile.state->retry.attempt = 0;
             }
             if (progress.next_step) return Step::Next;
             if (progress.poll_delay_ms) {
@@ -429,7 +431,7 @@ struct SleepHqTransfer final : TransferSteps {
     }
 
     bool finish(bool success) override {
-        auto &status = profile.state.status;
+        auto &status = profile.state->status;
         const auto &engine = *engine_adapter(request.engine);
         const bool pending_dates = failed.count || invalid.count || processing_pending || oximetry.count;
         if (backlog_changed || pending_dates) {
@@ -462,7 +464,7 @@ struct SleepHqTransfer final : TransferSteps {
         // A range repair proves only its selected days, never the global queue.
         const Backlog completed = pending_dates || scope != SyncScope::Full ? Backlog{} :
             completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
-        auto &account_state = profile.state;
+        auto &account_state = *profile.state;
         if (scope != SyncScope::Recording) account_state.oximetry.replace(oximetry, request);
         if (scope != SyncScope::Supplement) {
             account_state.failed.replace(failed, request);
@@ -488,8 +490,8 @@ struct SleepHqTransfer final : TransferSteps {
 };
 
 bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
-    auto &retry = profile.state.retry;
-    auto &status = profile.state.status;
+    auto &retry = profile.state->retry;
+    auto &status = profile.state->status;
     const auto &request = slot.request;
     auto &run = slot.context;
     const auto &engine = *engine_adapter(request.engine);
@@ -507,9 +509,9 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     // A repair cannot be inferred from inventory. Only another explicit
     // repair replaces its range. A newer sync has its own retry interval.
     if (request.action == Action::Repair && request.kind == RequestKind::Manual)
-        profile.state.suspended_repair = {};
+        profile.state->suspended_repair = {};
     if (request.action != Action::Repair && retry.pending && retry.action == Action::Repair)
-        profile.state.suspended_repair = retry;
+        profile.state->suspended_repair = retry;
     if (request.kind == RequestKind::Manual ||
         (request.kind == RequestKind::PostTherapy && retry.pending) ||
         retry.config_revision != config_revision)
@@ -527,7 +529,7 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     // If therapy interrupts an active repair retry, keep its original
     // range due until finish() records an outcome.
     if (request.kind != RequestKind::Retry || request.action != Action::Repair)
-        set_import_retry(profile.state);
+        set_import_retry(*profile.state);
     char error[96] = {};
     SleepHqSync::Config config = {};
     if (!snapshot_sleephq_config(profile, config, run.config_revision, error, sizeof(error))) {

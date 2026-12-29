@@ -17,7 +17,7 @@ struct SleepHqState : ImportState {
 struct SleepHqProfile {
     Engine id;
     Config::Section section;
-    SleepHqState &state;
+    ImportOwner<SleepHqState> &state;
     bool AirBridgeConfig::*enabled, AirBridgeConfig::*automatic, AirBridgeConfig::*prefer_bin;
     EndpointStatus::Field client_id, client_secret, team, device, oximetry_source;
 };

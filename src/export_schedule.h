@@ -225,6 +225,7 @@ inline uint32_t export_retry_delay(uint8_t attempt) {
 
 // Only export_task mutates retry policy; published timing lives in its status.
 struct ExportRetry {
+    static constexpr uint32_t HeapCheckMs = 10000;
     uint32_t config_revision;
     uint32_t mount;
     uint32_t due_ms;
@@ -253,7 +254,7 @@ struct ServerDelay {
 // A backend can retain a failed operation (including a repair range).
 // Backends without this capability only schedule a fresh backlog pass.
 struct RetryHooks {
-    ExportRetry &job;
+    ExportRetry *(*job)();
     void (*reset)(uint32_t revision);
     // Build the retained operation, or publish a later due time and
     // return the remaining delay when a local resource is unavailable.
@@ -291,9 +292,10 @@ struct Schedule {
     const RetryHooks *retry = nullptr;
     SourceWindow (*supplement)() = nullptr;
     bool sync_confirms_readiness = false;
-    const MaintenanceStamp *verification = nullptr;
+    const MaintenanceStamp *(*verification)() = nullptr;
 
-    bool retry_pending() const { return retry && retry->job.pending; }
+    ExportRetry *job() const { return retry ? retry->job() : nullptr; }
+    bool retry_pending() const { const auto *r = job(); return r && r->pending; }
     uint32_t server_wait(uint32_t config, uint32_t now) const {
         return retry && retry->server ? retry->server->remaining(config, now) : 0;
     }
@@ -357,11 +359,11 @@ struct IdleBackfill {
     bool allows(const Schedule &policy, RequestKind kind, uint32_t config) const {
         if (kind == RequestKind::Manual || kind == RequestKind::Retry) return true;
         if (revision == config && (transfer.blocked || check.blocked)) return false;
-        if (!policy.retry || policy.retry->job.config_revision != config) return true;
-        const auto &job = policy.retry->job;
+        const auto *job = policy.job();
+        if (!job || job->config_revision != config) return true;
         // A new recording supersedes a transient retry. Permanent failures
         // need operator intervention or a change of destination.
-        return !job.blocked && (!job.pending || kind == RequestKind::PostTherapy);
+        return !job->blocked && (!job->pending || kind == RequestKind::PostTherapy);
     }
 
     void checked(const Schedule &policy, const Request &request, bool success,
@@ -432,7 +434,6 @@ struct IdleBackfill {
 // The worker owns these deadlines, independent of how often the board
 // wakes it or how many destinations are enabled.
 struct Coordinator {
-    IdleBackfill backfill[size_t(Engine::Count)]{};
     History history{};
     uint32_t today = 0;
     uint32_t mount = 0;
@@ -440,8 +441,10 @@ struct Coordinator {
     uint32_t idle_since = 0;
     bool idle = false;
 
-    void interrupt_maintenance() {
-        for (auto &work : backfill) work.maintenance_idle = false;
+    template<class Destinations>
+    void interrupt_maintenance(const Destinations &destinations) {
+        for (const auto &engine : destinations)
+            if (auto *work = engine.published.runtime()) work->backfill.maintenance_idle = false;
     }
 
     void start(uint32_t now) {
@@ -557,7 +560,8 @@ struct Coordinator {
     template<class Destinations>
     bool has_backfill(const Destinations &destinations) const {
         for (const auto &engine : destinations) {
-            const auto &work = backfill[size_t(engine.id)];
+            if (!engine.published.runtime()) continue;
+            const auto &work = engine.work().backfill;
             if (work.pending && !work.counting() && work.ready(work.revision) &&
                 work.allows(engine.schedule, RequestKind::IdleBackfill, work.revision))
                 return true;

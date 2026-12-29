@@ -16,7 +16,6 @@
 #include <utility>
 #include <Arduino.h>
 #include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
 #include <freertos/task.h>
 #include <stdio.h>
 #include <time.h>
@@ -40,35 +39,110 @@ namespace Worker {
 constexpr uint16_t EXPORT_TASK_STACK = 12 * 1024;
 static_assert(sizeof(InventoryWalk) <= 3008, "Recheck the suspended inventory memory budget");
 
-static QueueHandle_t request_queues[size_t(Engine::Count)]{};
+static volatile uint32_t abort_generation = 1;
+
+// Producers run under Config::Guard. The worker and therapy start can
+// both remove a command. Keep the four-command bound and never allocate
+// or free while holding the lock, including when therapy drains the FIFO.
+class RequestQueue {
+    static constexpr unsigned Capacity = 4;
+    struct Command {
+        Request request;
+        std::unique_ptr<Command> next;
+    };
+    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    std::unique_ptr<Command> head;
+    unsigned count = 0;
+
+public:
+    unsigned peek(Request *request = nullptr) {
+        portENTER_CRITICAL(&mux);
+        const auto size = count;
+        if (head && request) *request = head->request;
+        portEXIT_CRITICAL(&mux);
+        return size;
+    }
+
+    // Config::Guard excludes other producers through push(). A consumer
+    // can only make more room. Publish Pending before making the command
+    // visible, even if the worker completes it immediately on the other core.
+    bool full() { return peek() == Capacity; }
+
+    std::unique_ptr<Command> prepare(const Request &request) {
+        return std::unique_ptr<Command>(new (std::nothrow) Command{request, {}});
+    }
+
+    bool push(std::unique_ptr<Command> item) {
+        portENTER_CRITICAL(&mux);
+        // Therapy may already have drained this queue since prepare().
+        if (item->request.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
+            portEXIT_CRITICAL(&mux);
+            return false;
+        }
+        assert(count < Capacity);
+        auto *tail = &head;
+        while (*tail) tail = &(*tail)->next;
+        *tail = std::move(item);
+        ++count;
+        portEXIT_CRITICAL(&mux);
+        return true;
+    }
+
+    bool pop(Request &request, bool cancel = false) {
+        std::unique_ptr<Command> removed;
+        portENTER_CRITICAL(&mux);
+        // A new therapy may have replaced the head since peek().
+        if (head && (cancel || head->request.generation == request.generation)) {
+            removed = std::move(head);
+            head = std::move(removed->next);
+            --count;
+        }
+        portEXIT_CRITICAL(&mux);
+        if (removed) request = removed->request;
+        return bool(removed);
+    }
+};
+static RequestQueue request_queues[size_t(Engine::Count)];
 static std::atomic<bool> queues_ready{false};
 
 // Each destination owns its request and unfinished step. Only the chosen
 // slot can use the shared SD session or hold the network.
-static TransferSlot transfers[size_t(Engine::Count)];
+static std::unique_ptr<TransferSlot> transfers[size_t(Engine::Count)];
+
+// Reserve before consuming a command or marking a source window sent.
+// Allocation failure leaves the work eligible and lets peers run.
+static bool reserve_transfer(Engine id, Action action, uint32_t &wait_ms) {
+    auto &slot = transfers[size_t(id)];
+    if (slot) return false;
+    slot.reset(new (std::nothrow) TransferSlot{});
+    if (slot && (action == Action::Check || engine_adapter(id)->work().begin_diagnostics())) {
+        // Parking another transfer publishes claims before submit().
+        slot->request.engine = Engine::Count;
+        return true;
+    }
+    slot.reset();
+    wait_ms = std::min(wait_ms, ExportRetry::HeapCheckMs);
+    return false;
+}
 
 // Only the dispatcher can inspect the slots. A queued request behind a
 // parked transfer must not interrupt another destination's inventory.
 static bool commands_waiting(bool all = false) {
     if (!queues_ready) return false;
     for (size_t i = 0; i < size_t(Engine::Count); ++i) {
-        if (!all && transfers[i].pending) continue;
-        if (uxQueueMessagesWaiting(request_queues[i])) return true;
+        if (!all && transfers[i]) continue;
+        if (request_queues[i].peek()) return true;
     }
     return false;
 }
 
 static TaskHandle_t export_task_handle = nullptr;
 SdStorage::Session storage{SdStorage::FileScope::Receipts};
-static volatile uint32_t abort_generation = 1;
 static uint32_t status_revision = 0;
 static bool backlog_refresh = true;
 static bool backlog_files_changed = false;
 
 static Coordinator coordinator;
-
-// Worker-owned diagnostics survive cooperative retries without retaining I/O.
-ExportProgress export_progress[size_t(Engine::Count)];
 
 static void publish_activity(Engine engine, const char *phase, const char *wait,
                              const char *file = nullptr);
@@ -94,7 +168,7 @@ void note_export_progress(ExportProgress &progress, const char *phase,
 }
 
 static ExportProgress &begin_export_progress(const Request &request) {
-    auto &progress = export_progress[size_t(request.engine)];
+    auto &progress = engine_adapter(request.engine)->work().diagnostics->progress;
     const bool same = progress.active && progress.config_revision == request.config_revision &&
         progress.action == request.action && !strcmp(progress.from_day, request.from_day) &&
         !strcmp(progress.to_day, request.to_day) &&
@@ -124,20 +198,22 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
     selected.priority = rule->priority;
     selected.network_only = rule->network_only;
     if (request.engine != engine.id) return false;
+    const auto *retry = request.kind == RequestKind::Retry ? engine.schedule.job() : nullptr;
     if (destination_keys[size_t(engine.id)].catalog &&
         (request.kind == RequestKind::IdleBackfill || request.kind == RequestKind::Supplement ||
-         request.kind == RequestKind::Maintenance ||
-         (request.kind == RequestKind::Retry && engine.schedule.retry && engine.schedule.retry->job.recent))) {
+         request.kind == RequestKind::Maintenance || (retry && retry->recent))) {
         selected.history = coordinator.history;
         if (!selected.history.available()) return false;
     }
-    return coordinator.backfill[size_t(engine.id)].allows(engine.schedule, selected.kind, selected.config_revision);
+    return engine.work().backfill.allows(engine.schedule, selected.kind, selected.config_revision);
 }
 
 static void check_waiting_exports(const TaskCoordination::Conditions &conditions) {
-    for (auto &progress : export_progress) {
+    for (const auto &engine : engines) {
+        auto *runtime = engine.published.runtime();
+        if (!runtime || !runtime->diagnostics) continue;
+        auto &progress = runtime->diagnostics->progress;
         if (!progress.active || !progress.queued) continue;
-        const auto &engine = *engine_adapter(progress.engine);
         if (progress.config_revision != Config::revision(engine.section)) {
             progress.active = false;
             continue;
@@ -146,7 +222,7 @@ static void check_waiting_exports(const TaskCoordination::Conditions &conditions
         const bool backoff = !engine.schedule.server_ready(progress.config_revision, now);
         const char *wait = conditions.wait(progress.network_only, nullptr, backoff);
         const auto &slot = transfers[size_t(progress.engine)];
-        if (!wait && slot.pending) wait = coordinator.start_blocked(slot.request, conditions, now);
+        if (!wait && slot) wait = coordinator.start_blocked(slot->request, conditions, now);
         note_export_progress(progress, "admission", wait ? wait : "export_queue", wait != nullptr);
     }
 }
@@ -189,16 +265,16 @@ void publish_change() {
 static void set_check(Engine id, uint32_t generation, CheckState state, uint32_t revision,
                       const char *error = "") {
     const auto &engine = *engine_adapter(id);
-    portMUX_TYPE *mux = engine.published.mux;
-    CheckStatus &check = engine.published.value.check;
+    portMUX_TYPE *mux = &engine.published.owner.mux;
     portENTER_CRITICAL(mux);
-    if (generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
+    auto *check = engine.published.check();
+    if (!check || generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
         portEXIT_CRITICAL(mux);
         return;
     }
-    check.state = state;
-    check.config_revision = revision;
-    snprintf(check.error, sizeof(check.error), "%s", error);
+    check->state = state;
+    check->config_revision = revision;
+    snprintf(check->error, sizeof(check->error), "%s", error);
     portEXIT_CRITICAL(mux);
     publish_change();
 }
@@ -226,8 +302,8 @@ void copy_text(char *dst, size_t capacity, const char *src) {
 static void publish_activity(Engine engine, const char *phase, const char *wait,
                              const char *file) {
     const auto &adapter = *engine_adapter(engine);
-    auto &activity = adapter.published.value.activity;
-    auto *mux = adapter.published.mux;
+    auto &activity = adapter.work().diagnostics->activity;
+    auto *mux = &adapter.published.owner.mux;
     const bool file_phase = !strcmp(phase, "upload") || !strcmp(phase, "attach") ||
         !strcmp(phase, "hash") || !strcmp(phase, "root_inventory") ||
         !strcmp(phase, "file_inventory") || !strcmp(phase, "file_complete");
@@ -241,34 +317,30 @@ static void publish_activity(Engine engine, const char *phase, const char *wait,
 }
 
 void EngineAdapter::set_state(State state, const char *error, const Request *pending) const {
-    auto &out = published.value;
-    portENTER_CRITICAL(published.mux);
+    portENTER_CRITICAL(&published.owner.mux);
+    auto *status = published.get();
     // Therapy can drain the FIFO before a producer publishes Pending.
-    if (pending && pending->generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
-        portEXIT_CRITICAL(published.mux);
+    if (!status || (pending && pending->generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))) {
+        portEXIT_CRITICAL(&published.owner.mux);
         return;
     }
+    auto &out = *status;
     __atomic_store_n(&out.state, state, __ATOMIC_RELEASE);
     if (state != State::Working) out.maintenance = pending && pending->kind == RequestKind::Maintenance;
-    if (state == State::Pending) out.activity = {};
+    if (state == State::Pending && work().diagnostics) work().diagnostics->activity = {};
     if (error) copy_text(out.last_error, sizeof(out.last_error), error);
     else if (state != State::Error) out.last_error[0] = 0;
-    portEXIT_CRITICAL(published.mux);
+    portEXIT_CRITICAL(&published.owner.mux);
     publish_change();
 }
 
 static void settle_request(const Request &request) {
     const auto &engine = *engine_adapter(request.engine);
-    auto &progress = export_progress[size_t(engine.id)];
-    if (progress.queued && progress.queued_ms == request.queued_ms &&
-        progress.generation == request.generation) {
-        progress.queued = false;
-        progress.active = false;
-    }
-    portENTER_CRITICAL(engine.published.mux);
-    engine.published.value.maintenance = false;
-    if (engine.published.value.state == State::Pending) engine.published.value.state = State::Idle;
-    portEXIT_CRITICAL(engine.published.mux);
+    if (!engine.schedule.retry_pending()) engine.work().end_diagnostics();
+    portENTER_CRITICAL(&engine.published.owner.mux);
+    engine.published.get()->maintenance = false;
+    if (engine.published.get()->state == State::Pending) engine.published.get()->state = State::Idle;
+    portEXIT_CRITICAL(&engine.published.owner.mux);
     publish_change();
 }
 
@@ -451,8 +523,8 @@ static bool run_check(TransferSlot &slot) {
         success = false;
         copy_text(error, sizeof(error), "preempted");
     } else {
-        coordinator.backfill[size_t(engine.id)].checked(engine.schedule, request, success,
-                                             TaskCoordination::conditions().online, error, millis());
+        engine.work().backfill.checked(engine.schedule, request, success,
+                                       TaskCoordination::conditions().online, error, millis());
     }
     set_check(request.engine, request.generation, success ? CheckState::Passed : CheckState::Failed,
               request.config_revision, success ? "" : error[0] ? error : "check_failed");
@@ -463,76 +535,63 @@ static bool run_check(TransferSlot &slot) {
 }
 
 static Backlog published_backlog(const EngineAdapter &engine) {
-    portENTER_CRITICAL(engine.published.mux);
-    const auto counts = engine.published.value.backlog;
-    portEXIT_CRITICAL(engine.published.mux);
+    portENTER_CRITICAL(&engine.published.owner.mux);
+    const auto *status = engine.published.get();
+    const auto counts = status ? status->backlog : Backlog{};
+    portEXIT_CRITICAL(&engine.published.owner.mux);
     return counts;
 }
 
 // A source can offer a batch independently of the idle history pass.
 // Only the source interprets its window (e.g. a range of queue positions).
-struct SupplementQueue {
-    static constexpr auto Count = size_t(Engine::Count);
-    SourceWindow observed[Count]{};
-    uint32_t pending[Count]{}, generation[Count]{}, selection[Count]{}, deadline[Count]{};
-    bool sent[Count]{};
-    // A published empty count is reusable too. A transfer or a changed
-    // source invalidates it independently of the idle sync schedule.
-    bool counted[Count]{};
+static bool supplement_changed(const EngineAdapter &engine, Step inventory) {
+    const auto &batch = engine.work().supplement;
+    if (engine.schedule.supplement && (batch.selection != Config::selection_revision(engine.section) ||
+        (batch.deadline && time(nullptr) >= batch.deadline) ||
+        batch.observed != engine.schedule.supplement())) return true;
+    // A paused or failed count can leave an old snapshot. Only a
+    // change to the batch itself should interrupt a peer again.
+    if (inventory != Step::Done || !engine.inventory_current) return false;
+    const auto previous = published_backlog(engine);
+    return previous.known && !previous.error[0] && !engine.inventory_current(previous);
+}
 
-    bool unseen(const EngineAdapter &engine, Step inventory) const {
-        const auto i = size_t(engine.id);
-        if (engine.schedule.supplement && (selection[i] != Config::selection_revision(engine.section) ||
-            (deadline[i] && time(nullptr) >= deadline[i]) ||
-            observed[i] != engine.schedule.supplement())) return true;
-        // A paused or failed count can leave an old snapshot. Only a
-        // change to the batch itself should interrupt a peer again.
-        if (inventory != Step::Done || !engine.inventory_current) return false;
-        const auto previous = published_backlog(engine);
-        return previous.known && !previous.error[0] && !engine.inventory_current(previous);
-    }
-
-    bool ready(const EngineAdapter &engine, RequestKind kind, const Selection &choice,
-               uint32_t &wait_ms, bool *recount) const {
-        auto &work = coordinator.backfill[size_t(engine.id)];
-        const auto settings = engine.settings();
-        if ((destination_keys[size_t(engine.id)].catalog && !coordinator.history.available()) ||
-            !settings.scheduled() || !work.ready(settings.revision) ||
-            !work.allows(engine.schedule, kind, settings.revision) ||
-            !work.transfer.due(millis(), wait_ms)) return false;
-        if (work.recount || ((recount || kind == RequestKind::Supplement) && unseen(engine, work.inventory))) {
-            if (recount) {
-                if (choice.active || choice.ready) work.recount = true;
-                *recount = true;
-            }
-            return false;
+static bool source_ready(const EngineAdapter &engine, RequestKind kind, const Selection &choice,
+                         uint32_t &wait_ms, bool *recount) {
+    auto &work = engine.work().backfill;
+    const auto settings = engine.settings();
+    if ((destination_keys[size_t(engine.id)].catalog && !coordinator.history.available()) ||
+        !settings.scheduled() || !work.ready(settings.revision) ||
+        !work.allows(engine.schedule, kind, settings.revision) ||
+        !work.transfer.due(millis(), wait_ms)) return false;
+    if (work.recount || ((recount || kind == RequestKind::Supplement) && supplement_changed(engine, work.inventory))) {
+        if (recount) {
+            if (choice.active || choice.ready) work.recount = true;
+            *recount = true;
         }
-        // A verification may yield to a new batch on the same account.
-        // Never submit over its cursor, even when a count is available.
-        return choice.verification != engine.id;
+        return false;
     }
+    // A verification may yield to a new batch on the same account.
+    // Never submit over its cursor, even when a count is available.
+    return choice.verification != engine.id;
+}
 
-    void refresh(InventoryPlan plan = InventoryPlan()) {
-        for (const auto &engine : engines) {
-            if (!engine.schedule.supplement || !plan.includes(engine)) continue;
-            const auto i = size_t(engine.id);
-            const auto revision = Config::selection_revision(engine.section);
-            const auto window = engine.schedule.supplement();
-            const bool changed = window != observed[i] || (deadline[i] && time(nullptr) >= deadline[i]);
-            if (selection[i] == revision && !changed) continue;
-            // A new window needs its own successful count. Never attach a
-            // previous count to it if the new inventory pauses or fails.
-            pending[i] = 0;
-            selection[i] = revision;
-            observed[i] = window;
-            deadline[i] = 0;
-            sent[i] = counted[i] = false;
-            // A preference change already dirties just this destination.
-            if (changed && !engine.inventory_current) request_target_count(engine.id, true);
-        }
+static void refresh_supplements(InventoryPlan plan = InventoryPlan()) {
+    for (const auto &engine : engines) {
+        if (!engine.schedule.supplement || !plan.includes(engine) || !engine.published.runtime()) continue;
+        auto &batch = engine.work().supplement;
+        const auto revision = Config::selection_revision(engine.section);
+        const auto window = engine.schedule.supplement();
+        const bool changed = window != batch.observed || (batch.deadline && time(nullptr) >= batch.deadline);
+        if (batch.selection == revision && !changed) continue;
+        // A new window needs its own successful count. Never attach a
+        // previous count to it if the new inventory pauses or fails.
+        batch = {};
+        batch.selection = revision;
+        batch.observed = window;
+        if (changed && !engine.inventory_current) request_target_count(engine.id, true);
     }
-};
-static SupplementQueue supplements;
+}
 
 static bool occupied(const EngineAdapter &engine, bool manual = false) {
     if (!manual) {
@@ -541,11 +600,12 @@ static bool occupied(const EngineAdapter &engine, bool manual = false) {
         // RecordingBatch already selected automatic targets. OTA also
         // calls busy() under its lock, so never take Config::Guard here.
         if (engine.receives_recordings() && TaskCoordination::runtime.activity().night_handoff) return true;
-        if (queues_ready && uxQueueMessagesWaiting(request_queues[size_t(engine.id)])) return true;
+        if (queues_ready && request_queues[size_t(engine.id)].peek()) return true;
     }
-    portENTER_CRITICAL(engine.published.mux);
-    const bool taken = engine.published.value.occupied(manual);
-    portEXIT_CRITICAL(engine.published.mux);
+    portENTER_CRITICAL(&engine.published.owner.mux);
+    const auto *status = engine.published.get();
+    const bool taken = status && status->occupied(manual);
+    portEXIT_CRITICAL(&engine.published.owner.mux);
     return taken;
 }
 
@@ -576,23 +636,23 @@ static bool take_supplement(Request &request, uint32_t &wait_ms, InventoryPlan p
                             const Selection &choice = Selection(), bool *recount = nullptr) {
     for (size_t index = choice.begin_index(); index < choice.end_index(); ++index) {
         const auto &engine = engines[index];
-        const auto i = size_t(engine.id);
-        auto &work = coordinator.backfill[i];
-        if (!plan.includes(engine)) continue;
+        if (!plan.includes(engine) || !engine.published.runtime()) continue;
+        auto &work = engine.work().backfill;
+        auto &batch = engine.work().supplement;
         const auto *rule = engine.operations.find(Action::Sync, RequestKind::Supplement);
         if (!choice.accepts(rule, engine.id) ||
             !coordinator.can_start(*rule, engine.schedule, work.revision, choice.state, millis(), &wait_ms)) continue;
-        if ((!recount && !supplements.pending[i]) ||
+        if ((!recount && !batch.pending) ||
             (choice.verification != engine.id && occupied(engine)) ||
-            !supplements.ready(engine, rule->reason, choice, wait_ms, recount)) continue;
-        if (work.inventory != Step::Done || !supplements.pending[i]) continue;
+            !source_ready(engine, rule->reason, choice, wait_ms, recount)) continue;
+        if (work.inventory != Step::Done || !batch.pending) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
-        if (supplements.sent[i] && supplements.generation[i] == generation && !work.retry_supplement)
-            continue;
-        supplements.generation[i] = generation;
-        supplements.sent[i] = true;
+        if (batch.sent && batch.generation == generation && !work.retry_supplement) continue;
+        if (!reserve_transfer(engine.id, Action::Sync, wait_ms)) continue;
+        batch.generation = generation;
+        batch.sent = true;
         request = {};
-        request.window = supplements.observed[i];
+        request.window = batch.observed;
         request.mount = coordinator.mount;
         request.kind = RequestKind::Supplement;
         request.engine = engine.id;
@@ -727,28 +787,29 @@ Receipt CatalogTarget::at(uint32_t i) const { return backlog_entries[i].at(engin
 void CatalogTarget::set(uint32_t i, Receipt value) { backlog_entries[i].set(engine.id, value); }
 
 static void remember_supplement(const EngineAdapter &engine, bool ready, uint32_t files, uint32_t deadline) {
-    const auto i = size_t(engine.id);
-    supplements.counted[i] = ready;
+    if (!engine.published.runtime()) return;
+    auto &batch = engine.work().supplement;
+    batch.counted = ready;
     if (engine.schedule.supplement) {
-        supplements.pending[i] = ready ? files : 0;
-        supplements.deadline[i] = ready ? deadline : 0;
+        batch.pending = ready ? files : 0;
+        batch.deadline = ready ? deadline : 0;
     }
 }
 
 void publish_inventory(const EngineAdapter &engine, Backlog &total,
                        uint32_t supplement_files, uint32_t deadline) {
     const auto &published = engine.published;
-    portENTER_CRITICAL(published.mux);
-    const Backlog previous = published.value.backlog;
+    if (!published.get()) return;
+    portENTER_CRITICAL(&published.owner.mux);
+    const Backlog previous = published.get()->backlog;
     retain_backlog_counts(total, previous);
-    published.value.backlog = total;
-    portEXIT_CRITICAL(published.mux);
-    const auto i = size_t(engine.id);
+    published.get()->backlog = total;
+    portEXIT_CRITICAL(&published.owner.mux);
     const bool ready = total.known && !total.error[0];
     remember_supplement(engine, ready, supplement_files, deadline);
     if (ready && engine.supports(Action::Sync, RequestKind::IdleBackfill)) {
         const auto settings = engine.settings();
-        auto &work = coordinator.backfill[i];
+        auto &work = engine.work().backfill;
         if (settings.scheduled() && settings.revision == total.config_revision && work.revision == settings.revision) {
             const bool outstanding = total.outstanding(supplement_files);
             if (engine.inventory_current) {
@@ -765,7 +826,8 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
 }
 
 void CatalogTarget::publish() {
-    auto deadline = reuse_supplement ? supplements.deadline[size_t(engine.id)] : next_supplement();
+    if (!engine.published.runtime()) return;
+    auto deadline = reuse_supplement ? engine.work().supplement.deadline : next_supplement();
     if (automatic && total.known && (total.sessions || total.waiting_sessions || supplement_files)) {
         const auto midnight = (coordinator.today + 1) * 86400;
         if (!deadline || deadline > midnight) deadline = midnight;
@@ -773,7 +835,7 @@ void CatalogTarget::publish() {
     publish_inventory(engine, total, supplement_files, deadline);
     // The recorder can finish checking this mount after the first count.
     // A ready file must then rearm history even with the same catalog.
-    if (!recordings_ready) coordinator.backfill[size_t(engine.id)].counted = false;
+    if (!recordings_ready) engine.work().backfill.counted = false;
 }
 
 void MonthlyTarget::restore(uint32_t index) {
@@ -923,12 +985,13 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     for (auto *target : targets) {
         const auto &engine = target->engine;
         const auto settings = engine.settings();
-        enabled |= settings.enabled;
+        enabled |= settings.enabled && engine.published.get();
         if (!pass.active) {
             target->automatic = settings.automatic;
             target->total.config_revision = settings.revision;
             target->total.selection_revision = Config::selection_revision(engine.section);
-            target->total.known = settings.enabled && (!settings.automatic || coordinator.history.available());
+            target->total.known = settings.enabled && engine.published.get() &&
+                (!settings.automatic || coordinator.history.available());
             const auto i = size_t(engine.id);
             target->requested = target->changes.recount ||
                 settings.revision != backlog_revisions[i] ||
@@ -993,14 +1056,19 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             // A CPAP receipt cannot change this account's oximetry count.
             // Consume the request now, but keep the dirty month mask until
             // the entire invalidation has finished.
-            const auto i = size_t(target->engine.id);
+            const auto &engine = target->engine;
+            const auto i = size_t(engine.id);
+            if (target->requested && !engine.published.runtime()) {
+                target->changes.recount = target->changes.supplement = false;
+                continue;
+            }
             if (target->requested) {
                 target->reuse_supplement = !shared_change && target->engine.schedule.supplement &&
-                    supplements.counted[i] && !target->changes.supplement &&
+                    engine.work().supplement.counted && !target->changes.supplement &&
                     backlog_revisions[i] == total.config_revision &&
                     backlog_selections[i] == total.selection_revision;
-                if (target->reuse_supplement) target->supplement_files = supplements.pending[i];
-                else supplements.counted[i] = false;
+                if (target->reuse_supplement) target->supplement_files = engine.work().supplement.pending;
+                else engine.work().supplement.counted = false;
                 target->changes.recount = target->changes.supplement = false;
             }
             total.known = total.known && target->requested && target->configure();
@@ -1128,9 +1196,9 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
 }
 
 template <typename T>
-static void publish_run_outcome(const EngineAdapter &engine, const T &result, bool success) {
-    auto *mux = engine.published.mux;
-    auto &finished = engine.published.value.last_run;
+static void publish_run_outcome(const EngineAdapter &engine, T &status, const T &result, bool success) {
+    auto *mux = &engine.published.owner.mux;
+    auto &finished = status.last_run;
     const uint32_t epoch = static_cast<uint32_t>(time(nullptr));
     portENTER_CRITICAL(mux);
     capture_run_outcome(finished, result, success, epoch);
@@ -1140,8 +1208,8 @@ static void publish_run_outcome(const EngineAdapter &engine, const T &result, bo
 
 static void record_backfill_outcome(const Request &request, bool success, bool interrupted,
                                     const char *error) {
-    auto &work = coordinator.backfill[size_t(request.engine)];
     const auto &engine = *engine_adapter(request.engine);
+    auto &work = engine.work().backfill;
     const auto settings = engine.settings();
     if (!settings.automatic || !settings.enabled || settings.revision != request.config_revision) return;
     work.completed(engine.schedule, request, success, interrupted, error, millis());
@@ -1156,7 +1224,7 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
 
 template <typename T>
 static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
-                            const T &status, bool generic_error) {
+                            T &status, bool generic_error) {
     const auto &request = slot.request;
     auto &context = slot.context;
     const auto category = log_category(request.engine);
@@ -1208,9 +1276,10 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
         slot.cursor.reset();
     }
     const auto started = slot.started;
-    if (retry && (retry->job.pending || retry->job.blocked)) {
-        retry->job.mount = request.mount;
-        retry->job.recent = request.history.first != 0;
+    auto *job = engine.schedule.job();
+    if (job && (job->pending || job->blocked)) {
+        job->mount = request.mount;
+        job->recent = request.history.first != 0;
     }
     if (context.trace_sd)
         Log::logf(category, LOG_DEBUG, "network without SD=%llums attempt=%lums\n",
@@ -1218,14 +1287,14 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     storage.set_io_observer(nullptr, nullptr);
     check_export_progress(context);
     T result;
-    portENTER_CRITICAL(engine.published.mux);
+    portENTER_CRITICAL(&engine.published.owner.mux);
     result = status;
-    portEXIT_CRITICAL(engine.published.mux);
+    portEXIT_CRITICAL(&engine.published.owner.mux);
     record_backfill_outcome(request, success, run_interrupted(context), result.last_error);
-    const bool retry_pending = retry && retry->job.pending;
+    const bool retry_pending = job && job->pending;
     if (!success && !run_interrupted(context) && result.state == State::Error &&
-        !(retry_pending && retry->job.deferred))
-        publish_run_outcome(engine, result, false);
+        !(retry_pending && job->deferred))
+        publish_run_outcome(engine, status, result, false);
     if (success && result.state != State::Disabled) {
         context.progress_step = UINT64_MAX;
         advance_export(context, 0, "complete");
@@ -1267,14 +1336,14 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan p
     unsigned parked = 0;
     size_t files = 0;
     for (const auto &slot : transfers) {
-        if (!slot.cursor) continue;
+        if (!slot || !slot->cursor) continue;
         ++parked;
-        files += slot.cursor->retained_file_bytes();
+        files += slot->cursor->retained_file_bytes();
     }
     if (parked > 3) budget.inventory_bytes = LocalBudget::MinInventoryBytes;
     else if (parked == 3) budget.inventory_bytes = 10752;
     budget.inventory_bytes -= std::min<size_t>(files, budget.inventory_bytes - LocalBudget::MinInventoryBytes);
-    supplements.refresh(plan);
+    refresh_supplements(plan);
     bool settled = true, catalog_visited = false;
     for (size_t i = 0; i < engines.size(); ++i) {
         const size_t index = (next + i) % engines.size();
@@ -1282,12 +1351,12 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan p
         if (!plan.includes(engine)) continue;
         // A parked independent transfer owns its last published revision.
         const bool catalog = destination_keys[index].catalog;
-        if (catalog ? catalog_visited : transfers[index].pending) continue;
-        if (!catalog && supplements.counted[index]) {
+        if (catalog ? catalog_visited : (!engine.published.runtime() || transfers[index])) continue;
+        if (!catalog && engine.work().supplement.counted) {
             auto previous = published_backlog(engine);
             validate_backlog(previous, engine.section, engine.inventory_current);
-            if (previous.known && !previous.error[0] && !coordinator.backfill[index].recount) continue;
-            supplements.counted[index] = false;
+            if (previous.known && !previous.error[0] && !engine.work().backfill.recount) continue;
+            engine.work().supplement.counted = false;
         }
         if (!budget.left) {
             // Give the first skipped source the full allowance next turn.
@@ -1302,11 +1371,13 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan p
         // Only catalog targets share a walk. A paused count holds its
         // own work, but gives other ready sources another selection.
         const auto record = [&](Engine id, Step result) {
-            auto &work = coordinator.backfill[size_t(id)];
-            const auto &cursor = transfers[size_t(id)].cursor;
+            auto *account = engine_adapter(id)->published.runtime();
+            if (!account) return;
+            auto &work = account->backfill;
+            const auto &slot = transfers[size_t(id)];
             work.inventory = result;
             if (work.recount && result != Step::Next &&
-                (result != Step::Paused || !cursor || !cursor->wait_for_count)) {
+                (result != Step::Paused || !slot || !slot->cursor || !slot->cursor->wait_for_count)) {
                 work.recount = false;
                 wait_ms = 0;
             }
@@ -1329,25 +1400,27 @@ static bool refresh_inventories(size_t &next, uint32_t &wait_ms, InventoryPlan p
 
 static void refresh_retries() {
     for (const auto &engine : engines) {
-        if (transfers[size_t(engine.id)].pending) continue;
+        if (transfers[size_t(engine.id)]) continue;
         const auto *retry = engine.schedule.retry;
-        if (!retry) continue;
+        auto *retained = engine.schedule.job();
+        if (!retained) continue;
         const auto revision = Config::revision(engine.section);
-        const auto &job = retry->job;
+        auto &job = *retained;
         if (!job.pending && !job.blocked && retry->restore) retry->restore();
-        auto &progress = export_progress[size_t(engine.id)];
         const bool network_only = engine.network_only(job.action, RequestKind::Retry);
         if (job.config_revision != revision ||
             (job.mount != coordinator.mount && !network_only) ||
             (job.selecting && job.selection_revision != Config::selection_revision(engine.section))) {
-            progress.active = false;
+            engine.work().end_diagnostics();
             const bool failed = job.pending || job.blocked;
             retry->reset(revision);
-            retry->job.mount = coordinator.mount;
-            if (failed && __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE) == State::Error)
+            job.mount = coordinator.mount;
+            if (failed && __atomic_load_n(&engine.published.get()->state, __ATOMIC_ACQUIRE) == State::Error)
                 engine.set_state(State::Idle, nullptr);
         }
-        if (!progress.active || !job.pending) continue;
+        if (!job.pending || !engine.work().diagnostics) continue;
+        auto &progress = engine.work().diagnostics->progress;
+        if (!progress.active) continue;
         const uint32_t now = millis();
         const bool backoff = int32_t(job.due_ms - now) > 0 || !engine.schedule.server_ready(revision, now);
         const char *wait = TaskCoordination::conditions().wait(network_only, nullptr, backoff);
@@ -1359,9 +1432,10 @@ static bool take_retry(Request &request, uint32_t &wait_ms,
                        const Selection &choice = Selection()) {
     for (size_t index = choice.begin_index(); index < choice.end_index(); ++index) {
         const auto &engine = engines[index];
-        if (!engine.schedule.retry_pending()) continue;
+        const auto *retained = engine.schedule.job();
+        if (!retained || !retained->pending) continue;
         const auto &retry = *engine.schedule.retry;
-        const auto &job = retry.job;
+        const auto &job = *retained;
         if (job.recent && !coordinator.history.available()) continue;
         const auto *rule = engine.operations.find(job.action, RequestKind::Retry);
         if (!choice.accepts(rule, engine.id, job.recent)) continue;
@@ -1384,6 +1458,7 @@ static bool take_retry(Request &request, uint32_t &wait_ms,
                 continue;
             }
         }
+        if (!reserve_transfer(engine.id, job.action, wait_ms)) continue;
         request.mount = job.mount;
         request.kind = RequestKind::Retry;
         request.engine = engine.id;
@@ -1469,7 +1544,17 @@ static bool retire_legacy_receipts() {
     return !done;
 }
 
-static void schedule_destinations(bool startup = false) {
+static void release_backlog() {
+    if (!backlog_entries && !inventory) return;
+    discard_inventory();
+    aircannect::Memory::free(backlog_entries);
+    backlog_entries = nullptr;
+    backlog_entry_count = 0;
+    backlog_catalog_generation = UINT32_MAX;
+    request_backlog_refresh();
+}
+
+static uint32_t schedule_destinations(bool startup = false) {
     // Both the NTP callback and the AirSense fallback wake this worker.
     // Do not mistake an unset clock for permission to upload the entire SD.
     const auto now = time(nullptr);
@@ -1488,16 +1573,17 @@ static void schedule_destinations(bool startup = false) {
             discard_inventory();
             for (const auto &engine : engines) {
                 const auto i = size_t(engine.id);
-                if (!destination_keys[i].catalog || !engine.settings().scheduled()) continue;
+                if (!destination_keys[i].catalog || !engine.published.get() || !engine.settings().scheduled()) continue;
                 // An unchanged card no longer proves the backlog across a
                 // date boundary. Do not retain it if the next count fails.
-                portENTER_CRITICAL(engine.published.mux);
-                engine.published.value.backlog = {};
-                portEXIT_CRITICAL(engine.published.mux);
+                portENTER_CRITICAL(&engine.published.owner.mux);
+                engine.published.get()->backlog = {};
+                portEXIT_CRITICAL(&engine.published.owner.mux);
                 request_target_count(engine.id, true);
-                coordinator.backfill[i].counted = false;
-                coordinator.backfill[i].recount = true;
-                supplements.sent[i] = supplements.counted[i] = false;
+                auto &profile = engine.work();
+                profile.backfill.counted = false;
+                profile.backfill.recount = true;
+                profile.supplement.sent = profile.supplement.counted = false;
             }
         }
     }
@@ -1509,37 +1595,76 @@ static void schedule_destinations(bool startup = false) {
         coordinator.idle = false;
         request_backlog_refresh(true);
     }
+    uint32_t wait_ms = UINT32_MAX;
+    bool catalog_enabled = false;
     for (const auto &engine : engines) {
         if (startup) TaskCoordination::watch(engine.section);
-        auto &work = coordinator.backfill[size_t(engine.id)];
-        if (!startup && (!remounted || !engine.card_inventory) &&
-            work.revision == Config::revision(engine.section)) continue;
-        if (!startup && engine.release_inventory) engine.release_inventory();
+        const auto i = size_t(engine.id);
+        auto &owner = engine.published.owner;
+        auto *runtime = engine.published.runtime();
+        const bool changed = owner.revision != Config::revision(engine.section);
+        const bool retire = runtime && !runtime->enabled && !transfers[i] && !request_queues[i].peek();
+        if (!startup && !changed && !retire && !owner.allocation_failed && (!remounted || !engine.card_inventory)) {
+            catalog_enabled |= destination_keys[i].catalog && runtime && runtime->enabled;
+            continue;
+        }
+        if (!startup && engine.release_inventory && (changed || remounted)) engine.release_inventory();
+        Config::Guard guard;
         const auto settings = engine.settings();
-        const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
+        owner.revision = settings.revision;
+        if (!settings.enabled) {
+            owner.allocation_failed = false;
+            if (auto *live = engine.published.runtime()) {
+                live->enabled = false;
+                live->backfill = {};
+                live->supplement = {};
+            }
+            if (!transfers[i] && !request_queues[i].peek() && engine.published.close(settings.revision))
+                publish_change();
+            continue;
+        }
+        if (!engine.published.open(true)) {
+            if (!owner.allocation_failed) {
+                owner.allocation_failed = true;
+                publish_change();
+            }
+            wait_ms = ExportRetry::HeapCheckMs;
+            continue;
+        }
+        if (owner.allocation_failed) {
+            owner.allocation_failed = false;
+            request_target_count(engine.id, true);
+            publish_change();
+        }
+        catalog_enabled |= destination_keys[i].catalog;
+        auto &profile = engine.work();
+        profile.enabled = true;
+        auto &work = profile.backfill;
         const bool same_profile = !startup && work.revision == settings.revision;
         const auto previous = work.check;
         work = {};
-        const auto i = size_t(engine.id);
-        supplements.observed[i] = {};
-        supplements.pending[i] = supplements.deadline[i] = 0;
-        supplements.sent[i] = supplements.counted[i] = false;
+        profile.supplement = {};
         work.revision = settings.revision;
-        if (startup || __atomic_load_n(&engine.published.value.state, __ATOMIC_ACQUIRE) == State::Error)
-            engine.set_state(settings.enabled ? State::Idle : State::Disabled);
+        auto &state = engine.published.get()->state;
+        if (startup || __atomic_load_n(&state, __ATOMIC_ACQUIRE) == State::Error)
+            engine.set_state(State::Idle);
         if (!settings.scheduled()) continue;
+        const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
         work.pending = engine.supports(Action::Sync, RequestKind::IdleBackfill);
         if (rule && rule->network_only && same_profile) work.check = previous;
         else work.check.required = rule != nullptr;
         if (startup && !coordinator.startup_until) coordinator.start(millis());
     }
+    if (!catalog_enabled) release_backlog();
+    return wait_ms;
 }
 
 static bool take_startup_check(Request &request, uint32_t &wait_ms,
                                const Selection &choice = Selection()) {
     for (size_t index = choice.begin_index(); index < choice.end_index(); ++index) {
         const auto &engine = engines[index];
-        auto &work = coordinator.backfill[size_t(engine.id)];
+        if (!engine.published.runtime()) continue;
+        auto &work = engine.work().backfill;
         if (!work.check.required) continue;
         const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
         if (!choice.accepts(rule, engine.id) || work.revision != Config::revision(engine.section)) continue;
@@ -1550,6 +1675,7 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms,
         // Serialize the pending check with request_manual for this destination.
         Config::Guard guard;
         if (occupied(engine) || generation_aborted(generation)) continue;
+        if (!reserve_transfer(engine.id, Action::Check, wait_ms)) continue;
         request = {};
         request.priority = rule->priority;
         request.kind = RequestKind::Startup;
@@ -1592,7 +1718,8 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
     bool eligible = false;
     for (size_t index = choice.begin_index(); index < choice.end_index(); ++index) {
         const auto &engine = engines[index];
-        auto &work = coordinator.backfill[size_t(engine.id)];
+        if (!engine.published.runtime()) continue;
+        auto &work = engine.work().backfill;
         if (!plan.includes(engine)) continue;
         const bool compare = recount && engine.inventory_current;
         if ((!work.pending || work.counting()) && !compare) continue;
@@ -1601,7 +1728,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
             !coordinator.can_start(*rule, engine.schedule, work.revision, state, now, &wait_ms)) continue;
         // A new revision may have arrived after the last empty count.
         // Compare before waiting for a quiet interval on a busy worker.
-        if (compare && !supplements.ready(engine, rule->reason, choice, wait_ms, recount)) continue;
+        if (compare && !source_ready(engine, rule->reason, choice, wait_ms, recount)) continue;
         if (!work.pending || work.counting()) continue;
         if (rule->priority == Priority::Idle && !eligible && (!choice.rotate || state.tasks.reports.recent_request) &&
             !coordinator.quiet(state.tasks.reports.recent_request, now, wait_ms)) {
@@ -1609,7 +1736,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
             return false;
         }
         eligible = true;
-        if (!compare && !supplements.ready(engine, rule->reason, choice, wait_ms, recount)) continue;
+        if (!compare && !source_ready(engine, rule->reason, choice, wait_ms, recount)) continue;
         auto counts = published_backlog(engine);
         validate_backlog(counts, engine.section, engine.inventory_current);
         if (!counts.known || counts.error[0]) {
@@ -1626,6 +1753,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
             work.pending = false;
             continue;
         }
+        if (!reserve_transfer(engine.id, Action::Sync, wait_ms)) continue;
         request = {};
         request.mount = coordinator.mount;
         request.kind = RequestKind::IdleBackfill;
@@ -1648,15 +1776,17 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
     const auto now = millis();
     const auto state = TaskCoordination::conditions();
     for (const auto &engine : engines) {
+        if (!engine.published.runtime()) continue;
         const auto *rule = engine.operations.maintenance();
-        auto &work = coordinator.backfill[size_t(engine.id)];
+        auto &work = engine.work().backfill;
         const bool quiet_before = work.maintenance_idle;
         work.maintenance_idle = false;
         if (!rule || !coordinator.can_start(*rule, engine.schedule, work.revision, state, now, &wait_ms)) continue;
         const auto cfg = engine.settings();
         if (work.counting() || work.pending || !cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
             !work.allows(engine.schedule, rule->reason, cfg.revision)) continue;
-        if (const auto *stamp = engine.schedule.verification) {
+        if (engine.schedule.verification) {
+            const auto *stamp = engine.schedule.verification();
             if (!stamp->current(cfg.revision, coordinator.mount) ||
                 !stamp->due(time(nullptr), rule->interval_ms, wait_ms)) continue;
         } else if (work.maintained) {
@@ -1673,6 +1803,7 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
             wait_ms = std::min(wait_ms, quiet_ms - quiet);
             continue;
         }
+        if (!reserve_transfer(engine.id, rule->action, wait_ms)) continue;
         request = {};
         request.mount = coordinator.mount;
         request.kind = rule->reason;
@@ -1688,8 +1819,8 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
 
 static uint32_t backlog_wait(uint32_t wait_ms, InventoryPlan plan = InventoryPlan()) {
     for (const auto &engine : engines) {
-        if (!plan.includes(engine)) continue;
-        const auto deadline = supplements.deadline[size_t(engine.id)];
+        if (!plan.includes(engine) || !engine.published.runtime()) continue;
+        const auto deadline = engine.work().supplement.deadline;
         if (!deadline) continue;
         const auto now = time(nullptr);
         if (deadline <= now) return 0;
@@ -1721,13 +1852,12 @@ struct Dispatcher {
         for (const auto &engine : engines) {
             const auto i = size_t(engine.id);
             const auto &slot = transfers[i];
-            if (slot.pending) observe(slot.request, bool(slot.cursor));
+            if (slot && slot->request.engine == engine.id) observe(slot->request, bool(slot->cursor));
             if (!queues_ready) continue;
             // Only the head of each FIFO can run next. All requests on
             // this account share its server deadline.
-            const auto count = uxQueueMessagesWaiting(request_queues[i]);
             Request head;
-            if (count && xQueuePeek(request_queues[i], &head, 0)) {
+            if (const auto count = request_queues[i].peek(&head)) {
                 claims.queued += count;
                 if (!request_aborted(head)) observe(head, false);
             }
@@ -1736,27 +1866,25 @@ struct Dispatcher {
     }
 
     void submit(const Request &request) {
-        if (generation_aborted(request.generation)) return;
         const auto &engine = *engine_adapter(request.engine);
         auto &slot = transfers[size_t(engine.id)];
         Request selected;
         if (!select_export_request(request, engine, selected) || request_aborted(selected)) {
+            slot.reset();
             if (request.action == Action::Check)
                 set_check(engine.id, request.generation, CheckState::NotRun, request.config_revision);
             else settle_request(request);
             return;
         }
         if (engine.inventory_current && selected.action != Action::Check)
-            supplements.counted[size_t(engine.id)] = false;
+            engine.work().supplement.counted = false;
         if (!selected.network_only) request_target_count(engine.id);
-        slot.request = selected;
-        slot.pending = true;
+        slot->request = selected;
         if (selected.action != Action::Check) {
             auto &published = engine.published;
-            portENTER_CRITICAL(published.mux);
-            if (published.value.bind_results(selected.config_revision) && published.imports)
-                *published.imports = {};
-            portEXIT_CRITICAL(published.mux);
+            portENTER_CRITICAL(&published.owner.mux);
+            published.bind_results(selected.config_revision);
+            portEXIT_CRITICAL(&published.owner.mux);
             begin_export_progress(selected).queued = true;
             engine.set_state(State::Pending, nullptr, &request);
         }
@@ -1793,17 +1921,16 @@ struct Dispatcher {
                 adapter.set_state(State::Idle);
                 record_backfill_outcome(request, false, true, "");
             }
-            if (!adapter.schedule.retry_pending()) export_progress[size_t(request.engine)].active = false;
             settle_request(request);
         }
         const bool active = running == request.engine || running == Engine::Count;
-        slot = {};
+        transfers[size_t(request.engine)].reset();
         if (active) release();
     }
 
     void release_media() {
         for (auto &slot : transfers)
-            if (slot.pending && !slot.request.network_only) discard(slot);
+            if (slot && !slot->request.network_only) discard(*slot);
         storage.end();
         discard_inventory();
         for (const auto &engine : engines)
@@ -1830,7 +1957,7 @@ struct Dispatcher {
         run.storage_yielded = !deferred;
         const bool saved = current(slot) && slot.cursor->pause(deferred || wait);
         if (!saved) return discard(slot);
-        if (slot.cursor->wait_for_count) coordinator.backfill[size_t(slot.request.engine)].recount = true;
+        if (slot.cursor->wait_for_count) engine_adapter(slot.request.engine)->work().backfill.recount = true;
         release();
         if (!deferred) slot.cursor->release_transport();
         if (deferred || wait) {
@@ -1859,8 +1986,8 @@ struct Dispatcher {
             return true;
         }
         for (auto &peer : transfers) {
-            if (peer.pending && peer.request.kind == RequestKind::PostTherapy &&
-                !strcmp(peer.request.entry.file_prefix, r.entry.file_prefix)) peer.preparation = UINT32_MAX;
+            if (peer && peer->request.kind == RequestKind::PostTherapy &&
+                !strcmp(peer->request.entry.file_prefix, r.entry.file_prefix)) peer->preparation = UINT32_MAX;
         }
         return false;
     }
@@ -1881,7 +2008,8 @@ struct Dispatcher {
             // Until the successor actually owns the network, a processing
             // pause can reuse the same HTTPS connection.
             for (auto &peer : transfers) {
-                if (peer.cursor && peer.cursor->deferred() && &peer != &slot) peer.cursor->release_transport();
+                if (peer && peer->cursor && peer->cursor->deferred() && peer.get() != &slot)
+                    peer->cursor->release_transport();
             }
             if (!request.shares_turn()) history_owner = Engine::Count;
             else if (history_owner != request.engine) {
@@ -1890,7 +2018,7 @@ struct Dispatcher {
             }
             running = request.engine;
             coordinator.idle = false;
-            coordinator.interrupt_maintenance();
+            coordinator.interrupt_maintenance(engines);
             return true;
         };
         if (request.action == Action::Check) {
@@ -1943,11 +2071,11 @@ struct Dispatcher {
     }
 
     void advance() {
-        auto &slot = transfers[size_t(running)];
+        auto &slot = *transfers[size_t(running)];
         const auto &adapter = *engine_adapter(running);
         if (slot.request.action == Action::Check) {
             if (run_check(slot)) {
-                slot = {};
+                transfers[size_t(running)].reset();
                 release();
             } else if (slot.context.off_card) wait_for_work(10);
             return;
@@ -2008,7 +2136,7 @@ struct Dispatcher {
     // The slot owns the parsed reply and the existing FIFO ticket. It
     // needs neither the network nor a second SD queue while waiting.
     bool resume_reply() {
-        auto &slot = transfers[size_t(returning)];
+        auto &slot = *transfers[size_t(returning)];
         if (!current(slot) || !AirSenseState::device_standby()) {
             discard(slot);
             return true;
@@ -2027,26 +2155,30 @@ struct Dispatcher {
         return true;
     }
 
-    bool accept_command(const Operation *active) {
+    bool accept_command(const Operation *active, uint32_t &wait_ms) {
         Request command;
         for (const auto &engine : engines) {
             const size_t i = size_t(engine.id);
-            auto queue = request_queues[i];
+            auto &queue = request_queues[i];
             auto &slot = transfers[i];
-            if (slot.pending && slot.request.kind != RequestKind::Maintenance) continue;
-            if (!xQueuePeek(queue, &command, 0)) continue;
+            if (slot && slot->request.kind != RequestKind::Maintenance) continue;
+            if (!queue.peek(&command)) continue;
             const auto *incoming = engine.operations.find(command.action, command.kind);
             if (!incoming || (active && !active->yields_to(*incoming))) continue;
-            if (slot.pending) {
-                const auto *scheduled = checkpoint(slot);
+            if (slot) {
+                const auto *scheduled = checkpoint(*slot);
                 if (!scheduled || !scheduled->yields_to(*incoming) ||
                     !coordinator.can_start(*incoming, engine.schedule, command.config_revision,
                                            TaskCoordination::conditions(), millis())) continue;
+                // Only maintenance may surrender this account's slot.
+                discard(*slot);
             }
-            if (!xQueueReceive(queue, &command, 0)) continue;
-            // Only a scheduled walk can surrender its own slot. It becomes
-            // eligible again after a fresh quiet interval.
-            if (slot.pending) discard(slot);
+            if (!reserve_transfer(engine.id, command.action, wait_ms)) continue;
+            if (!queue.pop(command)) {
+                slot.reset();
+                if (!engine.schedule.retry_pending()) engine.work().end_diagnostics();
+                continue;
+            }
             submit(command);
             if (command.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
             if (command.kind == RequestKind::Manual) TaskCoordination::runtime.dequeue_manual();
@@ -2086,8 +2218,9 @@ struct Dispatcher {
         const auto *active = choice.active;
         const char *preparing_prefix = nullptr;
         for (size_t i = 0; i < size_t(Engine::Count); ++i) {
-            auto &slot = transfers[(next + i) % size_t(Engine::Count)];
-            if (!slot.pending) continue;
+            const auto &candidate = transfers[(next + i) % size_t(Engine::Count)];
+            if (!candidate) continue;
+            auto &slot = *candidate;
             auto &request = slot.request;
             if (choice.off_card && !request.network_only) {
                 choice.pending = true;
@@ -2109,7 +2242,7 @@ struct Dispatcher {
             if (reason && slot.cursor) slot.cursor->release_buffers();
             if (slot.cursor && slot.cursor->deferred()) {
                 if (reason || state.tasks.updating) slot.cursor->release_transport();
-                if (slot.cursor->wait_for_count && coordinator.backfill[size_t(request.engine)].recount)
+                if (slot.cursor->wait_for_count && engine_adapter(request.engine)->work().backfill.recount)
                     continue;
                 const uint32_t elapsed = millis() - slot.paused_at;
                 if (elapsed < slot.cursor->wait_ms) {
@@ -2140,7 +2273,7 @@ struct Dispatcher {
 
     void yield_to_firmware() {
         if (running != Engine::Count) {
-            auto &slot = transfers[size_t(running)];
+            auto &slot = *transfers[size_t(running)];
             if (!slot.cursor) return release();
             if (!checkpoint(slot)) return advance();
             return park(slot, "firmware");
@@ -2151,9 +2284,9 @@ struct Dispatcher {
             waiting = Grant::None;
             discard_inventory();
             for (auto &slot : transfers) {
-                if (!slot.cursor) continue;
-                slot.cursor->release_transport();
-                slot.cursor->release_buffers();
+                if (!slot || !slot->cursor) continue;
+                slot->cursor->release_transport();
+                slot->cursor->release_buffers();
             }
             TaskCoordination::runtime.exports_quiet();
         }
@@ -2172,39 +2305,38 @@ struct Dispatcher {
         if (TaskCoordination::runtime.firmware_waiting()) return yield_to_firmware();
         const Operation *active = nullptr;
         if (running != Engine::Count) {
-            active = checkpoint(transfers[size_t(running)]);
+            active = checkpoint(*transfers[size_t(running)]);
             if (!active || (!active->preemptible && active->exclusive) ||
-                !current(transfers[size_t(running)])) return advance();
+                !current(*transfers[size_t(running)])) return advance();
         }
-        schedule_destinations();
+        uint32_t wait_ms = schedule_destinations();
         refresh_retries();
         if (!active) {
             for (auto &slot : transfers) {
-                if (slot.pending && !current(slot)) discard(slot);
+                if (slot && !current(*slot)) discard(*slot);
             }
         }
         // Dequeuing a command does not make it runnable. Let select_ready
         // compare it with the active transfer at the same checkpoint.
-        if (accept_command(active)) return;
+        if (accept_command(active, wait_ms)) return;
 
         const auto checked = millis();
-        uint32_t wait_ms = UINT32_MAX;
         Selection choice{active};
         choice.off_card = returning != Engine::Count;
         const auto &state = choice.state;
         if (history_owner != Engine::Count &&
-            !blocked(transfers[size_t(history_owner)], state, wait_ms)) {
+            !blocked(*transfers[size_t(history_owner)], state, wait_ms)) {
             choice.owner = history_owner;
             choice.rotate = checked - history_started >= History::SliceMs;
         }
         if (!active) publish_slots(state);
         if (auto *expired = select_ready(choice, wait_ms)) return discard(*expired);
         check_waiting_exports(state);
-        auto *chosen = choice.ready ? &transfers[size_t(choice.ready->engine)] : nullptr;
+        auto *chosen = choice.ready ? transfers[size_t(choice.ready->engine)].get() : nullptr;
         Request request;
         bool catalog_deferred = false;
         const bool startup = defer_startup_inventory(state.tasks, wait_ms, catalog_deferred);
-        const auto *walk = active ? &transfers[size_t(running)] : chosen;
+        const auto *walk = active ? transfers[size_t(running)].get() : chosen;
         if (walk && walk->request.kind == RequestKind::Maintenance && checkpoint(*walk))
             choice.verification = walk->request.engine;
         bool changed = false;
@@ -2214,7 +2346,7 @@ struct Dispatcher {
         if (active) {
             if (!chosen && !automatic && !changed) return advance();
             if (!choice.rotate) history_owner = Engine::Count;
-            park(transfers[size_t(running)], "export_queue");
+            park(*transfers[size_t(running)], "export_queue");
         }
         if (automatic) return submit(request);
         if (active) return;
@@ -2233,7 +2365,7 @@ struct Dispatcher {
                 choice.off_card = true;
                 if (take_automatic(request, wait_ms, choice, {false, false, true}))
                     return submit(request);
-                if (choice.network && try_start(transfers[size_t(choice.network->engine)])) return;
+                if (choice.network && try_start(*transfers[size_t(choice.network->engine)])) return;
             }
         } else if (waiting != Grant::None && returning == Engine::Count) {
             release();
@@ -2241,14 +2373,14 @@ struct Dispatcher {
 
         const bool pending = choice.pending;
         const auto plan = coordinator.inventory_plan(state, waiting, startup, catalog_deferred, checked, wait_ms);
-        if (plan.deferred || pending) coordinator.interrupt_maintenance();
+        if (plan.deferred || pending) coordinator.interrupt_maintenance(engines);
         if (waiting == Grant::None && (plan.deferred || catalog_deferred)) {
             storage.end();
             if (state.tasks.background_paused()) discard_inventory();
         }
         if (!plan.deferred) {
             const bool settled = refresh_inventories(next_inventory, wait_ms, plan);
-            if (commands_waiting() && accept_command(nullptr)) return;
+            if (commands_waiting() && accept_command(nullptr, wait_ms)) return;
             // A cooperative SD wait may have consumed the reconnect signal.
             Selection idle;
             idle.off_card = !plan.card;
@@ -2259,11 +2391,11 @@ struct Dispatcher {
             if (take_automatic(request, wait_ms, idle, plan, nullptr, &settling))
                 return submit(request);
             if (plan.card && !pending && settled && retire_legacy_receipts()) {
-                coordinator.interrupt_maintenance();
+                coordinator.interrupt_maintenance(engines);
                 return;
             }
             if (!settled || settling || commands_waiting())
-                coordinator.interrupt_maintenance();
+                coordinator.interrupt_maintenance(engines);
             else if (!pending && take_maintenance(request, wait_ms)) return submit(request);
         }
         if (wait_ms != UINT32_MAX) wait_ms -= std::min(wait_ms, uint32_t(millis() - checked));
@@ -2296,29 +2428,20 @@ const char *state_name(State value) {
 
 void init() {
     if (queues_ready) return;
-    for (auto &queue : request_queues) {
-        queue = xQueueCreate(4, sizeof(Request));
-        if (!queue) break;
-    }
-    const bool allocated = request_queues[size_t(Engine::Count) - 1];
     schedule_destinations(true);
     BaseType_t created = pdFAIL;
-    if (allocated && aircannect::Memory::psram_available()) {
+    if (aircannect::Memory::psram_available()) {
         created = xTaskCreatePinnedToCoreWithCaps(
             export_task, "export", EXPORT_TASK_STACK, nullptr, 1,
             &export_task_handle, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     }
-    if (allocated && created != pdPASS) {
+    if (created != pdPASS) {
         export_task_handle = nullptr;
         created = xTaskCreatePinnedToCore(
             export_task, "export", EXPORT_TASK_STACK, nullptr, 1,
             &export_task_handle, 0);
     }
     if (created != pdPASS) {
-        for (auto &queue : request_queues) {
-            if (queue) vQueueDelete(queue);
-            queue = nullptr;
-        }
         for (const auto &engine : engines)
             engine.set_state(State::Error, "task_initialization_failed");
         Log::logf(CAT_EXPORT, LOG_ERROR, "Task initialization failed\n");
@@ -2332,8 +2455,8 @@ void therapy_started() {
     TaskCoordination::runtime.night_handoff(false);
     // Account for each discarded post, including an STR-only request.
     Request dropped;
-    if (queues_ready) for (auto queue : request_queues) {
-        while (xQueueReceive(queue, &dropped, 0)) {
+    if (queues_ready) for (auto &queue : request_queues) {
+        while (queue.pop(dropped, true)) {
             if (dropped.kind == RequestKind::PostTherapy) TaskCoordination::runtime.dequeue_post();
             if (dropped.kind == RequestKind::Manual) TaskCoordination::runtime.dequeue_manual();
         }
@@ -2341,14 +2464,19 @@ void therapy_started() {
     TaskCoordination::runtime.export_claims({});
     request_backlog_refresh();
     for (const auto &engine : engines) {
-        portENTER_CRITICAL(engine.published.mux);
-        const CheckStatus check = engine.published.value.check;
-        engine.published.value.maintenance = false;
-        if (engine.published.value.state == State::Pending || engine.published.value.state == State::Working)
-            engine.published.value.state = State::Idle;
-        portEXIT_CRITICAL(engine.published.mux);
-        if (check.state == CheckState::Pending || check.state == CheckState::Working)
-            set_check(engine.id, generation, CheckState::Failed, check.config_revision, "preempted");
+        portENTER_CRITICAL(&engine.published.owner.mux);
+        if (auto *status = engine.published.get()) {
+            status->maintenance = false;
+            if (status->state == State::Pending || status->state == State::Working)
+                status->state = State::Idle;
+        }
+        // The worker can retire a disabled account as soon as its FIFO
+        // drains. Its check may already be in the retained result.
+        const auto *check = engine.published.check();
+        const bool pending = check && (check->state == CheckState::Pending || check->state == CheckState::Working);
+        const auto revision = pending ? check->config_revision : 0;
+        portEXIT_CRITICAL(&engine.published.owner.mux);
+        if (pending) set_check(engine.id, generation, CheckState::Failed, revision, "preempted");
     }
     publish_change();
 }
@@ -2403,21 +2531,20 @@ static bool request_post_therapy(const EdfCatalog::Entry *entry, PostTargets &ta
         request.engine = engine.id;
         request.network_only = engine.network_only(request.action, request.kind);
         request.config_revision = targets.revision[i];
+        auto &queue = request_queues[i];
         if (request_aborted(request)) {
             targets.pending[i] = false;
-        } else if (uxQueueSpacesAvailable(request_queues[i])) {
-            auto &state = engine.published.value.state;
-            portENTER_CRITICAL(engine.published.mux);
+        } else if (auto item = queue.full() ? nullptr : queue.prepare(request);
+                   item && engine.published.open(true)) {
+            auto &state = engine.published.get()->state;
+            portENTER_CRITICAL(&engine.published.owner.mux);
             if ((state == State::Idle || state == State::Disabled) &&
                 request.generation == __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
                 __atomic_store_n(&state, State::Pending, __ATOMIC_RELEASE);
-            portEXIT_CRITICAL(engine.published.mux);
-            // Config::Guard serializes producers. Only a new therapy
-            // can cancel this reservation between the check and handoff.
-            if (!generation_aborted(request.generation) &&
-                xQueueSend(request_queues[i], &request, 0) == pdTRUE) {
+            portEXIT_CRITICAL(&engine.published.owner.mux);
+            targets.pending[i] = false;
+            if (queue.push(std::move(item))) {
                 sent = true;
-                targets.pending[i] = false;
                 continue;
             }
         }
@@ -2578,16 +2705,17 @@ static const char *enqueue_request(Engine id, Action action,
     request.queued_ms = millis();
     copy_text(request.from_day, sizeof(request.from_day), from);
     copy_text(request.to_day, sizeof(request.to_day), to);
+    auto &queue = request_queues[size_t(id)];
+    if (queue.full()) return "queue_full";
+    auto item = queue.prepare(request);
+    if (!item || !engine->published.open(Config::get().*engine->enabled)) return "allocation_failed";
     if (check) set_check(id, request.generation, CheckState::Pending, request.config_revision);
     else engine->set_state(State::Pending, nullptr, &request);
     if (generation_aborted(request.generation)) return "not_idle";
     TaskCoordination::runtime.queue_manual();
-    if (xQueueSend(request_queues[size_t(id)], &request, 0) != pdTRUE) {
+    if (!queue.push(std::move(item))) {
         TaskCoordination::runtime.dequeue_manual();
-        if (check) {
-            set_check(id, request.generation, CheckState::NotRun, request.config_revision);
-        } else engine->set_state(State::Error, "queue_full");
-        return "queue_full";
+        return "not_idle";
     }
     TaskCoordination::changed();
     return nullptr;
@@ -2667,12 +2795,20 @@ static State configured_state(State state, bool enabled) {
 
 static void read_status(const EngineAdapter &engine, Status &out, ImportStatus *imports = nullptr) {
     const auto &published = engine.published;
-    portENTER_CRITICAL(published.mux);
-    out = published.value;
-    if (imports && published.imports) *imports = *published.imports;
-    portEXIT_CRITICAL(published.mux);
+    out = {true, State::Disabled};
+    portENTER_CRITICAL(&published.owner.mux);
+    if (published.get()) published.copy(out, imports);
+    else if (published.owner.checked) out.check = *published.owner.checked;
+    portEXIT_CRITICAL(&published.owner.mux);
     const auto settings = engine.settings();
-    if (out.bind_results(settings.revision) && imports) *imports = {};
+    if (out.bind_results(settings.revision)) {
+        out.activity = {};
+        if (imports) *imports = {};
+    }
+    if (settings.enabled && published.owner.allocation_failed) {
+        out.state = State::Error;
+        copy_text(out.last_error, sizeof(out.last_error), "allocation_failed");
+    }
     out.state = configured_state(out.state, settings.enabled);
     out.has_files = out.state == State::Working || out.last_sync_epoch ||
         out.files_seen || out.files_uploaded || out.files_skipped;
@@ -2751,9 +2887,28 @@ static bool import_changes(const ImportStatus &a, const ImportStatus &b) {
         a.retry_at_epoch != b.retry_at_epoch;
 }
 
-void Snapshot::capture(Fields *delta) {
+bool Snapshot::capture(Fields *delta) {
     Config::Guard guard;
     const auto &cfg = Config::get();
+    // Reserve all new rows before overwriting the last delivered values.
+    // A failed refresh must leave the next delta relative to that delivery.
+    const auto reserve = [](auto &row, const auto &initial) {
+        if (row) return true;
+        using T = typename std::decay_t<decltype(row)>::element_type;
+        static_assert(std::is_trivially_destructible_v<T>);
+        auto *memory = aircannect::Memory::alloc_large(sizeof(T), false);
+        if (!memory) return false;
+        row.reset(new (memory) T(initial));
+        return true;
+    };
+    for (const auto &engine : engines) {
+        const auto &fields = engine.published;
+        const bool active = cfg.*engine.enabled || fields.get();
+        if (!active && !fields.owner.checked) continue;
+        auto &target = destinations[size_t(engine.id)];
+        if (!reserve(target.run, target.status())) return false;
+        if (active && fields.imports && !reserve(target.cloud, target.imports())) return false;
+    }
     const auto conditions = TaskCoordination::conditions();
     mounted = conditions.mounted;
     idle = conditions.standby;
@@ -2770,43 +2925,56 @@ void Snapshot::capture(Fields *delta) {
         if (fields.endpoint) target.endpoint = fields.endpoint(cfg);
         if (fields.team) target.team = cfg.*fields.team;
         if (fields.device) target.device = cfg.*fields.device;
-        read_status(engine, target.status, &target.imports);
+        Status status{};
+        ImportStatus imports{};
+        read_status(engine, status, &imports);
         target.enabled = cfg.*engine.enabled;
         target.automatic = cfg.*engine.automatic;
         target.configured = engine.configured(cfg);
-        const bool taken = target.status.occupied(true);
+        const bool taken = status.occupied(true);
         target.sync_blocked = action_reason(engine, Action::Sync, conditions, target.enabled, target.configured, taken);
         target.check_blocked = action_reason(engine, Action::Check, conditions, target.enabled, target.configured, taken);
-        target.backlog_state = backlog_state(target.status.backlog, target.configured);
+        target.backlog_state = backlog_state(status.backlog, target.configured);
 
         // Keep only one new destination on the stack, regardless of account count.
         const auto i = size_t(engine.id);
         auto &previous = destinations[i];
         if (delta) {
             auto &mask = (*delta)[i];
-            mask = status_changes(target.status, previous.status);
+            mask = status_changes(status, previous.status());
             if (target.endpoint != previous.endpoint || target.team != previous.team ||
                 target.device != previous.device) mask |= EXPORT_META;
-            if (target.has_imports && import_changes(target.imports, previous.imports)) mask |= EXPORT_RUN;
+            if (target.has_imports && import_changes(imports, previous.imports())) mask |= EXPORT_RUN;
             if (target.sync_blocked != previous.sync_blocked || target.check_blocked != previous.check_blocked)
                 mask |= EXPORT_ACTIONS;
             if (target.backlog_state != previous.backlog_state) mask |= EXPORT_BACKLOG;
         }
+        const bool active = target.enabled || fields.get();
+        if (active || fields.owner.checked) {
+            target.run = std::move(previous.run);
+            *target.run = status;
+            if (active && target.has_imports) {
+                target.cloud = std::move(previous.cloud);
+                *target.cloud = imports;
+            }
+        }
         previous = std::move(target);
     }
+    return true;
 }
 
-void Publication::refresh() {
+bool Publication::refresh() {
     const auto current = publication_stamp();
-    if (observed && current == stamp) return;
+    if (observed && current == stamp) return true;
     Fields delta{};
-    snapshot.capture(&delta);
+    if (!snapshot.capture(&delta)) return false;
     if (!observed || std::any_of(delta.begin(), delta.end(), [](uint8_t mask) { return mask != 0; })) {
         fields = delta;
         if (!++revision) ++revision;
     }
     stamp = current;
     observed = true;
+    return true;
 }
 
 }  // namespace ExportSync

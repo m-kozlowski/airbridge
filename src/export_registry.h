@@ -17,7 +17,7 @@ namespace ExportSync::Worker {
 static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContext &run);
 template <typename T>
 static RunResult run_logged(TransferSlot &, bool (*)(TransferSlot &),
-                            const T &, bool generic_error = true);
+                            T &, bool generic_error = true);
 
 constexpr Operation manual_sync{Action::Sync, RequestKind::Manual, Priority::Interactive};
 constexpr Operation manual_check{Action::Check, RequestKind::Manual, Priority::Interactive};
@@ -73,22 +73,22 @@ constexpr auto share_destination() {
     return Destination<BoundTarget<ShareInventory, profile>>{{
         profile.id, profile.section, share_operations, profile.enabled, profile.automatic,
         [](const auto &cfg) { return profile.configured(cfg); },
-        {profile.state.status, profile.state.mux, [](const auto &cfg) { return profile.address(cfg); }},
+        EndpointStatus::bind<profile.state>([](const auto &cfg) { return profile.address(cfg); }),
         [](RunContext &run) { return check_share(profile, run); },
         [](TransferSlot &slot) {
-            return run_logged(slot, [](TransferSlot &s) { return start_share(profile, s); }, profile.state.status);
+            return run_logged(slot, [](TransferSlot &s) { return start_share(profile, s); }, profile.state->status);
         },
         {PostScope::SessionAndStr, share_retry_delay,
          std::holds_alternative<ShareProfile::Nfs>(profile.fields) ? "nfs_access_denied" : "smb_access_denied",
          nullptr, share_recordings,
-         true, &profile.state.verification}}};
+         true, []() -> const MaintenanceStamp * { return &profile.state->verification; }}}};
 }
 
 template<const SleepHqProfile &profile>
 inline constexpr RetryHooks sleephq_hooks{
-    profile.state.retry,
+    []() -> ExportRetry * { return profile.state.data ? &profile.state->retry : nullptr; },
     [](uint32_t revision) { reset_sleephq_retry(profile, revision); },
-    [](Request &request) { return prepare_import_retry(profile.state, request); },
+    [](Request &request) { return prepare_import_retry(*profile.state, request); },
     cloud_resource_wait, [] { restore_sleephq_repair(profile); }, &profile.state.server};
 
 template<const SleepHqProfile &profile>
@@ -96,22 +96,22 @@ constexpr auto sleephq_destination() {
     return Destination<BoundTarget<SleepHqInventory, profile>>{{
         profile.id, profile.section, sleephq_operations, profile.enabled, profile.automatic,
         [](const auto &cfg) { return !(cfg.*profile.client_id).isEmpty() && !(cfg.*profile.client_secret).isEmpty(); },
-        {profile.state.status, profile.state.mux, nullptr, profile.team, profile.device},
+        EndpointStatus::bind<profile.state>(nullptr, profile.team, profile.device),
         [](RunContext &run) { return check_sleephq(profile, run); },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return start_sleephq(profile, s); },
-                              profile.state.status, false);
+                              profile.state->status, false);
         },
         {PostScope::Day, sleephq_retry_delay, nullptr, &sleephq_hooks<profile>, cloud_recordings}}};
 }
 
-inline ShareState smb_state{};
-inline SleepHqState sleephq_state{};
+inline ProfileOwner<ShareState> smb_state{};
+inline ImportOwner<SleepHqState> sleephq_state{};
 inline constexpr ShareProfile smb_profile{
     Engine::Smb, Config::Section::Smb, smb_state,
     &AirBridgeConfig::smb_enabled, &AirBridgeConfig::smb_auto_after_therapy, &AirBridgeConfig::smb_daily_verify,
     ShareProfile::Smb{&AirBridgeConfig::smb_endpoint, &AirBridgeConfig::smb_user, &AirBridgeConfig::smb_password}};
-inline ShareState nfs_state{};
+inline ProfileOwner<ShareState> nfs_state{};
 inline constexpr ShareProfile nfs_profile{
     Engine::Nfs, Config::Section::Nfs, nfs_state,
     &AirBridgeConfig::nfs_enabled, &AirBridgeConfig::nfs_auto_after_therapy, &AirBridgeConfig::nfs_daily_verify,
@@ -129,14 +129,14 @@ constexpr Operation token_operations[] = {
 
 template<const TokenProfile &profile>
 inline constexpr RetryHooks token_hooks{
-    profile.state.retry,
-    [](uint32_t revision) { reset_token_retry(profile.state, revision); },
-    [](Request &request) { return prepare_import_retry(profile.state, request); },
+    []() -> ExportRetry * { return profile.state.data ? &profile.state->retry : nullptr; },
+    [](uint32_t revision) { reset_token_retry(*profile.state, revision); },
+    [](Request &request) { return prepare_import_retry(*profile.state, request); },
     cloud_resource_wait, nullptr, &profile.state.server};
 
 template<const TokenProfile &profile, class Client>
 constexpr auto token_destination() {
-    EndpointStatus fields{profile.state.status, profile.state.mux};
+    auto fields = EndpointStatus::bind<profile.state>();
     fields.uuid_imports = true;
     return Destination<BoundTarget<TokenInventory, profile>>{{
         profile.id, profile.section, token_operations, profile.enabled, profile.automatic,
@@ -145,19 +145,19 @@ constexpr auto token_destination() {
         [](RunContext &run) -> ConnectionCheck * { return new (std::nothrow) CheckToken<Client>(profile, run); },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return profile.start(profile, s); },
-                              profile.state.status, false);
+                              profile.state->status, false);
         },
         {PostScope::Day, import_retry_delay, nullptr, &token_hooks<profile>, cloud_recordings}}};
 }
 
-inline TokenState aerivue{};
+inline TokenOwner aerivue{};
 inline constexpr TokenProfile aerivue_profile{
     Engine::Aerivue, Config::Section::Aerivue, aerivue,
     &AirBridgeConfig::aerivue_enabled, &AirBridgeConfig::aerivue_auto_after_therapy,
     &AirBridgeConfig::aerivue_key, &AirBridgeConfig::aerivue_oximetry_source,
     &AirBridgeConfig::aerivue_prefer_bin, start_aerivue};
 
-inline TokenState breathing_room{};
+inline TokenOwner breathing_room{};
 inline constexpr TokenProfile breathing_room_profile{
     Engine::BreathingRoom, Config::Section::BreathingRoom, breathing_room,
     &AirBridgeConfig::breathingroom_enabled, &AirBridgeConfig::breathingroom_auto_after_therapy,
@@ -177,7 +177,7 @@ constexpr bool valid_registry() {
     for (size_t i = 0; i < size_t(Engine::Count); ++i) {
         if (size_t(engines[i].id) != i || !engines[i].valid()) return false;
         for (size_t j = 0; j < i; ++j)
-            if (&engines[i].published.value == &engines[j].published.value ||
+            if (&engines[i].published.owner == &engines[j].published.owner ||
                 engines[i].section == engines[j].section) return false;
     }
     return true;
