@@ -54,7 +54,8 @@ struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
 
     Step create() {
         phase("create_import");
-        if (!send([&] { return client.create(key, batch.id, run.operation); })) return Step::Failed;
+        const auto sent = send([&] { return client.create(key, batch.id, run.operation); }, Exchange::CreateImport);
+        if (sent != Step::Done) return sent;
         batch.header.phase = Batch::Phase::Receiving;
         publish("receiving");
         Log::logf(log_category(profile.id), LOG_INFO, "created id=%s day=%s files=%u\n",
@@ -83,8 +84,8 @@ struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
         const aircannect::ExportUpload payload{name.c_str(), folder, digest, file.length(), reader.read,
                                                &reader, &run.operation, &reader.offset};
         Batch::Reason refusal{};
-        if (!send([&] { return client.upload(key, batch.id, payload, refusal); }))
-            return client.upload_active() ? Step::Next : Step::Failed;
+        const auto sent = send([&] { return client.upload(key, batch.id, payload, refusal); });
+        if (sent != Step::Done) return sent;
         if (refusal) {
             if (!batch.reject(file, Outcome::Refused, refusal)) return fail("allocation_failed");
         } else {
@@ -97,7 +98,8 @@ struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
 
     Step process() {
         phase("process");
-        if (!send([&] { return client.process(key, batch.id, run.operation); })) return Step::Failed;
+        const auto sent = send([&] { return client.process(key, batch.id, run.operation); });
+        if (sent != Step::Done) return sent;
         publish("importing");
         return poll_import();
     }
@@ -105,7 +107,8 @@ struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
     Step status() {
         phase("import_status");
         Result result;
-        if (!send([&] { return client.status(key, batch.id, result, run.operation); }, true)) return Step::Failed;
+        const auto sent = send([&] { return client.status(key, batch.id, result, run.operation); }, Exchange::Lookup);
+        if (sent != Step::Done) return sent;
         switch (result.state) {
         case Result::State::Missing: return next(Work::Missing);
         case Result::State::Importing:

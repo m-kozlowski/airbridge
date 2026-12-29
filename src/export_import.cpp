@@ -31,7 +31,7 @@ void verified(const TokenProfile &profile, const aircannect::ExportAccount &acco
     if (!state.verified || state.account.owner.fingerprint != account.fingerprint ||
         state.verified_revision != revision) {
         state.premium(0, false);
-        state.account = {{account}, profile.id, profile.bundled};
+        state.account = {{account}, profile.id, profile.rules};
         state.verified_revision = revision;
         state.verified = true;
         auto &changes = ExportRecords::changes_for(profile.id);
@@ -136,16 +136,12 @@ bool offset_date(const char *date, int days, char (&out)[9]) {
     tm value{};
     return gmtime_r(&civil, &value) && strftime(out, sizeof(out), "%Y%m%d", &value) == 8;
 }
-
-bool starts_at_noon(const EdfCatalog::Entry &entry) {
-    return !strncmp(entry.therapy_day, entry.file_prefix, 8) && !strcmp(entry.file_prefix + 8, "_120000");
-}
 }  // namespace
 
 bool TokenProfile::day(const EdfCatalog::Entry &entry, char (&date)[9]) const {
     // Keep the continuation with the preceding morning even after a
     // restart. Each receipt still belongs to the original file prefix.
-    if (bundled && starts_at_noon(entry)) return offset_date(entry.therapy_day, -1, date);
+    if (rules.continuation(entry)) return offset_date(entry.therapy_day, -1, date);
     memcpy(date, entry.therapy_day, sizeof(date));
     return true;
 }
@@ -156,10 +152,10 @@ void SessionBundle::add(uint16_t position, bool changed) {
     positions[used++] = position;
 }
 
-unsigned SessionBundle::take(uint16_t *out) {
+unsigned SessionBundle::take(unsigned limit, uint16_t *out) {
     // Keep the split stable as receipts arrive. Leave at least two
     // neighbours in the tail, even when only the last one changed.
-    const unsigned n = used == Limit + 1 ? Limit - 1 : std::min<unsigned>(used, Limit);
+    const unsigned n = used == limit + 1 ? limit - 1 : std::min<unsigned>(used, limit);
     const bool needed = pending & ((1u << n) - 1);
     if (needed && out) std::copy_n(positions, n, out);
     pending >>= n;
@@ -187,8 +183,8 @@ Receipt TokenInventory::inspect(const EdfCatalog::Entry &entry, SdStorage::Reade
         return Receipt::Unknown;
     }
     if (saved.complete()) return Receipt::Complete;
-    if (profile.bundled) {
-        if (!saved.present) return Receipt::Ignored;
+    if (saved.ignored(profile.rules)) return Receipt::Ignored;
+    if (profile.rules.resmed()) {
         if (recordings_ready) total.files += Batch::BundleFiles;
         return Receipt::Partial;
     }
@@ -213,11 +209,11 @@ bool TokenInventory::Batches::add(const char *day, const TokenProfile &profile, 
         i = used;
     }
     auto &d = rows[i - 1].days[date.day - 1];
-    if (!profile.bundled) {
+    if (!profile.rules.group_sessions) {
         if (!d.sessions) ++count;
         if (++d.sessions == Batch::Sessions) d.sessions = 0;
     } else {
-        if (d.sessions <= SessionBundle::Limit) ++d.sessions;
+        if (d.sessions <= profile.group_limit()) ++d.sessions;
         if (pending && !d.pending) ++count;
         if (pending && d.pending < 2) ++d.pending;
     }
@@ -232,15 +228,17 @@ unsigned TokenInventory::count_fragments(const char *day, EdfCatalog::DayIndex &
         }))
         return 0;
     SessionBundle group;
+    const auto limit = profile.group_limit();
     unsigned requests = 0;
     for (uint32_t i = 0; i < count; ++i) {
         const auto receipt = at(entries.get()[i].ordinal);
-        if (receipt != Receipt::Complete && receipt != Receipt::Partial) continue;
-        group.add(i, receipt == Receipt::Partial);
-        if (group.full() && group.take()) ++requests;
+        const bool pending = needs_upload(receipt);
+        if (!pending && receipt != Receipt::Complete) continue;
+        group.add(i, pending);
+        if (group.full(limit) && group.take(limit)) ++requests;
     }
     while (group.used)
-        if (group.take()) ++requests;
+        if (group.take(limit)) ++requests;
     return requests;
 }
 
@@ -252,8 +250,8 @@ bool TokenInventory::count_days(LocalBudget &budget) {
     const auto end = std::min(catalog.entries, date_index + budget.left);
     const auto include = [&](uint32_t i, const EdfCatalog::Entry &entry) {
         const auto receipt = at(i);
-        const bool pending = receipt == Receipt::Recording || receipt == Receipt::Partial;
-        if (!pending && !(profile.bundled && receipt == Receipt::Complete)) return true;
+        const bool pending = needs_upload(receipt);
+        if (!pending && !(profile.rules.group_sessions && receipt == Receipt::Complete)) return true;
         char day[9];
         return profile.day(entry, day) && batches.add(day, profile, pending);
     };
@@ -270,11 +268,11 @@ bool TokenInventory::count_days(LocalBudget &budget) {
     // Only a fragmented date with multiple changes can need more
     // than one set of roots. Use the same order as the transfer.
     EdfCatalog::DayIndex days;
-    while (profile.bundled && batches.used) {
+    while (profile.rules.group_sessions && batches.used) {
         auto &month = batches.rows[batches.used - 1];
         for (unsigned i = 0; i < 31; ++i) {
             auto &d = month.days[i];
-            if (d.pending < 2 || d.sessions <= SessionBundle::Limit) continue;
+            if (d.pending < 2 || d.sessions <= profile.group_limit()) continue;
             if (!budget.take()) return false;
             char day[9];
             const auto base = MonthMask{month.key, 0}.base();
@@ -297,7 +295,7 @@ bool TokenInventory::count_roots(RunContext &run, Roots &roots) {
     // STR can be rewritten at the same size within one FAT timestamp.
     // With pending dates all present roots already travel with each import.
     for (; roots.index < RecordingFiles::RootCount; ++roots.index) {
-        if (!profile.include_root(roots.index)) continue;
+        if (!profile.rules.include_root(roots.index)) continue;
         if (!run.budget.take()) return false;
         const auto *path = RecordingFiles::Roots[roots.index];
         SdStorage::Reader reader;
@@ -527,7 +525,7 @@ Step TokenTransfer::inventory() {
         if (!need_rows()) return fail("allocation_failed");
         CloudImport::Receipt saved{};
         if (const auto *why = saved.read(storage, account, entry, *rows, observations)) return fail(why);
-        if (saved.complete() || (profile.bundled && !saved.present)) continue;
+        if (saved.complete() || saved.ignored(profile.rules)) continue;
         char group[9];
         if (!profile.day(entry, group)) return fail("invalid_import_day");
         // A recovered journal can cover only part of a fragmented night.
@@ -546,7 +544,7 @@ bool TokenTransfer::roots() {
         root_reason[0] = 0;
     }
     for (unsigned i = 0; i < RecordingFiles::RootCount; ++i) {
-        if (!profile.include_root(i)) continue;
+        if (!profile.rules.include_root(i)) continue;
         auto *file = batch.add(RecordingFiles::Roots[i] + 1);
         if (!file) return false;
         file->version.index = i;
@@ -559,7 +557,7 @@ bool TokenProfile::snapshot_day(const char *date, uint32_t generation, EdfCatalo
     EdfCatalog::Entry *snapshot = nullptr;
     if (!EdfCatalog::snapshot_day(date, snapshot, count, &days)) return false;
     entries.reset(snapshot);
-    if (!bundled) return true;
+    if (!rules.join_noon) return true;
 
     char following[9];
     uint32_t n = 0;
@@ -573,11 +571,12 @@ bool TokenProfile::snapshot_day(const char *date, uint32_t generation, EdfCatalo
     EdfCatalog::get_status(current);
     if (!current.ready || current.generation != generation) return false;
     if (count) {
-        const auto end = std::remove_if(snapshot, snapshot + count, starts_at_noon);
+        const auto end = std::remove_if(snapshot, snapshot + count,
+                                        [&](const auto &entry) { return rules.continuation(entry); });
         count = end - snapshot;
     }
     for (unsigned i = 0; i < n; ++i) {
-        if (!starts_at_noon(next_entries[i])) continue;
+        if (!rules.continuation(next_entries[i])) continue;
         const auto bytes = (count + 1) * sizeof(*snapshot);
         auto *grown = aircannect::Memory::realloc_large(snapshot, bytes, count < 32);
         if (!grown) return false;
@@ -599,7 +598,8 @@ const char *TokenTransfer::add_session(const EdfCatalog::Entry &entry, uint16_t 
         copy_text(batch.header.day, sizeof(batch.header.day), date);
         if (!roots()) return "day_inventory_alloc";
     }
-    const auto wanted = profile.bundled ? Batch::BundleMask : ~prior;
+    auto wanted = Batch::detail_mask(profile.rules);
+    if (!profile.rules.resmed()) wanted &= ~prior;
     for (auto item = RecordingFiles::details(); !item.done(1); ++item.index) {
         if (!(wanted & (1u << (item.index - RecordingFiles::RootCount)))) continue;
         char name[RecordingFiles::NameSize];
@@ -609,7 +609,7 @@ const char *TokenTransfer::add_session(const EdfCatalog::Entry &entry, uint16_t 
         file->version.index = item.index;
         file->version.identity = CloudImport::Receipt::identity_of(entry);
         file->version.prior = prior;
-        file->version.continuation = profile.bundled && starts_at_noon(entry);
+        file->version.continuation = profile.rules.continuation(entry);
     }
     return nullptr;
 }
@@ -626,10 +626,10 @@ Step TokenTransfer::plan_day() {
         }))
         return fail("catalog_read");
     SdStorage::Reader observations;
-    for (; session < count && selected < Batch::Sessions && !bundle.full(); ++session) {
+    for (; session < count && selected < Batch::Sessions && !bundle.full(profile.group_limit()); ++session) {
         if (!run.budget.take()) return Step::Next;
         const auto &entry = entries.get()[session];
-        // A bundled noon continuation can select the preceding date.
+        // A noon continuation can select the preceding date.
         if (!request.history.includes(entry.therapy_day) || !entry.recording_ready()) continue;
         if (!need_rows()) return fail("allocation_failed");
         CloudImport::Receipt saved{};
@@ -637,7 +637,7 @@ Step TokenTransfer::plan_day() {
             // A fresh close can precede its audit. Send new sessions now.
             // The next inventory rechecks previously acknowledged files.
             if (scope != SyncScope::Recording || strcmp(why, "catalog_not_ready")) return fail(why);
-            if (!profile.bundled) continue;
+            if (!profile.rules.resmed()) continue;
             if (!saved.complete()) {
                 char name[RecordingFiles::NameSize], path[128];
                 if (!RecordingFiles::details().name(entry, name)) return fail("invalid_filename");
@@ -648,8 +648,9 @@ Step TokenTransfer::plan_day() {
                 saved.present = Batch::BundleMask;
             }
         }
-        if (profile.bundled) {
-            if (saved.present) bundle.add(session, !saved.complete());
+        if (saved.ignored(profile.rules)) continue;
+        if (profile.rules.group_sessions) {
+            bundle.add(session, !saved.complete());
         } else if (!saved.complete()) {
             if (const auto *why = add_session(entry, saved.sent)) return fail(why);
             ++selected;
@@ -658,7 +659,7 @@ Step TokenTransfer::plan_day() {
     rows.reset();
     if (bundle.used) {
         uint16_t positions[SessionBundle::Limit];
-        const auto n = bundle.take(positions);
+        const auto n = bundle.take(profile.group_limit(), positions);
         for (unsigned i = 0; i < n; ++i) {
             if (positions[i] >= count) return fail("catalog_read");
             if (const auto *why = add_session(entries.get()[positions[i]], 0)) return fail(why);
@@ -712,7 +713,8 @@ Step TokenTransfer::recordings() {
             copy_text(h.source, sizeof(h.source), o.source);
             memcpy(h.day, day, 8);
             h.day[8] = 0;
-        } else if (strcmp(o.source, h.source) || strncmp(day, h.day, 8) || profile.bundled || h.count == Batch::Recordings) {
+        } else if (strcmp(o.source, h.source) || strncmp(day, h.day, 8) ||
+                   h.count == profile.rules.recordings) {
             boundary = true;
             return Visit::Deferred;
         }
@@ -886,7 +888,7 @@ Step TokenTransfer::scan_file() {
         changed = true;
     }
     // A Breathing Room CSV is limited by the converted bytes.
-    const bool converted = batch.oximetry() && profile.bundled && v.offset;
+    const bool converted = batch.oximetry() && profile.rules.convert_csv && v.offset;
     if (!hashing) {
         v.size = reader.size();
         v.modified = modified;
@@ -964,7 +966,8 @@ Step TokenTransfer::scanned() {
 Step TokenTransfer::verify_account() {
     phase("account");
     aircannect::ExportAccount result;
-    if (!send([&] { return api().check_account(key, result, &run.operation); }, true)) return Step::Failed;
+    const auto sent = send([&] { return api().check_account(key, result, &run.operation); }, Exchange::Lookup);
+    if (sent != Step::Done) return sent;
     if (work == Work::Missing) {
         if (account.owner.fingerprint != result.fingerprint) {
             profile.state->verified = false;
@@ -1143,13 +1146,6 @@ Step TokenTransfer::advance() {
         while (index < batch.header.count && batch.files[index].version.outcome != Outcome::Pending)
             ++index;
         if (index == batch.header.count) return remote();
-    }
-    if (work == Work::Account || work == Work::Missing || work == Work::Create ||
-        work == Work::Status || work == Work::Process || (work == Work::Upload && !api().upload_active())) {
-        if ((wait_ms = profile.request_wait(millis()))) {
-            throttled = true;
-            return Step::Paused;
-        }
     }
     switch (work) {
     case Work::Account:

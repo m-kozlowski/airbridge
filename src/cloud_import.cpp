@@ -133,7 +133,7 @@ std::string journal(const Account &account, Batch::Slot slot) {
 // partially replaced list, or before its server UUID has been saved.
 struct Journal {
     Batch &batch;
-    const bool bundled;
+    const Account &account;
     unsigned rows = 0, expected = 0;
     bool valid = true, no_memory = false;
 
@@ -151,11 +151,13 @@ struct Journal {
         if (batch.oximetry())
             return OxiExport::recording(batch.header.source, batch.header.day, file.name) != OxiExport::Kind::Other;
 
-        if (v.continuation && (!bundled || v.continuation != 1 || v.index < RecordingFiles::RootCount ||
-            strncmp(file.name + 8, "_120000_", 8))) return false;
         RecordingFiles cursor{v.index};
-        if (cursor.root()) return !strcmp(cursor.root_path() + 1, file.name);
+        if (cursor.root())
+            return !v.continuation && account.rules.include_root(v.index) &&
+                   !strcmp(cursor.root_path() + 1, file.name);
         if (cursor.done(1) || !*batch.header.day || !EdfSessionName::has_prefix(file.name)) return false;
+        if (!(Batch::detail_mask(account.rules) & (1u << (v.index - RecordingFiles::RootCount)))) return false;
+        if (v.continuation && (v.continuation != 1 || !account.rules.continuation(file.name))) return false;
         EdfCatalog::Entry entry{};
         memcpy(entry.file_prefix, file.name, 15);
         char name[RecordingFiles::NameSize];
@@ -169,24 +171,24 @@ struct Journal {
         if (index == 0) {
             if (strcmp(row.key, "selection2") || row.size != sizeof(h)) return false;
             memcpy(&h, row.data, sizeof(h));
-            if (!h.count || h.count > (batch.oximetry() ? Batch::Recordings : Batch::Limit) ||
+            if (!h.count || h.count > (batch.oximetry() ? account.rules.recordings : Batch::Limit) ||
                 h.reasons > h.count || h.reasons > batch.reason_limit()) return false;
             if (h.reasons && !batch.reserve_reasons()) { no_memory = true; return false; }
             expected = h.count;
             h.count = 0;
             return (h.phase <= Batch::Phase::Terminal || h.phase == Batch::Phase::Preparing ||
-                    (bundled && h.phase == Batch::Phase::Verifying)) && !h.source[sizeof(h.source)-1] && !h.day[8] &&
-                   (!h.day[0] || EdfSessionName::day(h.day));
+                    (account.rules.group_sessions && h.phase == Batch::Phase::Verifying)) &&
+                   !h.source[sizeof(h.source)-1] && !h.day[8] && (!h.day[0] || EdfSessionName::day(h.day));
         }
-        if (index == 1 && bundled) {
+        if (index == 1 && account.rules.group_sessions) {
             auto &group = batch.group;
             if (strcmp(row.key, "group") || row.size != sizeof(group)) return false;
             memcpy(&group, row.data, sizeof(group));
-            if (group.deferred > 1 || group.count > Batch::BundleSessions ||
+            if (group.deferred > 1 || group.count > Batch::sessions_per_group(account.rules) ||
                 bool(group.count) != (h.phase == Batch::Phase::Processing) ||
-                (batch.oximetry() && (expected != 1 || group.count)) ||
+                (batch.oximetry() && group.count) ||
                 (group.csv_bytes && (!batch.oximetry() || !batch.terminal() ||
-                                     group.csv_bytes > 8u * 1024 * 1024))) return false;
+                                     !account.rules.convert_csv || group.csv_bytes > batch.file_limit(account)))) return false;
             if (group.count) {
                 batch.sessions.reset(static_cast<aircannect::ExportUuid *>(
                     aircannect::Memory::alloc_large(group.count * sizeof(aircannect::ExportUuid), false)));
@@ -241,7 +243,7 @@ struct Journal {
         };
         if (index == 0) return encode("selection2", batch.header);
         if (index == 1)
-            return journal.bundled ? encode("group", batch.group) : encode("id", batch.id.text);
+            return journal.account.rules.group_sessions ? encode("group", batch.group) : encode("id", batch.id.text);
         if (index - 2 < batch.group.count) return encode("session", batch.sessions[index - 2].text);
         index -= batch.group.count;
         if (index - 2 < batch.header.reasons) return encode("reason", batch.reasons[index - 2]);
@@ -256,7 +258,7 @@ bool Batch::load(const Session &sd, const Account &account, Slot slot) {
     StorageMonths::Owned<Table> work;
     const auto path = journal(account, slot);
     if (!work.value || path.empty()) return false;
-    Journal decoder{*this, account.bundled};
+    Journal decoder{*this, account};
     const auto state = Table::scan_on(sd, path.c_str(), *work.value, Journal::visit, &decoder);
     if (state == State::Failed || decoder.no_memory) return false;
     if (state == State::Missing || (state == State::Ready && decoder.valid &&
@@ -283,7 +285,7 @@ bool Batch::save(const Session &sd, const Account &account, Slot slot) const {
     if (!id.text[0] && header.count &&
         (!Table::Traits::path(path.c_str(), 0, w.reader.path) || !sd.ensure_parent(w.reader.path, false) ||
          !Table::initialize_on(sd, path.c_str(), w))) return false;
-    Journal encoder{const_cast<Batch &>(*this), account.bundled};
+    Journal encoder{const_cast<Batch &>(*this), account};
     return Table::rewrite_on(sd, path.c_str(), w, [](const Table::Row &, void *) { return false; },
                              &encoder, nullptr, Journal::append, Journal::row_count(*this));
 }
@@ -315,9 +317,9 @@ bool Receipt::load(const Session &sd, const Account &account, const char *prefix
                             : ExportRecords::read(sd, path.c_str(), bytes, sizeof(*this), size);
     if (state != State::Ready && state != State::Missing) return false;
     if (state == State::Missing || identity != epoch ||
-        size != (account.bundled ? sizeof(BundleReceipt) : sizeof(*this))) {
+        size != (account.rules.resmed() ? sizeof(BundleReceipt) : sizeof(*this))) {
         *this = {epoch, 0, 0};
-    } else if (account.bundled) {
+    } else if (account.rules.resmed()) {
         BundleReceipt saved;
         memcpy(&saved, bytes, sizeof(saved));
         *this = {epoch, Batch::BundleMask, Batch::BundleMask};
@@ -330,7 +332,7 @@ bool Receipt::load(const Session &sd, const Account &account, const char *prefix
 const char *Receipt::read(const Session &sd, const Account &account, const EdfCatalog::Entry &entry,
                           ExportRecords::SessionReceipts &rows, SdStorage::Reader &observations) {
     if (!load(sd, account, entry.file_prefix, identity_of(entry), &rows)) return "receipt_read";
-    if (!sent && !account.bundled) return nullptr;
+    if (!sent && !account.rules.resmed()) return nullptr;
 
     EdfCatalog::Sources::Observation files{};
     if (!EdfCatalog::Sources::file_versions(sd, entry, observations, files)) {
@@ -339,7 +341,7 @@ const char *Receipt::read(const Session &sd, const Account &account, const EdfCa
             ? "source_inventory_read" : "catalog_not_ready";
     }
     present = 0;
-    if (account.bundled) {
+    if (account.rules.resmed()) {
         // A short primary is a device stub, not an uploadable session.
         if ((files.present & 1) && files.sizes[0] < Batch::MinBrp) {
             sent = 0;
@@ -351,7 +353,7 @@ const char *Receipt::read(const Session &sd, const Account &account, const EdfCa
         // The audit lists EDFs then sidecars. The upload alternates them.
         const auto source = i / 2 + (i % 2) * EdfCatalog::SESSION_FILE_COUNT;
         const auto bit = 1u << i;
-        if (account.bundled && !(Batch::BundleMask & bit)) continue;
+        if (!(Batch::detail_mask(account.rules) & bit)) continue;
         const bool exists = files.present & (1u << source);
         if (exists || !(i % 2)) present |= bit;
         if (!exists || versions[i] != stamp(files.sizes[source], files.modified[source])) sent &= ~bit;
@@ -381,7 +383,7 @@ bool Receipt::confirm(const Session &sd, const Account &account, const Batch &ba
 
 bool Receipt::save(const Session &sd, const Account &account, const char *file) const {
     const auto path = account.directory() + "/" + std::string(file, 15) + ".done";
-    if (!account.bundled) return OxiExport::save(sd, path, *this);
+    if (!account.rules.resmed()) return OxiExport::save(sd, path, *this);
     if (sent != Batch::BundleMask) return true;
     BundleReceipt saved{identity, {}};
     for (unsigned i = 0, j = 0; i < RecordingFiles::PerSession; ++i)

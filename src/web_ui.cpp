@@ -1464,7 +1464,7 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         snprintf(bytes, sizeof(bytes), ",\"bytes_uploaded\":%llu",
                  static_cast<unsigned long long>(last.bytes_uploaded));
         json += bytes;
-        if (target.uuid_imports) jsonAddString(json, "import_id", last.import_uuid);
+        if (target.import_fields.uuid) jsonAddString(json, "import_id", last.import_uuid);
         else jsonAddUInt32(json, "import_id", last.import_id);
         jsonAddString(json, "import_status", last.import_status);
         jsonAddString(json, "error", last.error);
@@ -1490,18 +1490,19 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         jsonAddUInt32(json, "failed_oximetry_files", imports.failed_oximetry_files);
         jsonAddString(json, "first_failed_oximetry_day", imports.first_failed_oximetry_day);
         jsonAddString(json, "warning", imports.warning());
-        if (!target.uuid_imports) {
-            jsonAddUInt32(json, "files_attached", imports.files_attached);
-            jsonAddUInt32(json, "import_id", imports.import_id);
-        } else {
-            jsonAddString(json, "import_id", imports.import_uuid);
+        const auto &columns = target.import_fields;
+        if (columns.uuid) jsonAddString(json, "import_id", imports.import_uuid);
+        else jsonAddUInt32(json, "import_id", imports.import_id);
+        if (columns.attachments) jsonAddUInt32(json, "files_attached", imports.files_attached);
+        if (columns.refusals) {
             jsonAddString(json, "failed_reason", imports.failed_reason);
             jsonAddUInt32(json, "failed_root_files", imports.failed_root_files);
             jsonAddString(json, "first_failed_root", imports.first_failed_root);
             jsonAddString(json, "failed_root_reason", imports.failed_root_reason);
             jsonAddString(json, "failed_oximetry_reason", imports.failed_oximetry_reason);
-            jsonAddBool(json, "oximetry_requires_premium", imports.oximetry_requires_premium);
         }
+        if (columns.premium)
+            jsonAddBool(json, "oximetry_requires_premium", imports.oximetry_requires_premium);
         jsonAddString(json, "import_status", imports.import_status);
     }
 }

@@ -109,11 +109,14 @@ def fill_config_sections(html, source, catalogs=None, themes=None):
     for row in rows.splitlines():
         if not row.strip() or row.strip() in ('#if AB_WIREGUARD_ENABLED', '#endif'):
             continue
-        match = re.fullmatch(r'\s*\{Config::Section::(\w+), "([^"]+)", "([^"]+)"(?:, (false))?\},\s*', row)
+        match = re.fullmatch(r'\s*\{Config::Section::(\w+), "([^"]+)", "([^"]+)"(?:, SectionView::(Storage|Hidden))?\},\s*', row)
         if not match:
             raise ValueError(f'unsupported config section: {row}')
-        symbol, name, label, hidden = match.groups()
-        sections[symbol] = None if hidden else {'id': name, 'label': label, 'keys': [], 'options': {}}
+        symbol, name, label, view = match.groups()
+        section = {'id': name, 'label': label, 'keys': [], 'options': {}}
+        if view == 'Storage':
+            section['storage'] = True
+        sections[symbol] = None if view == 'Hidden' else section
 
     rows = source.split('static const KVEntry kv_table[] = {', 1)[1].split('};', 1)[0]
     for row in rows.splitlines():
@@ -128,7 +131,7 @@ def fill_config_sections(html, source, catalogs=None, themes=None):
         if sections[section] is None:
             continue
         sections[section]['keys'].append(key)
-        if kind == 'SECRET':
+        if kind in ('SECRET', 'TOKEN'):
             sections[section].setdefault('secrets', []).append(key)
         if kind == 'LANGUAGE':
             sections[section]['options'][key] = [['auto', 'Browser language']] + [

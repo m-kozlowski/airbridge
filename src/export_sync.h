@@ -130,6 +130,13 @@ struct Status : RunStatus<RunOutcome> {
     Activity activity;
 };
 
+struct ImportFields {
+    bool uuid = false;
+    bool attachments = false;
+    bool refusals = false;
+    bool premium = false;
+};
+
 struct ImportStatus {
     uint32_t files_attached;
     uint32_t import_id;

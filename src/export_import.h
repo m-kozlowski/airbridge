@@ -34,11 +34,12 @@ struct TokenProfile {
     struct RequestLimit {
         uint32_t burst, interval_ms;
     } requests;
-    bool bundled = false;
+    CloudImport::Rules rules;
+    bool premium = false;
 
     uint32_t request_wait(uint32_t now) const;
 
-    bool include_root(unsigned i) const { return !bundled || i != RecordingFiles::IdentificationCrc; }
+    constexpr unsigned group_limit() const { return CloudImport::Batch::sessions_per_group(rules); }
     bool day(const EdfCatalog::Entry &entry, char (&date)[9]) const;
     bool snapshot_day(const char *date, uint32_t generation, EdfCatalog::DayIndex &days,
                       Entries &entries, uint32_t &count) const;
@@ -76,13 +77,14 @@ struct SessionBundle {
     uint16_t positions[Limit + 2];
     uint16_t pending = 0;
     uint8_t used = 0;
-    bool full() const { return used == Limit + 2; }
+    bool full(unsigned limit) const { return used == limit + 2; }
     void add(uint16_t position, bool changed);
-    unsigned take(uint16_t *out = nullptr);
+    unsigned take(unsigned limit, uint16_t *out = nullptr);
 };
 
 struct TokenInventory : ReceiptTarget {
     const TokenProfile &profile;
+
     using Rows = ExportRecords::SessionReceipts;
     struct Month {
         uint16_t key;
@@ -113,6 +115,9 @@ struct TokenInventory : ReceiptTarget {
     uint32_t next_supplement() const override { return deadline; }
 
 private:
+    static bool needs_upload(Receipt receipt) {
+        return receipt == Receipt::Recording || receipt == Receipt::Partial;
+    }
     bool count_days(LocalBudget &budget);
     unsigned count_fragments(const char *day, EdfCatalog::DayIndex &days);
     bool count_roots(RunContext &run, Roots &roots);
@@ -223,20 +228,26 @@ struct TokenTransfer : TransferSteps {
 
     void backoff();
 
+    enum class Exchange { Write, Lookup, CreateImport };
+
     template<class Send>
-    bool send(Send operation, bool lookup = false) {
-        bool resumed;
-        // Only a new Aerivue import needs an irreplaceable server ID.
-        // Multipart uploads can yield SD access and recover by precheck.
-        progress.needs_receipt = work == Work::Create && !profile.bundled;
-        const bool ok = with_network(progress, run.operation, operation, lookup, resumed);
-        progress.needs_receipt = false;
-        if (!ok && !api().upload_active()) {
-            backoff();
-            lost_reply = api().dropped();
-            copy_text(error, sizeof(error), resumed && *api().last_error() ? api().last_error() : "storage_unavailable");
+    Step send(Send operation, Exchange kind = Exchange::Write) {
+        // Charge only the start of the HTTP request. A multipart upload
+        // can take several turns, including local preparation before POST.
+        if (!api().upload_active() && (wait_ms = profile.request_wait(millis()))) {
+            throttled = true;
+            return Step::Paused;
         }
-        return ok;
+        // Only creation returns an import ID that cannot be looked up again.
+        progress.needs_receipt = kind == Exchange::CreateImport;
+        bool resumed;
+        const bool ok = with_network(progress, run.operation, operation, kind == Exchange::Lookup, resumed);
+        progress.needs_receipt = false;
+        if (ok) return Step::Done;
+        if (api().upload_active()) return Step::Next;
+        backoff();
+        lost_reply = api().dropped();
+        return fail(resumed && *api().last_error() ? api().last_error() : "storage_unavailable");
     }
     Step verify_account();
     bool poll_expired(uint32_t now) const;

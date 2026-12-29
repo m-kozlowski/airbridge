@@ -29,22 +29,23 @@ static bool onboarding_done = false;
 static bool onboarding_stored = false;
 
 // Also consumed by generate_web_ui.py; field membership lives in kv_table.
+enum class SectionView : uint8_t { General, Storage, Hidden };
 static const struct {
     Config::Section section;
     const char *name;
     const char *label;
-    bool web = true;
+    SectionView view = SectionView::General;
 } config_sections[] = {
     {Config::Section::Network, "network", "Network"},
     {Config::Section::Access, "access", "Web access"},
     {Config::Section::Time, "time", "Time"},
     {Config::Section::Oximetry, "oximetry", "Oximetry"},
     {Config::Section::Uart, "uart", "UART"},
-    {Config::Section::Smb, "smb", "SMB"},
-    {Config::Section::SleepHq, "sleephq", "SleepHQ"},
-    {Config::Section::Nfs, "nfs", "NFS"},
-    {Config::Section::Aerivue, "aerivue", "Aerivue"},
-    {Config::Section::BreathingRoom, "breathingroom", "Breathing Room"},
+    {Config::Section::Smb, "smb", "SMB", SectionView::Storage},
+    {Config::Section::SleepHq, "sleephq", "SleepHQ", SectionView::Storage},
+    {Config::Section::Nfs, "nfs", "NFS", SectionView::Storage},
+    {Config::Section::Aerivue, "aerivue", "Aerivue", SectionView::Storage},
+    {Config::Section::BreathingRoom, "breathingroom", "Breathing Room", SectionView::Storage},
     {Config::Section::Updates, "updates", "Firmware updates"},
     {Config::Section::Logging, "logging", "Logging"},
 #if AB_WIREGUARD_ENABLED
@@ -69,11 +70,12 @@ struct KVEntry {
     } initial;
     bool sensitive;
     Config::Section section;
-    bool selection = false;
+    enum Role : uint8_t { Ordinary, OximetrySelection, ImportKey } role = Ordinary;
 };
 
 #define KV_STR(k, n, f, d, s) {k, n, KVEntry::STR, &cfg.f, {d}, false, Config::Section::s}
 #define KV_SECRET(k, n, f, d, s) {k, n, KVEntry::STR, &cfg.f, {d}, true, Config::Section::s}
+#define KV_TOKEN(k, n, f, d, s) {k, n, KVEntry::STR, &cfg.f, {d}, true, Config::Section::s, KVEntry::ImportKey}
 #define KV_U8(k, n, f, d, s) {k, n, KVEntry::U8, &cfg.f, {uint32_t(d)}, false, Config::Section::s}
 #define KV_U16(k, n, f, d, s) {k, n, KVEntry::U16, &cfg.f, {uint32_t(d)}, false, Config::Section::s}
 #define KV_U32(k, n, f, d, s) {k, n, KVEntry::U32, &cfg.f, {uint32_t(d)}, false, Config::Section::s}
@@ -82,8 +84,8 @@ struct KVEntry {
 #define KV_LANGUAGE(k, n, f, d, s) KV_STR(k, n, f, d, s)
 #define KV_THEME(k, n, f, d, s) KV_STR(k, n, f, d, s)
 #define KV_BOOL(k, n, f, d, s, ...) {k, n, KVEntry::BOOL, &cfg.f, {uint32_t(d)}, false, Config::Section::s}
-#define KV_OXI_STR(k, n, f, d, s) {k, n, KVEntry::STR, &cfg.f, {d}, false, Config::Section::s, true}
-#define KV_OXI_BOOL(k, n, f, d, s, ...) {k, n, KVEntry::BOOL, &cfg.f, {uint32_t(d)}, false, Config::Section::s, true}
+#define KV_OXI_STR(k, n, f, d, s) {k, n, KVEntry::STR, &cfg.f, {d}, false, Config::Section::s, KVEntry::OximetrySelection}
+#define KV_OXI_BOOL(k, n, f, d, s, ...) {k, n, KVEntry::BOOL, &cfg.f, {uint32_t(d)}, false, Config::Section::s, KVEntry::OximetrySelection}
 #define KV_WG_MODE(k, n, f, d, s, ...) {k, n, KVEntry::WG_MODE, &cfg.f, {uint32_t(d)}, false, Config::Section::s}
 
 static const KVEntry kv_table[] = {
@@ -138,12 +140,12 @@ static const KVEntry kv_table[] = {
     KV_OXI_STR("sleephq_oximetry_source", "shq_oxi", sleephq_oximetry_source, "", SleepHq),
     KV_BOOL("aerivue_enabled", "aer_enable", aerivue_enabled, false, Aerivue),
     KV_BOOL("aerivue_auto_after_therapy", "aer_auto", aerivue_auto_after_therapy, true, Aerivue, "0=Manual", "1=Automatic"),
-    KV_SECRET("aerivue_key", "aer_key", aerivue_key, "", Aerivue),
+    KV_TOKEN("aerivue_key", "aer_key", aerivue_key, "", Aerivue),
     KV_OXI_BOOL("aerivue_prefer_bin", "aer_bin", aerivue_prefer_bin, false, Aerivue, "0=CSV", "1=BIN"),
     KV_OXI_STR("aerivue_oximetry_source", "aer_oxi", aerivue_oximetry_source, "", Aerivue),
     KV_BOOL("breathingroom_enabled", "br_en", breathingroom_enabled, false, BreathingRoom),
     KV_BOOL("breathingroom_auto_after_therapy", "br_auto", breathingroom_auto_after_therapy, true, BreathingRoom, "0=Manual", "1=Automatic"),
-    KV_SECRET("breathingroom_token", "br_token", breathingroom_token, "", BreathingRoom),
+    KV_TOKEN("breathingroom_token", "br_token", breathingroom_token, "", BreathingRoom),
     KV_OXI_BOOL("breathingroom_prefer_bin", "br_bin", breathingroom_prefer_bin, false, BreathingRoom, "0=CSV", "1=BIN"),
     KV_OXI_STR("breathingroom_oximetry_source", "br_oxi", breathingroom_oximetry_source, "", BreathingRoom),
 #if AB_WIREGUARD_ENABLED
@@ -650,7 +652,7 @@ bool Config::set_value(const char *key, const char *value) {
             switch (entry.type) {
             case KVEntry::STR: {
                 char path[std::max(aircannect::AC_STORAGE_NFS_EXPORT_MAX, ImportKeyMax) + 1];
-                if (entry.ptr == &cfg.aerivue_key || entry.ptr == &cfg.breathingroom_token) {
+                if (entry.role == KVEntry::ImportKey) {
                     const char *last = value + strlen(value);
                     while (value < last && isspace(static_cast<unsigned char>(*value))) ++value;
                     while (last > value && isspace(static_cast<unsigned char>(last[-1]))) --last;
@@ -678,7 +680,7 @@ bool Config::set_value(const char *key, const char *value) {
                         value = path + relative;
                     }
                 }
-                if (entry.selection && *value) {
+                if (entry.role == KVEntry::OximetrySelection && *value) {
                     std::string_view id(value);
                     if (id.substr(0, 5) == "ring:") id.remove_prefix(5);
                     if (!O2Ring::valid_source(id)) return false;
@@ -719,7 +721,7 @@ bool Config::set_value(const char *key, const char *value) {
             }
             if (changed) {
                 // Changing the selected recordings preserves the connection and CPAP receipts.
-                auto &revisions = entry.selection ? selection_revisions : section_revisions;
+                auto &revisions = entry.role == KVEntry::OximetrySelection ? selection_revisions : section_revisions;
                 __atomic_add_fetch(&revisions[static_cast<size_t>(entry.section)], 1, __ATOMIC_RELEASE);
                 TaskCoordination::settings_changed(entry.section);
             }

@@ -1601,7 +1601,7 @@ function rememberSetup(step) {
 }
 
 function setupSteps() {
-  const shares = configStorageSupported ? STORAGE_SECTIONS : [];
+  const shares = configStorageSupported ? CFG_SECTIONS.filter(s => s.storage).map(s => s.id) : [];
   return ['network', 'airsense', 'time', ...shares, 'access'];
 }
 
@@ -6205,7 +6205,6 @@ function wifiRemove(idx) {
 
 const CFG_SECTIONS = /* CONFIG_SECTIONS */ [];
 
-const STORAGE_SECTIONS = ['smb', 'sleephq', 'nfs', 'aerivue', 'breathingroom'];
 let configStorageSupported = false;
 let configSection = 'network';
 
@@ -6221,7 +6220,7 @@ function renderConfigFields(root, d, oxiSources = []) {
     // Setup completion accepts only credentials; advanced access stays in Config.
     if (root.id === 'setup-access' && !['http_user','http_pass'].includes(k)) continue;
     const categoryInfo = CFG_SECTIONS[category(k)];
-    if (!configStorageSupported && STORAGE_SECTIONS.includes(categoryInfo?.id)) continue;
+    if (!configStorageSupported && categoryInfo?.storage) continue;
     const group = categoryInfo?.id || 'other';
     if (group !== lastGroup) {
       lastGroup = group;
@@ -6542,7 +6541,7 @@ async function loadConfig(selected = configSection) {
   const container = document.getElementById('configFields');
   if (!categories.children.length) {
     for (const section of CFG_SECTIONS) {
-      if (!configStorageSupported && STORAGE_SECTIONS.includes(section.id)) continue;
+      if (!configStorageSupported && section.storage) continue;
       if (section.id === 'vpn' && lastStatus.vpn_mode === undefined) continue;
       const button = document.createElement('button');
       uiText(button, uiMessage('config.section.' + section.id, {}, section.label));

@@ -219,9 +219,9 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         phase("upload", reader.path);
         aircannect::ExportUploadFiles files{1, &body, Recording::describe, file.version.hash};
         Batch::Reason refusal{};
-        if (!send([&] { return client.upload_oximetry(key, files, refusal, run.operation); })) {
-            if (client.upload_active()) return Step::Next;
-            if (strcmp(error, "http_402")) return Step::Failed;
+        const auto sent = send([&] { return client.upload_oximetry(key, files, refusal, run.operation); });
+        if (sent != Step::Done) {
+            if (sent != Step::Failed || !profile.premium || strcmp(error, "http_402")) return sent;
             profile.state->premium(run.selection_revision, true);
             if (after_batch != Work::Recover) after_batch = Work::Done;
             return next(Work::Clear);
@@ -262,8 +262,8 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         if (!batch.signature(files.selection)) return fail("hash_failed");
         phase("upload");
         aircannect::BreathingRoomUpload result;
-        if (!send([&] { return client.upload(key, files, result, run.operation); }))
-            return client.upload_active() ? Step::Next : Step::Failed;
+        const auto sent = send([&] { return client.upload(key, files, result, run.operation); });
+        if (sent != Step::Done) return sent;
         if (result.refusal) return settle(result.refusal);
 
         Log::logf(log_category(profile.id), LOG_INFO,
@@ -294,8 +294,10 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
     Step status() {
         phase("import_status");
         aircannect::BreathingRoomStatus result;
-        if (!send([&] { return client.status(key, batch.sessions.get(), batch.group.count,
-                                             result, &run.operation); }, true)) return Step::Failed;
+        const auto sent = send([&] {
+            return client.status(key, batch.sessions.get(), batch.group.count, result, &run.operation);
+        }, Exchange::Lookup);
+        if (sent != Step::Done) return sent;
         if (result.waiting) return poll_import();
         if (result.failed) return settle("session_parse_failed");
         if (result.total != batch.group.count) return fail("session_status_missing");
@@ -337,8 +339,10 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         }
         phase("precheck");
         bool existing[Client::Candidates]{};
-        if (!send([&] { return client.precheck(key, heads.get(), n, existing, run.operation); }, true))
-            return Step::Failed;
+        const auto sent = send([&] {
+            return client.precheck(key, heads.get(), n, existing, run.operation);
+        }, Exchange::Lookup);
+        if (sent != Step::Done) return sent;
 
         const bool present = std::all_of(existing, existing + n, [](bool value) { return value; });
         if (batch.header.phase == Batch::Phase::Planned) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <memory>
+#include <string.h>
 
 #include "cloud_import_client.h"
 #include "export_files.h"
@@ -19,9 +20,36 @@ struct Binding {
     uint32_t declined = 0;
 };
 
+// Only Binding is persisted. Selection and wire rules belong to the
+// registered protocol and are shared by inventory, transfer and recovery.
+struct Rules {
+    enum class Files : uint8_t { All, ResMed };
+    static constexpr unsigned MaxRecordings = 24;
+    Files files = Files::All;
+    bool identification_crc = true;
+    bool join_noon = false;
+    bool group_sessions = false;
+    bool convert_csv = false;
+    uint8_t recordings = MaxRecordings;
+    uint8_t oximetry_mib = 4;
+
+    bool include_root(unsigned i) const {
+        return identification_crc || i != RecordingFiles::IdentificationCrc;
+    }
+    constexpr bool resmed() const { return files == Files::ResMed; }
+    template<size_t N>
+    bool continuation(const char (&prefix)[N]) const {
+        static_assert(N >= sizeof("YYYYMMDD_HHMMSS"));
+        return join_noon && !strncmp(prefix + 8, "_120000", 7);
+    }
+    bool continuation(const EdfCatalog::Entry &entry) const {
+        return continuation(entry.file_prefix) && !strncmp(entry.therapy_day, entry.file_prefix, 8);
+    }
+};
+
 struct Account : Binding {
     ExportSync::Engine destination;
-    bool bundled = false;
+    Rules rules{};
     uint32_t key() const { return SdStorage::get_le32(owner.fingerprint.data()); }
     std::string directory() const;
     const char *bind(const Session &sd);
@@ -54,7 +82,7 @@ struct File {
 
 struct Batch {
     // Split on session boundaries to bound the active list to 4 KiB.
-    static constexpr unsigned Sessions = 4, Recordings = 24;
+    static constexpr unsigned Sessions = 4, Recordings = Rules::MaxRecordings;
     static constexpr unsigned Limit = RecordingFiles::RootCount + Sessions * RecordingFiles::PerSession;
     // Reserve room for all distinct CPAP refusals in a saved batch.
     // Every oximeter recording can have its own error.
@@ -67,7 +95,15 @@ struct Batch {
     static constexpr uint16_t BundleMask = (1u << 0) | (1u << 2) | (1u << 6) | (1u << 8);
     static constexpr unsigned MinBrp = 4096;
     static constexpr unsigned BundleFiles = __builtin_popcount(BundleMask);
-    static constexpr unsigned BundleSessions = (Limit - 2) / BundleFiles;
+    static constexpr unsigned BundleSessions = (Limit - RecordingFiles::root_count(false)) / BundleFiles;
+    static constexpr uint16_t detail_mask(const Rules &rules) {
+        return rules.resmed() ? BundleMask : (1u << RecordingFiles::PerSession) - 1;
+    }
+    static constexpr unsigned sessions_per_group(const Rules &rules) {
+        return (Limit - RecordingFiles::root_count(rules.identification_crc)) /
+               __builtin_popcount(detail_mask(rules));
+    }
+
     enum class Slot : uint8_t { Main, PostTherapy };
     enum class Phase : uint8_t { Planned, Receiving, Processing, Terminal, Verifying, Preparing };
     struct Header {
@@ -94,7 +130,7 @@ struct Batch {
     bool oximetry() const { return header.source[0]; }
     bool terminal() const { return header.phase == Phase::Terminal; }
     uint32_t file_limit(const Account &account) const {
-        return (!oximetry() ? 50u : account.bundled ? 8u : 4u) * 1024 * 1024;
+        return (!oximetry() ? 50u : account.rules.oximetry_mib) * 1024 * 1024;
     }
     File *add(const char *name);
     void path(const File &file, char (&out)[128]) const;
@@ -118,6 +154,7 @@ struct Receipt {
 
     static uint32_t identity_of(const EdfCatalog::Entry &entry);
     static uint32_t stamp(uint32_t size, uint32_t modified);
+    bool ignored(const Rules &rules) const { return rules.resmed() && !present; }
     bool complete() const { return present && present == sent; }
     const char *read(const Session &sd, const Account &account, const EdfCatalog::Entry &entry,
                      ExportRecords::SessionReceipts &rows, SdStorage::Reader &observations);

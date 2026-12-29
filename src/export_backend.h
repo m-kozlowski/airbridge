@@ -224,7 +224,7 @@ struct EndpointStatus {
     ImportStatus *(*imports)();
     Address endpoint;
     Field team, device;
-    bool uuid_imports = false;
+    ImportFields import_fields{};
 
     // Use only under owner.mux. A disabled check can finish as the
     // worker switches from the live profile to its retained result.

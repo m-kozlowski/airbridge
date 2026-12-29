@@ -2972,7 +2972,7 @@ bool Snapshot::capture(Fields *delta) {
         target.has_endpoint = fields.endpoint != nullptr;
         target.has_imports = fields.imports != nullptr;
         target.has_team = fields.team != nullptr;
-        target.uuid_imports = fields.uuid_imports;
+        target.import_fields = fields.import_fields;
         if (fields.endpoint) target.endpoint = fields.endpoint(cfg);
         if (fields.team) target.team = cfg.*fields.team;
         if (fields.device) target.device = cfg.*fields.device;

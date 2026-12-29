@@ -91,10 +91,12 @@ inline constexpr RetryHooks sleephq_hooks{
 
 template<const SleepHqProfile &profile>
 constexpr auto sleephq_destination() {
+    auto fields = EndpointStatus::bind<profile.state>(nullptr, profile.team, profile.device);
+    fields.import_fields.attachments = true;
     return Destination<BoundTarget<SleepHqInventory, profile>>{{
         profile.id, profile.section, sleephq_operations, profile.enabled, profile.automatic,
         [](const auto &cfg) { return !(cfg.*profile.client_id).isEmpty() && !(cfg.*profile.client_secret).isEmpty(); },
-        EndpointStatus::bind<profile.state>(nullptr, profile.team, profile.device),
+        fields,
         [](RunContext &run) { return check_sleephq(profile, run); },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return start_sleephq(profile, s); },
@@ -134,8 +136,12 @@ inline constexpr RetryHooks token_hooks{
 
 template<const TokenProfile &profile, class Client>
 constexpr auto token_destination() {
+    static_assert(profile.rules.recordings && profile.rules.recordings <= CloudImport::Batch::Recordings);
+    static_assert(profile.group_limit() <= SessionBundle::Limit);
     auto fields = EndpointStatus::bind<profile.state>();
-    fields.uuid_imports = true;
+    fields.import_fields.uuid = true;
+    fields.import_fields.refusals = true;
+    fields.import_fields.premium = profile.premium;
     return Destination<BoundTarget<TokenInventory, profile>>{{
         profile.id, profile.section, token_operations, profile.enabled, profile.automatic,
         [](const auto &cfg) { return !(cfg.*profile.key).isEmpty(); },
@@ -153,14 +159,26 @@ inline constexpr TokenProfile aerivue_profile{
     Engine::Aerivue, Config::Section::Aerivue, aerivue,
     &AirBridgeConfig::aerivue_enabled, &AirBridgeConfig::aerivue_auto_after_therapy,
     &AirBridgeConfig::aerivue_key, &AirBridgeConfig::aerivue_oximetry_source,
-    &AirBridgeConfig::aerivue_prefer_bin, start_aerivue, {120, 750}};
+    &AirBridgeConfig::aerivue_prefer_bin, start_aerivue, {120, 750}, {}};
+
+inline constexpr auto room_rules = [] {
+    CloudImport::Rules rules;
+    rules.files = CloudImport::Rules::Files::ResMed;
+    rules.identification_crc = false;
+    rules.join_noon = true;
+    rules.group_sessions = true;
+    rules.convert_csv = true;
+    rules.recordings = 1;
+    rules.oximetry_mib = 8;
+    return rules;
+}();
 
 inline TokenOwner breathing_room{};
 inline constexpr TokenProfile breathing_room_profile{
     Engine::BreathingRoom, Config::Section::BreathingRoom, breathing_room,
     &AirBridgeConfig::breathingroom_enabled, &AirBridgeConfig::breathingroom_auto_after_therapy,
     &AirBridgeConfig::breathingroom_token, &AirBridgeConfig::breathingroom_oximetry_source,
-    &AirBridgeConfig::breathingroom_prefer_bin, start_breathing_room, {}, true};
+    &AirBridgeConfig::breathingroom_prefer_bin, start_breathing_room, {}, room_rules, true};
 
 constexpr Registry registry{
     share_destination<smb_profile>(),
