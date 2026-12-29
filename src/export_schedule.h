@@ -287,8 +287,10 @@ struct MaintenanceStamp {
 // Let a changing set of recordings settle before selecting files again.
 inline constexpr uint32_t RecordingQuietMs = 3000;
 
+enum class RemoteAccess : uint8_t { None, Account, Directory, Write };
+
 enum class FailureKind : uint8_t {
-    Interrupted, Network, Allocation, Throttled, TlsMemory, Account, WriteDenied, Changed, Terminal,
+    Interrupted, Network, Allocation, Throttled, TlsMemory, Account, DirectoryDenied, WriteDenied, Changed, Terminal,
 };
 
 struct ExportFailure {
@@ -321,13 +323,12 @@ struct RetryPlan {
 
 struct Schedule {
     PostScope post;
-    FailureKind (*classify)(const char *error, bool login);
+    FailureKind (*classify)(const char *error, RemoteAccess operation);
     const RetryHooks *retry = nullptr;
     SourceWindow (*supplement)() = nullptr;
-    bool sync_confirms_readiness = false;
     const MaintenanceStamp *(*verification)() = nullptr;
 
-    ExportFailure failure(const char *error, bool login = false) const {
+    ExportFailure failure(const char *error, RemoteAccess operation = RemoteAccess::None) const {
         if (!strcmp(error, "operation_timeout") || !strcmp(error, "wifi_disconnected"))
             return {error, FailureKind::Network};
         if (!strcmp(error, "allocation_failed") || !strcmp(error, "upload_buffer_alloc"))
@@ -335,7 +336,7 @@ struct Schedule {
         if (!strcmp(error, "preempted") || !strcmp(error, "configuration_changed") ||
             !strcmp(error, "standby_required")) return {error, FailureKind::Interrupted};
         if (!strcmp(error, "source_changed")) return {error, FailureKind::Changed};
-        return {error, classify(error, login)};
+        return {error, classify(error, operation)};
     }
 
     ExportRetry *job() const { return retry ? retry->job() : nullptr; }
@@ -372,8 +373,22 @@ struct RetryDelay : RetryPlan {
 struct IdleBackfill {
     struct Access {
         bool credentials = false;
+        bool directory = false;
         bool write = false;
-        bool denied() const { return credentials || write; }
+        bool denied() const { return credentials || directory || write; }
+
+        void denied_by(FailureKind cause) {
+            if (cause == FailureKind::Account) credentials = true;
+            if (cause == FailureKind::DirectoryDenied) directory = true;
+            if (cause == FailureKind::WriteDenied) write = true;
+        }
+
+        void confirmed(RemoteAccess proof) {
+            if (proof == RemoteAccess::None) return;
+            credentials = false;
+            if (proof == RemoteAccess::Directory || proof == RemoteAccess::Write) directory = false;
+            if (proof == RemoteAccess::Write) write = false;
+        }
     } access;
     struct Check : RetryDelay {
         bool required = false;
@@ -421,13 +436,13 @@ struct IdleBackfill {
     }
 
     void deny(FailureKind cause) {
-        if (cause == FailureKind::Account) access.credentials = true;
-        if (cause == FailureKind::WriteDenied) access.write = true;
+        access.denied_by(cause);
         if (access.denied()) pending = true;
     }
 
     RetryPlan waiting(const Schedule &policy, uint32_t now) const {
         if (access.credentials) return {0, "credentials"};
+        if (access.directory) return {0, "directory_access"};
         if (access.write) return {0, "write_access"};
         if (const auto left = policy.server_wait(revision, now)) return {left, "Retry-After"};
         uint32_t left = UINT32_MAX;
@@ -442,10 +457,10 @@ struct IdleBackfill {
     }
 
     void checked(const Schedule &policy, const Request &request, bool success,
-                 bool online, ExportFailure failure, uint32_t now) {
+                 bool online, ExportFailure failure, uint32_t now, RemoteAccess proof) {
         if (revision != request.config_revision) return;
         if (success) {
-            access.credentials = false;
+            access.confirmed(proof);
             check = {};
             return;
         }
@@ -457,7 +472,16 @@ struct IdleBackfill {
     }
 
     void completed(const Schedule &policy, const Request &request, bool success,
-                   bool interrupted, ExportFailure failure, uint32_t now, bool wrote = false) {
+                   bool interrupted, ExportFailure failure, uint32_t now,
+                   RemoteAccess proof = RemoteAccess::None, bool automatic = true) {
+        if (revision != request.config_revision) return;
+        if (!interrupted) {
+            if (success) {
+                access.confirmed(proof);
+                if (proof != RemoteAccess::None && request.scope() != SyncScope::Range) check = {};
+            } else deny(failure.kind);
+        }
+        if (!automatic || access.denied()) return;
         const bool maintenance = request.kind == RequestKind::Maintenance;
         if (maintenance && !policy.verification) {
             if (!interrupted && revision == request.config_revision) {
@@ -469,24 +493,11 @@ struct IdleBackfill {
         if (!maintenance && request.action == Action::Reconcile) return;
         const bool full = !maintenance && request.action == Action::Sync && request.scope() == SyncScope::Full;
         const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
-        if (revision != request.config_revision) *this = {};
-        revision = request.config_revision;
         const bool supplement = request.scope() == SyncScope::Supplement;
         if (interrupted) {
             if (post) pending = true;
             if (supplement) retry_supplement = true;
             return;
-        }
-        if (!success) {
-            deny(failure.kind);
-            if (access.denied()) return;
-        } else if (policy.sync_confirms_readiness) {
-            if (full || wrote) {
-                access.credentials = false;
-                check = {};
-            }
-            if (wrote) access.write = false;
-            if (access.denied()) return;
         }
         if (!full && !post && !supplement) return;
         // A terminal failure ends this pass. A new inventory change can

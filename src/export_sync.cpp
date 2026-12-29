@@ -548,11 +548,11 @@ static bool run_check(TransferSlot &slot) {
         success = false;
         copy_text(error, sizeof(error), "preempted");
     } else {
-        const auto failure = success ? ExportFailure{} : engine.schedule.failure(error, run.authenticating);
+        const auto failure = success ? ExportFailure{} : engine.schedule.failure(error, run.attempted);
         auto &work = engine.work().backfill;
         const bool denied = work.access.denied();
         work.checked(engine.schedule, request, success,
-                     TaskCoordination::conditions().online, failure, millis());
+                     TaskCoordination::conditions().online, failure, millis(), run.confirmed);
         if (success && denied && !work.access.denied()) engine.set_state(State::Idle);
         engine.publish_retry();
     }
@@ -1237,12 +1237,12 @@ static void publish_run_outcome(const EngineAdapter &engine, T &status, const T 
 }
 
 static void record_backfill_outcome(const Request &request, bool success, bool interrupted,
-                                    ExportFailure failure, bool wrote) {
+                                    ExportFailure failure, RemoteAccess proof = RemoteAccess::None) {
     const auto &engine = *engine_adapter(request.engine);
     auto &work = engine.work().backfill;
     const auto settings = engine.settings();
-    if (!settings.automatic || !settings.enabled || settings.revision != request.config_revision) return;
-    work.completed(engine.schedule, request, success, interrupted, failure, millis(), wrote);
+    if (!settings.enabled || settings.revision != request.config_revision) return;
+    work.completed(engine.schedule, request, success, interrupted, failure, millis(), proof, settings.automatic);
     if (success || interrupted) return;
     if (work.access.denied())
         Log::logf(log_category(engine.id), LOG_WARN, "Backfill blocked: access denied\n");
@@ -1321,8 +1321,8 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     result = status;
     portEXIT_CRITICAL(&engine.published.owner.mux);
     const auto failure = success || retry ? ExportFailure{} :
-        engine.schedule.failure(result.last_error, context.authenticating);
-    record_backfill_outcome(request, success, run_interrupted(context), failure, result.files_uploaded != 0);
+        engine.schedule.failure(result.last_error, context.attempted);
+    record_backfill_outcome(request, success, run_interrupted(context), failure, context.confirmed);
     engine.publish_retry();
     const bool retry_pending = job && job->pending;
     if (!success && !run_interrupted(context) && result.state == State::Error &&
@@ -1966,7 +1966,7 @@ struct Dispatcher {
                 slot.cursor->release_transport();
                 slot.cursor.reset();
                 adapter.set_state(State::Idle);
-                record_backfill_outcome(request, false, true, {}, false);
+                record_backfill_outcome(request, false, true, {});
             }
             settle_request(request);
         }

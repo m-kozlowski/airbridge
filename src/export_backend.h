@@ -38,7 +38,7 @@ struct RunContext {
     uint32_t generation;
     BackgroundOperationControl operation;
     bool network_only;
-    bool authenticating = false;
+    RemoteAccess attempted = RemoteAccess::None, confirmed = RemoteAccess::None;
     uint32_t config_revision;
     Config::Section section;
     // Reservation expiry cannot undo cancellation already observed by I/O.
@@ -60,6 +60,11 @@ struct RunContext {
     History history;
     uint32_t selection_revision = 0;
     bool selecting = false, shared_catalog = false;
+
+    // Later lookups must not discard evidence of a verified upload.
+    void confirm(RemoteAccess proof) {
+        if (proof > confirmed) confirmed = proof;
+    }
 
     bool selection_changed() const {
         return selecting && selection_revision != Config::selection_revision(section);

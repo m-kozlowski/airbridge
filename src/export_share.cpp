@@ -29,11 +29,13 @@ constexpr size_t UPLOAD_BUFFER_FALLBACK = 4 * 1024;
 // Waiting keeps the client's outstanding command and its buffer, but
 // never the SD grant. The dispatcher owns the wait between client steps.
 template<class Issue>
-static StorageRemoteResult share_request(RunContext &run, Issue issue) {
+static StorageRemoteResult share_request(RunContext &run, StorageRemoteClient &client, Issue issue) {
     using Result = StorageRemoteResult;
     if (run.reply_ready) return Result::Ready;
     if (!run.off_card && !export_storage_access(&run, false)) return Result::Error;
     const auto result = issue();
+    if (result == Result::Error && run.attempted == RemoteAccess::None)
+        run.attempted = client.modifying() ? RemoteAccess::Write : RemoteAccess::Directory;
     if (run.network_only) run.off_card = result == Result::Waiting;
     if (result != Result::Waiting && !export_storage_access(&run, true))
         return run.awaiting_sd && result == Result::Ready ? Result::Waiting : Result::Error;
@@ -99,15 +101,16 @@ struct ShareConnection {
             phase = Phase::Resolve;
         }
         const bool resolve = phase == Phase::Resolve;
-        run.authenticating = !resolve;
-        const auto result = share_request(run, [&] {
+        run.attempted = resolve ? RemoteAccess::None : RemoteAccess::Account;
+        const auto result = share_request(run, client(), [&] {
             return resolve ? client().resolve_host(error, capacity) :
                 client().step_connect(error, capacity, &run.operation);
         });
         if (result == Result::Error) return Step::Failed;
         if (result == Result::Waiting) return Step::Next;
         run.operation.note_progress(millis());
-        run.authenticating = false;
+        run.attempted = RemoteAccess::None;
+        if (!resolve) run.confirm(RemoteAccess::Account);
         phase = resolve ? Phase::Connect : Phase::Ready;
         if (resolve) advance_export(run, 0, "connect");
         return Step::Next;
@@ -118,7 +121,7 @@ struct ShareConnection {
             phase = Phase::Disconnect;
             started = millis();
         }
-        const auto result = share_request(run, [&] { return client().step_disconnect(&run.operation); });
+        const auto result = share_request(run, client(), [&] { return client().step_disconnect(&run.operation); });
         if (result != StorageRemoteResult::Waiting) return Step::Done;
         if (run.awaiting_sd || uint32_t(millis() - started) < 2000) return Step::Next;
         client().abort_connection();
@@ -360,19 +363,21 @@ struct ShareFile {
         }
         if (phase == Phase::Stat || phase == Phase::Verify) {
             if (!run.reply_ready) stat = {};
-            const auto result = share_request(run, [&] { return client.step_stat(remote, stat, error, n, &run.operation); });
+            const auto result = share_request(run, client, [&] { return client.step_stat(remote, stat, error, n, &run.operation); });
             if (result == Result::Waiting) return Step::Next;
             if (result == Result::Error || !source.checkpoint(run, nullptr, changed, error, n)) return Step::Failed;
             if (changed) {
                 restart();
                 return Step::Next;
             }
+            run.confirm(RemoteAccess::Directory);
             const bool match = stat.exists && !stat.directory && stat.size == source.size;
             if (phase == Phase::Verify) {
                 if (!match) {
                     copy_text(error, n, "remote_verify_failed");
                     return Step::Failed;
                 }
+                run.confirm(RemoteAccess::Write);
                 note_uploaded(profile, source.offset);
                 if (root && !write_share_marker(root->directory, root->path, root->marker, sizeof(root->marker))) {
                     copy_text(error, n, "state_marker_write");
@@ -401,7 +406,7 @@ struct ShareFile {
             char *slash = strrchr(parent, '/');
             if (slash && slash != parent) {
                 *slash = 0;
-                const auto result = share_request(run, [&] {
+                const auto result = share_request(run, client, [&] {
                     return client.step_ensure_directory(parent, error, n, &run.operation);
                 });
                 if (result == Result::Waiting) return Step::Next;
@@ -418,7 +423,7 @@ struct ShareFile {
             return Step::Next;
         }
         if (phase == Phase::Open) {
-            const auto result = share_request(run, [&] { return client.step_open_writer(remote, error, n, &run.operation); });
+            const auto result = share_request(run, client, [&] { return client.step_open_writer(remote, error, n, &run.operation); });
             if (result == Result::Error) return Step::Failed;
             if (result == Result::Ready) phase = Phase::Write;
             return Step::Next;
@@ -437,7 +442,7 @@ struct ShareFile {
             }
             if (pending) {
                 if (!run.reply_ready) written = 0;
-                const auto result = share_request(run, [&] {
+                const auto result = share_request(run, client, [&] {
                     return client.step_write(buffer, pending, written, error, n, &run.operation);
                 });
                 if (result == Result::Waiting) return Step::Next;
@@ -456,7 +461,7 @@ struct ShareFile {
             publish = !changed && source.offset == source.size;
             phase = Phase::Close;
         }
-        const auto result = share_request(run, [&] {
+        const auto result = share_request(run, client, [&] {
             return client.step_close_writer(publish, error, n, &run.operation);
         });
         if (result == Result::Error) return Step::Failed;
@@ -971,11 +976,13 @@ struct ShareCheck final : ConnectionCheck {
         if (connection.phase != ShareConnection::Phase::Ready)
             return connection.connect(config, run, error, sizeof(error));
         const bool startup = run.request->kind == RequestKind::Startup;
-        const auto result = share_request(run, [&] {
+        const auto result = share_request(run, connection.client(), [&] {
             return connection.client().step_check(startup, error, sizeof(error), &run.operation);
         });
         if (result == StorageRemoteResult::Waiting) return Step::Next;
         if (result == StorageRemoteResult::Error) return Step::Failed;
+        // A probe never replaces the missing recording write.
+        run.confirm(RemoteAccess::Directory);
         checked = true;
         return Step::Next;
     }
@@ -985,9 +992,12 @@ ConnectionCheck *check_share(const ShareProfile &profile, RunContext &run) {
     return new (std::nothrow) ShareCheck(profile, run);
 }
 
-FailureKind share_failure(const char *error, bool login) {
-    if (!strcmp(error, "smb_access_denied") || !strcmp(error, "nfs_access_denied"))
-        return login ? FailureKind::Account : FailureKind::WriteDenied;
+FailureKind share_failure(const char *error, RemoteAccess operation) {
+    if (!strcmp(error, "smb_access_denied") || !strcmp(error, "nfs_access_denied")) {
+        if (operation == RemoteAccess::Write) return FailureKind::WriteDenied;
+        if (operation == RemoteAccess::Directory) return FailureKind::DirectoryDenied;
+        return FailureKind::Account;
+    }
     for (const auto *allocation : {"request_alloc_failed", "smb_context_alloc", "smb_operation_alloc",
                                    "nfs_auth_alloc", "nfs_context_alloc", "nfs_session_alloc", "rpc_alloc"})
         if (!strcmp(error, allocation)) return FailureKind::Allocation;

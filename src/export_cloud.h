@@ -166,11 +166,11 @@ struct ImportFailure {
     const char *day = "";
     const char *import_id = "";
     const char *request = "";
-    bool login = false;
+    RemoteAccess operation = RemoteAccess::None;
     uint32_t recheck_ms = 0;
 };
 
-FailureKind import_failure(const char *error, bool login);
+FailureKind import_failure(const char *error, RemoteAccess operation);
 bool reset_import_retry(ImportState &state, uint32_t revision);
 void fail_import(Engine id, ImportState &state, const ImportFailure &failure);
 void log_import_retry(Engine id, RequestKind kind, const ImportRetry &retry);

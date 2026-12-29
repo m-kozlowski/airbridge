@@ -41,7 +41,7 @@ bool reset_import_retry(ImportState &state, uint32_t revision) {
     return changed;
 }
 
-FailureKind import_failure(const char *error, bool) {
+FailureKind import_failure(const char *error, RemoteAccess) {
     if (!strcmp(error, "tls_heap_guard")) return FailureKind::TlsMemory;
     if (!strcmp(error, "http_429")) return FailureKind::Throttled;
     if (!strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
@@ -62,7 +62,7 @@ FailureKind import_failure(const char *error, bool) {
 void fail_import(Engine id, ImportState &state, const ImportFailure &failure) {
     const auto &engine = *engine_adapter(id);
     auto &retry = state.retry;
-    const auto result = engine.schedule.failure(failure.error, failure.login);
+    const auto result = engine.schedule.failure(failure.error, failure.operation);
     const auto *error = result.error;
     const auto server = engine.schedule.server_wait(retry.config_revision, millis());
     state.backfill.deny(result.kind);

@@ -79,8 +79,8 @@ static bool oauth_request(const char *request) {
     return !strcmp(request, "POST /oauth/token");
 }
 
-FailureKind sleephq_failure(const char *error, bool login) {
-    if (login && !strcmp(error, "http_400")) return FailureKind::Account;
+FailureKind sleephq_failure(const char *error, RemoteAccess operation) {
+    if (operation == RemoteAccess::Account && !strcmp(error, "http_400")) return FailureKind::Account;
     static const char *const terminal[] = {
         "day_not_found", "invalid_day_or_config", "invalid_filename", "import_team_changed",
         "inflight_invalid", "oximetry_journal_invalid", "oximetry_device_invalid", "oximetry_device_missing",
@@ -88,7 +88,7 @@ FailureKind sleephq_failure(const char *error, bool login) {
     };
     for (const char *name : terminal)
         if (!strcmp(error, name)) return FailureKind::Terminal;
-    return import_failure(error, login);
+    return import_failure(error, operation);
 }
 
 void restore_sleephq_repair(const SleepHqProfile &profile) {
@@ -115,7 +115,7 @@ static void sleephq_failed(const SleepHqProfile &profile, const char *error, con
     snprintf(number, sizeof(number), "%lu", (unsigned long)progress.import_id);
     ImportFailure failure{error, &progress, progress.current_day, number, request};
     // A terminal result for one file must not block other recordings.
-    failure.login = oauth_request(request);
+    if (oauth_request(request)) failure.operation = RemoteAccess::Account;
     fail_import(profile.id, *profile.state, failure);
 }
 
@@ -413,6 +413,7 @@ struct SleepHqTransfer final : TransferSteps {
     }
 
     bool finish(bool success) override {
+        if (sync.access_confirmed()) run.confirm(RemoteAccess::Account);
         auto &status = profile.state->status;
         const auto &engine = *engine_adapter(request.engine);
         const bool pending_dates = failed.count || invalid.count || processing_pending || oximetry.count;
@@ -564,10 +565,11 @@ struct SleepHqCheck final : ConnectionCheck {
             return Step::Failed;
         bool done;
         if (!account.step(config, run.operation, error, sizeof(error), done)) {
-            run.authenticating = oauth_request(account.client.last_request());
+            if (oauth_request(account.client.last_request())) run.attempted = RemoteAccess::Account;
             profile.state.retry_after(run.config_revision, account.client.retry_after_ms());
             return Step::Failed;
         }
+        if (done) run.confirm(RemoteAccess::Account);
         return done ? Step::Done : Step::Next;
     }
 };

@@ -6687,6 +6687,7 @@ function syncCardStatus(id, state, fresh, requestError) {
     return result('sync.configureFirst');
   if (state.state === 'unsupported') return result('sync.state.unsupported');
   if (state.retry_reason === 'credentials') return result('sync.checkCredentials', 'error');
+  if (state.retry_reason === 'directory_access') return result('sync.checkDirectory', 'error');
   if (state.retry_reason === 'write_access') return result('sync.checkWriteAccess', 'error');
   if (state.retry_pending) {
     if (state.retry_reason === 'tls_heap') return result('sync.waitingMemory');

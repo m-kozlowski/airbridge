@@ -25,6 +25,7 @@ bool SleepHqClient::configure(const SleepHqConfig &config) {
     device_page_ = 1;
     next_step_ = refreshed_ = false;
     access_token_.clear();
+    access_confirmed_ = false;
     return configured();
 }
 
@@ -67,6 +68,7 @@ bool SleepHqClient::authorized(const BackgroundOperationControl *operation,
         return defer();
     }
     refreshed_ = false;
+    if (ok) access_confirmed_ = true;
     return ok;
 }
 

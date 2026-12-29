@@ -43,6 +43,10 @@ private:
 // completion or abort. A successful close publishes the whole file.
 class StorageRemoteClient {
 public:
+    // A check or ensure-directory may issue either a lookup or a write.
+    // Report the sub-operation even after the failed request is released.
+    bool modifying() const { return modifying_; }
+
     virtual ~StorageRemoteClient() = default;
     virtual StorageRemoteResult resolve_host(char *error, size_t size) = 0;
     virtual StorageRemoteResult step_connect(char *error, size_t size,
@@ -68,6 +72,7 @@ public:
                                                   const BackgroundOperationControl *control) = 0;
 
 protected:
+    bool modifying_ = false;
     StorageRemoteHost resolver_;
     char base_path_[AC_STORAGE_REMOTE_BASE_MAX] = {};
 };

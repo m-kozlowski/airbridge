@@ -1315,6 +1315,7 @@
   "sync.retryAt": "Ponowienie o {time}",
   "sync.waitingMemory": "Oczekiwanie na pamięć TLS",
   "sync.checkCredentials": "Sprawdź dane logowania",
+  "sync.checkDirectory": "Sprawdź dostęp do katalogu",
   "sync.checkWriteAccess": "Sprawdź prawo zapisu",
   "sync.waitingRetry": "Oczekiwanie na ponowienie próby",
   "sync.waitingStandby": "Oczekiwanie na tryb czuwania AirSense",

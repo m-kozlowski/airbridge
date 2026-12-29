@@ -243,7 +243,11 @@ struct TokenTransfer : TransferSteps {
         bool resumed;
         const bool ok = with_network(progress, run.operation, operation, kind == Exchange::Lookup, resumed);
         progress.needs_receipt = false;
-        if (ok) return Step::Done;
+        if (ok) {
+            // A handled HTTP refusal also completes a protocol step.
+            if (api().access_confirmed()) run.confirm(RemoteAccess::Account);
+            return Step::Done;
+        }
         if (api().upload_active()) return Step::Next;
         backoff();
         lost_reply = api().dropped();

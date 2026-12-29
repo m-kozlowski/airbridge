@@ -79,7 +79,7 @@ constexpr auto share_destination() {
             return run_logged(slot, [](TransferSlot &s) { return start_share(profile, s); }, profile.state->status);
         },
         {PostScope::SessionAndStr, share_failure, nullptr, share_recordings,
-         true, []() -> const MaintenanceStamp * { return &profile.state->verification; }}}};
+         []() -> const MaintenanceStamp * { return &profile.state->verification; }}}};
 }
 
 template<const SleepHqProfile &profile>

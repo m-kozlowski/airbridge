@@ -28,6 +28,12 @@ struct Step {
     char *error;
     size_t size;
     const BackgroundOperationControl *control;
+    bool &modifying;
+
+    Step write() const {
+        modifying = true;
+        return *this;
+    }
 
     Result fail(const char *reason) const {
         copy_cstr(error, size, reason);
@@ -226,6 +232,7 @@ void StorageNfsClient::Session::receive(const FSINFO3res &res) {
 }
 
 Result StorageNfsClient::Session::connect(const char *address, Step step) {
+    step.modifying = false;
     if (step.stopped()) return Result::Error;
 
     if (!rpc) {
@@ -300,6 +307,7 @@ void StorageNfsClient::Session::receive(const GETATTR3res &res) {
 }
 
 Result StorageNfsClient::Session::lookup(char *name, Step step) {
+    step.modifying = false;
     if (need_attributes) {
         GETATTR3args args{found.view()};
         const auto result = request<GETATTR3res>(step, "getattr", rpc_nfs3_getattr_task, &args);
@@ -337,7 +345,7 @@ Result StorageNfsClient::Session::directory(std::string_view path, bool create, 
         args.where = {parent.view(), name};
         args.attributes.mode = {1, {0755}};
 
-        const auto result = request<MKDIR3res>(step, "mkdir", rpc_nfs3_mkdir_task,
+        const auto result = request<MKDIR3res>(step.write(), "mkdir", rpc_nfs3_mkdir_task,
                                                &args, NFS3ERR_EXIST);
         if (result != Result::Ready) return result;
         dir_phase = Directory::Verify;
@@ -387,7 +395,7 @@ void StorageNfsClient::Session::receive(const CREATE3res &res) {
 
 Result StorageNfsClient::Session::remove(Step step) {
     REMOVE3args args{{parent.view(), temporary}};
-    return request<REMOVE3res>(step, "remove", rpc_nfs3_remove_task, &args, NFS3ERR_NOENT);
+    return request<REMOVE3res>(step.write(), "remove", rpc_nfs3_remove_task, &args, NFS3ERR_NOENT);
 }
 
 Result StorageNfsClient::Session::open(Step step, bool test) {
@@ -439,7 +447,7 @@ Result StorageNfsClient::Session::open(Step step, bool test) {
         args.how.createhow3_u.g_obj_attributes.mode = {1, {0644}};
 
         const bool recover = writer == Writer::Create;
-        const auto result = request<CREATE3res>(step, "create", rpc_nfs3_create_task,
+        const auto result = request<CREATE3res>(step.write(), "create", rpc_nfs3_create_task,
                                                 &args, recover ? NFS3ERR_EXIST : NFS3_OK);
         if (result != Result::Ready) return result;
         if (status == NFS3ERR_EXIST) {
@@ -504,7 +512,7 @@ Result StorageNfsClient::resolve_host(char *error, size_t size) {
 
 Result StorageNfsClient::step_connect(char *error, size_t size,
                                       const BackgroundOperationControl *control) {
-    return session_->connect(resolver_.address(), {error, size, control});
+    return session_->connect(resolver_.address(), {error, size, control, modifying_});
 }
 
 Result StorageNfsClient::step_disconnect(const BackgroundOperationControl *control) {
@@ -542,7 +550,7 @@ void StorageNfsClient::abort_connection() {
 Result StorageNfsClient::step_stat(const char *path, StorageRemoteStat &stat,
                                    char *error, size_t size,
                                    const BackgroundOperationControl *control) {
-    const Step step{error, size, control};
+    const Step step{error, size, control, modifying_};
     auto &s = *session_;
     stat = {};
 
@@ -560,13 +568,13 @@ Result StorageNfsClient::step_stat(const char *path, StorageRemoteStat &stat,
 
 Result StorageNfsClient::step_ensure_directory(const char *path, char *error, size_t size,
                                                const BackgroundOperationControl *control) {
-    return session_->directory(path, true, {error, size, control});
+    return session_->directory(path, true, {error, size, control, modifying_});
 }
 
 Result StorageNfsClient::step_open_writer(const char *path, char *error, size_t size,
                                           const BackgroundOperationControl *control) {
     auto &s = *session_;
-    const Step step{error, size, control};
+    const Step step{error, size, control, modifying_};
     const auto dir = s.select_file(path, true, step);
     if (dir != Result::Ready) return dir;
 
@@ -576,7 +584,7 @@ Result StorageNfsClient::step_open_writer(const char *path, char *error, size_t 
 Result StorageNfsClient::step_write(const uint8_t *data, size_t length, size_t &written,
                                     char *error, size_t size,
                                     const BackgroundOperationControl *control) {
-    const Step step{error, size, control};
+    const Step step{error, size, control, modifying_};
     auto &s = *session_;
     written = 0;
     if (s.writer != Session::Writer::Writing) return step.fail("writer_not_open");
@@ -590,7 +598,7 @@ Result StorageNfsClient::step_write(const uint8_t *data, size_t length, size_t &
     args.stable = UNSTABLE;
     args.data = {s.requested, reinterpret_cast<char *>(const_cast<uint8_t *>(data + s.chunk_sent))};
 
-    const auto result = s.request<WRITE3res>(step, "write", rpc_nfs3_write_task, &args);
+    const auto result = s.request<WRITE3res>(step.write(), "write", rpc_nfs3_write_task, &args);
     if (result != Result::Ready) return result;
     if (s.chunk_sent < length) return Result::Waiting;
 
@@ -602,7 +610,7 @@ Result StorageNfsClient::step_write(const uint8_t *data, size_t length, size_t &
 Result StorageNfsClient::step_close_writer(bool publish, char *error, size_t size,
                                            const BackgroundOperationControl *control) {
     auto &s = *session_;
-    const Step step{error, size, control};
+    const Step step{error, size, control, modifying_};
     if (s.writer == Session::Writer::Writing) {
         // An SD revision can invalidate the file between two blocks.
         if (!publish) {
@@ -613,7 +621,7 @@ Result StorageNfsClient::step_close_writer(bool publish, char *error, size_t siz
         if (s.chunk_sent) return step.fail("nfs_incomplete_write");
         if (s.offset) {
             COMMIT3args args{s.file.view(), 0, 0};
-            const auto result = s.request<COMMIT3res>(step, "commit", rpc_nfs3_commit_task, &args);
+            const auto result = s.request<COMMIT3res>(step.write(), "commit", rpc_nfs3_commit_task, &args);
             if (result != Result::Ready) return result;
         }
         s.writer = Session::Writer::Rename;
@@ -622,7 +630,7 @@ Result StorageNfsClient::step_close_writer(bool publish, char *error, size_t siz
     if (s.writer != Session::Writer::Rename) return step.fail("writer_not_open");
 
     RENAME3args args{{s.parent.view(), s.temporary}, {s.parent.view(), s.destination}};
-    const auto result = s.request<RENAME3res>(step, "rename", rpc_nfs3_rename_task, &args);
+    const auto result = s.request<RENAME3res>(step.write(), "rename", rpc_nfs3_rename_task, &args);
     if (result == Result::Ready) s.writer = Session::Writer::Create;
     return result;
 }
@@ -630,7 +638,7 @@ Result StorageNfsClient::step_close_writer(bool publish, char *error, size_t siz
 Result StorageNfsClient::step_check(bool create_directory, char *error, size_t size,
                                       const BackgroundOperationControl *control) {
     auto &s = *session_;
-    const Step step{error, size, control};
+    const Step step{error, size, control, modifying_};
     const auto dir = s.directory(base_path_, create_directory, step);
     if (dir != Result::Ready) return dir;
     if (s.missing_parent) return step.fail("nfs_directory_missing");

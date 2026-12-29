@@ -391,6 +391,8 @@ bool StorageSmbClient::begin_operation(OperationKind kind,
     }
 
     operation_kind_ = kind;
+    modifying_ = kind != OperationKind::Connect && kind != OperationKind::Disconnect &&
+                 kind != OperationKind::Stat;
     operation_->started_ms = millis();
     return true;
 }

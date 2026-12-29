@@ -42,7 +42,7 @@ void verified(const TokenProfile &profile, const aircannect::ExportAccount &acco
 
 void record_backoff(const TokenProfile &profile, aircannect::CloudImportClient &client, uint32_t revision) {
     profile.state.retry_after(revision, client.retry_after_ms());
-    if (import_failure(client.last_error(), false) == FailureKind::Account)
+    if (import_failure(client.last_error(), RemoteAccess::None) == FailureKind::Account)
         profile.state->verified = false;
 }
 
@@ -95,6 +95,7 @@ Step TokenCheck::check(aircannect::CloudImportClient &client) {
         return Step::Failed;
     }
     if (run_aborted(&run)) return Step::Failed;
+    run.confirm(RemoteAccess::Account);
     verified(profile, account, run.config_revision);
     profile.state->premium(0, false);
     return Step::Done;

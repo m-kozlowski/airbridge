@@ -43,6 +43,7 @@ public:
         next_step_ = false;
         return next;
     }
+    bool access_confirmed() const { return access_confirmed_; }
     bool has_transport() const { return http_.has_transport(); }
     bool upload_active() const { return http_.upload_active(); }
     void disconnect() { http_.disconnect(); }
@@ -133,7 +134,7 @@ private:
     ExportHttpClient http_{"sleephq.com", ExportSync::Engine::SleepHq};
     SleepHqConfig config_;
     LargeTextBuffer access_token_;
-    bool next_step_ = false, refreshed_ = false;
+    bool next_step_ = false, refreshed_ = false, access_confirmed_ = false;
     uint32_t oximetry_device_id_ = 0, device_page_ = 1;
 };
 
