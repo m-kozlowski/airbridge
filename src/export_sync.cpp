@@ -205,7 +205,7 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
         selected.history = coordinator.history;
         if (!selected.history.available()) return false;
     }
-    return engine.work().backfill.allows(engine.schedule, selected.kind, selected.config_revision);
+    return engine.work().backfill.allows(engine.schedule, selected.kind, selected.config_revision, millis());
 }
 
 static void check_waiting_exports(const TaskCoordination::Conditions &conditions) {
@@ -478,7 +478,7 @@ bool export_storage_access(void *context, bool acquire) {
 void EngineAdapter::publish_retry() const {
     const auto plan = work().backfill.waiting(schedule, millis());
     const auto epoch = plan.delay_ms ? time(nullptr) : 0;
-    const bool queued = !*plan.source && schedule.retry_pending();
+    const bool queued = plan.ready() && schedule.retry_pending();
     const auto *reason = queued ? "queued" : plan.source;
     const auto due = WiFiSetup::plausible_epoch(epoch) ? uint32_t(epoch) + (plan.delay_ms + 999) / 1000 : 0;
     const bool pending = plan.delay_ms != 0 || queued;
@@ -590,9 +590,7 @@ static bool source_ready(const EngineAdapter &engine, RequestKind kind, const Se
     auto &work = engine.work().backfill;
     const auto settings = engine.settings();
     if ((destination_keys[size_t(engine.id)].catalog && !coordinator.history.available()) ||
-        !settings.scheduled() || !work.ready(settings.revision) ||
-        !work.allows(engine.schedule, kind, settings.revision) ||
-        !work.transfer.due(millis(), wait_ms)) return false;
+        !settings.scheduled() || !work.allows(engine.schedule, kind, settings.revision, millis(), &wait_ms)) return false;
     if (work.recount || ((recount || kind == RequestKind::Supplement) && supplement_changed(engine, work.inventory))) {
         if (recount) {
             if (choice.active || choice.ready) work.recount = true;
@@ -1510,7 +1508,12 @@ static void refresh_retries(uint32_t *wait_ms = nullptr) {
         auto &progress = engine.work().diagnostics->progress;
         if (!progress.active) continue;
         const uint32_t now = millis();
-        const bool backoff = int32_t(job.due_ms - now) > 0 || !engine.schedule.server_ready(revision, now);
+        const auto due = engine.work().backfill.waiting(engine.schedule, now);
+        if (due.needs_change()) {
+            engine.work().end_diagnostics();
+            continue;
+        }
+        const bool backoff = due.delay_ms != 0;
         const char *wait = TaskCoordination::conditions().wait(network_only, nullptr, backoff);
         note_export_progress(progress, progress.phase, wait ? wait : "queued", wait != nullptr);
     }
@@ -1521,20 +1524,17 @@ static bool take_retry(Request &request, uint32_t &wait_ms,
     for (size_t index = choice.begin_index(); index < choice.end_index(); ++index) {
         const auto &engine = engines[index];
         const auto *retained = engine.schedule.job();
-        if (!retained || !retained->pending || engine.work().backfill.access.denied()) continue;
+        if (!retained || !retained->pending) continue;
         const auto &retry = *engine.schedule.retry;
         const auto &job = *retained;
         if (job.recent && !coordinator.history.available()) continue;
         const auto *rule = engine.operations.find(job.action, RequestKind::Retry);
         if (!choice.accepts(rule, engine.id, job.recent)) continue;
-        const auto remaining = int32_t(job.due_ms - millis());
-        if (remaining > 0) {
-            wait_ms = std::min(wait_ms, uint32_t(remaining));
-            continue;
-        }
+        const auto now = millis();
+        if (!engine.work().backfill.allows(engine.schedule, rule->reason, job.config_revision, now, &wait_ms)) continue;
         if ((!rule->network_only && job.mount != SdStorage::mount_revision()) ||
             occupied(engine) ||
-            !coordinator.can_start(*rule, engine.schedule, job.config_revision, choice.state, millis(), &wait_ms))
+            !coordinator.can_start(*rule, engine.schedule, job.config_revision, choice.state, now, &wait_ms))
             continue;
         const auto settings = engine.settings();
         if (!settings.enabled || settings.revision != job.config_revision) continue;
@@ -1555,7 +1555,6 @@ static bool take_retry(Request &request, uint32_t &wait_ms,
         request.config_revision = job.config_revision;
         request.generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         request.queued_ms = millis();
-        engine.set_state(State::Pending, nullptr, &request);
         return true;
     }
     return false;
@@ -1759,8 +1758,7 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms,
         if (!work.check.required) continue;
         const auto *rule = engine.operations.find(Action::Check, RequestKind::Startup);
         if (!choice.accepts(rule, engine.id) || work.revision != Config::revision(engine.section)) continue;
-        if (!work.allows(engine.schedule, RequestKind::Startup, work.revision) ||
-            !work.check.due(millis(), wait_ms)) continue;
+        if (!work.allows(engine.schedule, rule->reason, work.revision, millis(), &wait_ms)) continue;
         const auto generation = __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE);
         if (!coordinator.can_start(*rule, engine.schedule, work.revision, choice.state, millis(), &wait_ms)) continue;
         // Serialize the pending check with request_manual for this destination.
@@ -1803,7 +1801,7 @@ static bool defer_startup_inventory(const TaskCoordination::Activity &tasks, uin
 static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPlan plan = InventoryPlan(),
                                const Selection &choice = Selection(), bool *settling = nullptr,
                                bool *recount = nullptr) {
-    if (!recount && !coordinator.has_backfill(engines)) return false;
+    if (!recount && !coordinator.has_backfill(engines, millis())) return false;
     const auto &state = choice.state;
     const uint32_t now = millis();
     bool eligible = false;
@@ -1875,8 +1873,8 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
         work.maintenance_idle = false;
         if (!rule || !coordinator.can_start(*rule, engine.schedule, work.revision, state, now, &wait_ms)) continue;
         const auto cfg = engine.settings();
-        if (work.counting() || work.pending || !cfg.scheduled() || !work.ready(cfg.revision) || occupied(engine) ||
-            !work.allows(engine.schedule, rule->reason, cfg.revision)) continue;
+        if (work.counting() || work.pending || !cfg.scheduled() || occupied(engine) ||
+            !work.allows(engine.schedule, rule->reason, cfg.revision, now, &wait_ms)) continue;
         if (engine.schedule.verification) {
             const auto *stamp = engine.schedule.verification();
             if (!stamp->current(cfg.revision, coordinator.mount) ||

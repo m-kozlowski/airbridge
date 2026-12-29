@@ -309,6 +309,9 @@ struct RetryPlan {
     uint32_t delay_ms = 0;
     const char *source = "none";
 
+    bool ready() const { return !delay_ms && !*source; }
+    bool needs_change() const { return !delay_ms && !ready(); }
+
     static RetryPlan decide(ExportFailure failure, uint8_t &attempt, uint32_t server,
                             uint32_t recheck_ms = 0) {
         switch (failure.kind) {
@@ -375,11 +378,9 @@ struct RetryDelay : RetryPlan {
         since_ms = now;
     }
 
-    bool due(uint32_t now, uint32_t &wait_ms) const {
+    RetryPlan remaining(uint32_t now) const {
         const uint32_t elapsed = now - since_ms;
-        if (elapsed >= delay_ms) return true;
-        wait_ms = std::min(wait_ms, delay_ms - elapsed);
-        return false;
+        return elapsed < delay_ms ? RetryPlan{delay_ms - elapsed, source} : RetryPlan{0, ""};
     }
 };
 
@@ -390,7 +391,13 @@ struct IdleBackfill {
         bool credentials = false;
         bool directory = false;
         bool write = false;
-        bool denied() const { return credentials || directory || write; }
+        const char *reason() const {
+            if (credentials) return "credentials";
+            if (directory) return "directory_access";
+            if (write) return "write_access";
+            return nullptr;
+        }
+        bool denied() const { return reason() != nullptr; }
 
         void denied_by(FailureKind cause) {
             if (cause == FailureKind::Account) credentials = true;
@@ -449,20 +456,38 @@ struct IdleBackfill {
         new_inputs = true;
     }
 
-    bool ready(uint32_t config) const {
-        return revision == config && !check.required && !access.denied();
+    // A nonempty reason without a deadline needs an owner notification.
+    // The recorder and explicit requests can precede a pending check.
+    RetryPlan hold(const Schedule &policy, RequestKind kind, uint32_t config, uint32_t now) const {
+        if (kind == RequestKind::Manual) return {0, ""};
+        // A queued recording or retained job carries its own profile.
+        // An older profile cannot veto it while the worker switches.
+        if (revision == config) {
+            if (const auto *reason = access.reason()) return {0, reason};
+            if (check.terminal) return {0, "check_failed"};
+        }
+        if (kind == RequestKind::PostTherapy) return {0, ""};
+
+        const auto *job = policy.job();
+        if (job && job->pending && job->config_revision == config) {
+            if (kind != RequestKind::Retry) return {0, "retry_backoff"};
+            const auto left = int32_t(job->due_ms - now);
+            if (left > 0) return {uint32_t(left), job->delay_source ? job->delay_source : "backoff"};
+        }
+        if (kind == RequestKind::Retry) return {0, ""};
+        if (revision != config) return {0, "configuration_changed"};
+        if (kind == RequestKind::Startup) return check.remaining(now);
+        if (check.required) return {0, "check_pending"};
+        if (kind == RequestKind::Maintenance) return {0, ""};
+        if (stopped) return {0, "stopped"};
+        return transfer.remaining(now);
     }
 
-    bool allows(const Schedule &policy, RequestKind kind, uint32_t config) const {
-        if (kind == RequestKind::Manual) return true;
-        if (revision == config && (access.denied() || check.terminal)) return false;
-        if (kind == RequestKind::Retry) return true;
-        if (stopped && (kind == RequestKind::IdleBackfill || kind == RequestKind::Supplement)) return false;
-        const auto *job = policy.job();
-        if (!job || job->config_revision != config) return true;
-        // A new recording supersedes a transient retry. Permanent failures
-        // need operator intervention or a change of destination.
-        return !job->pending || kind == RequestKind::PostTherapy;
+    bool allows(const Schedule &policy, RequestKind kind, uint32_t config, uint32_t now,
+                uint32_t *wait_ms = nullptr) const {
+        const auto plan = hold(policy, kind, config, now);
+        if (wait_ms && plan.delay_ms) *wait_ms = std::min(*wait_ms, plan.delay_ms);
+        return plan.ready();
     }
 
     void deny(FailureKind cause) {
@@ -471,19 +496,12 @@ struct IdleBackfill {
     }
 
     RetryPlan waiting(const Schedule &policy, uint32_t now) const {
-        if (access.credentials) return {0, "credentials"};
-        if (access.directory) return {0, "directory_access"};
-        if (access.write) return {0, "write_access"};
+        const auto kind = policy.retry_pending() ? RequestKind::Retry :
+            check.required ? RequestKind::Startup : RequestKind::IdleBackfill;
+        const auto plan = hold(policy, kind, revision, now);
+        if (plan.needs_change()) return plan;
         if (const auto left = policy.server_wait(revision, now)) return {left, "Retry-After"};
-        uint32_t left = UINT32_MAX;
-        if (check.required && !check.due(now, left)) return {left, check.source};
-        const auto *job = policy.job();
-        if (job && job->pending && job->config_revision == revision) {
-            const int32_t remaining = int32_t(job->due_ms - now);
-            if (remaining > 0) return {uint32_t(remaining), job->delay_source ? job->delay_source : "backoff"};
-        }
-        if ((pending || retry_supplement) && !transfer.due(now, left)) return {left, transfer.source};
-        return {0, ""};
+        return plan;
     }
 
     void checked(const Schedule &policy, const Request &request, bool success,
@@ -692,12 +710,13 @@ struct Coordinator {
     }
 
     template<class Destinations>
-    bool has_backfill(const Destinations &destinations) const {
+    bool has_backfill(const Destinations &destinations, uint32_t now) const {
         for (const auto &engine : destinations) {
             if (!engine.published.runtime()) continue;
             const auto &work = engine.work().backfill;
-            if (work.pending && !work.counting() && work.ready(work.revision) &&
-                work.allows(engine.schedule, RequestKind::IdleBackfill, work.revision))
+            // Count quiet time while a transfer is backing off.
+            if (work.pending && !work.counting() &&
+                !work.hold(engine.schedule, RequestKind::IdleBackfill, work.revision, now).needs_change())
                 return true;
         }
         return false;
