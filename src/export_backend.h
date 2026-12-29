@@ -61,6 +61,7 @@ struct RunContext {
     LocalBudget budget{};
     History history;
     uint32_t selection_revision = 0;
+    uint32_t source_revision = 0, session_files_revision = 0;
     bool selecting = false, shared_catalog = false;
 
     Step storage_error(char *out, size_t capacity, const char *code, const char *path = nullptr) {

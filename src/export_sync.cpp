@@ -752,6 +752,8 @@ Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::St
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
     if (!current.ready || current.generation != catalog.generation ||
+        run.source_revision != EdfCatalog::Sources::revision() ||
+        run.session_files_revision != SdStorage::files_revision(SdStorage::FileScope::SessionFiles) ||
         SdStorage::files_revision(SdStorage::FileScope::Export) != files_revision || run_interrupted(run)) return {};
 
     Backlog completed = {};
@@ -761,8 +763,8 @@ Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::St
     completed.selection_revision = run.selection_revision;
     completed.catalog_generation = catalog.generation;
     completed.files_revision = files_revision;
-    completed.source_revision = EdfCatalog::Sources::revision();
-    completed.session_files_revision = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
+    completed.source_revision = run.source_revision;
+    completed.session_files_revision = run.session_files_revision;
 
     // A full sync may verify an earlier failed marker read without rewriting it.
     // Keep invalid rows invalid until the next count checks their sources.
@@ -1276,6 +1278,11 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
     if (!settings.enabled || settings.revision != request.config_revision) return;
     const auto plan = work.completed(engine.schedule, request, success, interrupted, failure,
                                      millis(), proof, settings.automatic, recheck_ms);
+    // Apply the finishing transfer's receipts before selecting a later batch.
+    if (success && request.action == Action::Sync && request.covers_history() && work.pending) {
+        request_target_count(engine.id);
+        work.recount = true;
+    }
     if (success || interrupted) return;
     const auto category = log_category(engine.id);
     const auto *error = failure.error;
@@ -1322,7 +1329,8 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     const auto *retry = engine.schedule.retry;
     if (request_aborted(request)) return RunResult::Finished;
     if (!slot.cursor) {
-        if (destination_keys[size_t(request.engine)].catalog && request.scope() != SyncScope::Supplement &&
+        const bool uses_catalog = destination_keys[size_t(request.engine)].catalog;
+        if (uses_catalog && request.scope() != SyncScope::Supplement &&
             !EdfRecorder::identification_ready()) {
             request_target_count(request.engine);
             if (request.scope() == SyncScope::Recording || request.action == Action::Reconcile ||
@@ -1332,18 +1340,22 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
             }
             slot.request.recordings_deferred = true;
         }
-        // A post-therapy request can beat the first inventory. Record its
-        // actual inputs now so that counting its receipts cannot restart it.
-        auto &work = engine.work().backfill;
+        if (uses_catalog) {
+            context.source_revision = EdfCatalog::Sources::revision();
+            context.session_files_revision = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
+        }
         if (request.action == Action::Sync) {
+            // A post-therapy request can beat the first inventory. Record its
+            // actual inputs now so that counting its receipts cannot restart it.
+            auto &work = engine.work().backfill;
             refresh_supplement(engine);
-            if (destination_keys[size_t(engine.id)].catalog) {
+            if (uses_catalog && request.scope() != SyncScope::Supplement) {
                 EdfCatalog::Status catalog;
                 EdfCatalog::get_status(catalog);
                 work.observe_inputs(catalog.generation, SdStorage::files_revision(SdStorage::FileScope::Recording),
-                                    EdfCatalog::Sources::revision());
+                                    context.source_revision);
             }
-            work.new_inputs = false;
+            work.start_sync(request);
         }
         slot.started = millis();
         Log::logf(category, LOG_INFO, "Sync started reason=%s wait=%lums\n",

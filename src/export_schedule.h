@@ -443,6 +443,7 @@ struct IdleBackfill {
     uint32_t maintenance_since = 0;
     bool maintenance_idle = false;
     bool pending = false;
+    bool claimed = false;
     bool retry_supplement = false;
     bool maintained = false;
     Step inventory = Step::Done;
@@ -472,6 +473,16 @@ struct IdleBackfill {
         if (stopped) counted = false;
         stopped = false;
         new_inputs = true;
+    }
+
+    void start_sync(const Request &request) {
+        new_inputs = false;
+        if (!request.covers_history()) return;
+        // Consume only the work selected at start. While the server
+        // processes it, a newer count can queue a different revision.
+        claimed = pending;
+        pending = false;
+        counted = true;
     }
 
     // A nonempty reason without a deadline needs an owner notification.
@@ -544,8 +555,10 @@ struct IdleBackfill {
         const auto scope = request.scope();
         const bool post = scope == SyncScope::Recording;
         const bool supplement = scope == SyncScope::Supplement;
+        const bool restore = claimed;
+        claimed = false;
         if (interrupted) {
-            if (automatic && post) pending = true;
+            if (automatic && (post || restore)) pending = true;
             if (automatic && supplement) retry_supplement = true;
             return {};
         }
@@ -591,7 +604,7 @@ struct IdleBackfill {
             if (policy.supplement && request.window == policy.supplement())
                 retry_supplement = plan.delay_ms != 0;
         } else {
-            pending = post || plan.delay_ms || (!success && new_inputs);
+            if (post || plan.delay_ms) pending = true;
             if (!post && success) retry_supplement = false;
         }
         return plan;
