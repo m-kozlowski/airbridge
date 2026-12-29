@@ -20,19 +20,16 @@ struct DestinationKey {
     char prefix[4] = {};
     bool therapy_dates = false;
     LegacyReceipts legacy = LegacyReceipts::None;
-    // A share acknowledges an entire session at once. Importers can
-    // also have partially received files and unprocessed sessions.
-    bool whole_session = false;
     bool catalog = prefix[0] != 0;
     const char *log_tag = name;
 };
 
 inline constexpr DestinationKey destination_keys[] = {
-    {Engine::Smb, "SMB", "smb", false, LegacyReceipts::FileMarkers, true},
+    {Engine::Smb, "SMB", "smb", false, LegacyReceipts::FileMarkers},
     {Engine::SleepHq, "SLEEPHQ", "shq", true, LegacyReceipts::ImportJournals},
-    {Engine::Nfs, "NFS", "nfs", false, LegacyReceipts::None, true},
+    {Engine::Nfs, "NFS", "nfs"},
     {Engine::Aerivue, "AERIVUE", "aer"},
-    {Engine::BreathingRoom, "BREATHINGROOM", "brr", false, LegacyReceipts::None, false, true, "BR"},
+    {Engine::BreathingRoom, "BREATHINGROOM", "brr", false, LegacyReceipts::None, true, "BR"},
 };
 
 static_assert([] {
@@ -67,32 +64,12 @@ struct ReceiptColumns {
     uint8_t count = 0;
     uint8_t positions[unsigned(Engine::Count)]{};
 
-    struct Field { uint8_t word, shift, mask; };
-    Field fields[unsigned(Engine::Count)]{};
-    uint8_t words = 1;
-
     constexpr ReceiptColumns() {
-        unsigned shift = 3; // Unknown, or zero to five checksum sidecars.
-        for (const auto &key : destination_keys) {
-            if (!key.catalog) continue;
-            const unsigned bits = key.whole_session ? 2 : 3;
-            if (shift + bits > 16) {
-                ++words;
-                shift = 0;
-            }
-            const auto i = unsigned(key.id);
-            positions[i] = count++;
-            fields[i] = {uint8_t(words - 1), uint8_t(shift), uint8_t((1u << bits) - 1)};
-            shift += bits;
-        }
+        for (const auto &key : destination_keys)
+            if (key.catalog) positions[unsigned(key.id)] = count++;
     }
 
-    Field field(Engine id) const {
-        assert(id < Engine::Count && destination_keys[unsigned(id)].catalog);
-        return fields[unsigned(id)];
-    }
-
-    unsigned operator[](Engine id) const {
+    constexpr unsigned operator[](Engine id) const {
         assert(id < Engine::Count && destination_keys[unsigned(id)].catalog);
         return positions[unsigned(id)];
     }

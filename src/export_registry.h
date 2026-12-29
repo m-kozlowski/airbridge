@@ -45,6 +45,15 @@ struct Destination {
     using Targets = std::tuple<Target...>;
     EngineAdapter adapter;
 
+    static constexpr Receipt max_receipt() {
+        if constexpr (sizeof...(Target)) {
+            using Inventory = std::tuple_element_t<0, Targets>;
+            static_assert(Inventory::MaxReceipt >= Receipt::Recording);
+            return Inventory::MaxReceipt;
+        }
+        return Receipt::Unknown;
+    }
+
     constexpr bool valid() const {
         if (destination_keys[unsigned(adapter.id)].catalog != bool(sizeof...(Target))) return false;
         if constexpr (sizeof...(Target))
@@ -59,6 +68,10 @@ struct Registry {
     std::array<EngineAdapter, sizeof...(Entries)> adapters;
     bool valid;
     constexpr Registry(Entries... entries) : adapters{entries.adapter...}, valid((entries.valid() && ...)) {}
+
+    static constexpr ReceiptLayout receipt_layout() {
+        return ReceiptLayout({Entries::max_receipt()...});
+    }
 };
 
 // A protocol binds its own settings, mutable state and receipt namespace.

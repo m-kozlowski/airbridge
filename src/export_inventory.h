@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <initializer_list>
 #include <string>
 
@@ -12,6 +13,32 @@ namespace ExportSync::Worker {
 // A receipt is scoped to a destination. Only the observed file count is
 // shared. Unknown must remain zero for newly allocated and invalidated rows.
 enum class Receipt : uint8_t { Unknown, Waiting, Complete, Recording, Confirming, Roots, Partial, Ignored };
+
+// Pack the states that the registered inventory types can produce.
+// The first word also holds the shared count of checksum sidecars.
+struct ReceiptLayout {
+    static constexpr unsigned FileBits = 3;
+    struct Field { uint8_t word, shift, mask; };
+    std::array<Field, receipt_columns.count> fields{};
+    uint8_t words = 1;
+
+    constexpr explicit ReceiptLayout(const std::array<Receipt, unsigned(Engine::Count)> &last) {
+        unsigned shift = FileBits;
+        for (const auto &key : destination_keys) {
+            if (!key.catalog) continue;
+            unsigned bits = 0;
+            for (auto value = unsigned(last[unsigned(key.id)]); value; value >>= 1) ++bits;
+            if (shift + bits > 16) {
+                ++words;
+                shift = 0;
+            }
+            fields[receipt_columns[key.id]] = {uint8_t(words - 1), uint8_t(shift), uint8_t((1u << bits) - 1)};
+            shift += bits;
+        }
+    }
+
+    constexpr Field field(Engine id) const { return fields[receipt_columns[id]]; }
+};
 
 // These objects live for a single catalog walk. Each destination provides
 // its receipt lookup and counts files outside the session. A destination

@@ -364,18 +364,11 @@ struct EngineAdapter {
             if (rule.reason == RequestKind::PostTherapy &&
                 rule.network_only != (schedule.post == PostScope::Therapy)) return false;
             if (rule.reason == RequestKind::Maintenance && operations.maintenance() != &rule) return false;
-            if (rule.reason == RequestKind::Retry) {
-                if (!schedule.retry || (rule.accepts_range && !schedule.retry->prepare)) return false;
-                bool origin = false;
-                for (size_t j = 0; j < operations.count; ++j) {
-                    const auto &prior = operations.rules[j];
-                    if (prior.action == rule.action && prior.network_only == rule.network_only &&
-                        prior.reason != RequestKind::Retry && prior.reason != RequestKind::Maintenance &&
-                        prior.accepts_range == rule.accepts_range) origin = true;
-                }
-                if (!origin) return false;
-                retry = true;
+            if (schedule.retry && Operation::retains_job(rule.action, rule.reason)) {
+                if (!operations.has_retry_pair(rule) || (rule.accepts_range && !schedule.retry->prepare))
+                    return false;
             }
+            retry |= rule.reason == RequestKind::Retry;
             check |= rule.action == Action::Check;
             transfer |= rule.action != Action::Check;
         }

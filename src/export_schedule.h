@@ -34,6 +34,10 @@ struct Operation {
 
     // Only the startup schedule retries a connection check. A Retry
     // request restores a transfer, never a check or maintenance run.
+    static constexpr bool retains_job(Action action, RequestKind reason) {
+        return reason != RequestKind::Maintenance && (action == Action::Sync || action == Action::Repair);
+    }
+
     constexpr bool valid() const {
         const bool maintenance = reason == RequestKind::Maintenance;
         if (maintenance != (interval_ms != 0) || maintenance != (priority == Priority::Maintenance)) return false;
@@ -46,7 +50,7 @@ struct Operation {
                 return action == Action::Sync || action == Action::Repair || action == Action::Reconcile ||
                        (action == Action::Check && network_only);
             case RequestKind::Retry:
-                return action == Action::Sync || action == Action::Repair;
+                return retains_job(action, reason);
             case RequestKind::Maintenance:
                 return preemptible && (action == Action::Sync || action == Action::Reconcile);
             case RequestKind::PostTherapy:
@@ -76,6 +80,19 @@ struct Operations {
         for (size_t i = 0; i < count; ++i)
             if (rules[i].action == action && rules[i].reason == reason) return rules + i;
         return nullptr;
+    }
+
+    // The retained job identifies the operation by action alone. Every
+    // origin of that action must agree with its one retry rule.
+    constexpr bool has_retry_pair(const Operation &rule) const {
+        for (size_t i = 0; i < count; ++i) {
+            const auto &other = rules[i];
+            if (other.action != rule.action || !Operation::retains_job(other.action, other.reason)) continue;
+            if ((rule.reason == RequestKind::Retry) == (other.reason == RequestKind::Retry)) continue;
+            if (other.accepts_range == rule.accepts_range && other.network_only == rule.network_only)
+                return true;
+        }
+        return false;
     }
 
     // One interval per destination. The backend chooses the operation.
@@ -565,19 +582,17 @@ struct IdleBackfill {
         observe_access(proof, failure);
         if (success && proof != RemoteAccess::None && !request.has_range()) check = {};
 
-        const bool maintenance = request.kind == RequestKind::Maintenance;
-        if (maintenance && !policy.verification) {
+        if (request.kind == RequestKind::Maintenance && !policy.verification) {
             maintained = true;
             maintained_ms = now;
-            return {};
         }
-        if (!maintenance && request.action == Action::Reconcile) return {};
+        if (!Operation::retains_job(request.action, request.kind)) return {};
 
         // An explicitly requested import keeps its own scope and can retry
         // even with automatic history disabled. Shares retry through history.
         auto *job = policy.job();
         RetryPlan plan{};
-        if (!success && (job || (automatic && !maintenance && request.action == Action::Sync))) {
+        if (!success && (job || (automatic && request.action == Action::Sync))) {
             auto &attempts = job ? job->attempt : transfer.attempts;
             plan = RetryPlan::decide(failure, attempts, policy.server_wait(revision, now), recheck_ms);
             if (job) {
@@ -590,7 +605,7 @@ struct IdleBackfill {
                 job->delay(now, plan.delay_ms);
             }
         }
-        if (!automatic || access.denied() || maintenance || request.action != Action::Sync ||
+        if (!automatic || access.denied() || request.action != Action::Sync ||
             request.has_range()) return plan;
         if (!success && !job && plan.delay_ms) transfer.start(plan, now);
         else transfer = {};

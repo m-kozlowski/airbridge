@@ -23,6 +23,7 @@ struct SleepHqProfile {
 };
 
 struct SleepHqInventory : MonthlyTarget {
+    static constexpr Receipt MaxReceipt = Receipt::Roots;
     const SleepHqProfile &profile;
     using Rows = ExportRecords::SessionReceipts;
     using RootMonths = std::bitset<ExportRecords::ChangedMonths::Count>;

@@ -701,11 +701,13 @@ static bool take_supplement(Request &request, uint32_t &wait_ms, InventoryPlan p
 static uint32_t backlog_catalog_generation = UINT32_MAX;
 static uint32_t backlog_files_revision = UINT32_MAX;
 
+static constexpr auto receipt_layout = registry.receipt_layout();
+
 struct BacklogEntry {
-    static constexpr unsigned Words = receipt_columns.words;
-    static constexpr unsigned FileMask = 7, Base = RecordingFiles::PerSession / 2;
+    static constexpr unsigned Words = receipt_layout.words;
+    static constexpr unsigned FileMask = (1u << ReceiptLayout::FileBits) - 1;
+    static constexpr unsigned Base = RecordingFiles::PerSession / 2;
     static_assert(Base + 1 <= FileMask && unsigned(Receipt::Unknown) == 0);
-    static_assert(unsigned(Receipt::Recording) <= 3 && unsigned(Receipt::Ignored) <= 7);
 
     uint16_t words[Words];
 
@@ -719,11 +721,11 @@ struct BacklogEntry {
     }
 
     Receipt at(Engine id) const {
-        const auto field = receipt_columns.field(id);
+        const auto field = receipt_layout.field(id);
         return Receipt((words[field.word] >> field.shift) & field.mask);
     }
     void set(Engine id, Receipt receipt) {
-        const auto field = receipt_columns.field(id);
+        const auto field = receipt_layout.field(id);
         assert(unsigned(receipt) <= field.mask);
         auto &word = words[field.word];
         word = (word & ~(field.mask << field.shift)) | (unsigned(receipt) << field.shift);

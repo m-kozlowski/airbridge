@@ -84,6 +84,7 @@ struct SessionBundle {
 };
 
 struct TokenInventory : ReceiptTarget {
+    static constexpr Receipt MaxReceipt = Receipt::Ignored;
     const TokenProfile &profile;
 
     using Rows = ExportRecords::SessionReceipts;

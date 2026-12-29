@@ -63,6 +63,7 @@ struct ShareProfile {
 };
 
 struct ShareInventory : MonthlyTarget {
+    static constexpr Receipt MaxReceipt = Receipt::Recording;
     const ShareProfile &profile;
     // Catalog receipts, root checks and recording listings never overlap.
     using Rows = ExportRecords::SessionReceipts;
