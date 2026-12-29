@@ -33,7 +33,6 @@ struct TokenProfile {
     bool AirBridgeConfig::*enabled, AirBridgeConfig::*automatic;
     String AirBridgeConfig::*key, AirBridgeConfig::*source;
     bool AirBridgeConfig::*prefer_bin;
-    bool (*start)(const TokenProfile &, TransferSlot &);
     struct RequestLimit {
         uint32_t burst, interval_ms;
     } requests;
@@ -128,9 +127,6 @@ private:
     unsigned count_fragments(const char *day, EdfCatalog::DayIndex &days);
     bool count_roots(RunContext &run, Roots &roots);
 };
-
-bool start_aerivue(const TokenProfile &profile, TransferSlot &slot);
-bool start_breathing_room(const TokenProfile &profile, TransferSlot &slot);
 
 struct TokenTransfer : TransferSteps {
     using Key = char[Config::ImportKeyMax + 1];
@@ -275,6 +271,8 @@ struct TokenTransfer : TransferSteps {
 template<class Service>
 struct TokenClientTransfer : TokenTransfer {
     using TokenTransfer::TokenTransfer;
+    static TokenClientTransfer *create(const TokenProfile &, TransferSlot &) = delete;
+
     Service client;
     Service &api() override { return client; }
     bool between_operations() const override { return !client.upload_active(); }

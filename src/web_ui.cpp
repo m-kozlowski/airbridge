@@ -1459,7 +1459,7 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         jsonAddUInt32(json, "finished_epoch", last.finished_epoch);
         jsonAddUInt32(json, "files_uploaded", last.files_uploaded);
         jsonAddUInt32(json, "files_skipped", last.files_skipped);
-        jsonAddUInt32(json, "files_attached", last.files_attached);
+        if (target.import_fields.last_attachments()) jsonAddUInt32(json, "files_attached", last.files_attached);
         char bytes[48];
         snprintf(bytes, sizeof(bytes), ",\"bytes_uploaded\":%llu",
                  static_cast<unsigned long long>(last.bytes_uploaded));
@@ -1493,7 +1493,7 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         const auto &columns = target.import_fields;
         if (columns.uuid) jsonAddString(json, "import_id", imports.import_uuid);
         else jsonAddUInt32(json, "import_id", imports.import_id);
-        if (columns.attachments) jsonAddUInt32(json, "files_attached", imports.files_attached);
+        if (columns.current_attachments()) jsonAddUInt32(json, "files_attached", imports.files_attached);
         if (columns.refusals) {
             jsonAddString(json, "failed_reason", imports.failed_reason);
             jsonAddUInt32(json, "failed_root_files", imports.failed_root_files);

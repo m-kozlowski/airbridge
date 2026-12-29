@@ -130,13 +130,6 @@ struct Status : RunStatus<RunOutcome> {
     Activity activity;
 };
 
-struct ImportFields {
-    bool uuid = false;
-    bool attachments = false;
-    bool refusals = false;
-    bool premium = false;
-};
-
 struct ImportStatus {
     uint32_t files_attached;
     uint32_t import_id;
@@ -161,6 +154,36 @@ struct ImportStatus {
         if (failed_root_files) return "root_file_failed";
         if (oximetry_requires_premium) return "oximetry_requires_premium";
         return failed_oximetry_files ? "oximetry_import_failed" : "";
+    }
+};
+
+struct ImportFields {
+    enum class Attachments : uint8_t { None, LastRun, Both };
+
+    bool uuid = false;
+    Attachments attachments = Attachments::None;
+    bool refusals = false;
+    bool premium = false;
+
+    constexpr bool current_attachments() const { return attachments == Attachments::Both; }
+    constexpr bool last_attachments() const { return attachments != Attachments::None; }
+    constexpr bool needs_imports() const { return uuid || current_attachments() || refusals || premium; }
+
+    // Only published values may affect warnings or trigger a new SSE delta.
+    void select(RunOutcome &last, ImportStatus *current) const {
+        if (!last_attachments()) last.files_attached = 0;
+        if (uuid) last.import_id = 0;
+        else last.import_uuid[0] = 0;
+        if (!current) return;
+        if (!current_attachments()) current->files_attached = 0;
+        if (uuid) current->import_id = 0;
+        else current->import_uuid[0] = 0;
+        if (!refusals) {
+            current->failed_reason[0] = current->failed_oximetry_reason[0] = 0;
+            current->first_failed_root[0] = current->failed_root_reason[0] = 0;
+            current->failed_root_files = 0;
+        }
+        if (!premium) current->oximetry_requires_premium = false;
     }
 };
 

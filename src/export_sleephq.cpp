@@ -521,23 +521,9 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
         return false;
     }
 
-    engine.set_state(State::Working);
-    advance_export(run, 0, "catalog");
-
     const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
     EdfCatalog::Status catalog;
-    EdfCatalog::get_status(catalog);
-    if (!catalog.ready) {
-        engine.set_state(State::Error, "catalog_not_ready");
-        return false;
-    }
-
-    run.operation.started_ms = millis();
-    run.operation.last_progress_ms = run.operation.started_ms;
-    run.operation.timeout_ms = SLEEPHQ_IDLE_TIMEOUT_MS;
-    run.operation.timeout_policy = BackgroundOperationTimeoutPolicy::NoProgress;
-    run.operation.should_abort = run_aborted;
-    run.operation.ctx = &run;
+    if (!begin_catalog_transfer(engine, run, catalog, SLEEPHQ_IDLE_TIMEOUT_MS)) return false;
 
     slot.cursor.reset(new (std::nothrow) SleepHqTransfer(profile, slot, catalog, files_revision, config));
     if (slot.cursor) return true;

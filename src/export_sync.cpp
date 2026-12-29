@@ -1271,6 +1271,25 @@ static void record_backfill_outcome(const Request &request, bool success, bool i
     }
 }
 
+bool begin_catalog_transfer(const EngineAdapter &engine, RunContext &run,
+                            EdfCatalog::Status &catalog, uint32_t idle_ms) {
+    engine.set_state(State::Working);
+    advance_export(run, 0, "catalog");
+    EdfCatalog::get_status(catalog);
+    if (!catalog.ready) {
+        engine.set_state(State::Error, "catalog_not_ready");
+        return false;
+    }
+
+    auto &operation = run.operation;
+    operation.started_ms = operation.last_progress_ms = millis();
+    operation.timeout_ms = idle_ms;
+    operation.timeout_policy = BackgroundOperationTimeoutPolicy::NoProgress;
+    operation.should_abort = run_aborted;
+    operation.ctx = &run;
+    return true;
+}
+
 template <typename T>
 static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
                             T &status) {
@@ -1373,11 +1392,12 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     } else if (success && result.state == State::Disabled) {
         Log::logf(category, LOG_DEBUG, "Sync skipped: disabled\n");
     } else if (success) {
-        char reused[64];
-        if constexpr (std::is_base_of<ImportStatus, T>::value)
-            snprintf(reused, sizeof(reused), "attached=%u present=%u", result.files_attached, result.files_skipped);
-        else
-            snprintf(reused, sizeof(reused), "skipped=%u", result.files_skipped);
+        char reused[64]{};
+        if constexpr (std::is_base_of_v<ImportStatus, T>) {
+            if (engine.published.import_fields.current_attachments())
+                snprintf(reused, sizeof(reused), "attached=%u present=%u", result.files_attached, result.files_skipped);
+        }
+        if (!reused[0]) snprintf(reused, sizeof(reused), "skipped=%u", result.files_skipped);
         Log::logf(category, LOG_INFO,
                   "Sync complete uploaded=%u %s bytes=%llu ms=%u\n",
                   result.files_uploaded, reused,
@@ -2888,6 +2908,7 @@ static void read_status(const EngineAdapter &engine, Status &out, ImportStatus *
     out.has_files = out.state == State::Working || out.last_sync_epoch ||
         out.files_seen || out.files_uploaded || out.files_skipped;
     if (out.check.config_revision != settings.revision) out.check = {};
+    published.import_fields.select(out.last_run, imports);
     validate_backlog(out.backlog, engine.section, engine.inventory_current);
 }
 

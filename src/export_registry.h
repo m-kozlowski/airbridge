@@ -69,11 +69,13 @@ struct BoundTarget final : Target {
 };
 
 template<const ShareProfile &profile>
-constexpr auto share_destination() {
+constexpr auto share_destination(ImportFields::Attachments attachments = ImportFields::Attachments::None) {
+    auto fields = EndpointStatus::bind<profile.state>([](const auto &cfg) { return profile.address(cfg); });
+    fields.import_fields.attachments = attachments;
     return Destination<BoundTarget<ShareInventory, profile>>{{
         profile.id, profile.section, share_operations, profile.enabled, profile.automatic,
         [](const auto &cfg) { return profile.configured(cfg); },
-        EndpointStatus::bind<profile.state>([](const auto &cfg) { return profile.address(cfg); }),
+        fields,
         [](RunContext &run) { return check_share(profile, run); },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return start_share(profile, s); }, profile.state->status);
@@ -92,7 +94,7 @@ inline constexpr RetryHooks sleephq_hooks{
 template<const SleepHqProfile &profile>
 constexpr auto sleephq_destination() {
     auto fields = EndpointStatus::bind<profile.state>(nullptr, profile.team, profile.device);
-    fields.import_fields.attachments = true;
+    fields.import_fields.attachments = ImportFields::Attachments::Both;
     return Destination<BoundTarget<SleepHqInventory, profile>>{{
         profile.id, profile.section, sleephq_operations, profile.enabled, profile.automatic,
         [](const auto &cfg) { return !(cfg.*profile.client_id).isEmpty() && !(cfg.*profile.client_secret).isEmpty(); },
@@ -127,6 +129,14 @@ constexpr Operation token_operations[] = {
     manual_sync, manual_check, startup_check, automatic_sync, catch_up, sync_supplement, retry_sync,
 };
 
+// A connection check and its upload must use the same protocol.
+template<>
+auto TokenClientTransfer<aircannect::AerivueClient>::create(const TokenProfile &, TransferSlot &)
+    -> TokenClientTransfer *;
+template<>
+auto TokenClientTransfer<aircannect::BreathingRoomClient>::create(const TokenProfile &, TransferSlot &)
+    -> TokenClientTransfer *;
+
 template<const TokenProfile &profile>
 inline constexpr RetryHooks token_hooks{
     []() -> ExportRetry * { return profile.state.data ? &profile.state->retry : nullptr; },
@@ -149,8 +159,9 @@ constexpr auto token_destination() {
         fields,
         [](RunContext &run) -> ConnectionCheck * { return new (std::nothrow) CheckToken<Client>(profile, run); },
         [](TransferSlot &slot) {
-            return run_logged(slot, [](TransferSlot &s) { return profile.start(profile, s); },
-                              profile.state->status);
+            return run_logged(slot, [](TransferSlot &s) {
+                return start_token_transfer(profile, s, TokenClientTransfer<Client>::create(profile, s));
+            }, profile.state->status);
         },
         {PostScope::Day, import_failure, &token_hooks<profile>, cloud_recordings}}};
 }
@@ -160,7 +171,7 @@ inline constexpr TokenProfile aerivue_profile{
     Engine::Aerivue, Config::Section::Aerivue, aerivue,
     &AirBridgeConfig::aerivue_enabled, &AirBridgeConfig::aerivue_auto_after_therapy,
     &AirBridgeConfig::aerivue_key, &AirBridgeConfig::aerivue_oximetry_source,
-    &AirBridgeConfig::aerivue_prefer_bin, start_aerivue, {120, 750}, {aircannect::AerivueClient::Format}};
+    &AirBridgeConfig::aerivue_prefer_bin, {120, 750}, {aircannect::AerivueClient::Format}};
 
 inline constexpr auto room_rules = [] {
     CloudImport::Rules rules{aircannect::BreathingRoomClient::Format};
@@ -177,10 +188,11 @@ inline constexpr TokenProfile breathing_room_profile{
     Engine::BreathingRoom, Config::Section::BreathingRoom, breathing_room,
     &AirBridgeConfig::breathingroom_enabled, &AirBridgeConfig::breathingroom_auto_after_therapy,
     &AirBridgeConfig::breathingroom_token, &AirBridgeConfig::breathingroom_oximetry_source,
-    &AirBridgeConfig::breathingroom_prefer_bin, start_breathing_room, {}, room_rules, true};
+    &AirBridgeConfig::breathingroom_prefer_bin, {}, room_rules, true};
 
 constexpr Registry registry{
-    share_destination<smb_profile>(),
+    // The public SMB response includes a zero attachment count in last_run.
+    share_destination<smb_profile>(ImportFields::Attachments::LastRun),
     sleephq_destination<sleephq_profile>(),
     share_destination<nfs_profile>(),
     token_destination<aerivue_profile, aircannect::AerivueClient>(),

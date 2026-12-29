@@ -244,6 +244,11 @@ struct EndpointStatus {
     Field team, device;
     ImportFields import_fields{};
 
+    constexpr bool valid() const {
+        return open && close && get && copy && bind_results && runtime &&
+            bool(team) == bool(device) && (imports || !import_fields.needs_imports());
+    }
+
     // Use only under owner.mux. A disabled check can finish as the
     // worker switches from the live profile to its retained result.
     CheckStatus *check() const {
@@ -341,14 +346,14 @@ struct EngineAdapter {
     }
 
     constexpr bool valid() const {
-        if (!operations.count || !operations.rules) return false;
+        // Both checks and transfers classify failures, even without automatic retries.
+        if (!operations.count || !operations.rules || !schedule.classify) return false;
         if (!card_inventory && (!inventory_current || schedule.verification)) return false;
         if (schedule.verification && !operations.maintenance()) return false;
         if (supports(Action::Sync, RequestKind::PostTherapy) != (schedule.post != PostScope::None) ||
             supports(Action::Sync, RequestKind::Supplement) != bool(schedule.supplement))
             return false;
         bool check = false, transfer = false, retry = false;
-        bool delay = supports(Action::Check, RequestKind::Startup);
         for (size_t i = 0; i < operations.count; ++i) {
             const auto &rule = operations.rules[i];
             if (!rule.valid() || operations.find(rule.action, rule.reason) != &rule) return false;
@@ -370,10 +375,9 @@ struct EngineAdapter {
             }
             check |= rule.action == Action::Check;
             transfer |= rule.action != Action::Check;
-            delay |= rule.action == Action::Sync && !schedule.retry;
         }
         return enabled && automatic && configured && check == bool(check_connection) &&
-            (!transfer || run) && (!delay || schedule.classify) &&
+            (!transfer || run) && published.valid() &&
             retry == bool(schedule.retry) && (!retry || (schedule.retry->job && schedule.retry->reset));
     }
 };
@@ -395,6 +399,8 @@ void check_export_progress(RunContext &run, const char *wait_reason = nullptr,
                            const SdStorage::IoEvent *io_event = nullptr);
 void advance_export(RunContext &run, uint64_t units, const char *phase,
                      const char *file = nullptr);
+bool begin_catalog_transfer(const EngineAdapter &engine, RunContext &run,
+                            EdfCatalog::Status &catalog, uint32_t idle_ms);
 void publish_change();
 // Wake the worker with TaskCoordination::changed() on source changes.
 // Advance files_revision for new primary inputs, even at unchanged counts.

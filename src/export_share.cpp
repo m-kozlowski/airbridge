@@ -940,23 +940,9 @@ bool start_share(const ShareProfile &profile, TransferSlot &slot) {
         engine.set_state(error[0] ? State::Error : State::Disabled, error[0] ? error : nullptr);
         return !error[0];
     }
-    engine.set_state(State::Working);
-    advance_export(run, 0, "catalog");
-
     const uint32_t files_revision = SdStorage::files_revision(SdStorage::FileScope::Export);
     EdfCatalog::Status catalog;
-    EdfCatalog::get_status(catalog);
-    if (!catalog.ready) {
-        engine.set_state(State::Error, "catalog_not_ready");
-        return false;
-    }
-
-    run.operation.started_ms = millis();
-    run.operation.last_progress_ms = run.operation.started_ms;
-    run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
-    run.operation.timeout_policy = BackgroundOperationTimeoutPolicy::NoProgress;
-    run.operation.should_abort = run_aborted;
-    run.operation.ctx = &run;
+    if (!begin_catalog_transfer(engine, run, catalog, OPERATION_IDLE_TIMEOUT_MS)) return false;
 
     slot.cursor.reset(new (std::nothrow) ShareTransfer(profile, slot, catalog, files_revision, config));
     if (slot.cursor) return true;

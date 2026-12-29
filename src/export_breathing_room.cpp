@@ -389,8 +389,9 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
 
 }  // namespace
 
-bool start_breathing_room(const TokenProfile &profile, TransferSlot &slot) {
-    return start_token_transfer(profile, slot, new (std::nothrow) BreathingRoomTransfer(profile, slot));
+template<>
+auto TokenClientTransfer<Client>::create(const TokenProfile &profile, TransferSlot &slot) -> TokenClientTransfer * {
+    return new (std::nothrow) BreathingRoomTransfer(profile, slot);
 }
 
 }  // namespace ExportSync::Worker

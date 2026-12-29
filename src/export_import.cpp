@@ -1250,34 +1250,26 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
     status.start_transfer();
     status.import_uuid[0] = status.import_status[0] = 0;
     portEXIT_CRITICAL(&profile.state.mux);
-    engine_adapter(profile.id)->set_state(State::Working);
 
+    const auto &engine = *engine_adapter(profile.id);
     const char *error = transfer ? snapshot_key(profile, transfer->key, run.config_revision) : "allocation_failed";
     if (!valid_day) error = "invalid_import_day";
     if (!error && !aircannect::TlsMemory::status().installed) error = "tls_allocator_install";
-    if (!error) {
-        EdfCatalog::Status catalog;
-        EdfCatalog::get_status(catalog);
-        if (!catalog.ready) error = "catalog_not_ready";
-        transfer->catalog_generation = catalog.generation;
-        transfer->remaining = catalog.entries;
-    }
-    if (error) {
+    EdfCatalog::Status catalog;
+    if (error || !begin_catalog_transfer(engine, run, catalog, OPERATION_IDLE_TIMEOUT_MS)) {
         run.transfer_progress = nullptr;
         delete transfer;
-        engine_adapter(profile.id)->set_state(State::Error, error);
+        if (error) engine.set_state(State::Error, error);
         return false;
     }
+
+    transfer->catalog_generation = catalog.generation;
+    transfer->remaining = catalog.entries;
     memcpy(transfer->date, retry.therapy_day, sizeof(transfer->date));
     if (profile.state->verified_for(run.config_revision)) {
         transfer->account = profile.state->account;
         transfer->work = TokenTransfer::Work::Recover;
     }
-    run.operation.started_ms = run.operation.last_progress_ms = millis();
-    run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
-    run.operation.timeout_policy = BackgroundOperationTimeoutPolicy::NoProgress;
-    run.operation.should_abort = run_aborted;
-    run.operation.ctx = &run;
     slot.cursor.reset(transfer);
     return true;
 }

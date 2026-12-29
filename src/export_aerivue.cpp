@@ -9,10 +9,11 @@
 namespace ExportSync::Worker {
 namespace {
 
+using Client = aircannect::AerivueClient;
 using Result = aircannect::AerivueImportResult;
 using CloudImport::Outcome;
 
-struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
+struct AerivueTransfer final : TokenClientTransfer<Client> {
     using TokenClientTransfer::TokenClientTransfer;
 
     Work resume_request() const override {
@@ -130,8 +131,9 @@ struct AerivueTransfer final : TokenClientTransfer<aircannect::AerivueClient> {
 
 }  // namespace
 
-bool start_aerivue(const TokenProfile &profile, TransferSlot &slot) {
-    return start_token_transfer(profile, slot, new (std::nothrow) AerivueTransfer(profile, slot));
+template<>
+auto TokenClientTransfer<Client>::create(const TokenProfile &profile, TransferSlot &slot) -> TokenClientTransfer * {
+    return new (std::nothrow) AerivueTransfer(profile, slot);
 }
 
 }  // namespace ExportSync::Worker
