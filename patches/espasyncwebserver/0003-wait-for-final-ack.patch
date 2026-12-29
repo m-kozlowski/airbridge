@@ -36,19 +36,59 @@
  // we were not able to fit all headers in current buff, send this part here and return later for the rest
  #if ASYNCWEBSERVER_USE_CHUNK_INFLIGHT
        _in_flight += pcb_written;
-@@ -438,6 +444,11 @@
+@@ -422,7 +428,10 @@
+
+   // send content body
+   if (_state == RESPONSE_CONTENT) {
++    constexpr size_t chunkOverhead = 8;  // four hex digits and two CRLF pairs
+     do {
++      // Only the last chunk has no payload. A short add keeps the full buffer length.
++      const bool lastChunk = _chunked && _send_buffer_len == chunkOverhead;
+       if (_send_buffer_len && _send_buffer) {
+         // data is pending in buffer from a previous call or previous iteration
+         size_t const added_len =
+@@ -438,9 +447,14 @@
          }
        }
 
-+      // Only a fully queued fixed-length response can wait for its final ACK.
-+      if (!_chunked && _sendContentLength && _sentLength == _contentLength) {
++      // Wait only after TCP accepts the entire final buffer.
++      if (lastChunk || (!_chunked && _sendContentLength && _sentLength == _contentLength)) {
 +        _state = RESPONSE_WAIT_ACK;
 +        break;
 +      }
        auto tcp_win = request->client()->space();
-       if (tcp_win == 0 || _state == RESPONSE_END) {
-         break;  // no room left or no more data
-@@ -498,11 +509,7 @@
+-      if (tcp_win == 0 || _state == RESPONSE_END) {
+-        break;  // no room left or no more data
++      if (tcp_win == 0) {
++        break;  // no room left
+       }
+
+       if ((_chunked || !_sendContentLength) && (tcp_win < CONFIG_LWIP_TCP_MSS / 2)) {
+@@ -462,7 +476,7 @@
+         // HTTP 1.1 allows leading zeros in chunk length. Or spaces may be added.
+         // See https://datatracker.ietf.org/doc/html/rfc9112#section-7.1
+         size_t const readLen =
+-          _fillBufferAndProcessTemplates(_send_buffer->data() + 6, std::min(_send_buffer->size(), tcp_win) - 8);  // reserve 8 bytes for chunk size data
++          _fillBufferAndProcessTemplates(_send_buffer->data() + 6, std::min(_send_buffer->size(), tcp_win) - chunkOverhead);
+         if (readLen != RESPONSE_TRY_AGAIN) {
+           // Write 4 hex digits directly without null terminator
+           static constexpr char hexChars[] = "0123456789abcdef";
+@@ -475,12 +489,8 @@
+           // data (readLen bytes) is already there
+           _send_buffer->at(readLen + 6) = '\r';
+           _send_buffer->at(readLen + 7) = '\n';
+-          _send_buffer_len += readLen + 8;  // set buffers's size to match added data
+-          _sentLength += readLen;           // data is not sent yet, but we won't get a chance to count this later properly for chunked data
+-          if (!readLen) {
+-            // last chunk?
+-            _state = RESPONSE_END;
+-          }
++          _send_buffer_len = readLen + chunkOverhead;
++          _sentLength += readLen;
+         }
+       } else {
+         // Non-chunked data. We can either have a response:
+@@ -498,11 +508,7 @@
            _state = RESPONSE_END;
          } else if (readLen != RESPONSE_TRY_AGAIN) {
            _send_buffer_len += readLen;  // set buffers's size to match added data
@@ -61,7 +101,7 @@
          }
        }
      } while (_send_buffer_len);  // go on till we have something in buffer pending to send
-@@ -523,11 +530,5 @@
+@@ -523,11 +529,5 @@
      return payloadlen;
    }  // (_state == RESPONSE_CONTENT)
 
