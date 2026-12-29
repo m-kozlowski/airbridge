@@ -2049,10 +2049,11 @@ async function reportDatabase() {
 }
 
 function reportRememberBinary(key,value) {
-  const bytes = value instanceof ArrayBuffer ? value.byteLength : JSON.stringify(value).length*2;
   const previous = reportBinary.ram.get(key);
   reportBinary.bytes -= previous?.bytes || 0;
   reportBinary.ram.delete(key);
+  if (value === null) return 0;
+  const bytes = value instanceof ArrayBuffer ? value.byteLength : JSON.stringify(value).length*2;
   if (bytes <= 32*1024*1024) {
     reportBinary.ram.set(key,{value,bytes}); reportBinary.bytes += bytes;
   }
@@ -2090,7 +2091,13 @@ async function reportStoreBinary(key,value) {
         const accounting = tx.objectStore('accounting'), request = accounting.get('size');
         request.onsuccess = () => {
           let total = (request.result?.bytes || 0) - (old.result?.bytes || 0) + bytes;
-          let count = (request.result?.count || 0) + (old.result ? 0 : 1);
+          let count = (request.result?.count || 0) - (old.result ? 1 : 0);
+          if (value === null) {
+            entries.delete(key);
+            accounting.put({bytes:total,count},'size');
+            return;
+          }
+          count++;
           entries.put({key,value,bytes,updated:Date.now()});
           const cursor = entries.index('updated').openCursor();
           cursor.onsuccess = () => {
@@ -2291,7 +2298,7 @@ function reportFetchArtifact(dataset,artifact,document,owner,needed,prefix,batch
   });
 }
 
-async function reportArtifactRanges(dataset, artifact, document, owner, requested, needed) {
+async function reportArtifactRanges(dataset, artifact, document, owner, requested, needed, decode) {
   if (!/^[a-f0-9]{64}$/.test(artifact.digest) || !Number.isInteger(artifact.bytes) || artifact.bytes <= 0)
     throw new Error('Invalid artifact identity');
   for (const {first,last} of requested) {
@@ -2322,7 +2329,7 @@ async function reportArtifactRanges(dataset, artifact, document, owner, requeste
     }
     parts.push(...await reportFetchArtifact(dataset,artifact,document,owner,needed,prefix,batch));
   }
-  return requested.map(({first,last}) => {
+  const buffers = requested.map(({first,last}) => {
     const whole = parts.find(part => part.first <= first && part.last >= last);
     if (whole) return whole.first === first && whole.last === last ? whole.buffer : whole.buffer.slice(first-whole.first,last-whole.first+1);
     const out = new Uint8Array(last-first+1);
@@ -2332,11 +2339,19 @@ async function reportArtifactRanges(dataset, artifact, document, owner, requeste
     }
     return out.buffer;
   });
+  if (!decode) return buffers;
+  try { return buffers.map(buffer=>decode(buffer,artifact.bytes)); }
+  catch (error) {
+    // A response can have the expected length and still fail the header CRC.
+    // Remove its contributing ranges from both caches so Retry can fetch them.
+    for (const part of parts) await reportStoreBinary(prefix+part.first+'-'+part.last,null);
+    throw error;
+  }
 }
 
-async function reportArtifactBytes(dataset, artifact, document, signal, first = null, last = null, needed = null) {
+async function reportArtifactBytes(dataset, artifact, document, signal, first = null, last = null, needed = null, decode = null) {
   const buffers = await reportArtifactRanges(dataset,artifact,document,signal,
-    [{first:first ?? 0,last:first === null ? artifact.bytes-1 : last}],needed);
+    [{first:first ?? 0,last:first === null ? artifact.bytes-1 : last}],needed,decode);
   return buffers[0];
 }
 
@@ -2423,18 +2438,18 @@ async function reportArtifactTracks(manifest, artifact, signal, view, px) {
     const factor=reportLevelFactor((session.end_ms-session.start_ms)/40,px);
     const key='flow:'+dataset+':'+artifact.digest+':'+factor;
     const saved=await reportCachedBinary(key);
-    if (saved) tracks=decodeReportFlow(saved,artifact.bytes,factor,key);
-    else if (reportBinary.flights.has(key) || view[0]<=session.start_ms && view[1]>=session.end_ms) {
+    if (saved) {
+      try { tracks=decodeReportFlow(saved,artifact.bytes,factor,key); }
+      catch (error) { await reportStoreBinary(key,null); throw error; }
+    } else if (reportBinary.flights.has(key) || view[0]<=session.start_ms && view[1]>=session.end_ms) {
       const full=await reportCachedBinary('bytes:'+dataset+':'+artifact.digest+':0-'+(artifact.bytes-1));
-      if (full?.byteLength===artifact.bytes) tracks=decodeReportMetadata(full,artifact.bytes);
-      else if (lastStatus.report_available!==false)
+      if (full?.byteLength!==artifact.bytes && lastStatus.report_available!==false)
         tracks=await reportFetchArtifact(dataset,artifact,false,signal,needed,key,[],factor);
     }
   }
   if (!tracks) {
-    const first=await reportArtifactBytes(dataset,artifact,false,signal,0,
-      artifact.bytes<=128*1024 ? artifact.bytes-1 : Math.min(artifact.bytes,4672)-1,needed);
-    tracks=decodeReportMetadata(first,artifact.bytes);
+    tracks=await reportArtifactBytes(dataset,artifact,false,signal,0,
+      (artifact.bytes<=128*1024 ? artifact.bytes : 4672)-1,needed,decodeReportMetadata);
   }
   reportTrackHeaders.set(artifact,tracks);
   return tracks;
@@ -2723,8 +2738,8 @@ async function reportRawSegments(manifest, exact, mask, request, signal) {
 async function reportArtifactSeries(request, px, signal, publish) {
   const manifest = reportPlot.summary.artifact_manifest;
   const candidate = request.retry && reportPlot.series;
-  const previous = candidate?.complete && candidate.from_ms === request.view[0] && candidate.to_ms === request.view[1]
-    && candidate.excluded === request.excluded ? candidate : null;
+  const previous = candidate?.complete && !candidate.tileError && candidate.excluded === request.excluded
+    && candidate.from_ms === request.view[0] && candidate.to_ms === request.view[1] ? candidate : null;
   const wanted = id => !previous || request.retry.has(id);
   const visibleAtStart = new Set(reportSignalIds.filter(id=>reportTrackVisible({id})));
   const data = {from_ms:request.view[0],to_ms:request.view[1],requested_from_ms:request.view[0],requested_to_ms:request.view[1],
@@ -2742,7 +2757,8 @@ async function reportArtifactSeries(request, px, signal, publish) {
   const exact = new Map();
   const full = reportPlot.fullSeries;
   const reusable = new Map();
-  if (full?.complete && full.excluded===request.excluded && full.from_ms<=request.view[0] && full.to_ms>=request.view[1]) {
+  if (full?.complete && !full.tileError && full.excluded===request.excluded &&
+      full.from_ms<=request.view[0] && full.to_ms>=request.view[1]) {
     for (const c of full.channels) {
       if (c.loaded && c.segments.length && c.segments.every(s=>s.raw)) reusable.set(c.id,c.segments);
     }
@@ -2758,7 +2774,14 @@ async function reportArtifactSeries(request, px, signal, publish) {
     const current = next;
     next = i+1 < artifacts.length ? readTracks(artifacts[i+1]) : null;
     const {tracks:allTracks,error} = await current;
-    if (error) throw error;
+    if (signal.aborted) throw new DOMException('Aborted','AbortError');
+    if (error) {
+      if (error.name === 'AbortError') throw error;
+      // Without a header we don't know which channels this session supplies.
+      // Retry the missing header before reusing any full-night raw series.
+      data.tileError ||= error;
+      continue;
+    }
     const tracks = allTracks.filter(track=>!reportPlot.oxi?.device || !['SpO2','Pulse'].includes(track.id));
     for (const track of tracks) {
       if (!channels.has(track.id)) channels.set(track.id,{id:track.id,label:track.label,unit:track.unit,segments:[],loading:true});
@@ -2797,19 +2820,24 @@ async function reportArtifactSeries(request, px, signal, publish) {
     .then(segments=>({segments}),error=>({error}));
   if (wanted('Events')) {
     data.events=[]; data.eventError=null;
-    try {
-      for (const group of manifest.event_groups || []) {
-        if (reportPlot.hiddenSessions.has(group.session)) continue;
-        const events = JSON.parse(new TextDecoder().decode(await reportArtifactBytes(manifest.dataset,group,true,signal,null,null,
-          () => reportPlot.summary?.artifact_manifest === manifest && !reportPlot.hiddenSessions.has(group.session))));
-        data.events.push(...events.events);
+    for (const group of manifest.event_groups || []) {
+      if (reportPlot.hiddenSessions.has(group.session)) continue;
+      try {
+        const events = await reportArtifactBytes(manifest.dataset,group,true,signal,null,null,
+          () => reportPlot.summary?.artifact_manifest === manifest && !reportPlot.hiddenSessions.has(group.session),
+          bytes=>{
+            const list=JSON.parse(new TextDecoder().decode(bytes)).events;
+            if (!Array.isArray(list)) throw new Error('Invalid event group');
+            return list;
+          });
+        data.events.push(...events);
+      } catch(e) {
+        if (signal.aborted || e.name === 'AbortError') {
+          await raw;
+          throw e;
+        }
+        data.eventError ||= e;
       }
-    } catch(e) {
-      if (signal.aborted || e.name === 'AbortError') {
-        await raw;
-        throw e;
-      }
-      data.eventError=e;
     }
   }
   data.eventsLoading=false;
@@ -2848,7 +2876,7 @@ async function reportArtifactSeries(request, px, signal, publish) {
   }
   data.partial = reportSessions().some(s=>s.chart_partial && !reportPlot.hiddenSessions.has(s.id) &&
     (!reportHasChart(s) || (s.start_ms < data.to_ms && s.end_ms > data.from_ms))) ||
-    !!data.eventError || !!data.oxiError || data.channels.some(c=>c.error && visibleAtStart.has(c.id));
+    !!data.tileError || !!data.eventError || !!data.oxiError || data.channels.some(c=>c.error && visibleAtStart.has(c.id));
   data.complete=true;
   return data;
 }
@@ -4872,6 +4900,7 @@ async function drainReportSeries() {
     }
     if (request.serial !== reportPlot.serial) return;
     reportPlot.series = data;
+    document.getElementById('reportChartRetry').hidden = !data.tileError;
     uiText(note, allHidden ? uiMessage('report.noSessions') : uiMessage('common.value', {value:{items:
       [data.partial ? uiMessage('report.chartPartial') : null, data.events_truncated ? uiMessage('report.chartZoom') : null].filter(Boolean), separator:' '}}));
     presentReportChannels(data);
@@ -4880,7 +4909,8 @@ async function drainReportSeries() {
       reportPlot.historyPending = false;
       loadReportHistory(reportPlot.summary.day,request.generation);
     }
-    if (!request.retry && !data.channels.some(c=>c.error) && data.channels.some(c=>c.segments.length)) reportPlot.afterDraw = {request,signal:night};
+    if (!request.retry && !data.tileError && !data.channels.some(c=>c.error) && data.channels.some(c=>c.segments.length))
+      reportPlot.afterDraw = {request,signal:night};
   } catch(e) {
     if (request.generation === reportGeneration && request.serial === reportPlot.serial && e.name !== 'AbortError') {
       reportPlot.pending = null;
@@ -5049,6 +5079,7 @@ function retryFailedReportTracks() {
       reportSource() !== 'edf' || lastStatus.report_available !== true || summary?.view !== 'day' || summary.stale ||
       !view || !series?.complete || series.from_ms !== view[0] || series.to_ms !== view[1] ||
       series.excluded !== reportPlot.excluded) return;
+  if (series.tileError) { scheduleReportDraw(true); return; }
   const failed = new Set(series.channels.filter(c=>c.error && reportTrackVisible(c)).map(c=>c.id));
   if (series.eventError && reportTrackVisible({id:'Events'})) failed.add('Events');
   if (series.oxiError && reportPlot.oxi?.device && reportOxiFields.some(([id])=>reportTrackVisible({id}))) failed.add('archive');
