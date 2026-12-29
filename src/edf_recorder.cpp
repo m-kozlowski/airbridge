@@ -4255,7 +4255,6 @@ static bool refresh_str_day(uint16_t day, uint32_t generation,
         SdStorage::release();
         SdStorage::finish_maintenance();
         sd_ms += millis() - publish_started;
-        if (file_changed && !count) ExportSync::request_backlog_refresh(true);
         if (success) str_collected.metadata_pending = false;
         if (!success || !summary_ready) {
             if (str_collected.ready && !post_processing_yielded)

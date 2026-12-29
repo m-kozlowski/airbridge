@@ -738,6 +738,7 @@ static_assert(sizeof(BacklogEntry) == sizeof(uint16_t) * BacklogEntry::Words);
 static BacklogEntry *backlog_entries = nullptr;
 static uint32_t backlog_entry_count = 0;
 static uint32_t backlog_source_revision = UINT32_MAX;
+static uint32_t backlog_row_revision = UINT32_MAX;
 static uint32_t backlog_session_files_revision = UINT32_MAX;
 static uint32_t backlog_revisions[size_t(Engine::Count)]{};
 static uint32_t backlog_selections[size_t(Engine::Count)]{};
@@ -910,7 +911,7 @@ void MonthlyTarget::seal(uint32_t index, bool interrupted) {
 }
 
 static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const EdfCatalog::Changes &changes,
-                            bool incremental, bool files_changed, uint32_t sources,
+                            bool incremental, bool rows_changed, uint32_t sources,
                             uint32_t session_files, uint32_t files_revision) {
     const auto &catalog = changes.catalog;
     uint32_t keep_counts = backlog_entry_count;
@@ -934,7 +935,7 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
     }
     bool months_changed = false;
     for (auto *target : targets) {
-        target->invalidate = !incremental || files_changed ||
+        target->invalidate = !incremental || rows_changed ||
             target->total.config_revision != backlog_revisions[size_t(target->engine.id)];
         if (target->invalidate) {
             for (uint32_t i = 0; i < backlog_entry_count; ++i) target->set(i, Receipt::Unknown);
@@ -1080,11 +1081,11 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
         request_backlog_refresh();
         return Step::Paused;
     };
-    const bool shared_change = __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) ||
+    const bool source_change = __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&backlog_files_changed, __ATOMIC_ACQUIRE) ||
         sources != backlog_source_revision || session_files != backlog_session_files_revision ||
-        catalog.generation != backlog_catalog_generation ||
-        files_revision != backlog_files_revision;
+        catalog.generation != backlog_catalog_generation;
+    const bool shared_change = source_change || files_revision != backlog_files_revision;
     if (pass.active) {
         if (shared_change || !catalog.ready || pass.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE))
             return interrupted();
@@ -1099,9 +1100,11 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     if (!pass.active) {
         pass.generation = run.generation;
         __atomic_store_n(&backlog_refresh, false, __ATOMIC_RELEASE);
-        const bool files_changed = __atomic_exchange_n(&backlog_files_changed, false, __ATOMIC_ACQ_REL) ||
-            files_revision != backlog_files_revision;
-        if (files_changed) {
+        const auto rows = SdStorage::files_revision(SdStorage::FileScope::ExportRows);
+        const bool rows_changed = __atomic_exchange_n(&backlog_files_changed, false, __ATOMIC_ACQ_REL) ||
+            rows != backlog_row_revision;
+        backlog_row_revision = rows;
+        if (rows_changed || files_revision != backlog_files_revision) {
             for (auto *target : targets) target->invalidate_files();
         }
 
@@ -1127,7 +1130,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             // already covers it. Later receipt writes need another count.
             total.known = total.known && target->requested && target->configure();
             if (target->requested) {
-                target->reuse_supplement = !shared_change && target->engine.schedule.supplement &&
+                target->reuse_supplement = !source_change && !rows_changed && engine.schedule.supplement &&
                     engine.work().supplement.counted && !target->changes.supplement &&
                     backlog_revisions[i] == total.config_revision &&
                     backlog_selections[i] == total.selection_revision;
@@ -1136,7 +1139,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
                 target->changes.recount = target->changes.supplement = false;
             }
         }
-        prepare_backlog(targets, pass, changes, incremental, files_changed, sources, session_files, files_revision);
+        prepare_backlog(targets, pass, changes, incremental, rows_changed, sources, session_files, files_revision);
     }
     const auto more = [&] {
         storage.end();

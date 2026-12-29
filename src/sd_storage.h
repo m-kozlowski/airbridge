@@ -183,7 +183,7 @@ bool oximetry_needs_reconciliation(uint64_t &origin); // SD worker only; zero is
 enum class FileScope : uint8_t {
     All, Catalog, Recording, Reports, Export, Firmware, SessionFiles, Str, Oximetry, LiveOximetry,
     OximetryExport, RingSamples, OximetryExportUnknown, ReceiptBanks, PendingBanks, Receipts,
-    Identification, Count
+    Identification, ExportRows, Count
 };
 uint32_t files_revision(FileScope scope = FileScope::All);
 // Local named edits can invalidate individual EDF sessions. A missed revision

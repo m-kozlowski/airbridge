@@ -90,18 +90,20 @@ bool paths_overlap(const char *left, const char *right) {
 uint32_t file_scope_mask(const char *path) {
     constexpr uint32_t all = (1u << unsigned(FileScope::Count)) - 1;
     if (!path || path[0] != '/') return all;
-    constexpr uint32_t catalog = 1u << unsigned(FileScope::Catalog);
     constexpr uint32_t recording = 1u << unsigned(FileScope::Recording);
     constexpr uint32_t reports = 1u << unsigned(FileScope::Reports);
     constexpr uint32_t exports = 1u << unsigned(FileScope::Export);
-    constexpr uint32_t receipts = exports | (1u << unsigned(FileScope::Receipts));
+    // A card-wide file can change without altering any session's receipt.
+    constexpr uint32_t rows = exports | (1u << unsigned(FileScope::ExportRows));
+    constexpr uint32_t catalog = rows | (1u << unsigned(FileScope::Catalog));
+    constexpr uint32_t receipts = rows | (1u << unsigned(FileScope::Receipts));
     constexpr uint32_t firmware = 1u << unsigned(FileScope::Firmware);
     constexpr uint32_t sessions = 1u << unsigned(FileScope::SessionFiles);
-    constexpr uint32_t str = 1u << unsigned(FileScope::Str);
-    constexpr uint32_t sources = recording | reports | exports;
+    constexpr uint32_t str = exports | (1u << unsigned(FileScope::Str));
+    constexpr uint32_t sources = recording | reports;
     constexpr uint32_t identification = recording | exports | (1u << unsigned(FileScope::Identification));
     static constexpr struct { const char *path; uint32_t scopes; } roots[] = {
-        {"/DATALOG", sources | sessions},
+        {"/DATALOG", sources | rows | sessions},
         {"/STR.edf", sources | str}, {"/STR.edf.part", sources | str},
         {"/STR.edf.bak", sources | str},
         {"/Identification.tgt", identification}, {"/Identification.crc", identification},
