@@ -5425,7 +5425,7 @@ function prepareReportCanvas(canvas) {
 function drawArtifactSegment(ctx, segment, x, y, channelId, view) {
   const points = segment.points;
   if (segment.raw) {
-    let first = -1, minimum = 0, maximum = 0, last = 0, pixel = null;
+    let first = -1, minimum = 0, maximum = 0, last = 0;
     let connected = false, runCount = 0, lastX = 0, lastY = 0;
     const endRun = () => {
       if (runCount === 1) ctx.lineTo(lastX+0.5,lastY);
@@ -5448,19 +5448,38 @@ function drawArtifactSegment(ctx, segment, x, y, channelId, view) {
     // Zoom reuses full-night PLD samples. Keep one neighbor across either edge.
     const start=view ? Math.max(0,Math.floor((view[0]-segment.from_ms)/segment.step_ms)) : 0;
     const end=view ? Math.min(points.length,Math.ceil((view[1]-segment.from_ms)/segment.step_ms)+1) : points.length;
-    ctx.beginPath();
-    for (let i = start; i < end; i++) {
-      if (!reportBucket(points[i])) { flush(); endRun(); pixel = null; continue; }
-      const at = Math.floor(x(segment.from_ms+i*segment.step_ms));
-      if (pixel !== at) { flush(); pixel = at; }
-      if (first < 0) first = minimum = maximum = i;
-      else {
-        if (points[i][0] < points[minimum][0]) minimum = i;
-        if (points[i][0] > points[maximum][0]) maximum = i;
+    const stroke = (from,to) => {
+      let pixel = null;
+      ctx.beginPath();
+      for (let i = from; i < to; i++) {
+        if (!reportBucket(points[i])) { flush(); endRun(); pixel = null; continue; }
+        const at = Math.floor(x(segment.from_ms+i*segment.step_ms));
+        if (pixel !== at) { flush(); pixel = at; }
+        if (first < 0) first = minimum = maximum = i;
+        else {
+          if (points[i][0] < points[minimum][0]) minimum = i;
+          if (points[i][0] > points[maximum][0]) maximum = i;
+        }
+        last = i;
       }
-      last = i;
+      flush(); endRun(); ctx.stroke();
+    };
+    if (segment.step_ms!==40 || end<=start) return stroke(start,end);
+
+    // Dense BRP paths rasterize faster in short strips. Keep the joins outside
+    // each clip (a 1.2 px stroke can extend 6 px at the default miter limit).
+    const left=x(segment.from_ms+start*segment.step_ms), right=x(segment.from_ms+end*segment.step_ms);
+    const pitch=(right-left)/(end-start);
+    if (pitch>=1 || right-left<=64) return stroke(start,end);
+    const dpr=window.devicePixelRatio || 1, width=Math.max(1,Math.round(64*dpr)), margin=8;
+    // Adjacent clips must meet on a physical pixel even at fractional zoom.
+    for (let px=Math.floor((left-margin)*dpr/width)*width; px<(right+margin)*dpr; px+=width) {
+      const lo=start+Math.floor((px/dpr-margin-left)/pitch);
+      const hi=start+Math.ceil(((px+width)/dpr+margin-left)/pitch)+1;
+      ctx.save(); ctx.beginPath(); ctx.rect(px/dpr,0,width/dpr,ctx.canvas.height/dpr); ctx.clip();
+      stroke(Math.max(start,lo),Math.min(end,hi));
+      ctx.restore();
     }
-    flush(); endRun(); ctx.stroke();
     return;
   }
   const complete = i => reportBucket(points[i]) && points[i][2] === points[i][3];
