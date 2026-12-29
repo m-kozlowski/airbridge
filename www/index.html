@@ -2826,7 +2826,7 @@ async function reportRawSegments(manifest, exact, mask, request, signal, failed)
   return segments;
 }
 
-async function reportArtifactSeries(request, px, signal, publish) {
+async function reportArtifactSeries(request, px, signal, preview) {
   const manifest = reportPlot.summary.artifact_manifest;
   const candidate = request.retry && reportPlot.series;
   const previous = candidate?.complete && !candidate.tileError && candidate.excluded === request.excluded
@@ -2875,7 +2875,10 @@ async function reportArtifactSeries(request, px, signal, publish) {
     for (const track of tracks) {
       if (!channels.has(track.id)) channels.set(track.id,{id:track.id,label:track.label,unit:track.unit,segments:[],loading:true});
     }
-    data.channels = [...channels.values()]; if (!previous) publish?.(data);
+    if (preview) {
+      data.channels = [...channels.values()];
+      preview(data);
+    }
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
     const includeRaw=track=>{
       const id=reportWindowIds.indexOf(track.id);
@@ -2916,12 +2919,13 @@ async function reportArtifactSeries(request, px, signal, publish) {
       if (signal.aborted || e.name === 'AbortError') throw e;
       for (const track of coarse) channels.get(track.id).error=e;
     }
-    if (!previous) publish?.(data);
+    preview?.(data);
   }
   if (request.prefetchSpan) {
     if (mask) await reportRawSegments(manifest,exact,mask,request,signal);
     return;
   }
+  data.channels = [...channels.values()];
   const failed=new Map();
   const raw = mask && reportRawSegments(manifest,exact,mask,request,signal,failed)
     .then(segments=>({segments}),error=>({error}));
@@ -2944,7 +2948,7 @@ async function reportArtifactSeries(request, px, signal, publish) {
   }
   data.eventsLoading=false;
   if (raw) {
-    if (!previous) publish(data);
+    preview?.(data);
     const {segments,error}=await raw;
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
     if (error?.name==='AbortError') throw error;
@@ -2992,7 +2996,7 @@ async function reportArtifactSeries(request, px, signal, publish) {
     reportOxiNotice(uiMessage('report.oxiLoading'));
     try {
       data.channels.push(...await loadReportOxiPlots(request,px,signal));
-      reportOxiNotice(''); publish(data);
+      reportOxiNotice('');
     } catch (e) {
       if (signal.aborted || e.name === 'AbortError') throw e;
       data.oxiError=true;
@@ -5055,11 +5059,14 @@ async function drainReportSeries() {
     request.px = px;
     const current = () => request.generation === reportGeneration && request.serial === reportPlot.serial
       && request.excluded === reportPlot.excluded && !signal.aborted;
-    const data = await reportArtifactSeries(request,px,signal,data => {
+    // During a pan or zoom the last complete view already supplies a preview.
+    // Publishing the growing BRP/PLD/SAD list would recreate the chart cards.
+    const preview = reportPlot.series?.complete ? null : data => {
       if (!current()) return;
       reportPlot.series = data;
       presentReportChannels(data);
-    });
+    };
+    const data = await reportArtifactSeries(request,px,signal,preview);
     if (!current()) return;
     if (request.view[0] === full[0] && request.view[1] === full[1]) {
       reportPlot.fullSeries = data;
