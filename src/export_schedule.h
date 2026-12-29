@@ -405,17 +405,15 @@ struct IdleBackfill {
         }
         bool denied() const { return reason() != nullptr; }
 
-        void denied_by(FailureKind cause) {
+        void observe(RemoteAccess proof, FailureKind cause) {
+            // A local failure cannot undo a verified upload. A later
+            // refusal in the same run supersedes the earlier proof.
+            if (proof >= RemoteAccess::Account) credentials = false;
+            if (proof >= RemoteAccess::Directory) directory = false;
+            if (proof >= RemoteAccess::Write) write = false;
             if (cause == FailureKind::Account) credentials = true;
             if (cause == FailureKind::DirectoryDenied) directory = true;
             if (cause == FailureKind::WriteDenied) write = true;
-        }
-
-        void confirmed(RemoteAccess proof) {
-            if (proof == RemoteAccess::None) return;
-            credentials = false;
-            if (proof == RemoteAccess::Directory || proof == RemoteAccess::Write) directory = false;
-            if (proof == RemoteAccess::Write) write = false;
         }
     } access;
     struct Check : RetryDelay {
@@ -496,8 +494,8 @@ struct IdleBackfill {
         return plan.ready();
     }
 
-    void deny(FailureKind cause) {
-        access.denied_by(cause);
+    void observe_access(RemoteAccess proof, ExportFailure failure) {
+        access.observe(proof, failure.kind);
         if (access.denied()) pending = true;
     }
 
@@ -513,13 +511,12 @@ struct IdleBackfill {
     void checked(const Schedule &policy, const Request &request, bool success,
                  bool online, ExportFailure failure, uint32_t now, RemoteAccess proof) {
         if (revision != request.config_revision) return;
+        if (!success && (!online || failure.kind == FailureKind::Interrupted)) return;
+        observe_access(proof, failure);
         if (success) {
-            access.confirmed(proof);
             check = {};
             return;
         }
-        if (!online || failure.kind == FailureKind::Interrupted) return;
-        deny(failure.kind);
         if (access.denied() || !check.required || request.kind != RequestKind::Startup) return;
         check.start(RetryPlan::decide(failure, check.attempts, policy.server_wait(revision, now)), now);
         check.terminal = !check.delay_ms;
@@ -538,10 +535,8 @@ struct IdleBackfill {
             if (automatic && supplement) retry_supplement = true;
             return {};
         }
-        if (success) {
-            access.confirmed(proof);
-            if (proof != RemoteAccess::None && scope != SyncScope::Range) check = {};
-        } else deny(failure.kind);
+        observe_access(proof, failure);
+        if (success && proof != RemoteAccess::None && scope != SyncScope::Range) check = {};
 
         const bool maintenance = request.kind == RequestKind::Maintenance;
         if (maintenance && !policy.verification) {
