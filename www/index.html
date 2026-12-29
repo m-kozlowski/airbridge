@@ -2174,17 +2174,12 @@ async function reportCachedParts(prefix, extent, missing, decode) {
   if (!db) return cache;
   // Discover cached extents by key, without loading unrelated bodies.
   const keys = await new Promise(resolve => {
-    const found = [];
     try {
-      const cursor = db.transaction('entries').objectStore('entries')
-        .openKeyCursor(IDBKeyRange.bound(prefix,prefix+'\uffff'));
-      cursor.onsuccess = () => {
-        const row = cursor.result;
-        if (!row) { resolve(found); return; }
-        found.push(row.primaryKey); row.continue();
-      };
-      cursor.onerror = () => resolve(found);
-    } catch { resolve(found); }
+      const request = db.transaction('entries').objectStore('entries')
+        .getAllKeys(IDBKeyRange.bound(prefix,prefix+'\uffff'));
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => resolve([]);
+    } catch { resolve([]); }
   });
   for (const key of keys) {
     if (!cache.gaps.length) break;
@@ -2762,7 +2757,7 @@ async function reportRawSegments(manifest, exact, mask, request, signal, failed)
     const to=last+1;
     const controller=new AbortController();
     const detach=forwardAbort(signal,controller);
-    const needed=view=>{
+    const overlaps=view=>{
       if (view[0]>=to || view[1]<=from || reportPlot.summary?.artifact_manifest!==manifest) return false;
       for (const track of exact.values()) {
         if ((channels & signals.get(track.id).bit) && reportTrackVisible(track) &&
@@ -2771,6 +2766,9 @@ async function reportRawSegments(manifest, exact, mask, request, signal, failed)
       }
       return false;
     };
+    // A quick second pan can still need this read just beyond the visible edge.
+    const needed=view=>overlaps(view) || (request.prefetchSpan===view[1]-view[0] &&
+      reportPrefetchViews(view).some(overlaps));
     const query='action=window&day='+manifest.day+'&channels='+channels+'&from_ms='+from+'&to_ms='+to;
     const revision=reportPlot.summary.data_revision ?? lastStatus.report_data_revision;
     const flight=reportRangeRead(prefix+channels+':',[{first:from,last}],controller.signal,needed,async owner=>{
@@ -3031,7 +3029,7 @@ function saveReportChartPrefs() {
 let reportDisplayedSource = null;
 const reportPlot = {summary:null, selection:null, full:null, view:null, direction:0, fullSeries:null, series:null,
   history:null, historyMetric:null, historyPending:false, periodTrend:{},
-  pending:null, flight:null, serial:0, cursor:null, pin:null, frame:null, request:false, redraw:false, rows:[], resizeObserver:null,
+  pending:null, flight:null, serial:0, cursor:null, pin:null, frame:null, redraw:false, rows:[], resizeObserver:null,
   axes:null, hiddenSessions:new Set(), nightOxiExceptions:new Set(), subsetOxiExceptions:new Set(), excluded:'', pointers:new Map(), gesture:null,
   subset:false, ...readReportChartPrefs(), availableChannels:[]};
 
@@ -3696,7 +3694,7 @@ async function loadReport(latest = false, refresh = false, keepPicker = false) {
   const generation = ++reportGeneration;
   if (reportController) reportController.abort();
   reportController = new AbortController();
-  reportPlot.pending = null; reportPlot.request = false;
+  reportPlot.pending = null;
   cancelReportGesture();
   if (!keepPicker) closeReportCalendar();
   if (refresh || reportPublishedSource !== reportSource()) {
@@ -4897,7 +4895,6 @@ function clearReportPlots() {
   reportPlot.statsRead?.abort(); reportPlot.selectedStats = null;
   uiText(document.getElementById('reportStatsNote'),'');
   document.getElementById('reportStatsRetry').hidden=true;
-  reportPlot.afterDraw = null;
   reportPlot.pendingOxi = null;
   reportPlot.restoreFocus = null;
   reportPlot.restoreView = reportPlot.preferredOxi = null;
@@ -4923,7 +4920,6 @@ function clearReportPlots() {
   document.getElementById('reportSessionDetails').hidden = true;
   document.getElementById('reportSessions').replaceChildren();
   document.getElementById('reportChannelOptions').replaceChildren();
-  reportPlot.request = false;
   document.getElementById('reportPlots').replaceChildren();
   document.getElementById('reportChartsCard').hidden = true;
   uiText(document.getElementById('reportSeriesNote'), '');
@@ -4935,7 +4931,6 @@ function suspendReport() {
   reportGeneration++;
   if (reportController) reportController.abort();
   reportPlot.pending = null;
-  reportPlot.request = false;
   reportLoading = false;
   for (const id of ['reportOxiChoice','reportMaskCard','reportChartsCard']) document.getElementById(id).inert = false;
   invalidateReportDays();
@@ -5005,15 +5000,16 @@ function resetReportViewport() {
 }
 
 function scheduleReportDraw(request = false, redraw = true, retry = null) {
-  if (request) {
-    const pending=reportPlot.pending;
-    const queued=reportPlot.request ? reportPlot.retry :
-      pending && pending.serial===reportPlot.serial ? pending.retry : undefined;
-    reportPlot.retry=queued===undefined ? retry : queued && retry ? new Set([...queued,...retry]) : null;
-    reportPlot.afterDraw=null;
+  if (request && reportPlot.view) {
+    reportPlot.prefetch?.abort();
+    const pending = reportPlot.pending;
+    if (pending?.serial === reportPlot.serial)
+      retry = pending.retry && retry ? new Set([...pending.retry,...retry]) : null;
+    reportPlot.pending = {view:[...reportPlot.view], serial:reportPlot.serial, generation:reportGeneration,
+      excluded:reportPlot.excluded, retry};
+    // Merge changes from the same interaction, then start I/O before painting the preview.
+    queueMicrotask(drainReportSeries);
   }
-  if (request) reportPlot.prefetch?.abort();
-  reportPlot.request ||= request;
   reportPlot.redraw ||= redraw;
   if (reportPlot.frame !== null) return;
   reportPlot.frame = requestAnimationFrame(() => {
@@ -5022,32 +5018,24 @@ function scheduleReportDraw(request = false, redraw = true, retry = null) {
     const redraw = reportPlot.redraw; reportPlot.redraw = false;
     if (redraw) {
       drawReportPlots();
-      const next = reportPlot.afterDraw;
-      reportPlot.afterDraw = null;
       if (!reportPlot.flight && reportPlot.pendingOxi) {
         const apply = reportPlot.pendingOxi; reportPlot.pendingOxi = null; apply();
-      } else if (next && next.request.serial === reportPlot.serial && !reportPlot.request && !next.signal.aborted)
-        prefetchReportPublications(next.request,next.signal).catch(() => {});
+      }
     } else drawReportInteraction();
-    // Only interaction/release queues data; animation frames never form a loop.
-    if (reportPlot.request) {
-      reportPlot.request = false;
-      reportPlot.pending = {view:[...reportPlot.view], serial:reportPlot.serial, generation:reportGeneration, excluded:reportPlot.excluded,retry:reportPlot.retry};
-      drainReportSeries();
-    }
   });
 }
 
 async function drainReportSeries() {
-  if (reportLoading || reportPlot.flight || reportPlot.gesture || reportPlot.request || !reportPlot.pending || !reportPlot.summary) return;
+  if (reportLoading || reportPlot.flight || reportPlot.gesture || !reportPlot.pending || !reportPlot.summary) return;
   const request = reportPlot.pending; reportPlot.pending = null;
+  const night = reportController?.signal;
+  if (!night || night.aborted || !reportPlot.view || document.getElementById('reportChartsCard').hidden) return;
   const full = reportPlot.full;
   reportPlot.flight = request;
   const allHidden = !reportSessionRange();
   document.getElementById('reportChartRetry').hidden = true;
   const note = document.getElementById('reportSeriesNote'); uiText(note, uiMessage(allHidden ? 'report.noSessions' : 'report.chartLoading'));
   request.controller = new AbortController();
-  const night = reportController.signal;
   const detach = forwardAbort(night,request.controller);
   const signal = request.controller.signal;
   try {
@@ -5082,8 +5070,9 @@ async function drainReportSeries() {
       reportPlot.historyPending = false;
       loadReportHistory(reportPlot.summary.day,request.generation);
     }
-    if (!request.retry && !data.tileError && !data.channels.some(c=>c.error) && data.channels.some(c=>c.segments.length))
-      reportPlot.afterDraw = {request,signal:night};
+    if (!reportPlot.pending && !reportPlot.pendingOxi && !request.retry && !data.tileError &&
+        !data.channels.some(c=>c.error) && data.channels.some(c=>c.segments.length))
+      prefetchReportPublications(request,night).catch(() => {});
   } catch(e) {
     if (request.generation === reportGeneration && request.serial === reportPlot.serial && e.name !== 'AbortError') {
       reportPlot.pending = null;
@@ -5186,6 +5175,16 @@ function presentReportChannels(data) {
     scheduleReportDraw();
 }
 
+function reportPrefetchViews([from,to]) {
+  const [first,last]=reportPlot.full;
+  // At native zoom, two arrow steps fit in the adjacent half screen.
+  const span=to-from, step=span<=reportBrpDetailMs ? span/2 : span;
+  const views=[];
+  if (reportPlot.direction>=0 && to<last) views.push([to,Math.min(last,to+step)]);
+  if (reportPlot.direction<=0 && first<from) views.push([Math.max(first,from-step),from]);
+  return views;
+}
+
 async function prefetchReportPublications(request, parent) {
   reportPlot.prefetch?.abort();
   const controller = new AbortController(); reportPlot.prefetch = controller;
@@ -5194,14 +5193,10 @@ async function prefetchReportPublications(request, parent) {
     const signal = controller.signal;
     const dataset = reportPlot.summary.artifact_manifest.dataset;
     if (lastStatus.report_available!==true || reportPlot.summary.stale) return;
-    const [from,to]=request.view, [first,last]=reportPlot.full;
-    const span=to-from, step=span<=reportBrpDetailMs ? span/2 : span;
-    // Keep the visible resolution. At native zoom, two arrow steps fit
-    // in the adjacent half screen. After a pan only follow its direction.
-    for (const direction of reportPlot.direction ? [reportPlot.direction] : [1,-1]) {
+    const prefetchSpan=request.view[1]-request.view[0];
+    for (const view of reportPrefetchViews(request.view)) {
       if (signal.aborted || reportPlot.gesture || reportLoading) return;
-      const view=direction>0 ? [to,Math.min(last,to+step)] : [Math.max(first,from-step),from];
-      if (view[0]<view[1]) await reportArtifactSeries({...request,view,prefetchSpan:span},request.px,signal);
+      await reportArtifactSeries({...request,view,prefetchSpan},request.px,signal);
     }
     const day = reportPlot.summary.day;
     const days = [...reportCalendar.days].filter(d => d.publication && !d.stale && d.day !== day);
@@ -5788,7 +5783,7 @@ function bindReportPlot(canvas) {
       && (!data || (data.requested_from_ms ?? data.from_ms) !== Math.floor(reportPlot.view[0])
         || (data.requested_to_ms ?? data.to_ms) !== Math.ceil(reportPlot.view[1]));
     scheduleReportDraw(changed || needsData,!gesture.tap || changed || needsData);
-    if (!reportPlot.request) drainReportSeries();
+    if (!changed && !needsData) drainReportSeries();
   };
   canvas.addEventListener('pointerup', release);
   canvas.addEventListener('pointercancel', e => release(e,true));
