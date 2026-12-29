@@ -4605,7 +4605,59 @@ struct WindowWork : ReportWork {
     uint8_t kind = 0;
     uint32_t record = 0, samples = 0;
     bool started = false;
+    // Stop encoding at the raw size. A final step can flush two repeats
+    // and append a three-byte literal before we check the size again.
+    uint8_t encoded[UINT8_MAX * 2 + 4];
+
     WindowWork(const SdStorage::Session &session, Job &job) : input(session, job) {}
+
+    bool write_block(Payload &out, const ReportEdf::RecordSamples &data, uint16_t ordinal,
+                     uint8_t id, uint32_t slot, uint8_t count) {
+        uint8_t block[8 + 32] = {};
+        SdStorage::put_le16(block, ordinal);
+        block[3] = count;
+        SdStorage::put_le32(block + 4, record * data.signal->samples_per_record + slot);
+
+        const size_t raw_bytes = count * 2;
+        size_t used = 0;
+        uint16_t previous = 0;
+        unsigned repeats = 0;
+        const auto flush = [&]() {
+            if (repeats >= 3) {
+                encoded[used++] = 0x81;
+                encoded[used++] = repeats - 3;
+            } else {
+                for (unsigned i = 0; i < repeats; ++i) encoded[used++] = 0;
+            }
+            repeats = 0;
+        };
+        for (unsigned i = 0; i < count; ++i) {
+            const auto sample = data.raw(slot + i);
+            if (sample.valid) block[8 + i / 8] |= 1u << (i % 8);
+            if (used >= raw_bytes) continue;
+
+            // AirCANnect delta8-RLE uses modulo-65536 differences, including
+            // invalid words. Validity can also depend on a paired signal.
+            const uint16_t value = sample.raw, delta = value - previous;
+            if (i && !delta) {
+                ++repeats;
+                continue;
+            }
+            flush();
+            if (i && uint16_t(delta + 126) <= 253) encoded[used++] = uint8_t(delta);
+            else {
+                if (i) encoded[used++] = 0x80;
+                SdStorage::put_le16(encoded + used, value);
+                used += 2;
+            }
+            previous = value;
+        }
+        flush();
+        const bool compressed = used < raw_bytes;
+        block[2] = compressed ? id | 0x80 : id;
+        return out.write(block, 8 + (count + 7) / 8) &&
+            out.write(compressed ? encoded : data.data + slot * 2, compressed ? used : raw_bytes);
+    }
 };
 
 bool window_binary(const SdStorage::Session &session, Job &job) {
@@ -4613,13 +4665,13 @@ bool window_binary(const SdStorage::Session &session, Job &job) {
     if (!job.window) {
         job.window.reset(new (std::nothrow) WindowWork(session, job));
         if (!job.window) return note_issue(job, "window_alloc");
-        uint8_t header[44] = {}, key[32];
+        uint8_t header[46] = {}, key[32];
         if (!dataset(session) || !sample_key(request.day, key))
             return note_issue(job, "publication_key");
-        memcpy(header, "ABWIN001", 8);
+        memcpy(header, "ABWIN002", 8);
         SdStorage::put_le16(header + 8, request.day);
-        SdStorage::put_le16(header + 10, request.channels);
-        memcpy(header + 12, key, sizeof(key));
+        SdStorage::put_le32(header + 10, request.channels);
+        memcpy(header + 14, key, sizeof(key));
         if (!job.body.write(header, sizeof(header))) return false;
     }
     auto &work = *job.window;
@@ -4671,18 +4723,9 @@ bool window_binary(const SdStorage::Session &session, Job &job) {
                         return false;
                     }
                     work.samples += end - first;
-                    // Preserve EDF words verbatim. Validity can depend on a paired signal.
                     for (uint32_t slot = first; slot < end;) {
                         const uint8_t count = std::min<uint32_t>(end - slot, UINT8_MAX);
-                        uint8_t block[8 + 32] = {};
-                        SdStorage::put_le16(block, ordinal);
-                        block[2] = c;
-                        block[3] = count;
-                        SdStorage::put_le32(block + 4, work.record * spr + slot);
-                        for (unsigned i = 0; i < count; ++i)
-                            if (data.raw(slot + i).valid) block[8 + i / 8] |= 1u << (i % 8);
-                        if (!job.body.write(block, 8 + (count + 7) / 8) ||
-                            !job.body.write(data.data + slot * 2, count * 2)) return false;
+                        if (!work.write_block(job.body, data, ordinal, c, slot, count)) return false;
                         slot += count;
                     }
                 }

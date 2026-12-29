@@ -2568,25 +2568,55 @@ function reportExactTrack(track, view, px) {
     && view[1]>track.origin && view[0]<track.origin+track.samples*track.step;
 }
 
+// Each block restarts with a literal EDF word. Int16Array wraps differences
+// at the signed boundary, exactly like the recorder's 16-bit words.
+function decodeReportDelta8(view,pos,limit,words) {
+  if (pos+2>limit) return -1;
+  words[0]=view.getInt16(pos,true);
+  pos+=2;
+  for (let i=1;i<words.length;) {
+    if (pos>=limit) return -1;
+    const delta=view.getInt8(pos++);
+    if (delta===-128) {
+      if (pos+2>limit) return -1;
+      words[i++]=view.getInt16(pos,true);
+      pos+=2;
+    } else if (delta===-127) {
+      if (pos>=limit) return -1;
+      const end=i+view.getUint8(pos++)+3;
+      if (end>words.length) return -1;
+      words.fill(words[i-1],i,end);
+      i=end;
+    } else {
+      words[i]=words[i-1]+delta;
+      ++i;
+    }
+  }
+  return pos;
+}
+
 function decodeReportWindow(raw, manifest, channels, exact) {
-  if (!(raw instanceof ArrayBuffer) || raw.byteLength<48) return null;
+  if (!(raw instanceof ArrayBuffer) || raw.byteLength<50) return null;
   const bytes=new Uint8Array(raw), view=new DataView(raw), limit=bytes.length-4;
-  const windowKey=Array.from(bytes.subarray(12,44),b=>b.toString(16).padStart(2,'0')).join('');
-  if (new TextDecoder().decode(bytes.subarray(0,8))!=='ABWIN001' || view.getUint16(8,true)!==manifest.day ||
-      view.getUint16(10,true)!==channels || windowKey!==manifest.window_key) return null;
+  const windowKey=Array.from(bytes.subarray(14,46),b=>b.toString(16).padStart(2,'0')).join('');
+  if (new TextDecoder().decode(bytes.subarray(0,8))!=='ABWIN002' || view.getUint16(8,true)!==manifest.day ||
+      view.getUint32(10,true)!==channels || windowKey!==manifest.window_key) return null;
   const blocks=[];
   let total=0;
-  for (let pos=44; pos<limit;) {
+  for (let pos=46; pos<limit;) {
     if (limit-pos<8) return null;
-    const session=view.getUint16(pos,true), id=bytes[pos+2], count=bytes[pos+3], first=view.getUint32(pos+4,true);
+    const session=view.getUint16(pos,true), tag=bytes[pos+2], id=tag & 127;
+    const count=bytes[pos+3], first=view.getUint32(pos+4,true);
     const bitmap=pos+8, payload=bitmap+Math.ceil(count/8);
-    pos=payload+count*2;
     total+=count;
-    if (!count || id>=16 || !(channels & (1<<id)) || pos>limit || total>32768) return null;
+    if (!count || id>=16 || !(channels & (1<<id)) || total>32768) return null;
+    const words=tag & 128 ? new Int16Array(count) : null;
+    pos=words ? decodeReportDelta8(view,payload,limit,words) : payload+2*count;
+    if (pos<0 || pos>limit || (words && pos-payload>=2*count)) return null;
     const key=session+':'+id, track=exact.get(key);
     if (!track) continue;
     if (first+count>track.samples) return null;
-    blocks.push({key,track,first,count,bitmap,payload});
+    blocks.push({key,track,first,count,bitmap,payload,words});
   }
   return total===view.getUint32(limit,true) ? {blocks,view,bytes} : null;
 }
@@ -2661,13 +2691,13 @@ async function reportRawSegments(manifest, exact, mask, request, signal, failed)
     if (track.id==='Flow') channel.block=block;
   }
   if (!/^[a-f0-9]{64}$/.test(manifest.window_key)) throw new Error('report_range_not_cached');
-  const prefix='edf-window1:'+manifest.dataset+':'+manifest.window_key+':';
+  const prefix='edf-window2:'+manifest.dataset+':'+manifest.window_key+':';
   const plan=await reportWindowPlan(prefix,mask,bounds,signals,
     (range,raw)=>decodeReportWindow(raw,manifest,range.mask,exact));
   if (signal.aborted) throw new DOMException('Aborted','AbortError');
 
   function append({blocks,view,bytes}) {
-    for (const {key,track,first,count,bitmap,payload} of blocks) {
+    for (const {key,track,first,count,bitmap,payload,words} of blocks) {
       let tail = tails.get(key);
       // Old windows can overlap. Clip by native index before joining the runs.
       const start=Math.max(first,tail?.next ?? 0,Math.ceil((visible[0]-track.origin)/track.step));
@@ -2681,7 +2711,7 @@ async function reportRawSegments(manifest, exact, mask, request, signal, failed)
       }
       for (let i=start-first; i<end-first; ++i) {
         const valid=bytes[bitmap+(i>>3)] & (1<<(i&7));
-        const scaled=view.getInt16(payload+2*i,true)*track.scale+track.bias;
+        const scaled=(words ? words[i] : view.getInt16(payload+2*i,true))*track.scale+track.bias;
         tail.segment.points.push(valid ? [scaled,scaled,1,1] : null);
       }
       tail.next = end;
