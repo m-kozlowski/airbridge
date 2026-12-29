@@ -97,7 +97,7 @@ struct StorageNfsClient::Session {
                    Args *args, nfsstat3 allowed = NFS3_OK) {
         if (step.stopped()) return Result::Error;
         if (!pending && !submit(rpc, reply<Response>, args, this)) {
-            return rpc_error(step, label, "rpc_alloc");
+            return rpc_error(step, label, "rpc_submit");
         }
         return poll(step, label, allowed);
     }
@@ -257,7 +257,7 @@ Result StorageNfsClient::Session::connect(const char *address, Step step) {
 
             if (!pending &&
                 rpc_connect_program_async(rpc, address, program, version, reply<void>, this) < 0) {
-                return rpc_error(step, label, "rpc_alloc");
+                return rpc_error(step, label, "rpc_connect");
             }
 
             const auto result = poll(step, label);

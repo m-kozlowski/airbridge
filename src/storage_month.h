@@ -231,6 +231,10 @@ struct Table {
             if (!access.valid()) return State::Failed;
             if (result == State::Failed || result == State::Invalid) return result;
         }
+        return select_scanned(access, prefix, work);
+    }
+    static State select_scanned(const typename Io::Session &access, const char *prefix, Work &work) {
+        auto &e = work.engine;
         const int slot = StorageBanks::chosen_bank(e.banks);
         if (e.banks[0].state == State::Failed || e.banks[1].state == State::Failed) return State::Failed;
         if (slot < 0) {

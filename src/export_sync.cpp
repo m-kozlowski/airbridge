@@ -646,6 +646,8 @@ static Step advance_transfer(TransferSlot &slot) {
     const bool proceed = run.reply_ready || !run_aborted(&run);
     if (!proceed && !run.storage_yielded) return Step::Failed;
     run.budget = {};
+    // A yielded read can succeed on the next turn.
+    run.failure = FailureKind::Unclassified;
     const auto result = proceed ? slot.cursor->step() : Step::Paused;
     const bool committing = slot.cursor->durable_state_pending();
     if (!committing) run.release_receipt();
@@ -1321,7 +1323,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     result = status;
     portEXIT_CRITICAL(&engine.published.owner.mux);
     const auto failure = success || retry ? ExportFailure{} :
-        engine.schedule.failure(result.last_error, context.attempted);
+        engine.schedule.failure(result.last_error, context.attempted, context.failure);
     record_backfill_outcome(request, success, run_interrupted(context), failure, context.confirmed);
     engine.publish_retry();
     const bool retry_pending = job && job->pending;

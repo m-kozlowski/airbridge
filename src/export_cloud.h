@@ -167,6 +167,7 @@ struct ImportFailure {
     const char *import_id = "";
     const char *request = "";
     RemoteAccess operation = RemoteAccess::None;
+    FailureKind cause = FailureKind::Unclassified;
     uint32_t recheck_ms = 0;
 };
 

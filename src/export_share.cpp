@@ -62,13 +62,14 @@ struct ShareSource {
         token = storage;
         if (!changed && input && !*input) {
             if (!input->open(storage, path)) {
-                copy_text(error, error_size, "source_changed");
+                if (input->missing()) copy_text(error, error_size, "source_changed");
+                else run.storage_error(error, error_size, "local_open", path);
                 return false;
             }
             changed = input->size() != size;
             if (changed) input->close();
             else if (offset && !input->seek(offset)) {
-                copy_text(error, error_size, "source_changed");
+                run.storage_error(error, error_size, "source_seek_failed");
                 return false;
             }
         }
@@ -229,16 +230,16 @@ static bool write_state_marker(ReceiptAccount account,
     return write_share_marker(directory, path, marker, sizeof(marker));
 }
 
-static bool state_marker_exists(ReceiptAccount account,
-                                const EdfCatalog::Entry &entry,
-                                ExportRecords::SessionReceipts *receipts = nullptr) {
+static Receipt session_receipt(ReceiptAccount account, const EdfCatalog::Entry &entry,
+                               ExportRecords::SessionReceipts *receipts) {
     char directory[48];
     char path[80];
     if (!state_marker_path(account, entry.file_prefix, directory, sizeof(directory),
-                           path, sizeof(path))) return false;
+                           path, sizeof(path))) return Receipt::Unknown;
     uint8_t marker[12]; size_t size = 0;
     const auto result = receipts ? receipts->find(storage, path, marker, sizeof(marker), size)
                                  : ExportRecords::read(storage, path, marker, sizeof(marker), size);
+    if (result == ExportRecords::State::Failed) return Receipt::Unknown;
     const bool valid = result == ExportRecords::State::Ready &&
         size == sizeof(marker) &&
         memcmp(marker, "ABSM", 4) == 0 && marker[4] == 1 &&
@@ -247,7 +248,7 @@ static bool state_marker_exists(ReceiptAccount account,
          static_cast<uint32_t>(marker[9]) << 8 |
          static_cast<uint32_t>(marker[10]) << 16 |
          static_cast<uint32_t>(marker[11]) << 24) == entry.finalized_epoch;
-    return valid;
+    return valid ? Receipt::Complete : Receipt::Recording;
 }
 
 static bool read_root_state(ReceiptAccount account, const char *path,
@@ -267,7 +268,7 @@ static bool read_root_state(ReceiptAccount account, const char *path,
         out.offset = 0;
         // The target may have disappeared after this transfer started.
         if (input.missing() && source.token.valid() && strcmp(path, RecordingFiles::Roots[0])) return true;
-        snprintf(error, error_size, "local_open:%s", path);
+        run.storage_error(error, error_size, "local_open", path);
         return false;
     }
     const uint64_t size = input.size();
@@ -279,14 +280,14 @@ static bool read_root_state(ReceiptAccount account, const char *path,
         out.offset = 0;
         out.crc = crc32_ieee_initial();
     } else if (!input.seek(out.offset)) {
-        copy_text(error, error_size, "source_changed");
+        run.storage_error(error, error_size, "source_seek_failed");
         return false;
     }
     while (out.offset < size) {
         if (!run.budget.take() || run_aborted(&run)) return false;
         const size_t wanted = std::min<uint64_t>(size - out.offset, buffer_size);
         if (input.read(buffer, wanted) != wanted) {
-            copy_text(error, error_size, "local_read_short");
+            run.storage_error(error, error_size, "local_read_short");
             return false;
         }
         out.crc = crc32_ieee_update(out.crc, buffer, wanted);
@@ -304,8 +305,13 @@ static bool read_root_state(ReceiptAccount account, const char *path,
     SdStorage::put_le32(out.marker + 16, crc32_ieee_finish(out.crc));
 
     uint8_t saved[sizeof(out.marker)]; size_t saved_size = 0;
-    out.confirmed = ExportRecords::read(storage, out.path, saved, sizeof(saved), saved_size) == ExportRecords::State::Ready &&
-        saved_size == sizeof(saved) && !memcmp(saved, out.marker, sizeof(saved));
+    const auto state = ExportRecords::read(storage, out.path, saved, sizeof(saved), saved_size);
+    if (state == ExportRecords::State::Failed) {
+        run.storage_error(error, error_size, "receipt_read");
+        return false;
+    }
+    out.confirmed = state == ExportRecords::State::Ready && saved_size == sizeof(saved) &&
+        !memcmp(saved, out.marker, sizeof(saved));
     out.reading = false;
     out.source = source.token;
     return source.token.valid();
@@ -349,8 +355,7 @@ struct ShareFile {
             SdStorage::Reader input;
             if (!input.open(storage, path)) {
                 if (optional && input.missing() && source.token.valid()) return Step::Done;
-                snprintf(error, n, "local_open:%s", path);
-                return Step::Failed;
+                return run.storage_error(error, n, "local_open", path);
             }
             if (!counted) note_seen(profile);
             counted = true;
@@ -380,8 +385,7 @@ struct ShareFile {
                 run.confirm(RemoteAccess::Write);
                 note_uploaded(profile, source.offset);
                 if (root && !write_share_marker(root->directory, root->path, root->marker, sizeof(root->marker))) {
-                    copy_text(error, n, "state_marker_write");
-                    return Step::Failed;
+                    return run.storage_error(error, n, "state_marker_write");
                 }
                 if (strlen(path) <= 84) {
                     Log::logf(profile.category(), LOG_DEBUG, "uploaded %s bytes=%llu\n", path,
@@ -415,8 +419,7 @@ struct ShareFile {
             // Invalidate before opening the writer, including a failed overwrite.
             if (root) profile.state->roots_cached = false;
             if (root && !ExportRecords::erase(storage, root->path)) {
-                copy_text(error, n, "state_marker_remove");
-                return Step::Failed;
+                return run.storage_error(error, n, "state_marker_remove");
             }
             advance_export(run, 0, "upload", path);
             phase = Phase::Open;
@@ -435,8 +438,7 @@ struct ShareFile {
                 if (!changed) {
                     pending = min(capacity, size_t(source.size - source.offset));
                     if (input.read(buffer, pending) != pending) {
-                        copy_text(error, n, "local_read_short");
-                        return Step::Failed;
+                        return run.storage_error(error, n, "local_read_short");
                     }
                 }
             }
@@ -575,7 +577,9 @@ struct ShareRecordings {
             picked = true;
             return false;
         }, run, error, n, pending, &cursor);
-        return done ? Step::Done : picked || run.budget.more ? Step::Next : Step::Failed;
+        if (done) return Step::Done;
+        if (picked || run.budget.more) return Step::Next;
+        return run.storage_error(error, n, "oximetry_read");
     }
 };
 
@@ -759,8 +763,7 @@ struct ShareTransfer final : TransferSteps {
                 return Step::Failed;
             }
             if (!verifying && !write_state_marker(share_account(config), entry)) {
-                copy_text(error, sizeof(error), "state_marker_write");
-                return Step::Failed;
+                return run.storage_error(error, sizeof(error), "state_marker_write");
             }
             days.record(entry);
             session = false;
@@ -812,8 +815,7 @@ struct ShareTransfer final : TransferSteps {
             bool ordered = false;
             const auto selected = order.newest(catalog.generation, request.history.first, entry, ordinal, ordered);
             if (selected == EdfCatalog::Lookup::Unavailable) {
-                copy_text(error, sizeof(error), "catalog_read");
-                return Step::Failed;
+                return run.storage_error(error, sizeof(error), "catalog_read");
             }
             if (selected == EdfCatalog::Lookup::Missing) {
                 remaining = 0;
@@ -829,8 +831,7 @@ struct ShareTransfer final : TransferSteps {
             if (!single) return EdfCatalog::read(ordinal, entry);
             return EdfCatalog::lookup(request.entry.file_prefix, &entry, &ordinal) != EdfCatalog::Lookup::Unavailable;
         })) {
-            copy_text(error, sizeof(error), "catalog_read");
-            return Step::Failed;
+            return run.storage_error(error, sizeof(error), "catalog_read");
         }
         advance_export(run, 0, "catalog");
         --remaining;
@@ -840,8 +841,9 @@ struct ShareTransfer final : TransferSteps {
             return Step::Next;
         }
         if (!verifying) {
-            if (state_marker_exists(share_account(config), entry, single ? nullptr : &receipts))
-                return Step::Next;
+            const auto saved = session_receipt(share_account(config), entry, single ? nullptr : &receipts);
+            if (saved == Receipt::Unknown) return run.storage_error(error, sizeof(error), "receipt_read");
+            if (saved == Receipt::Complete) return Step::Next;
             invalidate_backlog_entry(ordinal, request.engine);
         }
         portENTER_CRITICAL(&profile.state.mux);
@@ -893,6 +895,7 @@ struct ShareTransfer final : TransferSteps {
                 return false;
             }
             if (!epoch || !verification_stamp(profile.state->verification, config, request.config_revision, epoch)) {
+                run.failure = FailureKind::Storage;
                 engine.set_state(State::Error, "state_marker_write");
                 return false;
             }
@@ -998,8 +1001,8 @@ FailureKind share_failure(const char *error, RemoteAccess operation) {
         if (operation == RemoteAccess::Directory) return FailureKind::DirectoryDenied;
         return FailureKind::Account;
     }
-    for (const auto *allocation : {"request_alloc_failed", "smb_context_alloc", "smb_operation_alloc",
-                                   "nfs_auth_alloc", "nfs_context_alloc", "nfs_session_alloc", "rpc_alloc"})
+    for (const auto *allocation : {"smb_context_alloc", "smb_operation_alloc",
+                                   "nfs_auth_alloc", "nfs_context_alloc", "nfs_session_alloc"})
         if (!strcmp(error, allocation)) return FailureKind::Allocation;
     for (const char *prefix : {"dns_", "connect:", "poll:", "service:", "socket_"})
         if (!strncmp(error, prefix, strlen(prefix))) return FailureKind::Network;
@@ -1028,7 +1031,9 @@ bool ShareInventory::configure() {
 }
 
 Receipt ShareInventory::inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &) {
-    return state_marker_exists({engine.id, account}, entry, &monthly_rows()) ? Receipt::Complete : Receipt::Recording;
+    const auto saved = session_receipt({engine.id, account}, entry, &monthly_rows());
+    if (saved == Receipt::Unknown) fail("receipt_read");
+    return saved;
 }
 
 bool ShareInventory::roots(RunContext &run, int &identification_crc) {

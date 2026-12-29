@@ -81,6 +81,9 @@ static bool oauth_request(const char *request) {
 
 FailureKind sleephq_failure(const char *error, RemoteAccess operation) {
     if (operation == RemoteAccess::Account && !strcmp(error, "http_400")) return FailureKind::Account;
+    if (!strcmp(error, "inflight_write") || !strcmp(error, "done_marker_write") ||
+        !strcmp(error, "oximetry_journal_read") || !strcmp(error, "oximetry_journal_write"))
+        return FailureKind::Storage;
     static const char *const terminal[] = {
         "day_not_found", "invalid_day_or_config", "invalid_filename", "import_team_changed",
         "inflight_invalid", "oximetry_journal_invalid", "oximetry_device_invalid", "oximetry_device_missing",
@@ -110,11 +113,11 @@ void reset_sleephq_retry(const SleepHqProfile &profile, uint32_t revision) {
 }
 
 static void sleephq_failed(const SleepHqProfile &profile, const char *error, const SleepHqSync::Progress &progress = {},
-                           const char *request = "") {
+                           const char *request = "", FailureKind cause = FailureKind::Unclassified) {
     char number[11];
     snprintf(number, sizeof(number), "%lu", (unsigned long)progress.import_id);
     ImportFailure failure{error, &progress, progress.current_day, number, request};
-    // A terminal result for one file must not block other recordings.
+    failure.cause = cause;
     if (oauth_request(request)) failure.operation = RemoteAccess::Account;
     fail_import(profile.id, *profile.state, failure);
 }
@@ -362,8 +365,7 @@ struct SleepHqTransfer final : TransferSteps {
         }
         if (request.history.first) {
             if (remaining <= window.first && !window.tail(request.history, catalog.generation, remaining, run.budget)) {
-                copy_text(error, sizeof(error), "catalog_read");
-                return Step::Failed;
+                return run.storage_error(error, sizeof(error), "catalog_read");
             }
             while (remaining > window.first && !window.includes(remaining - 1)) --remaining;
             if (remaining == window.first) return Step::Next;
@@ -376,8 +378,7 @@ struct SleepHqTransfer final : TransferSteps {
         const uint32_t ordinal = --remaining;
         EdfCatalog::Entry entry;
         if (!storage.run([&](fs::FS &) { return EdfCatalog::read(ordinal, entry); })) {
-            copy_text(error, sizeof(error), "catalog_read");
-            return Step::Failed;
+            return run.storage_error(error, sizeof(error), "catalog_read");
         }
         if (!entry.recording_ready()) {
             ++waiting_sessions;
@@ -439,7 +440,7 @@ struct SleepHqTransfer final : TransferSteps {
         if (!success || run_interrupted(run)) {
             if (run_interrupted(run)) engine.set_state(State::Idle);
             else sleephq_failed(profile, error[0] ? error : "sleephq_sync_failed",
-                                progress, sync.last_request());
+                                progress, sync.last_request(), run.failure);
             run.transfer_progress = nullptr;
             return false;
         }

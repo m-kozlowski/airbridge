@@ -392,9 +392,9 @@ bool collect_month(const SdStorage::Session &sd, const char *month, Table::Work 
                                        work.reader,sizeof(work.bytes),true);
         if (state == State::Failed || state == State::Invalid) return false;
     }
-    const int chosen = StorageBanks::chosen_bank(engine.banks);
-    if (chosen < 0) return StorageBanks::bank_failure(engine.banks) == State::Missing;
-    if (engine.banks[chosen].generation == collect.generation) return true;
+    const auto state = Table::select_scanned(sd, month, work);
+    if (state != State::Ready) return state == State::Missing;
+    if (engine.banks[engine.newest].generation == collect.generation) return true;
     reset();
     collect.generation = 0;
     return Table::scan_on(sd,month,work,visit,&collect) == State::Ready;

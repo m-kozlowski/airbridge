@@ -39,6 +39,7 @@ struct RunContext {
     BackgroundOperationControl operation;
     bool network_only;
     RemoteAccess attempted = RemoteAccess::None, confirmed = RemoteAccess::None;
+    FailureKind failure = FailureKind::Unclassified;
     uint32_t config_revision;
     Config::Section section;
     // Reservation expiry cannot undo cancellation already observed by I/O.
@@ -60,6 +61,12 @@ struct RunContext {
     History history;
     uint32_t selection_revision = 0;
     bool selecting = false, shared_catalog = false;
+
+    Step storage_error(char *out, size_t capacity, const char *code, const char *path = nullptr) {
+        failure = FailureKind::Storage;
+        snprintf(out, capacity, "%s%s%s", code, path ? ":" : "", path ? path : "");
+        return Step::Failed;
+    }
 
     // Later lookups must not discard evidence of a verified upload.
     void confirm(RemoteAccess proof) {

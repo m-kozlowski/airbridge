@@ -12,8 +12,11 @@ namespace ExportSync::Worker {
 struct TokenState : ImportState {
     CloudImport::Account account{};
     uint32_t verified_revision = 0;
-    bool verified = false;
+    bool identified = false;
     uint32_t limited_selection = 0;
+    bool verified_for(uint32_t revision) const {
+        return identified && verified_revision == revision && !backfill.access.credentials;
+    }
     void premium(uint32_t selection, bool required);
 };
 
@@ -226,7 +229,7 @@ struct TokenTransfer : TransferSteps {
     Step scan_file();
     Step scanned();
 
-    void backoff();
+    Step storage_error(const char *code) { return run.storage_error(error, sizeof(error), code); }
 
     enum class Exchange { Write, Lookup, CreateImport };
 
@@ -249,7 +252,7 @@ struct TokenTransfer : TransferSteps {
             return Step::Done;
         }
         if (api().upload_active()) return Step::Next;
-        backoff();
+        profile.state.retry_after(run.config_revision, api().retry_after_ms());
         lost_reply = api().dropped();
         return fail(resumed && *api().last_error() ? api().last_error() : "storage_unavailable");
     }

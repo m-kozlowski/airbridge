@@ -28,22 +28,15 @@ const char *snapshot_key(const TokenProfile &profile, Key &out, uint32_t revisio
 
 void verified(const TokenProfile &profile, const aircannect::ExportAccount &account, uint32_t revision) {
     auto &state = *profile.state;
-    if (!state.verified || state.account.owner.fingerprint != account.fingerprint ||
-        state.verified_revision != revision) {
+    if (!state.verified_for(revision) || state.account.owner.fingerprint != account.fingerprint) {
         state.premium(0, false);
         state.account = {{account}, profile.id, profile.rules};
         state.verified_revision = revision;
-        state.verified = true;
+        state.identified = true;
         auto &changes = ExportRecords::changes_for(profile.id);
         changes.mark_all();
         changes.mark_supplement();
     }
-}
-
-void record_backoff(const TokenProfile &profile, aircannect::CloudImportClient &client, uint32_t revision) {
-    profile.state.retry_after(revision, client.retry_after_ms());
-    if (import_failure(client.last_error(), RemoteAccess::None) == FailureKind::Account)
-        profile.state->verified = false;
 }
 
 bool root_changed(const CloudImport::Account &account, const char *name, const CloudImport::Digest &hash, bool &changed) {
@@ -90,7 +83,7 @@ Step TokenCheck::check(aircannect::CloudImportClient &client) {
     if ((wait_ms = profile.request_wait(millis()))) return Step::Paused;
     aircannect::ExportAccount account;
     if (!client.check_account(key, account, &run.operation)) {
-        record_backoff(profile, client, run.config_revision);
+        profile.state.retry_after(run.config_revision, client.retry_after_ms());
         copy_text(error, sizeof(error), client.last_error());
         return Step::Failed;
     }
@@ -166,7 +159,7 @@ unsigned SessionBundle::take(unsigned limit, uint16_t *out) {
 }
 
 bool TokenInventory::configure() {
-    if (!profile.state->verified || profile.state->verified_revision != total.config_revision) return false;
+    if (!profile.state->verified_for(total.config_revision)) return false;
     if (const auto *error = profile.state->account.bind(storage)) {
         fail(error);
         return false;
@@ -364,10 +357,6 @@ constexpr uint32_t ImportTimeoutMs = 60000;
 
 }  // namespace
 
-void TokenTransfer::backoff() {
-    record_backoff(profile, api(), run.config_revision);
-}
-
 bool TokenTransfer::need_rows() {
     if (rows) return true;
     void *memory = aircannect::Memory::alloc_large(sizeof(Rows), false);
@@ -476,7 +465,7 @@ bool TokenTransfer::select_journal() {
 Step TokenTransfer::recover() {
     phase("existing_import");
     if (const auto *error = account.bind(storage)) return fail(error);
-    if (!select_journal()) return fail("journal_read");
+    if (!select_journal()) return storage_error("journal_read");
     if (!batch.header.count) return start_plan();
     // Finish an interrupted post-therapy upload before reusing its
     // journal for the next therapy date.
@@ -516,16 +505,16 @@ Step TokenTransfer::inventory() {
     SdStorage::Reader observations;
     CatalogWindow window;
     if (!window.tail(request.history, catalog_generation, remaining, run.budget))
-        return fail("catalog_read");
+        return storage_error("catalog_read");
     while (remaining && run.budget.take() && !run_aborted(&run)) {
         const auto ordinal = --remaining;
         if (!window.includes(ordinal)) continue;
         EdfCatalog::Entry entry{};
-        if (!storage.run([&](fs::FS &) { return EdfCatalog::read(ordinal, entry); })) return fail("catalog_read");
+        if (!storage.run([&](fs::FS &) { return EdfCatalog::read(ordinal, entry); })) return storage_error("catalog_read");
         if (!entry.recording_ready()) continue;
         if (!need_rows()) return fail("allocation_failed");
         CloudImport::Receipt saved{};
-        if (const auto *why = saved.read(storage, account, entry, *rows, observations)) return fail(why);
+        if (const auto *why = saved.read(storage, account, entry, *rows, observations)) return storage_error(why);
         if (saved.complete() || saved.ignored(profile.rules)) continue;
         char group[9];
         if (!profile.day(entry, group)) return fail("invalid_import_day");
@@ -625,7 +614,7 @@ Step TokenTransfer::plan_day() {
     if (!entries && !storage.run([&](fs::FS &) {
             return profile.snapshot_day(date, catalog_generation, days, entries, count);
         }))
-        return fail("catalog_read");
+        return storage_error("catalog_read");
     SdStorage::Reader observations;
     for (; session < count && selected < Batch::Sessions && !bundle.full(profile.group_limit()); ++session) {
         if (!run.budget.take()) return Step::Next;
@@ -637,14 +626,14 @@ Step TokenTransfer::plan_day() {
         if (const auto *why = saved.read(storage, account, entry, *rows, observations)) {
             // A fresh close can precede its audit. Send new sessions now.
             // The next inventory rechecks previously acknowledged files.
-            if (scope != SyncScope::Recording || strcmp(why, "catalog_not_ready")) return fail(why);
+            if (scope != SyncScope::Recording || strcmp(why, "catalog_not_ready")) return storage_error(why);
             if (!profile.rules.resmed()) continue;
             if (!saved.complete()) {
                 char name[RecordingFiles::NameSize], path[128];
                 if (!RecordingFiles::details().name(entry, name)) return fail("invalid_filename");
                 RecordingFiles::path(entry.therapy_day, false, name, path, sizeof(path));
                 SdStorage::Reader primary;
-                if (!primary.open(storage, path)) return fail(primary.missing() ? "local_missing" : "local_open");
+                if (!primary.open(storage, path)) return storage_error(primary.missing() ? "local_missing" : "local_open");
                 if (primary.size() < Batch::MinBrp) continue;
                 saved.present = Batch::BundleMask;
             }
@@ -662,7 +651,7 @@ Step TokenTransfer::plan_day() {
         uint16_t positions[SessionBundle::Limit];
         const auto n = bundle.take(profile.group_limit(), positions);
         for (unsigned i = 0; i < n; ++i) {
-            if (positions[i] >= count) return fail("catalog_read");
+            if (positions[i] >= count) return storage_error("catalog_read");
             if (const auto *why = add_session(entries.get()[positions[i]], 0)) return fail(why);
         }
     }
@@ -737,7 +726,7 @@ Step TokenTransfer::recordings() {
     const bool finished = selection.walk(account, run, false, cursor, collect, next_check, ready, staged);
     begin();
     if (run.budget.more) return Step::Next;
-    if (!finished && (!boundary || !cursor.archive)) return fail(ready ? "oximetry_read" : "catalog_not_ready");
+    if (!finished && (!boundary || !cursor.archive)) return storage_error(ready ? "oximetry_read" : "catalog_not_ready");
     if (!batch.header.count) return Step::Done;
     after_batch = Work::Oximetry;
     return check_files(false);
@@ -817,7 +806,7 @@ Step TokenTransfer::missing(File &file, bool refresh) {
         return Step::Next;
     }
     if (batch.oximetry()) return fail("source_changed");
-    if (!file.root() && !RecordingFiles{file.version.index}.optional_crc()) return fail("local_missing");
+    if (!file.root() && !RecordingFiles{file.version.index}.optional_crc()) return storage_error("local_missing");
     if (refresh) changed = true;
     const auto left = --batch.header.count - index;
     memmove(&file, &file + 1, left * sizeof(File));
@@ -865,7 +854,7 @@ Step TokenTransfer::scan_file() {
     if (reuse_edf_hash && !file.root() && !RecordingFiles{v.index}.optional_crc()) {
         phase("confirm", path);
         SdStorage::FileInfo info;
-        if (!storage.run([&](fs::FS &) { return SdStorage::file_info(path, info); })) return fail("local_open");
+        if (!storage.run([&](fs::FS &) { return SdStorage::file_info(path, info); })) return storage_error("local_open");
         const auto stamp = (uint32_t(info.fdate) << 16) | info.ftime;
         if (!info.present || info.directory || info.size != v.size || stamp != v.modified)
             return missing(file);
@@ -880,7 +869,7 @@ Step TokenTransfer::scan_file() {
     const bool refresh = dated_str && batch.header.phase == Batch::Phase::Planned &&
                          v.outcome == Outcome::Pending;
     if (!reader.open(storage, path, false, true))
-        return reader.missing() ? missing(file, refresh) : fail("local_open");
+        return reader.missing() ? missing(file, refresh) : storage_error("local_open");
     if (reader.size() > UINT32_MAX) return fail("file_too_large");
     const int64_t modified = batch.oximetry() ? reader.modified() : reader.fat_stamp();
     if ((recovering || batch.oximetry() || hashing) &&
@@ -912,7 +901,7 @@ Step TokenTransfer::scan_file() {
         memcpy(bytes.data(), digest, sizeof(digest));
         if (batch.oximetry()) {
             bool matches;
-            if (!check_recording(file, path, matches)) return fail("source_read_failed");
+            if (!check_recording(file, path, matches)) return storage_error("source_read_failed");
             if (!matches) return missing(file);
         }
     }
@@ -924,7 +913,7 @@ Step TokenTransfer::scan_file() {
         v.hash = bytes;
         Refusal refusal{};
         bool match;
-        if (!refusal.lookup(storage, account, batch, &file, v.hash, match)) return fail("receipt_read");
+        if (!refusal.lookup(storage, account, batch, &file, v.hash, match)) return storage_error("receipt_read");
         if (match) {
             v.outcome = Outcome::Skipped;
             warn(refusal.reason, &file);
@@ -932,7 +921,7 @@ Step TokenTransfer::scan_file() {
             if (!batch.reject(file, Outcome::Refused, {"file_too_large"})) return fail("allocation_failed");
             changed = true;
         } else if (!batch.oximetry() && file.root()) {
-            if (!changed && !root_changed(account, file.name, v.hash, changed)) return fail("receipt_read");
+            if (!changed && !root_changed(account, file.name, v.hash, changed)) return storage_error("receipt_read");
         } else changed = true;
     }
     ++index;
@@ -956,7 +945,7 @@ Step TokenTransfer::scanned() {
         Refusal refusal{};
         CloudImport::Digest signature;
         if (!batch.signature(signature) || !refusal.lookup(storage, account, batch, nullptr, signature, skip))
-            return fail("receipt_read");
+            return storage_error("receipt_read");
         if (skip) warn(refusal.reason, nullptr);
     }
     if (skip || !batch.header.count) return complete_batch(true);
@@ -970,10 +959,7 @@ Step TokenTransfer::verify_account() {
     const auto sent = send([&] { return api().check_account(key, result, &run.operation); }, Exchange::Lookup);
     if (sent != Step::Done) return sent;
     if (work == Work::Missing) {
-        if (account.owner.fingerprint != result.fingerprint) {
-            profile.state->verified = false;
-            return fail("account_changed");
-        }
+        if (account.owner.fingerprint != result.fingerprint) return fail("account_changed");
         return next(Work::Clear);
     }
     verified(profile, result, run.config_revision);
@@ -1027,7 +1013,7 @@ Step TokenTransfer::confirm() {
         if (item) refusal.digest = v.hash;
         else if (!batch.signature(refusal.digest)) return fail("hash_failed");
         copy_text(refusal.reason, sizeof(refusal.reason), batch.reasons[v.reason - 1].text);
-        if (!refusal.save(storage, account, batch, item)) return fail("receipt_write");
+        if (!refusal.save(storage, account, batch, item)) return storage_error("receipt_write");
         refused_batch |= !item;
         warn(refusal.reason, item);
     } else if (outcome == Outcome::Retry) incomplete = true;
@@ -1036,16 +1022,16 @@ Step TokenTransfer::confirm() {
             const auto path = account.directory() + "/ox/" + batch.header.source + "/" + batch.header.day +
                               "/" + file.name + ".done";
             const OxiExport::File::Stamp stamp{v.size, v.modified, v.identity, 0};
-            if (!OxiExport::save(storage, path, stamp)) return fail("receipt_write");
+            if (!OxiExport::save(storage, path, stamp)) return storage_error("receipt_write");
         } else if (file.root()) {
             const auto path = account.directory() + "/" + file.name + ".done";
-            if (!OxiExport::save(storage, path, v.hash)) return fail("receipt_write");
+            if (!OxiExport::save(storage, path, v.hash)) return storage_error("receipt_write");
         }
     }
     if (!batch.oximetry() && !file.root() &&
         (index + 1 == batch.header.count || strncmp(file.name, batch.files[index+1].name, 15))) {
         CloudImport::Receipt receipt{};
-        if (!receipt.confirm(storage, account, batch, index)) return fail("receipt_write");
+        if (!receipt.confirm(storage, account, batch, index)) return storage_error("receipt_write");
     }
     ++index;
     return Step::Next;
@@ -1139,7 +1125,7 @@ Step TokenTransfer::advance() {
         const auto expected = batch.id;
         const auto expected_phase = batch.header.phase;
         if (!batch.load(storage, account, journal) || !batch.header.count || batch.header.phase != expected_phase ||
-            strcmp(batch.id.text, expected.text)) return fail("journal_read");
+            strcmp(batch.id.text, expected.text)) return storage_error("journal_read");
         if (expected_phase == Batch::Phase::Preparing) batch.header.phase = Batch::Phase::Planned;
     }
     throttled = false;
@@ -1162,12 +1148,12 @@ Step TokenTransfer::advance() {
     case Work::Status: return remote();
     case Work::Wait: return wait_status();
     case Work::Save:
-        if (!batch.save(storage, account, journal)) return fail("journal_write");
+        if (!batch.save(storage, account, journal)) return storage_error("journal_write");
         if (after_save == Work::Hash) return check_files(true);
         return next(after_save);
     case Work::Confirm: return confirm();
     case Work::Clear:
-        if (!Batch{}.save(storage, account, journal)) return fail("journal_remove");
+        if (!Batch{}.save(storage, account, journal)) return storage_error("journal_remove");
         return complete_batch();
     case Work::Done: return Step::Done;
     }
@@ -1206,6 +1192,7 @@ bool TokenTransfer::finish(bool success) {
     if (!success) {
         ImportFailure failure{*error ? error : "import_result_incomplete", &progress,
                               batch.header.day, batch.id.text, api().last_request()};
+        failure.cause = run.failure;
         // Recover an uncertain submission from its journal before a normal backoff.
         if (lost_reply || !strcmp(error, "response_header_failed") ||
             !strcmp(error, "response_incomplete") || !strcmp(error, "http_404"))
@@ -1277,7 +1264,7 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
         return false;
     }
     memcpy(transfer->date, retry.therapy_day, sizeof(transfer->date));
-    if (profile.state->verified && profile.state->verified_revision == run.config_revision) {
+    if (profile.state->verified_for(run.config_revision)) {
         transfer->account = profile.state->account;
         transfer->work = TokenTransfer::Work::Recover;
     }

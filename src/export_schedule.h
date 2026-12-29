@@ -290,7 +290,8 @@ inline constexpr uint32_t RecordingQuietMs = 3000;
 enum class RemoteAccess : uint8_t { None, Account, Directory, Write };
 
 enum class FailureKind : uint8_t {
-    Interrupted, Network, Allocation, Throttled, TlsMemory, Account, DirectoryDenied, WriteDenied, Changed, Terminal,
+    Interrupted, Network, Storage, Allocation, Throttled, TlsMemory, Account,
+    DirectoryDenied, WriteDenied, Changed, Terminal, Unclassified,
 };
 
 struct ExportFailure {
@@ -307,6 +308,7 @@ struct RetryPlan {
         switch (failure.kind) {
             case FailureKind::TlsMemory: return {ExportRetry::HeapCheckMs, "tls_heap"};
             case FailureKind::Changed: return {RecordingQuietMs, "source_changed"};
+            case FailureKind::Storage:
             case FailureKind::Allocation:
             case FailureKind::Network:
             case FailureKind::Throttled: break;
@@ -315,7 +317,7 @@ struct RetryPlan {
         const uint8_t previous = attempt;
         if (attempt < UINT8_MAX) ++attempt;
         if (server) return {server, "Retry-After"};
-        if (!previous && recheck_ms && failure.kind != FailureKind::Throttled)
+        if (!previous && recheck_ms && failure.kind == FailureKind::Network)
             return {recheck_ms, "recheck"};
         return {export_retry_delay(previous), "backoff"};
     }
@@ -328,10 +330,17 @@ struct Schedule {
     SourceWindow (*supplement)() = nullptr;
     const MaintenanceStamp *(*verification)() = nullptr;
 
-    ExportFailure failure(const char *error, RemoteAccess operation = RemoteAccess::None) const {
+    ExportFailure failure(const char *error, RemoteAccess operation = RemoteAccess::None,
+                          FailureKind cause = FailureKind::Unclassified) const {
+        if (cause != FailureKind::Unclassified) return {error, cause};
+        // Older storage and transport APIs return a diagnostic code only.
+        if (!strcmp(error, "catalog_not_ready") || !strcmp(error, "storage_unavailable"))
+            return {error, FailureKind::Storage};
         if (!strcmp(error, "operation_timeout") || !strcmp(error, "wifi_disconnected"))
             return {error, FailureKind::Network};
-        if (!strcmp(error, "allocation_failed") || !strcmp(error, "upload_buffer_alloc"))
+        if (!strcmp(error, "allocation_failed") || !strcmp(error, "upload_buffer_alloc") ||
+            !strcmp(error, "request_alloc_failed") || !strcmp(error, "response_alloc_failed") ||
+            !strcmp(error, "day_inventory_alloc") || !strcmp(error, "hash_buffer_alloc"))
             return {error, FailureKind::Allocation};
         if (!strcmp(error, "preempted") || !strcmp(error, "configuration_changed") ||
             !strcmp(error, "standby_required")) return {error, FailureKind::Interrupted};

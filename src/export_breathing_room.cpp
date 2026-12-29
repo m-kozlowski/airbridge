@@ -134,13 +134,13 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
     Step measure_csv(const File &file, const char *path) {
         phase("convert", path);
         SdStorage::Reader reader;
-        if (!reader.open(storage, path) || reader.size() != file.version.size) return fail("local_open");
+        if (!reader.open(storage, path) || reader.size() != file.version.size) return storage_error("local_open");
         if (!csv) {
             void *memory = aircannect::Memory::alloc_large(sizeof(ViHealthCsv), false);
             if (!memory) return fail("allocation_failed");
             csv.reset(new (memory) ViHealthCsv);
             const auto n = std::min<size_t>(file.version.offset, sizeof(csv->block));
-            if (!reader.read_at(0, csv->block, n)) return fail("source_read_failed");
+            if (!reader.read_at(0, csv->block, n)) return storage_error("source_read_failed");
             const std::string_view header(reinterpret_cast<const char *>(csv->block), n);
             if (!OximetryCsv::clock_offset(header.substr(0, header.find_first_of("\r\n")), csv->offset))
                 return settle("invalid_oximetry_csv");
@@ -148,11 +148,11 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         }
         const auto start = file.version.offset + sizeof(OximetryCsv::Columns) - 1;
         if (start >= reader.size()) return settle("invalid_oximetry_csv");
-        if (!reader.seek(start + csv->c.raw)) return fail("source_seek_failed");
+        if (!reader.seek(start + csv->c.raw)) return storage_error("source_seek_failed");
         const auto read = [&](uint8_t *block, size_t n, size_t &got) {
             if (!run.budget.take()) return true;
             if (run_aborted(&run) || reader.read(block, n) != n) {
-                copy_text(error, sizeof(error), "source_read_failed");
+                storage_error("source_read_failed");
                 return false;
             }
             got = n;
@@ -335,7 +335,7 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
             SdStorage::Reader reader;
             auto &head = heads[loaded++];
             if (!reader.open(storage, path) || reader.size() != file.version.size ||
-                reader.read(head.data(), head.size()) != head.size()) return fail("source_read_failed");
+                reader.read(head.data(), head.size()) != head.size()) return storage_error("source_read_failed");
         }
         phase("precheck");
         bool existing[Client::Candidates]{};
