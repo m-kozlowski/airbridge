@@ -1421,7 +1421,7 @@ function initSSE() {
     if (setupActive() && setupStep === 'network') loadSetupWifi();
   });
   evtSrc.onerror = () => {
-    reportArchiveId = null;
+    reportReconnect();
     resmedDisconnected();
     if (themeTarget === null) applyUiTheme('auto');
     exportsFresh = false;
@@ -1998,7 +1998,7 @@ let reportGeneration = 0;
 let reportController = null, reportJobs = null, reportPublishedSource = null, reportPublishedAvailable = null;
 let reportDataRevision = null, reportArtifactRevision = null, reportDataEpoch = 0, reportLoading = false, reportDirty = false, reportRefreshQueued = false;
 const reportReads = {};
-let reportArchiveRevision = 0, reportArchiveId = null;
+let reportArchiveRevision = 0, reportArchiveId = null, reportAwaitingStatus = false;
 const reportCalendar = {days:[], month:null, yearView:false, boot:null, full:null, cache:null, publicationsChanged:false, epoch:0};
 const reportIndexCacheKey = 'current-index-tiles2';
 const reportPeriodDays = [1,7,30,90,180,365];
@@ -2889,10 +2889,18 @@ function reportSource() {
 }
 
 function applyReportStatus(d) {
-  if (d.uptime !== undefined && reportCalendar.boot === null) reportCalendar.boot = Date.now() - d.uptime*1000;
+  const restarted = d.report_boot_id !== undefined && reportCalendar.boot !== null && d.report_boot_id !== reportCalendar.boot;
+  if (d.report_boot_id !== undefined) reportCalendar.boot = d.report_boot_id;
   const source = reportSource();
   const changed = source !== reportPublishedSource;
   reportPublishedSource = source;
+  const visible = source === 'edf' && document.getElementById('p-report').classList.contains('active');
+  const dataChanged = restarted || (d.report_data_revision !== undefined && reportDataRevision !== null &&
+    d.report_data_revision !== reportDataRevision);
+  const refresh = dataChanged && source === 'edf' && (reportLoading ||
+    (reportPlot.summary && (restarted || reportPlot.summary.data_revision !== d.report_data_revision)));
+  const resumed = reportAwaitingStatus && d.report_archive_id !== undefined;
+  if (resumed) reportAwaitingStatus = false;
   const newArchive = d.report_archive_id !== undefined && d.report_archive_id !== reportArchiveId;
   if (newArchive || (d.report_oximetry_revision !== undefined && d.report_oximetry_revision !== reportArchiveRevision)) {
     const previous = reportPlot.summary?.archiveIndex;
@@ -2905,7 +2913,7 @@ function applyReportStatus(d) {
       if (reportPlot.oxi && !currentReportArchive(reportPlot.oxi)) configureReportOximetry(null);
     }
     if (!discovered && (newArchive || !reportLoading)) reportCalendar.cache = null;
-    if (source === 'edf' && document.getElementById('p-report').classList.contains('active')) {
+    if (!refresh && visible) {
       if (discovered && document.getElementById('reportView').value !== 'day') {
         if (reportLoading) reportDataEpoch++;
         reportCalendar.cache = null;
@@ -2918,14 +2926,20 @@ function applyReportStatus(d) {
       else if (reportPlot.summary?.view === 'day') refreshReportOximetry().catch(reportOxiError);
       else if (!changed && !reportPlot.summary && document.getElementById('reportView').value === 'day') loadReport();
     }
+  } else if (resumed && visible && !dataChanged && !changed && !reportLoading &&
+      currentReportArchive(reportCalendar.cache) && reportPlot.summary?.view === 'day' &&
+      reportCalendar.cache.oximetry_days?.includes(reportPlot.summary.day) &&
+      !reportPlot.oxi && !reportReads['oxi-index']) {
+    // The CPAP document may have arrived while archive reads were suspended.
+    refreshReportOximetry().catch(reportOxiError);
   }
   if (changed) invalidateReportDays();
+  if (dataChanged) {
+    reportDataEpoch++;
+    invalidateReportDays(!restarted);
+    if (refresh) queueReportRefresh();
+  }
   if (d.report_data_revision !== undefined) {
-    if (reportDataRevision !== null && d.report_data_revision !== reportDataRevision) {
-      reportDataEpoch++;
-      invalidateReportDays(true);
-      if (source === 'edf' && (reportLoading || (reportPlot.summary && reportPlot.summary.data_revision !== d.report_data_revision))) queueReportRefresh();
-    }
     reportDataRevision = d.report_data_revision;
     if (reportCalendar.cache && reportCalendar.cache.data_revision !== reportDataRevision) invalidateReportDays(true);
   }
@@ -2962,12 +2976,8 @@ function queueReportRefresh() {
 }
 
 function reportReconnect() {
-  // Wait for the new connection's status before trusting cached oximetry.
-  reportArchiveId = null;
-  reportCalendar.boot = null;
-  reportDataEpoch++;
-  invalidateReportDays();
-  if (reportLoading) reportDirty = true;
+  // The next snapshot decides whether the data changed or the same jobs survived.
+  reportAwaitingStatus = true;
   reportJobs = null;
   for (const read of Object.values(reportReads)) if (read.job) read.seen = true;
 }
@@ -3188,7 +3198,7 @@ async function refreshReportPicker(day) {
   }
   renderReportCalendar();
   if (lastStatus.report_available !== true || (full && full.data_revision === (reportDataRevision ?? reportCalendar.cache?.data_revision) &&
-      (reportCalendar.boot === null || full.savedAt >= reportCalendar.boot) &&
+      (reportCalendar.boot === null || full.boot === reportCalendar.boot) &&
       (full.archive_id || '0') === (reportArchiveId || '0') && (full.archive || 0) === reportArchiveRevision &&
       !!full.source_audit_pending === !!reportCalendar.cache?.source_audit_pending)) return;
   try {
@@ -3372,7 +3382,7 @@ async function readReportDates(slot, scope, day, generation, signal, period) {
   const query = 'action=days&publications='+scope+'&day='+day + (scope === 'period' ? '&view=period&period='+period : '');
   const index = await edfReportRequest(slot,query,generation,signal);
   if (signal.aborted || generation !== reportGeneration || epoch !== reportDataEpoch) throw new DOMException('Aborted','AbortError');
-  if (scope === 'selected') index.savedAt = Date.now();
+  if (scope === 'selected') index.boot = reportCalendar.boot;
   if (!index.source_audit_pending && index.dataset) {
     const key = scope === 'period' ? 'window:'+index.dataset+':'+period+':'+index.focus :
       index.publications === 'night' ? 'night:'+index.dataset+':'+index.focus : reportIndexCacheKey;
@@ -3558,10 +3568,11 @@ async function loadReport(latest = false, refresh = false, keepPicker = false) {
     }
     if (focus && day && priorDay === data.day && priorDataset === data.artifact_manifest?.dataset)
       reportPlot.restoreFocus = focus;
-    if (source === 'edf' && lastStatus.report_available === true && reportArchiveRevision &&
+    if (source === 'edf' && lastStatus.report_available === true && !reportAwaitingStatus && reportArchiveRevision &&
         picker && !currentReportArchive(picker) && !reportReads['oxi-days'])
       refreshReportOximetry().catch(reportOxiError);
-    else if (data.archiveIndex && !reportPlot.oxi) attachReportOximetry(data,data.archiveIndex);
+    else if (data.archiveIndex && currentReportArchive(data.archiveIndex) && !reportPlot.oxi)
+      attachReportOximetry(data,data.archiveIndex);
   } catch(e) {
     if (generation !== reportGeneration) return;
 
@@ -3611,7 +3622,7 @@ function reportDuration(seconds, compact = false) {
 }
 
 function currentReportArchive(index) {
-  return !!reportArchiveRevision && index?.archive_id === reportArchiveId &&
+  return !reportAwaitingStatus && !!reportArchiveRevision && index?.archive_id === reportArchiveId &&
     !!reportArchiveId && (index.archive ?? index.version) === reportArchiveRevision;
 }
 

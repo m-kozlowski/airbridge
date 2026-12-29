@@ -6812,6 +6812,7 @@ void init() {
     StorageBrowser::downloading(resume);
     portENTER_CRITICAL(&status_mux);
     status.supported = true;
+    status.jobs.boot_id = next_id;
     status.data_revision = data_revision;
     ++status.revision;
     portEXIT_CRITICAL(&status_mux);

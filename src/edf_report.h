@@ -37,6 +37,7 @@ struct Request {
 struct JobList {
     static constexpr size_t Capacity = 32;
     uint32_t ids[Capacity] = {};
+    uint32_t boot_id = 0;  // Job IDs and data revisions are local to this boot.
     uint32_t ready = 0, stale = 0, last_admitted = 0;
     uint32_t retry_revision = 0;  // Work mutex released after a refused submission.
     uint32_t pending() const { return ~(ready | stale); }
