@@ -1,4 +1,5 @@
 #include "export_sync.h"
+#include "app_config.h"
 #include "work_progress.h"
 #include "edf_report.h"
 
@@ -48,6 +49,7 @@ class RequestQueue {
     static constexpr unsigned Capacity = 4;
     struct Command {
         Request request;
+        TestSettings test;
         std::unique_ptr<Command> next;
     };
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
@@ -68,8 +70,8 @@ public:
     // visible, even if the worker completes it immediately on the other core.
     bool full() { return peek() == Capacity; }
 
-    std::unique_ptr<Command> prepare(const Request &request) {
-        return std::unique_ptr<Command>(new (std::nothrow) Command{request, {}});
+    std::unique_ptr<Command> prepare(const Request &request, TestSettings test = nullptr) {
+        return std::unique_ptr<Command>(new (std::nothrow) Command{request, std::move(test), {}});
     }
 
     bool push(std::unique_ptr<Command> item) {
@@ -88,7 +90,7 @@ public:
         return true;
     }
 
-    bool pop(Request &request, bool cancel = false) {
+    bool pop(Request &request, bool cancel = false, TestSettings *test = nullptr) {
         std::unique_ptr<Command> removed;
         portENTER_CRITICAL(&mux);
         // A new therapy may have replaced the head since peek().
@@ -98,8 +100,10 @@ public:
             --count;
         }
         portEXIT_CRITICAL(&mux);
-        if (removed) request = removed->request;
-        return bool(removed);
+        if (!removed) return false;
+        request = removed->request;
+        if (test) *test = std::move(removed->test);
+        return true;
     }
 };
 static RequestQueue request_queues[size_t(Engine::Count)];
@@ -205,7 +209,9 @@ static bool select_export_request(const Request &request, const EngineAdapter &e
         selected.history = coordinator.history;
         if (!selected.history.available()) return false;
     }
-    return engine.work().backfill.allows(engine.schedule, selected.kind, selected.config_revision, millis());
+    // Testing a form needs no live account, even on a disabled destination.
+    return selected.test_id ||
+        engine.work().backfill.allows(engine.schedule, selected.kind, selected.config_revision, millis());
 }
 
 static void check_waiting_exports(const TaskCoordination::Conditions &conditions) {
@@ -262,21 +268,37 @@ void publish_change() {
     __atomic_add_fetch(&status_revision, 1, __ATOMIC_RELEASE);
 }
 
-static void set_check(Engine id, uint32_t generation, CheckState state, uint32_t revision,
-                      const char *error = "") {
-    const auto &engine = *engine_adapter(id);
-    portMUX_TYPE *mux = &engine.published.owner.mux;
-    portENTER_CRITICAL(mux);
-    auto *check = engine.published.check();
-    if (!check || generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
-        portEXIT_CRITICAL(mux);
+static void set_check(const Request &request, CheckState state, const char *error = "", uint32_t team_id = 0) {
+    const auto &engine = *engine_adapter(request.engine);
+    const auto &published = engine.published;
+    auto &owner = published.owner;
+    portENTER_CRITICAL(&owner.mux);
+    if (request.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) {
+        portEXIT_CRITICAL(&owner.mux);
         return;
     }
-    check->state = state;
-    check->config_revision = revision;
-    snprintf(check->error, sizeof(check->error), "%s", error);
-    portEXIT_CRITICAL(mux);
-    publish_change();
+    CheckResult *result = nullptr;
+    if (request.test_id) {
+        if (owner.test && (state == CheckState::Pending || owner.test->id == request.test_id)) {
+            owner.test->id = request.test_id;
+            owner.test->team_id = team_id;
+            result = owner.test.get();
+            if (state == CheckState::NotRun) {
+                state = CheckState::Failed;
+                error = Config::revision(engine.section) != request.config_revision
+                    ? "configuration_changed" : "preempted";
+            }
+        }
+    } else if (auto *check = published.check()) {
+        check->config_revision = request.config_revision;
+        result = check;
+    }
+    if (result) {
+        result->state = state;
+        snprintf(result->error, sizeof(result->error), "%s", error);
+    }
+    portEXIT_CRITICAL(&owner.mux);
+    if (result) publish_change();
 }
 
 static bool generation_aborted(uint32_t generation) {
@@ -500,8 +522,9 @@ static bool run_check(TransferSlot &slot) {
     auto &run = slot.context;
     char error[96]{};
     bool success = false;
+    uint32_t team_id = 0;
     if (!slot.cursor) {
-        set_check(request.engine, request.generation, CheckState::Working, request.config_revision);
+        set_check(request, CheckState::Working);
         run.generation = request.generation;
         run.network_only = true;
         run.request = &request;
@@ -528,26 +551,32 @@ static bool run_check(TransferSlot &slot) {
     } else if (!inputs.standby) {
         copy_text(error, sizeof(error), "standby_required");
     } else {
-        if (!slot.cursor) slot.cursor.reset(engine.check_connection(run));
+        if (!slot.cursor && (!request.test_id || slot.test)) {
+            auto *check = engine.check_connection(run);
+            if (check && slot.test) check->draft = &slot.test->values();
+            slot.cursor.reset(check);
+        }
         if (!slot.cursor) copy_text(error, sizeof(error), "allocation_failed");
         else {
             auto &check = static_cast<ConnectionCheck &>(*slot.cursor);
             const auto result = check.step();
             if (result == Step::Next || result == Step::Paused) return false;
             success = result == Step::Done;
+            team_id = check.team_id;
             copy_text(error, sizeof(error), check.error);
         }
     }
     if (request.generation != __atomic_load_n(&abort_generation, __ATOMIC_ACQUIRE)) return true;
     const bool stopped = run_aborted(&run);
     if (run.storage_yielded && request.kind == RequestKind::Startup) {
-        set_check(request.engine, request.generation, CheckState::NotRun, request.config_revision);
+        set_check(request, CheckState::NotRun);
         return true;
     }
     if (stopped) {
         success = false;
-        copy_text(error, sizeof(error), "preempted");
-    } else {
+        const bool changed = request.test_id && Config::revision(run.section) != request.config_revision;
+        copy_text(error, sizeof(error), changed ? "configuration_changed" : "preempted");
+    } else if (!request.test_id) {
         const auto failure = success ? ExportFailure{} : engine.schedule.failure(error, run.attempted, run.failure);
         auto &work = engine.work().backfill;
         const bool denied = work.access.denied();
@@ -556,10 +585,10 @@ static bool run_check(TransferSlot &slot) {
         if (success && denied && !work.access.denied()) engine.set_state(State::Idle);
         engine.publish_retry();
     }
-    set_check(request.engine, request.generation, success ? CheckState::Passed : CheckState::Failed,
-              request.config_revision, success ? "" : error[0] ? error : "check_failed");
-    Log::logf(log_category(request.engine), success ? LOG_INFO : LOG_ERROR, "Check %s%s%s\n",
-              success ? "passed" : "failed",
+    set_check(request, success ? CheckState::Passed : CheckState::Failed,
+              success ? "" : error[0] ? error : "check_failed", success ? team_id : 0);
+    Log::logf(log_category(request.engine), success ? LOG_INFO : LOG_ERROR, "%s %s%s%s\n",
+              request.test_id ? "Settings test" : "Check", success ? "passed" : "failed",
               error[0] ? ": " : "", error);
     return true;
 }
@@ -635,7 +664,8 @@ static bool occupied(const EngineAdapter &engine, bool manual = false) {
     }
     portENTER_CRITICAL(&engine.published.owner.mux);
     const auto *status = engine.published.get();
-    const bool taken = status && status->occupied(manual);
+    const auto &test = engine.published.owner.test;
+    const bool taken = (status && status->occupied(manual)) || (test && test->active());
     portEXIT_CRITICAL(&engine.published.owner.mux);
     return taken;
 }
@@ -1835,7 +1865,7 @@ static bool take_startup_check(Request &request, uint32_t &wait_ms,
         request.generation = generation;
         request.config_revision = work.revision;
         request.queued_ms = millis();
-        set_check(engine.id, request.generation, CheckState::Pending, request.config_revision);
+        set_check(request, CheckState::Pending);
         return true;
     }
     return false;
@@ -2018,7 +2048,7 @@ struct Dispatcher {
         if (!select_export_request(request, engine, selected) || request_aborted(selected)) {
             slot.reset();
             if (request.action == Action::Check)
-                set_check(engine.id, request.generation, CheckState::NotRun, request.config_revision);
+                set_check(request, CheckState::NotRun);
             else settle_request(request);
             return;
         }
@@ -2057,7 +2087,7 @@ struct Dispatcher {
             storage.end();
         }
         if (request.action == Action::Check) {
-            set_check(request.engine, request.generation, CheckState::NotRun, request.config_revision);
+            set_check(request, CheckState::NotRun);
         } else {
             const auto &adapter = *engine_adapter(request.engine);
             if (slot.cursor) {
@@ -2323,9 +2353,9 @@ struct Dispatcher {
                 discard(*slot);
             }
             if (!reserve_transfer(engine.id, command.action, wait_ms)) continue;
-            if (!queue.pop(command)) {
+            if (!queue.pop(command, false, &slot->test)) {
                 slot.reset();
-                if (!engine.schedule.retry_pending()) engine.work().end_diagnostics();
+                if (command.action != Action::Check && !engine.schedule.retry_pending()) engine.work().end_diagnostics();
                 continue;
             }
             submit(command);
@@ -2600,7 +2630,7 @@ void init() {
 }
 
 void therapy_started() {
-    const uint32_t generation = __atomic_add_fetch(&abort_generation, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&abort_generation, 1, __ATOMIC_ACQ_REL);
     TaskCoordination::runtime.night_handoff(false);
     // Account for each discarded post, including an STR-only request.
     Request dropped;
@@ -2621,11 +2651,14 @@ void therapy_started() {
         }
         // The worker can retire a disabled account as soon as its FIFO
         // drains. Its check may already be in the retained result.
-        const auto *check = engine.published.check();
-        const bool pending = check && (check->state == CheckState::Pending || check->state == CheckState::Working);
-        const auto revision = pending ? check->config_revision : 0;
+        const auto cancel = [](CheckResult *result) {
+            if (!result || !result->active()) return;
+            result->state = CheckState::Failed;
+            copy_text(result->error, sizeof(result->error), "preempted");
+        };
+        cancel(engine.published.check());
+        cancel(engine.published.owner.test.get());
         portEXIT_CRITICAL(&engine.published.owner.mux);
-        if (pending) set_check(engine.id, generation, CheckState::Failed, revision, "preempted");
     }
     publish_change();
 }
@@ -2835,8 +2868,8 @@ void str_changed(const EdfCatalog::Entry &entry) { recording_batch.changed(entry
 void str_settled() { recording_batch.settled(); }
 void recording_progress(bool have_storage, bool collecting) { recording_batch.finish(have_storage, collecting); }
 
-static const char *enqueue_request(Engine id, Action action,
-                                   const char *from, const char *to) {
+static const char *enqueue_request(Engine id, Action action, const char *from, const char *to,
+                                   TestSettings test = nullptr, uint32_t *test_id = nullptr) {
     const auto *engine = engine_adapter(id);
     if (!engine) return "invalid_engine";
     if (!engine->supports(action)) return "unsupported_action";
@@ -2857,11 +2890,26 @@ static const char *enqueue_request(Engine id, Action action,
     copy_text(request.to_day, sizeof(request.to_day), to);
     auto &queue = request_queues[size_t(id)];
     if (queue.full()) return "queue_full";
-    auto item = queue.prepare(request);
-    if (!item || !engine->published.open(Config::get().*engine->enabled)) return "allocation_failed";
-    if (check) set_check(id, request.generation, CheckState::Pending, request.config_revision);
+    if (test) {
+        // Producers hold Config::Guard. Only expose the new id once the
+        // FIFO has space and both the command and its result exist.
+        static uint32_t serial = 0;
+        if (!++serial) ++serial;
+        request.test_id = serial;
+    }
+    auto item = queue.prepare(request, std::move(test));
+    if (!item) return "allocation_failed";
+    if (request.test_id) {
+        if (!engine->published.owner.reserve_test()) return "allocation_failed";
+        if (test_id) *test_id = request.test_id;
+    } else if (!engine->published.open(Config::get().*engine->enabled)) return "allocation_failed";
+
+    if (check) set_check(request, CheckState::Pending);
     else engine->set_state(State::Pending, nullptr, &request);
-    if (generation_aborted(request.generation)) return "not_idle";
+    if (generation_aborted(request.generation)) {
+        if (request.test_id) set_check(request, CheckState::Failed, "preempted");
+        return "not_idle";
+    }
     TaskCoordination::runtime.queue_manual();
     if (!queue.push(std::move(item))) {
         TaskCoordination::runtime.dequeue_manual();
@@ -2946,12 +2994,14 @@ static State configured_state(State state, bool enabled) {
     return state == State::Disabled ? State::Idle : state;
 }
 
-static void read_status(const EngineAdapter &engine, Status &out, ImportStatus *imports = nullptr) {
+static void read_status(const EngineAdapter &engine, Status &out, ImportStatus *imports = nullptr,
+                        TestStatus *test = nullptr) {
     const auto &published = engine.published;
     out = {true, State::Disabled};
     portENTER_CRITICAL(&published.owner.mux);
     if (published.get()) published.copy(out, imports);
     else if (published.owner.checked) out.check = *published.owner.checked;
+    if (test && published.owner.test) *test = *published.owner.test;
     portEXIT_CRITICAL(&published.owner.mux);
     const auto settings = engine.settings();
     if (out.bind_results(settings.revision)) {
@@ -2992,6 +3042,26 @@ const char *action_blocked(Engine id, Action action) {
     const auto settings = engine->settings();
     return action_reason(*engine, action, TaskCoordination::conditions(), settings.enabled,
                          settings.configured, occupied(*engine, true));
+}
+
+TestSettings prepare_test(Engine id) {
+    const auto *engine = engine_adapter(id);
+    if (!engine) return {};
+    return TestSettings(new (std::nothrow) Config::SectionDraft(engine->section));
+}
+
+uint32_t request_test(Engine id, TestSettings settings, const char *&error) {
+    const auto *engine = engine_adapter(id);
+    if (!engine || !settings || settings->section != engine->section) {
+        error = "invalid_test";
+        return 0;
+    }
+    Config::Guard guard;
+    error = action_reason(*engine, Action::Check, TaskCoordination::conditions(), false,
+                          engine->configured(settings->values()), occupied(*engine, true));
+    uint32_t test_id = 0;
+    if (!error) error = enqueue_request(id, Action::Check, "", "", std::move(settings), &test_id);
+    return error ? 0 : test_id;
 }
 
 static const char *backlog_state(const Backlog &backlog, bool configured) {
@@ -3059,8 +3129,9 @@ bool Snapshot::capture(Fields *delta) {
     for (const auto &engine : engines) {
         const auto &fields = engine.published;
         const bool active = cfg.*engine.enabled || fields.get();
-        if (!active && !fields.owner.checked) continue;
         auto &target = destinations[size_t(engine.id)];
+        if (fields.owner.test && !reserve(target.test, TestStatus{})) return false;
+        if (!active && !fields.owner.checked) continue;
         if (!reserve(target.run, target.status())) return false;
         if (active && fields.imports && !reserve(target.cloud, target.imports())) return false;
     }
@@ -3082,11 +3153,12 @@ bool Snapshot::capture(Fields *delta) {
         if (fields.device) target.device = cfg.*fields.device;
         Status status{};
         ImportStatus imports{};
-        read_status(engine, status, &imports);
+        TestStatus test{};
+        read_status(engine, status, &imports, &test);
         target.enabled = cfg.*engine.enabled;
         target.automatic = cfg.*engine.automatic;
         target.configured = engine.configured(cfg);
-        const bool taken = status.occupied(true);
+        const bool taken = status.occupied(true) || test.active();
         target.sync_blocked = action_reason(engine, Action::Sync, conditions, target.enabled, target.configured, taken);
         target.check_blocked = action_reason(engine, Action::Check, conditions, target.enabled, target.configured, taken);
         target.backlog_state = backlog_state(status.backlog, target.configured);
@@ -3097,12 +3169,19 @@ bool Snapshot::capture(Fields *delta) {
         if (delta) {
             auto &mask = (*delta)[i];
             mask = status_changes(status, previous.status());
+            if (test.id && (previous.test->id != test.id || previous.test->state != test.state ||
+                previous.test->team_id != test.team_id || strcmp(previous.test->error, test.error)))
+                mask |= EXPORT_TEST;
             if (target.endpoint != previous.endpoint || target.team != previous.team ||
                 target.device != previous.device) mask |= EXPORT_META;
             if (target.has_imports && import_changes(imports, previous.imports())) mask |= EXPORT_RUN;
             if (target.sync_blocked != previous.sync_blocked || target.check_blocked != previous.check_blocked)
                 mask |= EXPORT_ACTIONS;
             if (target.backlog_state != previous.backlog_state) mask |= EXPORT_BACKLOG;
+        }
+        if (test.id) {
+            target.test = std::move(previous.test);
+            *target.test = test;
         }
         const bool active = target.enabled || fields.get();
         if (active || fields.owner.checked) {
@@ -3155,6 +3234,11 @@ void recording_progress(bool, bool) {}
 bool request_manual(Engine, Action, const char *, const char *, const char **error) {
     if (error) *error = "unsupported";
     return false;
+}
+TestSettings prepare_test(Engine) { return {}; }
+uint32_t request_test(Engine, TestSettings, const char *&error) {
+    error = "unsupported";
+    return 0;
 }
 void request_backlog_refresh(bool) {}
 

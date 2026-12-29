@@ -143,6 +143,7 @@ struct Request {
     uint32_t generation;
     uint32_t config_revision;
     uint32_t queued_ms;
+    uint32_t test_id = 0;  // Nonzero only for a Check with unsaved settings.
     char from_day[9];
     char to_day[9];
     bool network_only;

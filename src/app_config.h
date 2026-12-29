@@ -1,5 +1,7 @@
 #pragma once
 #include <Arduino.h>
+#include <new>
+#include "memory_manager.h"
 #include "board.h"
 #include "wireguard_config.h"
 
@@ -124,6 +126,24 @@ namespace Config {
     bool is_sensitive(const char *key);
     bool get_value(const char *key, String &out);
     bool set_value(const char *key, const char *value);
+
+    // A standalone section starts at its defaults, including empty secrets.
+    // It never reads or publishes live settings.
+    class SectionDraft {
+    public:
+        explicit SectionDraft(Section section);
+        bool set_value(const char *key, const char *value);
+        const AirBridgeConfig &values() const { return values_; }
+        const Section section;
+
+        static void *operator new(size_t size, const std::nothrow_t &) noexcept {
+            return aircannect::Memory::alloc_large(size, false);
+        }
+        static void operator delete(void *ptr) noexcept { aircannect::Memory::free(ptr); }
+
+    private:
+        AirBridgeConfig values_{};
+    };
 
     class Guard {
     public:

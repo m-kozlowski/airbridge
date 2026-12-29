@@ -1,11 +1,14 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <stdint.h>
 
 #include "edf_catalog.h"
 #include "export_destination.h"
 #include "task_coordination.h"
+
+namespace Config { class SectionDraft; }
 
 namespace ExportSync {
 
@@ -22,10 +25,19 @@ enum class State : uint8_t {
 
 enum class CheckState : uint8_t { NotRun, Pending, Working, Passed, Failed };
 
-struct CheckStatus {
+struct CheckResult {
     CheckState state;
-    uint32_t config_revision;
     char error[96];
+
+    bool active() const { return state == CheckState::Pending || state == CheckState::Working; }
+};
+
+struct CheckStatus : CheckResult {
+    uint32_t config_revision;
+};
+
+struct TestStatus : CheckResult {
+    uint32_t id, team_id;
 };
 
 struct Backlog {
@@ -96,7 +108,7 @@ struct RunFields {
     }
 
     bool occupied(bool manual = false) const {
-        return check.state == CheckState::Pending || check.state == CheckState::Working ||
+        return check.active() ||
             ((state == State::Pending || state == State::Working) && !(manual && maintenance));
     }
 
@@ -222,6 +234,11 @@ void recording_progress(bool have_storage, bool collecting);
 bool request_manual(Engine engine, Action action = Action::Sync,
                     const char *from = nullptr, const char *to = nullptr,
                     const char **error = nullptr);
+// Only the command and then its transfer own the submitted credentials.
+using TestSettings = std::unique_ptr<Config::SectionDraft>;
+TestSettings prepare_test(Engine engine);
+uint32_t request_test(Engine engine, TestSettings settings, const char *&error);
+
 bool parse_engine(const char *name, Engine &engine);
 const char *engine_name(Engine engine);
 void request_backlog_refresh(bool files_changed = false);

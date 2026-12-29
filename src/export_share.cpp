@@ -493,10 +493,11 @@ String ShareProfile::address(const AirBridgeConfig &cfg) const {
 }
 
 static bool snapshot_share_config(const ShareProfile &profile, ShareConfig &out,
-                                uint32_t revision, char *error, size_t error_size, bool require_enabled = true) {
+                                uint32_t revision, char *error, size_t error_size,
+                                bool require_enabled = true, const AirBridgeConfig *draft = nullptr) {
     Config::Guard guard;
     if (!profile_current(profile, out, revision, error, error_size, require_enabled)) return false;
-    const AirBridgeConfig &config = Config::get();
+    const auto &config = draft ? *draft : Config::get();
     if (!profile.configured(config)) {
         copy_text(error, error_size, "endpoint_missing");
         return false;
@@ -960,7 +961,7 @@ struct ShareCheck final : ConnectionCheck {
 
     Step step() override {
         if (connection.phase == ShareConnection::Phase::Start &&
-            !snapshot_share_config(profile, config, run.config_revision, error, sizeof(error), false)) return Step::Failed;
+            !snapshot_share_config(profile, config, run.config_revision, error, sizeof(error), false, draft)) return Step::Failed;
         if (checked) return connection.disconnect(run);
         if (connection.phase != ShareConnection::Phase::Ready)
             return connection.connect(config, run, error, sizeof(error));

@@ -376,8 +376,9 @@ Use `error` in `GET /api/export` for the full message.
 
 Read `activity.phase`, `activity.wait` and `activity.file` for progress,
 `last_run` and `sync_blocked` for sync status, and `check_state` and
-`check_error` for the outcome of a destination check. A nonempty
-`check_blocked` gives the reason a check cannot start. Connection checks work when the SD card is absent or in use by USB.
+`check_error` for the outcome of a saved destination check. A nonempty
+`check_blocked` gives the reason a check of the saved settings cannot start.
+Connection checks work when the SD card is absent or in use by USB.
 File transfers require local access to the card.
 
 When `activity.wait` is nonempty and differs from `working`, the sync
@@ -385,13 +386,47 @@ is waiting at the indicated phase. For example, `foreground` means another
 operation has priority, `not_idle` means AirSense must return to standby,
 and `offline` means WiFi is disconnected.
 
-Use `POST /api/export/{destination}` with no body. The destination is
-`smb`, `nfs`, `sleephq`, `aerivue` or `breathingroom`.
-`action=sync` (the default) starts a sync and `action=check` checks the
-destination. An NFS check creates and removes a test file in the configured
-directory. A missing directory gives `check_error: "nfs_directory_missing"`.
+Use `POST /api/export/{destination}` with `smb`, `nfs`, `sleephq`, `aerivue`
+or `breathingroom`. Send an empty body for `action=sync` (the default)
+to start a sync or `action=check` to check the saved settings.
 Acceptance returns `202 {"ok":true,"state":"pending"}`. A refused operation
 returns `409` with an `error`.
+
+### Test unsaved export settings
+
+On SD builds, `action=test` checks the supplied settings even for a disabled
+destination. Send a JSON object of string values (up to 4096 bytes in total)
+using that destination's [configuration keys](configuration.md).
+Omitted fields use their defaults.
+Include any required credentials, as saved secrets are never substituted.
+
+```http
+POST /api/export/smb?action=test
+Content-Type: application/json
+
+{"smb_endpoint":"//nas/cpap","smb_user":"airbridge","smb_password":"example"}
+```
+
+Acceptance returns `202 {"ok":true,"state":"pending","id":17}`. Match the
+ID against the destination's `test` object in `GET /api/export` or the
+`exports` event. For example, `smb.test` may become
+`{"id":17,"state":"passed","error":""}`. States are `pending`, `working`,
+`passed` and `failed`. A successful SleepHQ test includes the resolved
+numeric `team_id`. The latest test remains available until the next test
+for that destination or a reboot. Saved settings and their `check_state`
+and `check_error` stay unchanged.
+
+Both `check` and `test` require an existing directory on file shares. SMB
+checks access to it. NFS creates and removes a temporary file and reports
+`nfs_directory_missing` if the directory is absent.
+
+Malformed settings, unknown keys or keys for another destination return
+`400 invalid_test_settings`. Missing required fields or a blocked operation
+return `409` with a reason such as `not_configured`, `offline`, `not_idle`
+or `busy`. An oversized body returns `413`. If the device cannot allocate
+the draft, it returns `503`. Starting therapy ends an accepted test with
+`preempted`. Changing the saved connection settings during a test can
+end it with `configuration_changed`.
 
 <a id="events-and-live-data"></a>
 

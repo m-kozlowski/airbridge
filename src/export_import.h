@@ -21,7 +21,7 @@ struct TokenState : ImportState {
 };
 
 struct TokenOwner : ImportOwner<TokenState> {
-    // The test, sync and recovery requests all use the same API key.
+    // The service budget spans checks, including draft keys, and all transfers.
     uint32_t last_call_ms = 0, debt_ms = 0;
 };
 

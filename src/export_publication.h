@@ -10,16 +10,20 @@ namespace ExportSync {
 enum ExportFields : uint8_t {
     EXPORT_RUN = 1, EXPORT_CHECK = 2, EXPORT_BACKLOG = 4,
     EXPORT_META = 8, EXPORT_ACTIONS = 16, EXPORT_ACTIVITY = 32,
-    EXPORT_LAST_RUN = 64, EXPORT_ALL = 127,
+    EXPORT_LAST_RUN = 64, EXPORT_TEST = 128, EXPORT_ALL = 255,
 };
 
 struct Destination {
     // Cold destinations share the immutable disabled values in flash.
     // Reuse storage between SSE revisions, including while a peer changes.
+    struct FreeFields {
+        void operator()(void *ptr) const { aircannect::Memory::free(ptr); }
+    };
     template<class T>
-    using Fields = std::unique_ptr<T, decltype(&aircannect::Memory::free)>;
-    Fields<Status> run{nullptr, aircannect::Memory::free};
-    Fields<ImportStatus> cloud{nullptr, aircannect::Memory::free};
+    using Fields = std::unique_ptr<T, FreeFields>;
+    Fields<Status> run;
+    Fields<ImportStatus> cloud;
+    Fields<TestStatus> test;
 
     const Status &status() const {
         static constexpr Status disabled{true, State::Disabled};

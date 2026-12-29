@@ -119,6 +119,9 @@ struct TransferSteps {
 struct ConnectionCheck : TransferSteps {
     RunContext &run;
     char error[96]{};
+    const AirBridgeConfig *draft = nullptr;
+    uint32_t team_id = 0;
+
     explicit ConnectionCheck(RunContext &context) : run(context) {}
     bool pause(bool) final { return false; }
     bool finish(bool success) final { return success; }
@@ -128,6 +131,7 @@ struct ConnectionCheck : TransferSteps {
 // context across turns, but the SD observer is installed only while running.
 struct TransferSlot {
     Request request{};
+    TestSettings test;
     RunContext context{};
     std::unique_ptr<TransferSteps> cursor;
     uint32_t started = 0, preparation = 0, paused_at = 0;
@@ -179,8 +183,21 @@ struct ProfileRuntime {
 struct Registration {
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     std::unique_ptr<CheckStatus> checked;
+    std::unique_ptr<TestStatus> test;
     uint32_t revision = 0;
     std::atomic<bool> allocation_failed{false};
+
+    // Config::Guard serializes the first submission. Keep just the latest
+    // result for reconnects, independently of opening or retiring the profile.
+    bool reserve_test() {
+        if (test) return true;
+        std::unique_ptr<TestStatus> result(new (std::nothrow) TestStatus{});
+        if (!result) return false;
+        portENTER_CRITICAL(&mux);
+        test.swap(result);
+        portEXIT_CRITICAL(&mux);
+        return true;
+    }
 };
 
 // Bind all publication fields and their lock as one unit. Profile data

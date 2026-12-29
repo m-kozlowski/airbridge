@@ -45,10 +45,11 @@ static void publish_sleephq_progress(
 }
 
 static bool snapshot_sleephq_config(const SleepHqProfile &profile, SleepHqSync::Config &out,
-                                    uint32_t revision, char *error, size_t error_size, bool require_enabled = true) {
+                                    uint32_t revision, char *error, size_t error_size,
+                                    bool require_enabled = true, const AirBridgeConfig *draft = nullptr) {
     Config::Guard guard;
     if (!profile_current(profile, out, revision, error, error_size, require_enabled)) return false;
-    const AirBridgeConfig &config = Config::get();
+    const auto &config = draft ? *draft : Config::get();
     if ((config.*profile.client_id).isEmpty() ||
         (config.*profile.client_secret).isEmpty()) {
         copy_text(error, error_size, "credentials_missing");
@@ -542,7 +543,7 @@ struct SleepHqCheck final : ConnectionCheck {
             copy_text(error, sizeof(error), "tls_allocator_install");
             return Step::Failed;
         }
-        if (!account.initialized && !snapshot_sleephq_config(profile, config, run.config_revision, error, sizeof(error), false))
+        if (!account.initialized && !snapshot_sleephq_config(profile, config, run.config_revision, error, sizeof(error), false, draft))
             return Step::Failed;
         bool done;
         if (!account.step(config, run.operation, error, sizeof(error), done)) {
@@ -550,7 +551,10 @@ struct SleepHqCheck final : ConnectionCheck {
             profile.state.retry_after(run.config_revision, account.client.retry_after_ms());
             return Step::Failed;
         }
-        if (done) run.confirm(RemoteAccess::Account);
+        if (done) {
+            team_id = account.team;
+            run.confirm(RemoteAccess::Account);
+        }
         return done ? Step::Done : Step::Next;
     }
 };

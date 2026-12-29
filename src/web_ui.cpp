@@ -1488,6 +1488,15 @@ static void appendExportStatus(String &json, const ExportSync::Destination &targ
         jsonAddString(json, "check_state", ExportSync::check_state_name(status.check.state));
         jsonAddString(json, "check_error", status.check.error);
     }
+    if ((fields & EXPORT_TEST) && target.test) {
+        const auto &test = *target.test;
+        json += ",\"test\":{";
+        jsonAddUInt32(json, "id", test.id, false);
+        jsonAddString(json, "state", ExportSync::check_state_name(test.state));
+        jsonAddString(json, "error", test.error);
+        if (test.team_id) jsonAddUInt32(json, "team_id", test.team_id);
+        json += '}';
+    }
     if (fields & EXPORT_BACKLOG) {
         jsonAddString(json, "backlog_state", target.backlog_state);
         jsonAddUInt32(json, "backlog_files", status.backlog.files);
@@ -1617,22 +1626,43 @@ static void publishExports(bool connected = true) {
 static void handleExportRequest(AsyncWebServerRequest *request, ExportSync::Engine engine) {
     if (!checkAuth(request)) return;
     const String action = request->hasParam("action") ? request->getParam("action")->value() : "sync";
-    if (action != "sync" && action != "check") {
+    const char *error = nullptr;
+    uint32_t test_id = 0;
+    if (action == "sync" || action == "check") {
+        ExportSync::request_manual(engine,
+            action == "check" ? ExportSync::Action::Check : ExportSync::Action::Sync,
+            nullptr, nullptr, &error);
+#if AB_STORAGE_HAS_SDCARD
+    } else if (action == "test") {
+        String body;
+        if (!getBody(request, body)) return;
+        auto settings = ExportSync::prepare_test(engine);
+        if (!settings) {
+            request->send(503, "application/json", "{\"ok\":false,\"error\":\"allocation_failed\"}");
+            return;
+        }
+        struct Fields { Config::SectionDraft &settings; bool valid = true; } fields{*settings};
+        if (!json_foreach_kv(body, [](const char *key, const char *value, void *ctx) {
+            auto &fields = *static_cast<Fields *>(ctx);
+            fields.valid = fields.valid && fields.settings.set_value(key, value);
+        }, &fields) || !fields.valid) {
+            request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_test_settings\"}");
+            return;
+        }
+        test_id = ExportSync::request_test(engine, std::move(settings), error);
+#endif
+    } else {
         request->send(400, "application/json", "{\"ok\":false,\"error\":\"invalid_action\"}");
         return;
     }
-    const char *error = nullptr;
-    const bool queued = ExportSync::request_manual(engine,
-        action == "check" ? ExportSync::Action::Check : ExportSync::Action::Sync,
-        nullptr, nullptr, &error);
-    if (queued) {
-        request->send(202, "application/json", "{\"ok\":true,\"state\":\"pending\"}");
-    } else {
-        String response = "{\"ok\":false";
-        jsonAddString(response, "error", error);
-        response += '}';
-        request->send(409, "application/json", response);
-    }
+
+    String response = "{";
+    jsonAddBool(response, "ok", !error, false);
+    if (error) jsonAddString(response, "error", error);
+    else jsonAddString(response, "state", "pending");
+    if (test_id) jsonAddUInt32(response, "id", test_id);
+    response += '}';
+    request->send(error ? 409 : 202, "application/json", response);
 }
 
 
@@ -3161,7 +3191,9 @@ void WebUI::init(uint16_t port) {
         const auto engine = static_cast<ExportSync::Engine>(i);
         String route = String("/api/export/") + ExportSync::engine_name(engine);
         route.toLowerCase();
-        http->on(route.c_str(), HTTP_POST, [engine](AsyncWebServerRequest *r) { handleExportRequest(r, engine); });
+        http->on(route.c_str(), HTTP_POST, [engine](AsyncWebServerRequest *r) {
+            handleExportRequest(r, engine);
+        }, NULL, handleJsonBody);
     }
 #if AB_STORAGE_HAS_SDCARD
     http->on("/api/storage/usb", HTTP_POST, handleStorageUsb);

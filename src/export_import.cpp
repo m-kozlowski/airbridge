@@ -16,9 +16,10 @@ using CloudImport::Outcome;
 using CloudImport::Refusal;
 using Key = TokenTransfer::Key;
 
-const char *snapshot_key(const TokenProfile &profile, Key &out, uint32_t revision) {
+const char *snapshot_key(const TokenProfile &profile, Key &out, uint32_t revision,
+                         const AirBridgeConfig *draft = nullptr) {
     Config::Guard guard;
-    const auto &key = Config::get().*profile.key;
+    const auto &key = (draft ? *draft : Config::get()).*profile.key;
     if (revision != Config::revision(profile.section)) return "configuration_changed";
     if (key.isEmpty()) return "credentials_missing";
     if (key.length() >= sizeof(out)) return "configuration_too_long";
@@ -74,7 +75,7 @@ uint32_t TokenProfile::request_wait(uint32_t now) const {
 
 Step TokenCheck::check(aircannect::CloudImportClient &client) {
     Key key;
-    auto *failure = snapshot_key(profile, key, run.config_revision);
+    auto *failure = snapshot_key(profile, key, run.config_revision, draft);
     if (!failure && !aircannect::TlsMemory::status().installed) failure = "tls_allocator_install";
     if (failure) {
         copy_text(error, sizeof(error), failure);
@@ -89,8 +90,10 @@ Step TokenCheck::check(aircannect::CloudImportClient &client) {
     }
     if (run_aborted(&run)) return Step::Failed;
     run.confirm(RemoteAccess::Account);
-    verified(profile, account, run.config_revision);
-    profile.state->premium(0, false);
+    if (!draft) {
+        verified(profile, account, run.config_revision);
+        profile.state->premium(0, false);
+    }
     return Step::Done;
 }
 
