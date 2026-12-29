@@ -2701,16 +2701,17 @@ struct RecordingBatch {
         if (!queues_ready || !retained()) return;
         PostTargets targets{mount};
         if (!targets.select(&entry, generation)) return;
-        // All prefixes on one date share the latest report deadline.
-        // A day sync already includes the later sessions in the catalog.
+        // The report deadline belongs to the recorder's date. The
+        // destination can group its uploads across that boundary.
         for (size_t i = 0; i < count; ++i) {
             auto &previous = at(i);
-            if (strcmp(previous.entry.therapy_day, entry.therapy_day)) continue;
-            previous.targets.queued_ms = targets.queued_ms;
+            if (!strcmp(previous.entry.therapy_day, entry.therapy_day))
+                previous.targets.queued_ms = targets.queued_ms;
             for (const auto &engine : engines) {
                 const auto id = size_t(engine.id);
-                if (engine.schedule.post == PostScope::Day && previous.targets.pending[id] &&
-                    previous.targets.revision[id] == targets.revision[id]) targets.pending[id] = false;
+                if (targets.pending[id] && previous.targets.pending[id] &&
+                    previous.targets.revision[id] == targets.revision[id] &&
+                    engine.schedule.covers_post(previous.entry, entry)) targets.pending[id] = false;
             }
         }
         if (count && !targets.any()) return;

@@ -163,7 +163,8 @@ constexpr auto token_destination() {
                 return start_token_transfer(profile, s, TokenClientTransfer<Client>::create(profile, s));
             }, profile.state->status);
         },
-        {PostScope::Day, import_failure, &token_hooks<profile>, cloud_recordings}}};
+        {PostScope::Day, import_failure, &token_hooks<profile>, cloud_recordings, nullptr,
+         [](const EdfCatalog::Entry &entry, char (&date)[9]) { return profile.day(entry, date); }}}};
 }
 
 inline TokenOwner aerivue{};

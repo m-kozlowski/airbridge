@@ -341,6 +341,14 @@ struct Schedule {
     const RetryHooks *retry = nullptr;
     SourceWindow (*supplement)() = nullptr;
     const MaintenanceStamp *(*verification)() = nullptr;
+    bool (*post_day)(const EdfCatalog::Entry &, char (&)[9]) = nullptr;
+
+    bool covers_post(const EdfCatalog::Entry &queued, const EdfCatalog::Entry &next) const {
+        if (post != PostScope::Day) return false;
+        if (!post_day) return !strcmp(queued.therapy_day, next.therapy_day);
+        char a[9], b[9];
+        return post_day(queued, a) && post_day(next, b) && !strcmp(a, b);
+    }
 
     ExportFailure failure(const char *error, RemoteAccess operation = RemoteAccess::None,
                           FailureKind cause = FailureKind::Unclassified) const {
