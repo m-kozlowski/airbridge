@@ -2253,6 +2253,11 @@ function reportRangeTransfer(owner, needed, batch) {
     }};
 }
 
+function reportPendingRanges(prefix,missing) {
+  return [...reportBinary.flights.values()].filter(f=>!f.signal?.aborted && f.prefix.startsWith(prefix)
+    && missing.some(gap=>f.ranges.some(part=>part.first<=gap.last && part.last>=gap.first)));
+}
+
 async function reportRangeRead(prefix,batch,owner,needed,read) {
   const key = prefix+batch.map(range => range.first+'-'+range.last).join(',');
   const prior = reportBinary.flights.get(key);
@@ -2314,8 +2319,7 @@ async function reportArtifactRanges(dataset, artifact, document, owner, requeste
     if (!missing.length) break;
     if (owner?.aborted) throw new DOMException('Aborted','AbortError');
     if (lastStatus.report_available === false) throw new Error('report_range_not_cached');
-    const prior = [...reportBinary.flights.values()].find(flight => flight.prefix === prefix && !flight.signal?.aborted
-      && missing.some(gap => flight.ranges.some(part => part.first <= gap.last && part.last >= gap.first)));
+    const [prior] = reportPendingRanges(prefix,missing);
     if (prior) {
       try { parts.push(...await prior.promise); }
       catch (error) { if (error.name !== 'AbortError' || owner?.aborted) throw error; }
@@ -2560,10 +2564,11 @@ function reportPldChannel(id) {
   return id!=='Flow' && !reportOxiFields.some(([key])=>key===id);
 }
 
-function reportExactTrack(track, view, px) {
-  const span = view[1]-view[0], full = reportPlot.full;
+const reportFlowDetailMs=30*60*1000;
+function reportExactTrack(track, view, px, span=view[1]-view[0]) {
+  const full = reportPlot.full;
   // Even the finest Flow cells span 1.28 s and lose the shape of each breath.
-  const detail = track.id==='Flow' ? span<=30*60*1000 : span/track.step<=Math.min(4096,px*2);
+  const detail = track.id==='Flow' ? span<=reportFlowDetailMs : span/track.step<=Math.min(4096,px*2);
   return full && span < full[1]-full[0] && detail
     && view[1]>track.origin && view[0]<track.origin+track.samples*track.step;
 }
@@ -2648,7 +2653,13 @@ async function reportWindowPlan(prefix, mask, bounds, signals, decode) {
     return [...gaps.values()];
   };
   const cache=await reportCachedParts(prefix,extent,missing,decode);
-  if (cache.gaps.length) cache.refresh();
+  if (cache.gaps.length) {
+    // The new viewport may need only part of a retained prefetch. Plan
+    // its gaps after that window has reached RAM, even if the bounds differ.
+    const retained=reportPendingRanges(prefix,cache.gaps);
+    if (retained.length) await Promise.allSettled(retained.map(f=>f.promise));
+    cache.refresh();
+  }
   const plan=[...cache.parts];
   for (const gap of cache.gaps) {
     const ids=[...signals.keys()].filter(id=>signals.get(id).bit & gap.mask);
@@ -2697,6 +2708,7 @@ async function reportRawSegments(manifest, exact, mask, request, signal, failed)
   if (signal.aborted) throw new DOMException('Aborted','AbortError');
 
   function append({blocks,view,bytes}) {
+    if (request.prefetchSpan) return;
     for (const {key,track,first,count,bitmap,payload,words} of blocks) {
       let tail = tails.get(key);
       // Old windows can overlap. Clip by native index before joining the runs.
@@ -2837,7 +2849,7 @@ async function reportArtifactSeries(request, px, signal, publish) {
     for (const track of tracks) {
       if (!channels.has(track.id)) channels.set(track.id,{id:track.id,label:track.label,unit:track.unit,segments:[],loading:true});
     }
-    data.channels = [...channels.values()]; if (!previous) publish(data);
+    data.channels = [...channels.values()]; if (!previous) publish?.(data);
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
     const visible = tracks.filter(track => wanted(track.id) && visibleAtStart.has(track.id) && !reportTrackEmpty(manifest,track));
     const coarse = visible.filter(track=>{
@@ -2846,7 +2858,7 @@ async function reportArtifactSeries(request, px, signal, publish) {
         channels.get(track.id).segments=reusable.get(track.id);
         return false;
       }
-      const zoom=reportExactTrack(track,request.view,px);
+      const zoom=reportExactTrack(track,request.view,px,request.prefetchSpan);
       if (!zoom && !(pld && track.samples && track.origin<request.view[1] &&
           track.origin+track.samples*track.step>request.view[0])) return true;
       const id=reportSignalIds.indexOf(track.id);
@@ -2865,7 +2877,11 @@ async function reportArtifactSeries(request, px, signal, publish) {
       if (signal.aborted || e.name === 'AbortError') throw e;
       for (const track of coarse) channels.get(track.id).error=e;
     }
-    if (!previous) publish(data);
+    if (!previous) publish?.(data);
+  }
+  if (request.prefetchSpan) {
+    if (mask) await reportRawSegments(manifest,exact,mask,request,signal);
+    return;
   }
   const failed=new Map();
   const raw = mask && reportRawSegments(manifest,exact,mask,request,signal,failed)
@@ -2954,7 +2970,7 @@ function saveReportChartPrefs() {
 }
 
 let reportDisplayedSource = null;
-const reportPlot = {summary:null, selection:null, full:null, view:null, fullSeries:null, series:null,
+const reportPlot = {summary:null, selection:null, full:null, view:null, direction:0, fullSeries:null, series:null,
   history:null, historyMetric:null, historyPending:false, periodTrend:{},
   pending:null, flight:null, serial:0, cursor:null, frame:null, request:false, redraw:false, rows:[], resizeObserver:null,
   axes:null, hiddenSessions:new Set(), nightOxiExceptions:new Set(), subsetOxiExceptions:new Set(), excluded:'', pointers:new Map(), gesture:null,
@@ -4829,6 +4845,7 @@ function clearReportPlots() {
   clearReportHistory();
   uiText(document.getElementById('reportHistoryNote'), '');
   reportPlot.summary = reportPlot.selection = reportPlot.full = reportPlot.view = null;
+  reportPlot.direction=0;
   reportPlot.fullSeries = reportPlot.series = reportPlot.pending = reportPlot.cursor = null;
   reportPlot.axes = null;
   reportPlot.nightOxiExceptions.clear(); reportPlot.subsetOxiExceptions.clear();
@@ -4865,12 +4882,13 @@ function cancelReportSeries(view = null) {
   reportPlot.flight?.controller?.abort();
 }
 
-function setReportViewport(from, to) {
+function setReportViewport(from, to, direction=0) {
   if (!reportPlot.full || !Number.isFinite(from) || !Number.isFinite(to)) return;
   const [first,last] = reportPlot.full;
   const width = Math.max(Math.min(1000,last-first), Math.min(last-first,to-from));
   from = Math.max(first, Math.min(last-width, from));
   if (reportPlot.view && reportPlot.view[0] === from && reportPlot.view[1] === from+width) return;
+  reportPlot.direction=direction;
   reportPlot.view = [from,from+width];
   reportPlot.redraw = true;
   reportPlot.serial++;
@@ -4891,7 +4909,7 @@ function panReportViewport(direction) {
   if (reportLoading || reportPlot.gesture || !reportPlot.view || document.getElementById('reportZoom').disabled) return;
   const [from,to]=reportPlot.view, shift=(to-from)*0.25*direction;
   const serial=reportPlot.serial;
-  setReportViewport(from+shift,to+shift);
+  setReportViewport(from+shift,to+shift,direction);
   if (reportPlot.serial!==serial) scheduleReportDraw(true);
 }
 
@@ -5098,20 +5116,15 @@ async function prefetchReportPublications(request, parent) {
   try {
     const signal = controller.signal;
     const dataset = reportPlot.summary.artifact_manifest.dataset;
-    const current = reportPlot.summary.artifact_manifest;
-    // Adjacent blocks precede other days, using the visible LOD rather than a
-    // widened viewport which could silently select a different resolution.
-    for (const artifact of current.artifacts) {
-      if (reportPlot.hiddenSessions.has(artifact.session)) continue;
+    if (lastStatus.report_available!==true || reportPlot.summary.stale) return;
+    const [from,to]=request.view, [first,last]=reportPlot.full;
+    const span=to-from, step=span<=reportFlowDetailMs ? span/2 : span;
+    // Keep the visible resolution. At native zoom, two arrow steps fit
+    // in the adjacent half screen. After a pan only follow its direction.
+    for (const direction of reportPlot.direction ? [reportPlot.direction] : [1,-1]) {
       if (signal.aborted || reportPlot.gesture || reportLoading) return;
-      const all = await reportArtifactTracks(current,artifact,signal);
-      const tracks = all.filter(track => reportTrackVisible(track)
-          && (!reportPlot.oxi?.device || !['SpO2','Pulse'].includes(track.id)));
-      const width=request.view[1]-request.view[0], axis=reportPlot.full;
-      for (const range of [[Math.max(axis[0],request.view[0]-width),request.view[0]],
-        [request.view[1],Math.min(axis[1],request.view[1]+width)]]) {
-        if (range[1]>range[0]) await reportArtifactTrackBlocks(current,artifact,all,tracks,range,request.px || 800,signal);
-      }
+      const view=direction>0 ? [to,Math.min(last,to+step)] : [Math.max(first,from-step),from];
+      if (view[0]<view[1]) await reportArtifactSeries({...request,view,prefetchSpan:span},request.px,signal);
     }
     const day = reportPlot.summary.day;
     const days = [...reportCalendar.days].filter(d => d.publication && !d.stale && d.day !== day);
