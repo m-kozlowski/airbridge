@@ -37,6 +37,17 @@ html:not([data-theme-ready]) .app,html:not([data-theme-ready]) .bottom-nav{visib
 .sync-run-heading [data-error="true"]{color:var(--red)}
 #p-setup .btn-row{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
 #p-setup input,#p-setup select{max-width:100%}
+#p-setup .card-header{margin-bottom:10px;gap:12px}
+#setupTitle{margin:0}
+#setupProgress{font-size:13px;font-variant-numeric:tabular-nums;color:var(--text-dim);white-space:nowrap}
+#setupTrack{display:flex;gap:4px;margin-bottom:18px}
+#setupTrack span{flex:1;height:4px;border-radius:4px;background:var(--border-light)}
+#setupTrack .active{background:var(--accent)}
+#setupExports{display:grid;gap:6px;margin:14px 0 20px}
+#setupExports label{display:flex;align-items:center;gap:12px;padding:12px 14px;border:1px solid var(--border-light);border-radius:8px;font-size:14px;cursor:pointer}
+#setupExports label:hover{background:var(--hover-strong)}
+#setupExports label:has(:checked){background:var(--accent-dim);border-color:var(--accent)}
+#setupExports input{width:18px;height:18px;accent-color:var(--accent);cursor:pointer}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg,Canvas);color:var(--text,CanvasText);min-height:100vh;overflow:hidden}
 button,input,select,textarea{font-family:inherit}
 input::file-selector-button{font:inherit}
@@ -875,7 +886,8 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
       <!-- INITIAL SETUP -->
       <div class="pane" id="p-setup">
         <div class="card">
-          <div class="card-header"><h3 id="setupTitle" tabindex="-1"><span data-i18n="setup.title"></span></h3><span id="setupProgress"></span></div>
+          <div class="card-header"><h3 id="setupTitle" tabindex="-1"><span data-i18n="setup.title"></span></h3><span id="setupProgress" aria-live="polite"></span></div>
+          <div id="setupTrack" aria-hidden="true"></div>
           <p id="setupNote" class="sync-note"></p>
           <div id="setupNetwork" hidden>
             <div class="sync-note" id="setupWifiStatus" aria-live="polite"></div>
@@ -885,6 +897,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
             <a id="setupWifiLink" class="btn" hidden></a>
           </div>
           <div id="setupDevice" class="sync-note" aria-live="polite" hidden></div>
+          <div id="setupExports" role="group" aria-labelledby="setupNote" hidden></div>
           <div id="setupForms"></div>
           <div id="setupFinish" hidden>
             <p><span data-i18n="setup.saved"></span></p>
@@ -1607,19 +1620,70 @@ function setupActive() {
   return document.getElementById('p-setup').classList.contains('active');
 }
 
+function setupSelections() {
+  return Array.from(document.getElementById('setupExports').querySelectorAll('input'))
+    .filter(input => input.checked).map(input => input.value);
+}
+
 function rememberSetup(step) {
-  try { sessionStorage.setItem('airbridge.setup', step); } catch(e) {}
+  const value = step === 'later' || step === 'done' ? step : JSON.stringify({step, exports:setupSelections()});
+  try { sessionStorage.setItem('airbridge.setup', value); } catch(e) {}
 }
 
 function setupSteps() {
-  const shares = configStorageSupported ? CFG_SECTIONS.filter(s => s.storage).map(s => s.id) : [];
-  return ['network', 'airsense', 'time', ...shares, 'access'];
+  const sync = configStorageSupported ? ['exports', ...setupSelections()] : [];
+  return ['network', 'airsense', 'time', ...sync, 'access'];
+}
+
+function setupHasForm() {
+  return setupStep !== 'airsense' && setupStep !== 'exports';
+}
+
+function renderSetupProgress() {
+  const steps = setupSteps();
+  const index = steps.indexOf(setupStep);
+  rememberSetup(setupStep);
+  uiText(document.getElementById('setupProgress'), uiMessage('setup.progress', {step:index + 1, total:steps.length}));
+  const track = document.getElementById('setupTrack');
+  track.innerHTML = '';
+  steps.forEach((step, i) => {
+    const segment = document.createElement('span');
+    if (i <= index) segment.className = 'active';
+    track.appendChild(segment);
+  });
+}
+
+function restoreSetup() {
+  let saved;
+  try {
+    const value = sessionStorage.getItem('airbridge.setup');
+    // Older versions remembered only the step. Keep that destination reachable.
+    saved = value?.startsWith('{') ? JSON.parse(value) : {step:value, exports:[value]};
+  } catch(e) {}
+  const choices = document.getElementById('setupExports');
+  choices.innerHTML = '';
+  for (const section of CFG_SECTIONS) {
+    if (!configStorageSupported || !section.storage) continue;
+    const label = document.createElement('label');
+    const input = document.createElement('input');
+    input.type = 'checkbox';
+    input.value = section.id;
+    input.checked = Array.isArray(saved?.exports) && saved.exports.includes(section.id);
+    input.addEventListener('change', () => {
+      if (!input.checked) document.getElementById('setup-' + section.id)?.remove();
+      renderSetupProgress();
+    });
+    label.appendChild(input);
+    uiText(label.appendChild(document.createElement('span')), uiMessage('config.section.' + section.id, {}, section.label));
+    choices.appendChild(label);
+  }
+  setupStep = setupSteps().includes(saved?.step) ? saved.step : 'network';
 }
 
 function setupLock(busy) {
   setupBusy = busy;
   document.querySelectorAll('#setupActions button, #setupForms input, #setupForms select, #setupForms button, #setupNetwork input').forEach(button => { button.disabled = busy; });
-  document.getElementById('setupBack').disabled = busy || setupSteps().indexOf(setupStep) === 0;
+  document.getElementById('setupBack').disabled = busy || setupStep === 'network';
 }
 
 function renderSetupDevice() {
@@ -1665,21 +1729,21 @@ async function loadSetupWifi() {
 async function renderSetup() {
   setupLock(true);
   try {
-    const steps = setupSteps();
-    const index = steps.indexOf(setupStep);
-    rememberSetup(setupStep);
+    renderSetupProgress();
     uiText(document.getElementById('setupTitle'), uiMessage('setup.' + setupStep + '.title'));
-    uiText(document.getElementById('setupProgress'), uiMessage('setup.progress', {step:index + 1, total:steps.length}));
     uiText(document.getElementById('setupNote'), uiMessage('setup.' + setupStep + '.note'));
     document.getElementById('setupNetwork').hidden = setupStep !== 'network';
     document.getElementById('setupDevice').hidden = setupStep !== 'airsense';
-    uiText(document.getElementById('setupNext'), uiMessage(setupStep === 'access' ? 'setup.finish' : 'setup.saveNext'));
+    document.getElementById('setupExports').hidden = setupStep !== 'exports';
+    document.getElementById('setupSkip').hidden = !setupHasForm();
+    uiText(document.getElementById('setupNext'), uiMessage(!setupHasForm() ? 'common.next' :
+      setupStep === 'access' ? 'setup.finish' : 'setup.saveNext'));
     uiText(document.getElementById('setupSkip'), uiMessage(setupStep === 'access' ? 'setup.keepAccess' : 'common.skip'));
     uiText(document.getElementById('setupMsg'), '');
     document.getElementById('setupMsg').className = 'msg';
     const forms = document.getElementById('setupForms');
     Array.from(forms.children).forEach(root => { root.hidden = true; });
-    if (setupStep !== 'airsense') {
+    if (setupHasForm()) {
       let root = document.getElementById('setup-' + setupStep);
       if (!root) {
         root = document.createElement('div');
@@ -1699,7 +1763,7 @@ async function renderSetup() {
         }
         await loadSetupWifi();
       }
-    } else renderSetupDevice();
+    } else if (setupStep === 'airsense') renderSetupDevice();
     document.getElementById('setupTitle').focus();
   } finally { setupLock(false); }
 }
@@ -1709,8 +1773,6 @@ async function startSetup() {
   showTab('setup');
   document.getElementById('setupActions').hidden = false;
   document.getElementById('setupFinish').hidden = true;
-  let stored;
-  try { stored = sessionStorage.getItem('airbridge.setup'); } catch(e) {}
   if (!Object.hasOwn(lastStatus, 'onboarding_complete')) {
     setupLock(true);
     const status = await loadStatus();
@@ -1723,7 +1785,7 @@ async function startSetup() {
     }
   }
   configStorageSupported = lastStatus.sd !== 'unsupported' && !!lastStatus.sd;
-  setupStep = setupSteps().includes(stored) ? stored : 'network';
+  restoreSetup();
   await renderSetup();
 }
 
@@ -1733,7 +1795,7 @@ async function setupMove(direction, skip = false) {
   try {
     const root = document.getElementById('setup-' + setupStep);
     if (direction > 0) {
-      if (!skip && setupStep !== 'airsense') {
+      if (!skip && setupHasForm()) {
         if (!root || !root.children.length) {
           await renderSetup();
           return;

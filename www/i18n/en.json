@@ -1081,6 +1081,8 @@
   "setup.dashboard": "Open dashboard",
   "setup.deviceStatus": "AirSense status: {state}. {identity}",
   "setup.deviceUnknown": "AirSense communication not confirmed yet. {identity}",
+  "setup.exports.note": "Which destinations would you like to set up? You can leave them all unchecked.",
+  "setup.exports.title": "Sync",
   "setup.finish": "Finish",
   "setup.keepAccess": "Keep access & finish",
   "setup.keepNetworks": "Leave the network name empty to keep saved networks. Your current access point stays available while connecting.",

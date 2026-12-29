@@ -1091,6 +1091,8 @@
   "setup.dashboard": "Otwórz panel",
   "setup.deviceStatus": "Stan AirSense: {state}. {identity}",
   "setup.deviceUnknown": "Komunikacja z AirSense nie została jeszcze potwierdzona. {identity}",
+  "setup.exports.note": "Które usługi chcesz skonfigurować? Możesz nie zaznaczać żadnej.",
+  "setup.exports.title": "Synchronizacja",
   "setup.finish": "Zakończ",
   "setup.keepAccess": "Zachowaj dostęp i zakończ",
   "setup.keepNetworks": "Pozostaw nazwę sieci pustą, aby zachować zapisane sieci. Obecny punkt dostępowy pozostaje dostępny podczas łączenia.",
