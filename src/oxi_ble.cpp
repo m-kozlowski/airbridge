@@ -1588,7 +1588,8 @@ void OxiBle::task(void *param) {
 
         if (stop_scan_requested.exchange(false)) {
             manual_scan = true;
-            scan_requested = active_scan_requested = false;
+            active_scan_requested = false;
+            scan_requested = false;
             update_observer(false);
             NimBLEDevice::getScan()->stop();
         }
@@ -1602,7 +1603,8 @@ void OxiBle::task(void *param) {
             Log::logf(CAT_OXI, LOG_DEBUG, "Disable requested\n");
             update_observer(false);
             NimBLEDevice::getScan()->stop();
-            scan_requested = active_scan_requested = false;
+            active_scan_requested = false;
+            scan_requested = false;
             if (pClient->isConnected()) pClient->disconnect();
             OxiArbiter::release_source(OXI_SRC_BLE);
             set_state(OXI_DISABLED);
