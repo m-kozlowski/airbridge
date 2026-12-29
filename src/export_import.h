@@ -26,7 +26,6 @@ struct TokenOwner : ImportOwner<TokenState> {
 };
 
 struct TokenProfile {
-    using Entries = std::unique_ptr<EdfCatalog::Entry, decltype(&aircannect::Memory::free)>;
     Engine id;
     Config::Section section;
     TokenOwner &state;
@@ -43,8 +42,8 @@ struct TokenProfile {
 
     constexpr unsigned group_limit() const { return CloudImport::Batch::sessions_per_group(rules); }
     bool day(const EdfCatalog::Entry &entry, char (&date)[9]) const;
-    bool snapshot_day(const char *date, uint32_t generation, EdfCatalog::DayIndex &days,
-                      Entries &entries, uint32_t &count) const;
+    bool order_day(const char *date, uint32_t generation, EdfCatalog::DayIndex &days,
+                   EdfCatalog::DayIndex::Order &order) const;
 };
 
 struct TokenCheck : ConnectionCheck {
@@ -81,7 +80,7 @@ struct SessionBundle {
     uint8_t used = 0;
     bool full(unsigned limit) const { return used == limit + 2; }
     void add(uint16_t position, bool changed);
-    unsigned take(unsigned limit, uint16_t *out = nullptr);
+    unsigned take(unsigned limit);
 };
 
 struct TokenInventory : ReceiptTarget {
@@ -97,7 +96,7 @@ struct TokenInventory : ReceiptTarget {
     };
     struct Batches : MonthRows<Month> {
         uint32_t count = 0;
-        bool add(const char *day, const TokenProfile &profile, bool pending);
+        const char *add(const char *day, const TokenProfile &profile, bool pending);
     };
     struct Roots {
         PayloadHash hash{};
@@ -106,11 +105,13 @@ struct TokenInventory : ReceiptTarget {
     };
     std::variant<Rows, Batches, Roots, OxiExport::Plan::Cursor> work;
     RecordingSelection selection;
-    uint32_t date_index = 0, deadline = 0;
+    uint32_t deadline = 0;
     explicit TokenInventory(const TokenProfile &p) : ReceiptTarget(p.id, true), profile(p) {}
 
     Rows &monthly_rows() override { return std::get<Rows>(work); }
     void release() override;
+    void group(uint32_t i, const EdfCatalog::Entry &entry) override;
+    void finish_groups(LocalBudget &budget) override;
     bool configure() override;
     Receipt inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &observations) override;
     unsigned recording_files(unsigned on_card) const override {
@@ -123,7 +124,6 @@ private:
     static bool needs_upload(Receipt receipt) {
         return receipt == Receipt::Recording || receipt == Receipt::Partial;
     }
-    bool count_days(LocalBudget &budget);
     unsigned count_fragments(const char *day, EdfCatalog::DayIndex &days);
     bool count_roots(RunContext &run, Roots &roots);
 };
@@ -164,10 +164,14 @@ struct TokenTransfer : TransferSteps {
     bool reuse_edf_hash = false;
 
     EdfCatalog::DayIndex days;
-    TokenProfile::Entries entries{nullptr, aircannect::Memory::free};
+    EdfCatalog::DayIndex::Order order;
     uint32_t catalog_generation = 0;
-    uint32_t count = 0, session = 0, remaining = 0;
+    uint32_t session = 0, remaining = 0;
     SessionBundle bundle;
+    std::unique_ptr<EdfCatalog::Entry[], decltype(&aircannect::Memory::free)>
+        members{nullptr, aircannect::Memory::free};
+    uint8_t member_slots = 0;
+    bool resize_members(unsigned slots);
     uint8_t selected = 0;
     using Rows = ExportRecords::SessionReceipts;
     struct FreeRows {
@@ -200,7 +204,7 @@ struct TokenTransfer : TransferSteps {
     void release_transport() override { api().disconnect(); }
     bool pause(bool suspended) override;
     size_t retained_file_bytes() const override;
-    void release_buffers() override;
+    void release_buffers(bool service_wait) override;
     Step next(Work phase) { work = phase; return Step::Next; }
     Step fail(const char *why);
     void phase(const char *name, const char *file = "");

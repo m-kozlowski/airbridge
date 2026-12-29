@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <initializer_list>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -37,6 +38,8 @@ struct Status {
     uint32_t generation;
     char error[48];
     uint32_t revision;
+
+    bool matches(uint32_t expected) const { return ready && generation == expected; }
 };
 
 struct Changes {
@@ -158,8 +161,27 @@ public:
     Lookup newest(uint32_t generation, uint32_t first_date, const Entry &previous,
                   uint32_t &ordinal, bool &ordered);
 
+    // Positions refer only to the loaded generation. Selection may inspect
+    // names in RAM, never the card. Only read() decodes a complete entry.
+    struct Order {
+        Order() = default;
+        ~Order();
+        Order(const Order &) = delete;
+        Order &operator=(const Order &) = delete;
+        void clear();
+        bool read(uint32_t i, Entry &entry) const;
+
+        uint16_t *positions = nullptr;
+        uint32_t count = 0, capacity = 0, generation = 0;
+    };
+    using Include = std::function<bool(const char *day, const char (&prefix)[16])>;
+    bool order(uint32_t generation, std::initializer_list<const char *> dates, Order &out,
+               const Include &include = {}, bool newest_first = false);
+
 private:
     friend bool snapshot_day(const char *, Entry *&, uint32_t &, DayIndex *);
+    template<class Visit>
+    static bool for_day(DayIndex *index, const char *day, Visit visit);
     bool prepare();
     uint32_t run_end(uint32_t first) const;
 

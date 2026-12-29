@@ -29,7 +29,7 @@ struct SleepHqInventory : MonthlyTarget {
     std::variant<Rows, RootMonths, SleepHqOximetry::Cursor> work;
     char source[sizeof(SleepHqSync::Config::oximetry_source)]{};
     bool prefer_bin = false;
-    uint32_t date_index = 0, collected = 0;
+    uint32_t collected = 0;
     uint32_t deadline_epoch = 0;
     uint32_t next_supplement() const override { return deadline_epoch; }
 
@@ -41,7 +41,8 @@ struct SleepHqInventory : MonthlyTarget {
 
     Receipt inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &) override;
 
-    bool count_root_months(LocalBudget &budget);
+    void group(uint32_t i, const EdfCatalog::Entry &entry) override;
+    void finish_groups(LocalBudget &) override;
     void finish(RunContext &run, int &identification_crc) override;
 };
 

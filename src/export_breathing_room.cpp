@@ -115,8 +115,8 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         csv.reset();
     }
 
-    void release_buffers() override {
-        TokenTransfer::release_buffers();
+    void release_buffers(bool service_wait) override {
+        TokenTransfer::release_buffers(service_wait);
         if (!client.upload_active()) csv.reset();
     }
 

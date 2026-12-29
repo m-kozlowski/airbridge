@@ -23,7 +23,7 @@ struct CatalogTarget {
     ExportRecords::ChangedMonths &changes;
     const bool journal_dates, file_versions;
     bool invalidate = false, requested = false, reuse_supplement = false;
-    bool recordings_ready = false;
+    bool recordings_ready = false, grouping = false;
     bool automatic = false;
 
     explicit CatalogTarget(Engine id, bool track_versions = false)
@@ -39,6 +39,10 @@ struct CatalogTarget {
     virtual void invalidate_files() {}
     virtual void retain_month(bool, size_t &) {}
     virtual void release() {}
+    // Called with the catalog mutex held after all receipt banks have
+    // been released. Only group already counted rows in RAM here.
+    virtual void group(uint32_t, const EdfCatalog::Entry &) {}
+    virtual void finish_groups(LocalBudget &) {}
     virtual uint32_t next_supplement() const { return 0; }
 
     bool current() const {
@@ -84,7 +88,7 @@ struct MonthlyTarget : ReceiptTarget {
 
 struct CatalogPass {
     uint32_t row = 0, target = 0, generation = 0;
-    uint32_t invalidate_row = 0;
+    uint32_t invalidate_row = 0, group_row = 0;
     int identification_crc = -1;
     bool active = false, rows_done = false;
 };

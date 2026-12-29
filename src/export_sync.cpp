@@ -1217,8 +1217,31 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     }
     observations.close();
     run.shared_catalog = false;
-    pass.rows_done = true;
-    for (auto *target : targets) target->release();
+    if (!pass.rows_done) {
+        pass.rows_done = true;
+        for (auto *target : targets) target->release();
+    }
+    const auto grouping = [](const auto *t) { return t->total.known && t->grouping; };
+    if (pass.group_row < catalog.entries && std::any_of(targets.begin(), targets.end(), grouping)) {
+        const auto end = std::min(catalog.entries, pass.group_row + run.budget.left);
+        if (end > pass.group_row && !EdfCatalog::visit_loaded(catalog.generation,
+                [&](uint32_t i, const EdfCatalog::Entry &entry) {
+                    for (auto *target : targets)
+                        if (grouping(target)) target->group(i, entry);
+                    return true;
+                }, pass.group_row, end)) return interrupted();
+        run.budget.left -= end - pass.group_row;
+        pass.group_row = end;
+        if (end < catalog.entries) return more();
+    }
+    // Drop the per-month group counts before the first archive walk.
+    for (auto *target : targets) {
+        if (!target->grouping) continue;
+        target->finish_groups(run.budget);
+        if (run.budget.more) return more();
+        target->grouping = false;
+    }
+
     for (; pass.target < targets.size(); ++pass.target) {
         auto *target = targets.begin()[pass.target];
         if (!target->total.known || !target->current()) continue;
@@ -1231,7 +1254,7 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
     }
     EdfCatalog::Status current;
     EdfCatalog::get_status(current);
-    if (!storage.valid() || !current.ready || current.generation != catalog.generation ||
+    if (!storage.valid() || !current.matches(catalog.generation) ||
         EdfCatalog::Sources::revision() != sources ||
         SdStorage::files_revision(SdStorage::FileScope::SessionFiles) != session_files ||
         SdStorage::files_revision(SdStorage::FileScope::Export) != files_revision) {
@@ -2084,7 +2107,7 @@ struct Dispatcher {
         release();
         if (!deferred) slot.cursor->release_transport();
         if (deferred || wait) {
-            slot.cursor->release_buffers();
+            slot.cursor->release_buffers(deferred && !wait);
             note_export_progress(*run.progress, run.progress->phase,
                 deferred ? slot.cursor->wait_reason() : wait, true);
         } else {

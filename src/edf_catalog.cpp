@@ -39,6 +39,8 @@ constexpr uint16_t HEADER_SIZE = 24;
 constexpr uint16_t V1_ENTRY_SIZE = 32;
 constexpr uint16_t ENTRY_SIZE = V1_ENTRY_SIZE + EdfClockStamp::SIZE;
 constexpr uint32_t MAX_ENTRIES = 4096;
+constexpr size_t PrefixOffset = 8;
+static_assert(MAX_ENTRIES <= UINT16_MAX);
 
 struct Header {
     uint32_t count;
@@ -115,7 +117,7 @@ static void encode_entry(const Entry &entry, uint8_t *out) {
 static bool decode_entry(const uint8_t *data, uint16_t stride, Entry &entry) {
     memset(&entry, 0, sizeof(entry));
     memcpy(entry.therapy_day, data, 8);
-    memcpy(entry.file_prefix, data + 8, 15);
+    memcpy(entry.file_prefix, data + PrefixOffset, 15);
     entry.flags = data[23];
     entry.finalized_epoch = SdStorage::get_le32(data + 24);
     entry.str_digest = SdStorage::get_le32(data + 28);
@@ -278,8 +280,6 @@ static bool finish_retirement(Months::Work &work, const uint8_t *intent) {
 }
 
 static void sort_ordinals(uint16_t *rows, uint32_t count, size_t offset, size_t width) {
-    static_assert(MAX_ENTRIES <= UINT16_MAX);
-    for (uint32_t i = 0; i < count; ++i) rows[i] = i;
     std::sort(rows, rows + count, [=](uint16_t a, uint16_t b) {
         const int cmp = memcmp(entries + size_t(a) * entry_stride + offset,
                                entries + size_t(b) * entry_stride + offset, width);
@@ -328,7 +328,8 @@ static bool import_catalog(Months::Work &work, uint32_t &import_generation, uint
     } order{count ? static_cast<uint16_t *>(aircannect::Memory::alloc_large(
         size_t(count) * sizeof(uint16_t), count <= 128)) : nullptr};
     if (count && !order.rows) return false;
-    if (count) sort_ordinals(order.rows, count, 8, 6);
+    for (uint32_t i = 0; i < count; ++i) order.rows[i] = i;
+    if (count) sort_ordinals(order.rows, count, PrefixOffset, 6);
     struct MonthImport {
         const uint16_t *rows;
         char date[7]{};
@@ -578,7 +579,7 @@ bool visit_loaded(uint32_t generation, EntryVisitor visit, uint32_t first, uint3
     if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
     Status loaded;
     get_status(loaded);
-    bool ok = loaded.ready && loaded.generation == generation;
+    bool ok = loaded.matches(generation);
     Entry entry;
     for (uint32_t i = first; ok && i < loaded.entries && i < end; ++i)
         ok = metadata_entry(i, entry) && visit(i, entry);
@@ -755,7 +756,7 @@ Lookup DayIndex::newest(uint32_t generation, uint32_t first_date, const Entry &c
     Lookup result = Lookup::Unavailable;
     Status loaded;
     get_status(loaded);
-    if (loaded.ready && loaded.generation == generation && index < loaded.entries && prepare()) {
+    if (loaded.matches(generation) && index < loaded.entries && prepare()) {
         ordered = !ends_ && memcmp(row(0), row(count_ - 1), 8) <= 0;
         if (!ordered) index = select();
         if (index < count_) {
@@ -772,6 +773,94 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count) {
     return snapshot_day(day, out, count, nullptr);
 }
 
+template<class Visit>
+bool DayIndex::for_day(DayIndex *index, const char *day, Visit visit) {
+    const auto row = [](uint32_t i) { return entries + size_t(i) * entry_stride; };
+    for (uint32_t i = 0; i < status.entries;) {
+        const auto end = index ? index->run_end(i) : status.entries;
+        if (index) {
+            const bool reverse = memcmp(row(i), row(end - 1), 8) > 0;
+            auto high = end;
+            while (i < high) {
+                const auto mid = i + (high - i) / 2;
+                const int cmp = memcmp(row(mid), day, 8);
+                if (reverse ? cmp > 0 : cmp < 0) i = mid + 1;
+                else high = mid;
+            }
+        }
+        for (; i < end; ++i) {
+            const auto *bytes = row(i);
+            if (memcmp(bytes, day, 8)) {
+                if (index) break;
+                continue;
+            }
+            if (!visit(i)) return false;
+        }
+        i = end;
+    }
+    return true;
+}
+
+template<class T>
+static bool append_day_row(T *&out, uint32_t &count, uint32_t &capacity, const T &value) {
+    if (count == capacity) {
+        const uint32_t next = capacity ? capacity * 2 : 4;
+        void *grown = aircannect::Memory::realloc_large(out, next * sizeof(T), next <= 32);
+        if (!grown) return false;
+        out = static_cast<T *>(grown);
+        capacity = next;
+    }
+    out[count++] = value;
+    return true;
+}
+
+DayIndex::Order::~Order() { clear(); }
+
+void DayIndex::Order::clear() {
+    aircannect::Memory::free(positions);
+    positions = nullptr;
+    count = capacity = generation = 0;
+}
+
+bool DayIndex::Order::read(uint32_t i, Entry &entry) const {
+    if (i >= count) return false;
+    const auto ordinal = positions[i];
+    bool found = false;
+    return visit_loaded(generation, [&](uint32_t, const Entry &row) {
+        entry = row;
+        found = true;
+        return true;
+    }, ordinal, ordinal + 1) && found;
+}
+
+bool DayIndex::order(uint32_t generation, std::initializer_list<const char *> dates, Order &out,
+                     const Include &include, bool newest_first) {
+    out.clear();
+    if (!mutex || xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
+    Status loaded;
+    get_status(loaded);
+    bool ok = loaded.matches(generation) && (!loaded.entries || prepare());
+    for (const char *day : dates) {
+        if (!ok) break;
+        ok = day && EdfSessionName::day(day) && for_day(this, day, [&](uint32_t i) {
+            if (include) {
+                char prefix[16]{};
+                memcpy(prefix, entries + size_t(i) * entry_stride + PrefixOffset, 15);
+                if (!include(day, prefix)) return true;
+            }
+            return append_day_row(out.positions, out.count, out.capacity, uint16_t(i));
+        });
+    }
+    if (ok && newest_first && out.count > 1) {
+        sort_ordinals(out.positions, out.count, PrefixOffset, 15);
+        std::reverse(out.positions, out.positions + out.count);
+    }
+    xSemaphoreGive(mutex);
+    if (ok) out.generation = generation;
+    else out.clear();
+    return ok;
+}
+
 bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index) {
     out = nullptr;
     count = 0;
@@ -779,44 +868,11 @@ bool snapshot_day(const char *day, Entry *&out, uint32_t &count, DayIndex *index
         xSemaphoreTake(mutex, pdMS_TO_TICKS(1000)) != pdTRUE) return false;
 
     uint32_t capacity = 0;
-    const auto collect = [&] {
-        const auto row = [](uint32_t i) { return entries + size_t(i) * entry_stride; };
-        for (uint32_t i = 0; i < status.entries;) {
-            const auto end = index ? index->run_end(i) : status.entries;
-            if (index) {
-                const bool reverse = memcmp(row(i), row(end - 1), 8) > 0;
-                auto high = end;
-                while (i < high) {
-                    const auto mid = i + (high - i) / 2;
-                    const int cmp = memcmp(row(mid), day, 8);
-                    if (reverse ? cmp > 0 : cmp < 0) i = mid + 1;
-                    else high = mid;
-                }
-            }
-            for (; i < end; ++i) {
-                const auto *bytes = row(i);
-                if (memcmp(bytes, day, 8)) {
-                    if (index) break;
-                    continue;
-                }
-                Entry entry;
-                if (!metadata_entry(i, entry)) return false;
-                if (count == capacity) {
-                    const uint32_t next = capacity ? capacity * 2 : 4;
-                    void *grown = aircannect::Memory::realloc_large(
-                        out, next * sizeof(Entry), next <= 32);
-                    if (!grown) return false;
-                    out = static_cast<Entry *>(grown);
-                    capacity = next;
-                }
-                out[count++] = entry;
-            }
-            i = end;
-        }
-        return true;
-    };
-
-    const bool success = load_catalog() && (!index || !status.entries || index->prepare()) && collect();
+    const bool success = load_catalog() && (!index || !status.entries || index->prepare()) &&
+        DayIndex::for_day(index, day, [&](uint32_t i) {
+            Entry entry;
+            return metadata_entry(i, entry) && append_day_row(out, count, capacity, entry);
+        });
     xSemaphoreGive(mutex);
     if (!success) {
         aircannect::Memory::free(out);

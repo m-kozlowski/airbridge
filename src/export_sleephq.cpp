@@ -222,7 +222,7 @@ struct SleepHqTransfer final : TransferSteps {
         sync.release_transport();
     }
 
-    void release_buffers() override {
+    void release_buffers(bool) override {
         ox_cursor.park();
         sync.release_buffers();
     }
@@ -580,48 +580,30 @@ Receipt SleepHqInventory::inspect(const EdfCatalog::Entry &entry, SdStorage::Rea
 }
 
 void SleepHqInventory::release() {
-    if (std::holds_alternative<Rows>(work)) work.emplace<RootMonths>();
+    grouping = total.known && uploads > 1;
+    if (grouping) work.emplace<RootMonths>();
+    else work.emplace<SleepHqOximetry::Cursor>();
 }
 
 // Shared files accompany a pending therapy month once, regardless of
-// the number or catalog order of its dates. Reuse the receipt storage.
-bool SleepHqInventory::count_root_months(LocalBudget &budget) {
-    if (uploads < 2) return true;
+// the number or catalog order of its dates.
+void SleepHqInventory::group(uint32_t i, const EdfCatalog::Entry &entry) {
+    const auto receipt = at(i);
+    if (receipt != Receipt::Recording && receipt != Receipt::Roots) return;
     auto &months = std::get<RootMonths>(work);
-    EdfCatalog::Status catalog;
-    EdfCatalog::get_status(catalog);
-    const auto end = std::min(catalog.entries, date_index + budget.left);
-    if (date_index < end && !EdfCatalog::visit_loaded(total.catalog_generation, [&](uint32_t i, const EdfCatalog::Entry &entry) {
-            const auto receipt = at(i);
-            if (receipt != Receipt::Recording && receipt != Receipt::Roots) return true;
-            const auto key = ExportRecords::ChangedMonths::index(entry.therapy_day);
-            if (key >= months.size()) return false;
-            months.set(key);
-            ++collected;
-            return true;
-        }, date_index, end)) {
-        fail("catalog_read");
-        return false;
-    }
-    budget.left -= end - date_index;
-    date_index = end;
-    if (end < catalog.entries) {
-        budget.more = true;
-        return false;
-    }
-    if (collected != uploads) {
-        fail("catalog_read");
-        return false;
-    }
-    uploads = months.count();
-    return true;
+    const auto key = ExportRecords::ChangedMonths::index(entry.therapy_day);
+    if (key >= months.size()) return fail("catalog_read");
+    months.set(key);
+    ++collected;
+}
+
+void SleepHqInventory::finish_groups(LocalBudget &) {
+    if (collected != uploads) fail("catalog_read");
+    uploads = std::get<RootMonths>(work).count();
+    work.emplace<SleepHqOximetry::Cursor>();
 }
 
 void SleepHqInventory::finish(RunContext &run, int &identification_crc) {
-    if (std::holds_alternative<RootMonths>(work)) {
-        if (!count_root_months(run.budget)) return;
-        work.emplace<SleepHqOximetry::Cursor>();
-    }
     auto &cursor = std::get<SleepHqOximetry::Cursor>(work);
     if (uploads && identification_crc < 0) {
         SdStorage::Reader root;

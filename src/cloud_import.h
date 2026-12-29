@@ -40,8 +40,11 @@ struct Rules {
         static_assert(N >= sizeof("YYYYMMDD_HHMMSS"));
         return join_noon && !strncmp(prefix + 8, "_120000", 7);
     }
+    bool continuation(const char *day, const char (&prefix)[16]) const {
+        return continuation(prefix) && !strncmp(day, prefix, 8);
+    }
     bool continuation(const EdfCatalog::Entry &entry) const {
-        return continuation(entry.file_prefix) && !strncmp(entry.therapy_day, entry.file_prefix, 8);
+        return continuation(entry.therapy_day, entry.file_prefix);
     }
 };
 

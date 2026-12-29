@@ -73,9 +73,7 @@ struct ShareInventory : MonthlyTarget {
     explicit ShareInventory(const ShareProfile &owner) : MonthlyTarget(owner.id), profile(owner) {}
 
     Rows &monthly_rows() override { return std::get<Rows>(work); }
-    void release() override {
-        if (std::holds_alternative<Rows>(work)) work.emplace<RootFileState>();
-    }
+    void release() override { work.emplace<RootFileState>(); }
 
     bool configure() override;
 

@@ -99,7 +99,9 @@ struct TransferSteps {
     // A suspended job can give its working set to another client.
     // A routine SD handoff continues the same local operation.
     virtual bool pause(bool suspended) = 0;
-    virtual void release_buffers() {}
+    // A routine wait for the service may retain the order of the next
+    // group. Preemption drops even that reconstructible selection.
+    virtual void release_buffers(bool = false) {}
     // Variable file lists that cannot yet be reconstructed from receipts.
     virtual size_t retained_file_bytes() const { return 0; }
     virtual void release_transport() {}
