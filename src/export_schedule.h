@@ -343,8 +343,14 @@ struct Schedule {
                           FailureKind cause = FailureKind::Unclassified) const {
         if (cause != FailureKind::Unclassified) return {error, cause};
         // Older storage and transport APIs return a diagnostic code only.
-        if (!strcmp(error, "catalog_not_ready") || !strcmp(error, "storage_unavailable"))
+        for (const auto *local : {"catalog_not_ready", "storage_unavailable", "catalog_read",
+                                  "receipt_read", "receipt_write", "local_read_short",
+                                  "source_read_failed", "source_seek_failed"})
+            if (!strcmp(error, local)) return {error, FailureKind::Storage};
+        if (!strncmp(error, "local_missing:", sizeof("local_missing:") - 1))
             return {error, FailureKind::Storage};
+        if (!strcmp(error, "invalid_filename") || !strcmp(error, "invalid_import_day"))
+            return {error, FailureKind::Terminal};
         if (!strcmp(error, "operation_timeout") || !strcmp(error, "wifi_disconnected"))
             return {error, FailureKind::Network};
         if (!strcmp(error, "allocation_failed") || !strcmp(error, "upload_buffer_alloc") ||

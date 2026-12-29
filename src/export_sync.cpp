@@ -548,7 +548,7 @@ static bool run_check(TransferSlot &slot) {
         success = false;
         copy_text(error, sizeof(error), "preempted");
     } else {
-        const auto failure = success ? ExportFailure{} : engine.schedule.failure(error, run.attempted);
+        const auto failure = success ? ExportFailure{} : engine.schedule.failure(error, run.attempted, run.failure);
         auto &work = engine.work().backfill;
         const bool denied = work.access.denied();
         work.checked(engine.schedule, request, success,

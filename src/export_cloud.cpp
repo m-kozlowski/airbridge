@@ -37,9 +37,6 @@ bool reset_import_retry(ImportState &state, uint32_t revision) {
 FailureKind import_failure(const char *error, RemoteAccess) {
     if (!strcmp(error, "tls_heap_guard")) return FailureKind::TlsMemory;
     if (!strcmp(error, "http_429")) return FailureKind::Throttled;
-    // The upload reader and the file hash predate typed worker failures.
-    if (!strcmp(error, "local_read_short") || !strcmp(error, "source_read_failed") ||
-        !strcmp(error, "source_seek_failed")) return FailureKind::Storage;
     if (!strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
         !strcmp(error, "configuration_too_long") || !strcmp(error, "account_changed") ||
         !strcmp(error, "invalid_team_or_device_id") || !strcmp(error, "device_not_in_team") ||

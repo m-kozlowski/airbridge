@@ -81,11 +81,11 @@ static bool oauth_request(const char *request) {
 
 FailureKind sleephq_failure(const char *error, RemoteAccess operation) {
     if (operation == RemoteAccess::Account && !strcmp(error, "http_400")) return FailureKind::Account;
-    if (!strcmp(error, "inflight_write") || !strcmp(error, "done_marker_write") ||
+    if (!strcmp(error, "inflight_write") || !strcmp(error, "inflight_remove") || !strcmp(error, "done_marker_write") ||
         !strcmp(error, "oximetry_journal_read") || !strcmp(error, "oximetry_journal_write"))
         return FailureKind::Storage;
     static const char *const terminal[] = {
-        "day_not_found", "invalid_day_or_config", "invalid_filename", "import_team_changed",
+        "day_not_found", "invalid_day_or_config", "import_team_changed",
         "oximetry_journal_invalid", "oximetry_device_invalid", "oximetry_device_missing",
         "file_list_item_too_large",
     };
