@@ -26,6 +26,9 @@ struct Signal {
     bool valid(int32_t raw) const {
         return !crc && !annotation && raw >= digital_min && raw <= digital_max;
     }
+    double physical_step() const {
+        return (physical_max - physical_min) / (digital_max - digital_min);
+    }
     bool bin_offset(const Signal &other, int32_t &offset) const;
     double physical(int32_t raw) const;
 };

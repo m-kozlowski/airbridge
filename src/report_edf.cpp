@@ -121,7 +121,7 @@ bool record_has_valid(const Reader &reader, const Header &header, size_t signal,
 // must match: equal increments alone do not rule out a half-bin shift.
 bool Signal::bin_offset(const Signal &other, int32_t &offset) const {
     if (strcmp(label, other.label) || strcmp(unit, other.unit)) return false;
-    const double step = (physical_max - physical_min) / (digital_max - digital_min);
+    const double step = physical_step();
     const double first = (other.physical_min - physical_min) / step;
     const double start = round(first);
     const double end = (other.physical_max - physical_min) / step;

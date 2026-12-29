@@ -15,6 +15,9 @@ enum class Action : uint8_t { Days = 0, Summary = 1, History = 3, Prepare = 4, R
 enum class View : uint8_t { Day, Period };
 
 constexpr size_t MAX_SESSION_COUNT = 8192;
+// In native windows only. The stored MaskPress track is still the PLD mean.
+constexpr uint8_t BRP_PRESSURE = 16;
+constexpr uint32_t WINDOW_CHANNELS = (1u << (BRP_PRESSURE + 1)) - 1;
 
 struct Request {
     enum Publications : uint8_t { All, Selected, Night, Period };
@@ -29,7 +32,7 @@ struct Request {
     bool raw = false;
     uint64_t archive_id = 0;
     uint64_t from_ms = 0, to_ms = 0;
-    uint16_t channels = 0;
+    uint32_t channels = 0;
     bool operator==(const Request &other) const;
 };
 

@@ -2372,6 +2372,8 @@ async function reportArtifactBytes(dataset, artifact, document, signal, first = 
 }
 
 const reportSignalIds = ['Flow','Press','EprPress','MaskPress','Leak','MinVent','RespRate','TidVol','SpO2','Pulse','FlowLim','Snore','TgtVent','Ti','IERatio','AlvMinVent'];
+// BRP pressure shares a chart with the PLD mean, but never its cached bytes.
+const reportWindowIds = [...reportSignalIds,'MaskPress40'];
 function decodeReportMetadata(buffer, bytes) {
   const view = new DataView(buffer), text = new TextDecoder();
   if (buffer.byteLength < 64 || text.decode(new Uint8Array(buffer,0,8)) !== 'ABTILE02'
@@ -2567,15 +2569,19 @@ function decodeReportCells(read,tracks,buffer,packed) {
   return plans;
 }
 
-function reportPldChannel(id) {
-  return id!=='Flow' && !reportOxiFields.some(([key])=>key===id);
+function reportBrpChannel(id) {
+  return id==='Flow' || id==='MaskPress40';
 }
 
-const reportFlowDetailMs=30*60*1000;
+function reportPldChannel(id) {
+  return !reportBrpChannel(id) && !reportOxiFields.some(([key])=>key===id);
+}
+
+const reportBrpDetailMs=30*60*1000;
 function reportExactTrack(track, view, px, span=view[1]-view[0]) {
   const full = reportPlot.full;
   // Even the finest Flow cells span 1.28 s and lose the shape of each breath.
-  const detail = track.id==='Flow' ? span<=reportFlowDetailMs : span/track.step<=Math.min(4096,px*2);
+  const detail = reportBrpChannel(track.id) ? span<=reportBrpDetailMs : span/track.step<=Math.min(4096,px*2);
   return full && span < full[1]-full[0] && detail
     && view[1]>track.origin && view[0]<track.origin+track.samples*track.step;
 }
@@ -2614,21 +2620,34 @@ function decodeReportWindow(raw, manifest, channels, exact) {
   if (new TextDecoder().decode(bytes.subarray(0,8))!=='ABWIN002' || view.getUint16(8,true)!==manifest.day ||
       view.getUint32(10,true)!==channels || windowKey!==manifest.window_key) return null;
   const blocks=[];
-  let total=0;
+  let total=0, pressureSession, pressure;
   for (let pos=46; pos<limit;) {
     if (limit-pos<8) return null;
     const session=view.getUint16(pos,true), tag=bytes[pos+2], id=tag & 127;
     const count=bytes[pos+3], first=view.getUint32(pos+4,true);
-    const bitmap=pos+8, payload=bitmap+Math.ceil(count/8);
     total+=count;
-    if (!count || id>=16 || !(channels & (1<<id)) || total>32768) return null;
+    if (!count || id>=reportWindowIds.length || !(channels & (1<<id)) || total>32768) return null;
+    const key=session+':'+id;
+    let track=exact.get(key);
+    pos+=8;
+    if (reportWindowIds[id]==='MaskPress40') {
+      if (pressureSession!==session) {
+        if (pos+16>limit) return null;
+        const scale=view.getFloat64(pos,true), bias=view.getFloat64(pos+8,true);
+        if (!scale || !Number.isFinite(scale) || !Number.isFinite(bias)) return null;
+        pressure=track && {...track,scale,bias};
+        pressureSession=session;
+        pos+=16;
+      }
+      track=pressure;
+    }
+    const bitmap=pos, payload=bitmap+Math.ceil(count/8);
     const words=tag & 128 ? new Int16Array(count) : null;
     pos=words ? decodeReportDelta8(view,payload,limit,words) : payload+2*count;
     if (pos<0 || pos>limit || (words && pos-payload>=2*count)) return null;
-    const key=session+':'+id, track=exact.get(key);
     if (!track) continue;
     if (first+count>track.samples) return null;
-    blocks.push({key,track,first,count,bitmap,payload,words});
+    blocks.push({key,session,track,first,count,bitmap,payload,words});
   }
   return total===view.getUint32(limit,true) ? {blocks,view,bytes} : null;
 }
@@ -2638,7 +2657,7 @@ async function reportWindowPlan(prefix, mask, bounds, signals, decode) {
     const match=/^(\d+):(\d+):(\d+)$/.exec(suffix);
     if (!match) return null;
     const [,channels,from,to]=match.map(Number);
-    if (!(channels & mask) || channels>65535 || !Number.isSafeInteger(from) ||
+    if (!(channels & mask) || channels>=(1<<reportWindowIds.length) || !Number.isSafeInteger(from) ||
         !Number.isSafeInteger(to) || to<=from || to-from>86400000) return null;
     return {mask:channels,first:from,last:to-1};
   };
@@ -2674,7 +2693,7 @@ async function reportWindowPlan(prefix, mask, bounds, signals, decode) {
     const rate=ids.reduce((sum,id)=>sum+signals.get(id).rate,0);
     // Short sessions can be hours apart. Reserve one boundary sample per signal.
     let span=samples<=32768 ? 86400000 : Math.min(86400000,Math.floor((32768-ids.length)/rate));
-    const block=ids.includes('Flow') && signals.get('Flow').block;
+    const block=signals.get(ids.find(reportBrpChannel))?.block;
     if (Number.isSafeInteger(block) && block>0 && span>=block) span-=span%block;
     for (let first=gap.first; first<=gap.last; first+=span) {
       const last=Math.min(gap.last,first+span-1);
@@ -2694,7 +2713,7 @@ async function reportRawSegments(manifest, exact, mask, request, signal, failed)
   for (const track of exact.values()) {
     segments.set(track.id,[]);
     if (!signals.has(track.id))
-      signals.set(track.id,{bit:1<<reportSignalIds.indexOf(track.id),samples:0,rate:0,visible:[]});
+      signals.set(track.id,{bit:1<<reportWindowIds.indexOf(track.id),samples:0,rate:0,visible:[]});
     const channel=signals.get(track.id);
     channel.samples+=track.samples;
     channel.rate=Math.max(channel.rate,1/track.step);
@@ -2706,7 +2725,7 @@ async function reportRawSegments(manifest, exact, mask, request, signal, failed)
     const end=Math.min(track.samples*track.step,Math.ceil((visible[1]-track.origin)/block)*block);
     bounds.first=Math.min(bounds.first,Math.floor(track.origin+first));
     bounds.last=Math.max(bounds.last,Math.ceil(track.origin+end)-1);
-    if (track.id==='Flow') channel.block=block;
+    if (reportBrpChannel(track.id)) channel.block=block;
   }
   if (!/^[a-f0-9]{64}$/.test(manifest.window_key)) throw new Error('report_range_not_cached');
   const prefix='edf-window2:'+manifest.dataset+':'+manifest.window_key+':';
@@ -2716,14 +2735,14 @@ async function reportRawSegments(manifest, exact, mask, request, signal, failed)
 
   function append({blocks,view,bytes}) {
     if (request.prefetchSpan) return;
-    for (const {key,track,first,count,bitmap,payload,words} of blocks) {
+    for (const {key,session,track,first,count,bitmap,payload,words} of blocks) {
       let tail = tails.get(key);
       // Old windows can overlap. Clip by native index before joining the runs.
       const start=Math.max(first,tail?.next ?? 0,Math.ceil((visible[0]-track.origin)/track.step));
       const end=Math.min(first+count,Math.ceil((visible[1]-track.origin)/track.step));
       if (end<=start) continue;
       if (!tail || tail.next !== start) {
-        const segment = {from_ms:track.origin+start*track.step, step_ms:track.step, raw:true, points:[]};
+        const segment = {session,from_ms:track.origin+start*track.step, step_ms:track.step, raw:true, points:[]};
         segments.get(track.id).push(segment);
         tail = {segment, next:start};
         tails.set(key,tail);
@@ -2858,6 +2877,18 @@ async function reportArtifactSeries(request, px, signal, publish) {
     }
     data.channels = [...channels.values()]; if (!previous) publish?.(data);
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
+    const includeRaw=track=>{
+      const id=reportWindowIds.indexOf(track.id);
+      exact.set(artifact.session+':'+id,track);
+      mask|=1<<id;
+    };
+    // The verified Flow descriptor supplies the shared BRP time axis even
+    // when Flow is hidden. The EDF window supplies pressure and its scale.
+    if (artifact.kind==='BRP' && visibleAtStart.has('MaskPress') && wanted('MaskPress')) {
+      const flow=tracks.find(t=>t.id==='Flow' && t.step===40);
+      if (flow && reportExactTrack(flow,request.view,px,request.prefetchSpan))
+        includeRaw({...flow,id:'MaskPress40'});
+    }
     const visible = tracks.filter(track => wanted(track.id) && visibleAtStart.has(track.id) && !reportTrackEmpty(manifest,track));
     const coarse = visible.filter(track=>{
       const pld=reportPldChannel(track.id);
@@ -2868,9 +2899,7 @@ async function reportArtifactSeries(request, px, signal, publish) {
       const zoom=reportExactTrack(track,request.view,px,request.prefetchSpan);
       if (!zoom && !(pld && track.samples && track.origin<request.view[1] &&
           track.origin+track.samples*track.step>request.view[0])) return true;
-      const id=reportSignalIds.indexOf(track.id);
-      exact.set(artifact.session+':'+id,track);
-      mask|=1<<id;
+      includeRaw(track);
       // The published PLD overview remains usable until every RAW window arrives.
       return !zoom;
     });
@@ -2878,7 +2907,10 @@ async function reportArtifactSeries(request, px, signal, publish) {
       const plans = coarse.length ? await reportArtifactTrackBlocks(manifest,artifact,allTracks,coarse,request.view,px,signal) : [];
       for (const plan of plans) {
         const segment = plan.segment;
-        if (segment) channels.get(plan.track.id).segments.push(segment);
+        if (segment) {
+          segment.session=artifact.session;
+          channels.get(plan.track.id).segments.push(segment);
+        }
       }
     } catch (e) {
       if (signal.aborted || e.name === 'AbortError') throw e;
@@ -2917,6 +2949,13 @@ async function reportArtifactSeries(request, px, signal, publish) {
     if (signal.aborted) throw new DOMException('Aborted','AbortError');
     if (error?.name==='AbortError') throw error;
     if (error) for (const {id} of exact.values()) failed.set(id,error);
+    const pressure=segments?.get('MaskPress40'), pressureError=failed.get('MaskPress40');
+    segments?.delete('MaskPress40');
+    failed.delete('MaskPress40');
+    if ((pressure?.length || pressureError) && !channels.has('MaskPress')) {
+      channels.set('MaskPress',{id:'MaskPress',label:'Mask pressure',unit:'cmH2O',segments:[]});
+      data.channels=[...channels.values()];
+    }
     for (const [id,parts] of segments || []) {
       if (failed.has(id)) continue;
       const channel=channels.get(id);
@@ -2931,6 +2970,15 @@ async function reportArtifactSeries(request, px, signal, publish) {
       if (!channel.segments.length)
         channel.segments=parts?.length ? parts : overview.find(c=>c.id===id)?.segments || [];
     }
+    // Keep the PLD fallback for recordings without paired BRP pressure.
+    // Never draw the two rates on top of each other or fill invalid slots.
+    const channel=channels.get('MaskPress');
+    if (pressure?.length) {
+      const covered=new Set(pressure.map(s=>s.session));
+      channel.segments=channel.segments.filter(s=>!covered.has(s.session)).concat(pressure)
+        .sort((a,b)=>a.from_ms-b.from_ms);
+    }
+    if (pressureError) channel.error=pressureError;
   }
   for (const c of channels.values()) if (wanted(c.id)) {
     c.loading=false; c.loaded=visibleAtStart.has(c.id) && !c.error;
@@ -2984,8 +3032,9 @@ const reportPlot = {summary:null, selection:null, full:null, view:null, directio
   subset:false, ...readReportChartPrefs(), availableChannels:[]};
 
 function reportTrackVisible(track) {
-  const key=reportPressureIds.includes(track.id) ? 'pressure' : track.id;
-  return !reportPlot.hiddenCharts.has(key) && !reportPlot.hiddenChannels.has(track.id) && !reportPlot.folded.has(key);
+  const id=track.id==='MaskPress40' ? 'MaskPress' : track.id;
+  const key=reportPressureIds.includes(id) ? 'pressure' : id;
+  return !reportPlot.hiddenCharts.has(key) && !reportPlot.hiddenChannels.has(id) && !reportPlot.folded.has(key);
 }
 
 function reportSource() {
@@ -5139,7 +5188,7 @@ async function prefetchReportPublications(request, parent) {
     const dataset = reportPlot.summary.artifact_manifest.dataset;
     if (lastStatus.report_available!==true || reportPlot.summary.stale) return;
     const [from,to]=request.view, [first,last]=reportPlot.full;
-    const span=to-from, step=span<=reportFlowDetailMs ? span/2 : span;
+    const span=to-from, step=span<=reportBrpDetailMs ? span/2 : span;
     // Keep the visible resolution. At native zoom, two arrow steps fit
     // in the adjacent half screen. After a pan only follow its direction.
     for (const direction of reportPlot.direction ? [reportPlot.direction] : [1,-1]) {

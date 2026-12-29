@@ -33,7 +33,8 @@ bool valid(const Request &request) {
         return request.day && request.archive_id && request.archive && request.view == View::Day && (!request.raw || request.part);
     if (request.archive_id || request.archive || request.part || request.raw) return false;
     if (request.action == Action::Window)
-        return request.view == View::Day && request.day && request.channels && request.to_ms > request.from_ms &&
+        return request.view == View::Day && request.day && request.channels && request.channels <= WINDOW_CHANNELS &&
+            request.to_ms > request.from_ms &&
             request.to_ms <= 9007199254740991ull && request.to_ms - request.from_ms <= 86400000;
     if (request.action == Action::History && request.view != View::Day) return false;
     if (request.action == Action::Reindex && (request.view != View::Day || request.revision)) return false;
@@ -149,6 +150,7 @@ constexpr ChannelSpec CHANNELS[] = {
     {"AlvMinVent", "Alveolar ventilation", "L/min", "AlvMinVent.2s", 1, SignalId::AlvMinVent},
 };
 constexpr size_t CHANNEL_COUNT = sizeof(CHANNELS) / sizeof(CHANNELS[0]);
+static_assert(BRP_PRESSURE == CHANNEL_COUNT + 1, "Window IDs follow Flow and the summary channels");
 
 struct SampleRange {
     uint32_t start_seconds = 0, duration_ms = 0;
@@ -3155,14 +3157,8 @@ bool publish_histograms(const SdStorage::Session &session, const IndexedSession 
     const uint32_t length = sizeof(header) + CHANNEL_COUNT * 72 + packed_bytes(data.header);
     SdStorage::put_le32(header + 12, length);
     if (!bytes.reserve(length) || !bytes.append(reinterpret_cast<const char *>(header), sizeof(header))) return false;
-    const auto u64 = [](uint8_t *out, uint64_t value) {
-        SdStorage::put_le32(out, uint32_t(value));
-        SdStorage::put_le32(out + 4, uint32_t(value >> 32));
-    };
-    const auto real = [&](uint8_t *out, double value) {
-        static_assert(sizeof(value) == sizeof(uint64_t), "binary64 histogram values");
-        uint64_t bits; memcpy(&bits, &value, sizeof(bits)); u64(out, bits);
-    };
+    using ReportArtifact::put64;
+    using ReportArtifact::put_double;
     size_t offset = 0;
     for (size_t c = 0; c < CHANNEL_COUNT; ++c) {
         const auto &channel = data.header.channels[c];
@@ -3171,10 +3167,10 @@ bool publish_histograms(const SdStorage::Session &session, const IndexedSession 
         SdStorage::put_le32(descriptor + 4, channel.bins);
         SdStorage::put_le32(descriptor + 8, uint32_t(channel.signal.digital_min));
         SdStorage::put_le32(descriptor + 12, uint32_t(channel.signal.digital_max));
-        real(descriptor + 16, channel.signal.physical_min);
-        real(descriptor + 24, channel.signal.physical_max);
-        u64(descriptor + 32, channel.count); u64(descriptor + 40, channel.missing);
-        real(descriptor + 48, channel.sum); real(descriptor + 56, channel.coverage_seconds);
+        put_double(descriptor + 16, channel.signal.physical_min);
+        put_double(descriptor + 24, channel.signal.physical_max);
+        put64(descriptor + 32, channel.count); put64(descriptor + 40, channel.missing);
+        put_double(descriptor + 48, channel.sum); put_double(descriptor + 56, channel.coverage_seconds);
         SdStorage::put_le32(descriptor + 64, channel.signal.samples_per_record);
         SdStorage::put_le32(descriptor + 68, channel.occupied);
         if (!bytes.append(reinterpret_cast<const char *>(descriptor), sizeof(descriptor))) return false;
@@ -4602,6 +4598,7 @@ void error_body(Job &job, int code, const char *error) {
 struct WindowWork : ReportWork {
     Input input;
     size_t session = 0;
+    uint16_t pressure_session = UINT16_MAX;
     uint8_t kind = 0;
     uint32_t record = 0, samples = 0;
     bool started = false;
@@ -4613,10 +4610,19 @@ struct WindowWork : ReportWork {
 
     bool write_block(Payload &out, const ReportEdf::RecordSamples &data, uint16_t ordinal,
                      uint8_t id, uint32_t slot, uint8_t count) {
-        uint8_t block[8 + 32] = {};
+        uint8_t block[8 + 16 + 32] = {};
         SdStorage::put_le16(block, ordinal);
         block[3] = count;
         SdStorage::put_le32(block + 4, record * data.signal->samples_per_record + slot);
+        size_t header = 8;
+        if (id == BRP_PRESSURE && ordinal != pressure_session) {
+            // The BRP tile describes Flow only. Send the paired channel's
+            // calibration once per session, including after a change of scale.
+            ReportArtifact::put_double(block + 8, data.signal->physical_step());
+            ReportArtifact::put_double(block + 16, data.signal->physical(0));
+            header += 16;
+            pressure_session = ordinal;
+        }
 
         const size_t raw_bytes = count * 2;
         size_t used = 0;
@@ -4633,7 +4639,7 @@ struct WindowWork : ReportWork {
         };
         for (unsigned i = 0; i < count; ++i) {
             const auto sample = data.raw(slot + i);
-            if (sample.valid) block[8 + i / 8] |= 1u << (i % 8);
+            if (sample.valid) block[header + i / 8] |= 1u << (i % 8);
             if (used >= raw_bytes) continue;
 
             // AirCANnect delta8-RLE uses modulo-65536 differences, including
@@ -4655,8 +4661,23 @@ struct WindowWork : ReportWork {
         flush();
         const bool compressed = used < raw_bytes;
         block[2] = compressed ? id | 0x80 : id;
-        return out.write(block, 8 + (count + 7) / 8) &&
+        return out.write(block, header + (count + 7) / 8) &&
             out.write(compressed ? encoded : data.data + slot * 2, compressed ? used : raw_bytes);
+    }
+
+    bool write_samples(Job &job, const ReportEdf::RecordSamples &data, uint16_t ordinal,
+                       uint8_t id, uint32_t first, uint32_t end) {
+        if (end - first > 32768 - samples) {
+            error_body(job, 413, "window_too_large");
+            return false;
+        }
+        samples += end - first;
+        for (uint32_t slot = first; slot < end;) {
+            const uint8_t count = std::min<uint32_t>(end - slot, UINT8_MAX);
+            if (!write_block(job.body, data, ordinal, id, slot, count)) return false;
+            slot += count;
+        }
+        return true;
     }
 };
 
@@ -4685,7 +4706,9 @@ bool window_binary(const SdStorage::Session &session, Job &job) {
             uint16_t mask = 0;
             for (size_t c = 0; c <= CHANNEL_COUNT; ++c)
                 if ((!c ? 0 : CHANNELS[c - 1].file) == work.kind) mask |= (1u << c);
-            mask &= request.channels;
+            // record_samples exposes Press.40ms alongside Flow on the same axis.
+            const bool pressure = work.kind == 0 && (request.channels & (1u << BRP_PRESSURE));
+            mask &= request.channels | (pressure ? 1u : 0u);
             if (!mask) continue;
             if (!input.open(session, entry, work.kind)) return false;
             const auto &h = *input.header;
@@ -4718,15 +4741,12 @@ bool window_binary(const SdStorage::Session &session, Job &job) {
                     const uint32_t first = from > begin ? ((from - begin) * spr + us - 1) / us : 0;
                     const uint32_t end = (std::min(us, to - begin) * spr + us - 1) / us;
                     if (first >= end) continue;
-                    if (end - first > 32768 - work.samples) {
-                        error_body(job, 413, "window_too_large");
-                        return false;
-                    }
-                    work.samples += end - first;
-                    for (uint32_t slot = first; slot < end;) {
-                        const uint8_t count = std::min<uint32_t>(end - slot, UINT8_MAX);
-                        if (!work.write_block(job.body, data, ordinal, c, slot, count)) return false;
-                        slot += count;
+                    if ((request.channels & (1u << c)) &&
+                        !work.write_samples(job, data, ordinal, c, first, end)) return false;
+                    if (pressure && data.pressure && us == uint64_t(spr) * 40000 &&
+                        !strcmp(data.pressure->unit, "cmH2O")) {
+                        const ReportEdf::RecordSamples paired{data.pressure, nullptr, data.paired, nullptr};
+                        if (!work.write_samples(job, paired, ordinal, BRP_PRESSURE, first, end)) return false;
                     }
                 }
             }

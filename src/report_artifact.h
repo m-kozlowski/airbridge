@@ -62,6 +62,10 @@ struct Cell {
     uint32_t valid = 0;
 };
 
+// Shared little-endian fields in tiles, histograms and native windows.
+void put64(uint8_t *data, uint64_t value);
+void put_double(uint8_t *data, double value);
+
 // Cells are emitted in source-record order. Within a record, each track
 // emits the cells completed by each sample, finest first. Each level's
 // offset is its logical offset in the deinterleaved pyramid. The final

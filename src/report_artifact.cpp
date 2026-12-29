@@ -16,22 +16,11 @@ using SdStorage::put_le32;
 uint64_t get64(const uint8_t *data) {
     return uint64_t(get_le32(data)) | uint64_t(get_le32(data + 4)) << 32;
 }
-void put64(uint8_t *data, uint64_t value) {
-    put_le32(data, uint32_t(value));
-    put_le32(data + 4, uint32_t(value >> 32));
-}
 double get_double(const uint8_t *data) {
     const uint64_t bits = get64(data);
     double value;
     memcpy(&value, &bits, sizeof(value));
     return value;
-}
-void put_double(uint8_t *data, double value) {
-    static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559,
-                  "artifact coefficients require IEEE754 binary64");
-    uint64_t bits;
-    memcpy(&bits, &value, sizeof(bits));
-    put64(data, bits);
 }
 
 uint32_t metadata_crc(const uint8_t *data, size_t bytes) {
@@ -101,6 +90,18 @@ bool geometry(Header &out, Track *tracks, bool initialize) {
     return out.bytes == offset;
 }
 }  // namespace
+
+void put64(uint8_t *data, uint64_t value) {
+    put_le32(data, uint32_t(value));
+    put_le32(data + 4, uint32_t(value >> 32));
+}
+void put_double(uint8_t *data, double value) {
+    static_assert(sizeof(double) == 8 && std::numeric_limits<double>::is_iec559,
+                  "artifact coefficients require IEEE754 binary64");
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    put64(data, bits);
+}
 
 uint32_t expected(const Track &track, const Level &level, uint32_t position) {
     const uint64_t begin = uint64_t(position) * level.factor;

@@ -1282,7 +1282,7 @@ static void handleReport(AsyncWebServerRequest *request) {
         if (local.action != EdfReport::Action::Window || !request->hasParam("from_ms") ||
             !reportNumber(request, "from_ms", 9007199254740991ull, local.from_ms) ||
             !reportNumber(request, "to_ms", 9007199254740991ull, local.to_ms) ||
-            !reportNumber(request, "channels", UINT16_MAX, channels)) { invalid(); return; }
+            !reportNumber(request, "channels", EdfReport::WINDOW_CHANNELS, channels)) { invalid(); return; }
         local.channels = channels;
     }
     if (scoped || request->hasParam("archive") || request->hasParam("part")) {
