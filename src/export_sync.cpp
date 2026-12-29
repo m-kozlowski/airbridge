@@ -761,6 +761,8 @@ Backlog completed_backlog(Engine id, const RunContext &run, const EdfCatalog::St
     completed.selection_revision = run.selection_revision;
     completed.catalog_generation = catalog.generation;
     completed.files_revision = files_revision;
+    completed.source_revision = EdfCatalog::Sources::revision();
+    completed.session_files_revision = SdStorage::files_revision(SdStorage::FileScope::SessionFiles);
 
     // A full sync may verify an earlier failed marker read without rewriting it.
     // Keep invalid rows invalid until the next count checks their sources.
@@ -804,6 +806,8 @@ static void log_backlog_result(Engine destination, const Backlog &previous,
 static void retain_backlog_counts(Backlog &current, const Backlog &previous) {
     if (current.known || !previous.known ||
         current.files_revision != previous.files_revision ||
+        current.source_revision != previous.source_revision ||
+        current.session_files_revision != previous.session_files_revision ||
         current.catalog_generation != previous.catalog_generation ||
         current.config_revision != previous.config_revision ||
         current.selection_revision != previous.selection_revision) return;
@@ -850,7 +854,7 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
             } else {
                 const auto recordings = SdStorage::files_revision(SdStorage::FileScope::Recording);
                 if (total.files_revision == SdStorage::files_revision(SdStorage::FileScope::Export))
-                    work.observe(total.catalog_generation, recordings, backlog_source_revision, outstanding);
+                    work.observe(total.catalog_generation, recordings, total.source_revision, outstanding);
             }
         }
     }
@@ -860,6 +864,14 @@ void publish_inventory(const EngineAdapter &engine, Backlog &total,
 
 void CatalogTarget::publish() {
     if (!engine.published.runtime()) return;
+    // Even an empty queue needs a new count after a transient local
+    // failure. Its deadline is independent of any pending upload.
+    auto &retry = engine.work().backfill.count_retry;
+    if (total.error[0]) {
+        const auto failure = engine.schedule.failure(total.error);
+        retry.start(RetryPlan::decide(failure, retry.attempts, 0), millis());
+    } else retry = {};
+
     auto deadline = reuse_supplement ? engine.work().supplement.deadline : next_supplement();
     if (automatic && total.known && (total.sessions || total.waiting_sessions || supplement_files)) {
         const auto midnight = (coordinator.today + 1) * 86400;
@@ -909,12 +921,14 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
             for (auto *target : targets)
                 if (target->total.known) target->fail("backlog_alloc");
             pass.invalidate_row = catalog.entries;
-            return;
+            // Advance the change cursors below even when growing the
+            // table failed. The account deadline owns the next attempt.
+        } else {
+            backlog_entries = static_cast<BacklogEntry *>(grown);
+            memset(backlog_entries + backlog_entry_count, 0,
+                   (catalog.entries - backlog_entry_count) * sizeof(BacklogEntry));
+            backlog_entry_count = catalog.entries;
         }
-        backlog_entries = static_cast<BacklogEntry *>(grown);
-        memset(backlog_entries + backlog_entry_count, 0,
-               (catalog.entries - backlog_entry_count) * sizeof(BacklogEntry));
-        backlog_entry_count = catalog.entries;
     }
     bool months_changed = false;
     for (auto *target : targets) {
@@ -949,6 +963,12 @@ static void prepare_backlog(CatalogTargets targets, CatalogPass &pass, const Edf
 
 static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Reader &observations, bool recent) {
     auto &row = backlog_entries[index];
+    const auto needs_entry = [&](const CatalogTarget &target) {
+        if (!target.total.known || (target.automatic && !recent)) return false;
+        const auto receipt = target.at(index);
+        return receipt == Receipt::Unknown || receipt == Receipt::Partial ||
+            (target.recordings_ready && receipt == Receipt::Recording && !target.recording_files(row.files()));
+    };
     bool read = false;
     for (auto *target : targets) {
         if (!target->total.known) continue;
@@ -958,15 +978,12 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
             continue;
         }
         if (target->at(index) == Receipt::Unknown) target->restore(index);
-        const auto receipt = target->at(index);
-        read |= receipt == Receipt::Unknown || receipt == Receipt::Partial ||
-            (target->recordings_ready && receipt == Receipt::Recording && !target->recording_files(row.files()));
+        read |= needs_entry(*target);
     }
     EdfCatalog::Entry entry{};
     if (read && !storage.run([&](fs::FS &) { return EdfCatalog::read(index, entry); })) {
         for (auto *target : targets)
-            if (target->total.known) target->fail("catalog_read");
-        return;
+            if (needs_entry(*target)) target->fail("catalog_read");
     }
     bool observed = false;
     for (auto *target : targets) {
@@ -1030,7 +1047,10 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             target->total.known = settings.enabled && engine.published.get() &&
                 (!settings.automatic || coordinator.history.available());
             const auto i = size_t(engine.id);
+            const auto *profile = engine.published.runtime();
+            const auto *retry = profile ? &profile->backfill.count_retry : nullptr;
             target->requested = target->changes.recount ||
+                (retry && retry->delay_ms && retry->remaining(millis()).ready()) ||
                 settings.revision != backlog_revisions[i] ||
                 target->total.selection_revision != backlog_selections[i];
             requested |= target->requested;
@@ -1089,6 +1109,8 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
             target->recordings_ready = recordings_ready;
             total.catalog_generation = catalog.generation;
             total.files_revision = files_revision;
+            total.source_revision = sources;
+            total.session_files_revision = session_files;
             target->requested |= shared_change;
             // A CPAP receipt cannot change this account's oximetry count.
             // Consume the request now, but keep the dirty month mask until
@@ -1828,16 +1850,7 @@ static bool take_idle_backfill(Request &request, uint32_t &wait_ms, InventoryPla
         if (!compare && !source_ready(engine, rule->reason, choice, wait_ms, recount)) continue;
         auto counts = published_backlog(engine);
         validate_backlog(counts, engine.section, engine.inventory_current);
-        if (!counts.known || counts.error[0]) {
-            // An unavailable catalog or a pending SD turn will wake us.
-            if (counts.error[0]) {
-                request_target_count(engine.id);
-                work.transfer.start({export_retry_delay(0), "backoff"}, now);
-                engine.publish_retry();
-                wait_ms = std::min(wait_ms, work.transfer.delay_ms);
-            }
-            continue;
-        }
+        if (!counts.known || counts.error[0]) continue;
         if (!counts.outstanding()) {
             work.pending = false;
             engine.publish_retry();
@@ -1910,6 +1923,9 @@ static bool take_maintenance(Request &request, uint32_t &wait_ms) {
 static uint32_t backlog_wait(uint32_t wait_ms, InventoryPlan plan = InventoryPlan()) {
     for (const auto &engine : engines) {
         if (!plan.includes(engine) || !engine.published.runtime()) continue;
+        const auto &work = engine.work().backfill;
+        if (work.count_retry.delay_ms && !work.counting())
+            wait_ms = std::min(wait_ms, work.count_retry.remaining(millis()).delay_ms);
         const auto deadline = engine.work().supplement.deadline;
         if (!deadline) continue;
         const auto now = time(nullptr);
@@ -2855,6 +2871,8 @@ static void validate_backlog(Backlog &out, Config::Section section,
         EdfCatalog::Status catalog;
         EdfCatalog::get_status(catalog);
         if (!catalog.ready || out.catalog_generation != catalog.generation ||
+            out.source_revision != EdfCatalog::Sources::revision() ||
+            out.session_files_revision != SdStorage::files_revision(SdStorage::FileScope::SessionFiles) ||
             out.files_revision != SdStorage::files_revision(SdStorage::FileScope::Export)) out = {};
     }
 }
@@ -2867,6 +2885,7 @@ PublicationStamp publication_stamp() {
     const auto state = TaskCoordination::runtime.snapshot().state;
     PublicationStamp stamp{revision(), EdfCatalog::revision(),
         SdStorage::files_revision(SdStorage::FileScope::Export), WiFiSetup::station().generation,
+        EdfCatalog::Sources::revision(), SdStorage::files_revision(SdStorage::FileScope::SessionFiles),
         {}, Arbiter::get_state(), AirSenseState::rop(), state.mounted, state.local, state.media_lost,
         __atomic_load_n(&backlog_refresh, __ATOMIC_ACQUIRE),
         state.tasks.foreground(false)};

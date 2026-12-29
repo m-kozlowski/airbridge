@@ -356,7 +356,8 @@ struct Schedule {
         // Older storage and transport APIs return a diagnostic code only.
         for (const auto *local : {"catalog_not_ready", "storage_unavailable", "catalog_read",
                                   "receipt_read", "receipt_write", "local_read_short",
-                                  "source_read_failed", "source_seek_failed"})
+                                  "source_read_failed", "source_seek_failed", "source_inventory_read",
+                                  "oximetry_inventory"})
             if (!strcmp(error, local)) return {error, FailureKind::Storage};
         if (!strncmp(error, "local_missing:", sizeof("local_missing:") - 1))
             return {error, FailureKind::Storage};
@@ -364,7 +365,8 @@ struct Schedule {
             return {error, FailureKind::Terminal};
         if (!strcmp(error, "operation_timeout") || !strcmp(error, "wifi_disconnected"))
             return {error, FailureKind::Network};
-        if (!strcmp(error, "allocation_failed") || !strcmp(error, "upload_buffer_alloc") ||
+        if (!strcmp(error, "backlog_alloc") || !strcmp(error, "allocation_failed") ||
+            !strcmp(error, "upload_buffer_alloc") ||
             !strcmp(error, "request_alloc_failed") || !strcmp(error, "response_alloc_failed") ||
             !strcmp(error, "day_inventory_alloc") || !strcmp(error, "hash_buffer_alloc"))
             return {error, FailureKind::Allocation};
@@ -432,6 +434,7 @@ struct IdleBackfill {
         bool terminal = false;
     } check;
     RetryDelay transfer;
+    RetryDelay count_retry;
     // A transfer can start before its first count. Receipt writes and
     // recounts do not change the source behind a stopped transfer.
     uint32_t catalog = 0, recordings = 0, observations = 0;

@@ -36,6 +36,8 @@ struct Backlog {
     uint32_t config_revision;
     uint32_t catalog_generation;
     uint32_t files_revision;
+    uint32_t source_revision;
+    uint32_t session_files_revision;
     char error[48];
     uint32_t selection_revision;
 
@@ -190,7 +192,7 @@ struct ImportFields {
 struct CloudStatus : RunStatus<RunOutcome>, ImportStatus {};
 
 struct PublicationStamp {
-    uint32_t exports, catalog, files, network;
+    uint32_t exports, catalog, files, network, sources, session_files;
     std::array<uint32_t, unsigned(Engine::Count)> config;
     int system, rop;
     bool mounted, local, media_lost, backlog_pending, foreground;
@@ -198,6 +200,7 @@ struct PublicationStamp {
     bool operator==(const PublicationStamp &other) const {
         return exports == other.exports && config == other.config &&
             catalog == other.catalog && files == other.files &&
+            sources == other.sources && session_files == other.session_files &&
             network == other.network && system == other.system && rop == other.rop &&
             mounted == other.mounted && local == other.local && media_lost == other.media_lost &&
             backlog_pending == other.backlog_pending &&
