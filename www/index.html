@@ -4480,18 +4480,18 @@ function renderReportHistory() {
   const title=uiMessage(reportPlot.summary?.view==='period' ? 'report.periodTrend' : 'report.historyTitle',
     {metric:metric.labelKey ? uiMessage(metric.labelKey) : metric.label});
   uiText(document.getElementById('reportHistoryTitle'),title);
-  uiText(document.getElementById('reportHistoryBaseline'), reportPlot.summary?.view==='period' ? '' : uiMessage('report.baseline',
+  uiText(document.getElementById('reportHistoryBaseline'), !trend || reportPlot.summary?.view==='period' ? '' : uiMessage('report.baseline',
     {value:metric.id === 'usage' ? reportDurationMessage(trend?.baseline) : {number:trend?.baseline}, unit:metric.unit, count:trend?.baseline_count || 0}));
   drawReportHistory(document.getElementById('reportHistoryChart'),metric,trend,true);
 }
 
 async function showReportHistory(id) {
-  if (reportLoading || !reportPlot.summary || !reportPlot.history) return;
+  if (reportLoading || !reportPlot.summary || (!reportPlot.history && reportPlot.historyMetric!==id)) return;
   reportPlot.historyMetric = reportPlot.historyMetric === id ? null : id;
   if (reportPlot.summary.view==='period') {
     reportPlot.periodTrend.metric=reportPlot.historyMetric;
     reportPlot.periodTrend.day=null;
-  }
+  } else saveSessionPrefs();
   renderReportMetrics(reportScopedSummary()); renderReportHistory();
 }
 
@@ -4508,6 +4508,7 @@ function renderEdfReport(data) {
     data.archiveIndex.archive === reportPlot.oxi.version ? reportPlot.oxi : null;
   const preferred = sameNight ? reportPlot.oxi?.device : null;
   const subset=sameNight ? reportPlot.subset : prefs?.subset;
+  const metric=sameNight ? reportPlot.historyMetric : prefs?.metric;
   const nightOxi=new Set(sameNight ? reportPlot.nightOxiExceptions : Array.isArray(prefs?.nightOxi) ? prefs.nightOxi : []);
   const subsetOxi=new Set(sameNight ? reportPlot.subsetOxiExceptions : Array.isArray(prefs?.subsetOxi) ? prefs.subsetOxi : []);
   clearReportPlots();
@@ -4521,6 +4522,8 @@ function renderEdfReport(data) {
   reportPlot.nightOxiExceptions=nightOxi;
   reportPlot.subsetOxiExceptions=subsetOxi;
   reportPlot.history = data.history || null;
+  if (data.view==='day' && data.present && !data.oximetry_only && !data.stale && reportMetrics.some(m=>m.id===metric))
+    reportPlot.historyMetric=metric;
   const nights=data.view==='period' && Array.isArray(data.nights) ? new Map(data.nights.map(n=>[n.day,n])) : null;
   if (nights?.size) {
     const saved=reportPlot.periodTrend, dataset=reportCalendar.cache?.dataset;
@@ -4682,12 +4685,13 @@ function saveSessionPrefs() {
   const s=reportPlot.summary, dataset=s?.artifact_manifest?.dataset;
   if (!dataset || s.view!=='day') return;
   const key=sessionPrefsKey(dataset,s.day);
-  const hidden=s.sessions.filter(row=>reportPlot.hiddenSessions.has(row.id)).map(row=>row.prefix);
+  const hidden=reportSessions().filter(row=>reportPlot.hiddenSessions.has(row.id)).map(row=>row.prefix);
   try {
     const prefs={hidden,subset:reportPlot.subset};
+    if (reportPlot.historyMetric) prefs.metric=reportPlot.historyMetric;
     if (reportPlot.nightOxiExceptions.size) prefs.nightOxi=[...reportPlot.nightOxiExceptions];
     if (reportPlot.subsetOxiExceptions.size) prefs.subsetOxi=[...reportPlot.subsetOxiExceptions];
-    if (hidden.length || prefs.subset || prefs.nightOxi || prefs.subsetOxi) localStorage.setItem(key,JSON.stringify(prefs));
+    if (hidden.length || prefs.subset || prefs.metric || prefs.nightOxi || prefs.subsetOxi) localStorage.setItem(key,JSON.stringify(prefs));
     else localStorage.removeItem(key);
   } catch { /* Preferences still apply to the open night. */ }
 }
