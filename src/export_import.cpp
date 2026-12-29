@@ -178,11 +178,9 @@ Receipt TokenInventory::inspect(const EdfCatalog::Entry &entry, SdStorage::Reade
     }
     if (saved.complete()) return Receipt::Complete;
     if (saved.ignored(profile.rules)) return Receipt::Ignored;
-    if (profile.rules.resmed()) {
-        if (recordings_ready) total.files += Batch::BundleFiles;
-        return Receipt::Partial;
-    }
-    if (!saved.present) return Receipt::Recording;
+    // A changed member invalidates the entire ResMed bundle. Only an
+    // importer that accepts individual files needs the missing-file mask.
+    if (profile.rules.resmed() || !saved.present) return Receipt::Recording;
     if (recordings_ready) total.files += __builtin_popcount(saved.present & ~saved.sent);
     return Receipt::Partial;
 }

@@ -4,7 +4,6 @@
 #include "breathing_room_client.h"
 
 #include <mbedtls/base64.h>
-#include <algorithm>
 
 #include "string_util.h"
 
@@ -121,13 +120,14 @@ bool BreathingRoomClient::precheck(const char *token, const Head *heads, size_t 
 }
 
 bool BreathingRoomClient::upload(const char *token, const ExportUploadFiles &files,
-                                 BreathingRoomUpload &out,
+                                 unsigned submitted, BreathingRoomUpload &out,
                                  const BackgroundOperationControl &operation) {
     out = {};
+    if (submitted > BreathingRoomUpload::MaxSessions) return error("invalid_session_count");
     ExportJsonReply reply;
     // The response contains a date, time and UUID for every new session.
     // Only the bytes received are allocated, including for large nights.
-    reply.response.limit += 160 * std::min<unsigned>(files.count / 4, BreathingRoomUpload::MaxSessions);
+    reply.response.limit += 160 * submitted;
     ExportUploadResult sent;
     if (!http_.upload_files("/api/imports/upload", token, files, operation, sent, reply.response))
         return upload_refused(out.refusal);
@@ -135,14 +135,13 @@ bool BreathingRoomClient::upload(const char *token, const ExportUploadFiles &fil
 
     const auto &doc = reply.document;
     const auto sessions = doc["sessions"].as<JsonArrayConst>();
-    if (!sessions || sessions.size() > files.count ||
+    if (!sessions || sessions.size() > submitted ||
         !doc["created"].is<uint32_t>() || !doc["skipped"].is<uint32_t>() ||
         !doc["deferred"].is<uint32_t>() || doc["created"] != sessions.size())
         return error("invalid_upload_reply");
 
     out.skipped = doc["skipped"];
     out.deferred = doc["deferred"];
-    if (sessions.size() > BreathingRoomUpload::MaxSessions) return error("invalid_upload_reply");
     if (!out.reserve(sessions.size())) return error("allocation_failed");
     unsigned i = 0;
     for (const auto row : sessions) {

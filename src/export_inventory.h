@@ -31,6 +31,8 @@ struct CatalogTarget {
           journal_dates(destination_keys[unsigned(id)].therapy_dates), file_versions(track_versions) {}
     virtual bool configure() = 0;
     virtual Receipt inspect(const EdfCatalog::Entry &, SdStorage::Reader &observations) = 0;
+    // Zero asks the shared walk to read the sidecar count from the card.
+    virtual unsigned recording_files(unsigned on_card) const { return on_card; }
     virtual void finish(RunContext &, int &) {}
     virtual void restore(uint32_t) {}
     virtual void seal(uint32_t, bool) {}

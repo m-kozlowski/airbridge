@@ -262,7 +262,8 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         if (!batch.signature(files.selection)) return fail("hash_failed");
         phase("upload");
         aircannect::BreathingRoomUpload result;
-        const auto sent = send([&] { return client.upload(key, files, result, run.operation); });
+        const auto submitted = send_roots ? 0u : primaries();
+        const auto sent = send([&] { return client.upload(key, files, submitted, result, run.operation); });
         if (sent != Step::Done) return sent;
         if (result.refusal) return settle(result.refusal);
 
@@ -271,7 +272,6 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
                   batch.header.day, files.count, (unsigned long long)bytes, result.count,
                   (unsigned long)result.skipped, (unsigned long)result.deferred);
         if (send_roots || !batch.header.day[0]) return settle();
-        if (result.count > primaries()) return fail("invalid_upload_reply");
         for (unsigned i = 0; i < batch.header.count; ++i)
             batch.files[i].version.outcome = Outcome::Stored;
         batch.group.deferred = result.deferred != 0;

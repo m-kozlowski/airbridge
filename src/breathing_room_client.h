@@ -32,8 +32,8 @@ public:
                        const BackgroundOperationControl *operation = nullptr) override;
     bool status(const char *token, const ExportUuid *ids, size_t count,
                 BreathingRoomStatus &status, const BackgroundOperationControl *operation);
-    bool upload(const char *token, const ExportUploadFiles &files, BreathingRoomUpload &out,
-                const BackgroundOperationControl &operation);
+    bool upload(const char *token, const ExportUploadFiles &files, unsigned submitted,
+                BreathingRoomUpload &out, const BackgroundOperationControl &operation);
 
     // Precheck identifies a session by the first 256 bytes of its primary EDF.
     static constexpr unsigned Candidates = 16;

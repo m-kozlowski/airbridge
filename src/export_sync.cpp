@@ -962,7 +962,7 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
         if (target->at(index) == Receipt::Unknown) target->restore(index);
         const auto receipt = target->at(index);
         read |= receipt == Receipt::Unknown || receipt == Receipt::Partial ||
-            (target->recordings_ready && receipt == Receipt::Recording && !row.files());
+            (target->recordings_ready && receipt == Receipt::Recording && !target->recording_files(row.files()));
     }
     EdfCatalog::Entry entry{};
     if (read && !storage.run([&](fs::FS &) { return EdfCatalog::read(index, entry); })) {
@@ -1000,7 +1000,11 @@ static void count_session(CatalogTargets targets, uint32_t index, SdStorage::Rea
                 break;
         }
         if (receipt != Receipt::Recording) continue;
-        if (!row.files() && !observed) {
+        if (auto count = target->recording_files(row.files())) {
+            total.files += count;
+            continue;
+        }
+        if (!observed) {
             observed = true;
             uint8_t sidecars = 0;
             if (EdfCatalog::Sources::sidecar_count(storage, index, entry, observations, sidecars))
@@ -1097,6 +1101,9 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
                 target->changes.recount = target->changes.supplement = false;
                 continue;
             }
+            // Binding a new account can write its owner record. This pass
+            // already covers it. Later receipt writes need another count.
+            total.known = total.known && target->requested && target->configure();
             if (target->requested) {
                 target->reuse_supplement = !shared_change && target->engine.schedule.supplement &&
                     engine.work().supplement.counted && !target->changes.supplement &&
@@ -1106,7 +1113,6 @@ static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContex
                 else engine.work().supplement.counted = false;
                 target->changes.recount = target->changes.supplement = false;
             }
-            total.known = total.known && target->requested && target->configure();
         }
         prepare_backlog(targets, pass, changes, incremental, files_changed, sources, session_files, files_revision);
     }

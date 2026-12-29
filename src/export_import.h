@@ -114,6 +114,9 @@ struct TokenInventory : ReceiptTarget {
     void release() override;
     bool configure() override;
     Receipt inspect(const EdfCatalog::Entry &entry, SdStorage::Reader &observations) override;
+    unsigned recording_files(unsigned on_card) const override {
+        return profile.rules.resmed() ? CloudImport::Batch::BundleFiles : on_card;
+    }
     void finish(RunContext &run, int &identification_crc) override;
     uint32_t next_supplement() const override { return deadline; }
 
