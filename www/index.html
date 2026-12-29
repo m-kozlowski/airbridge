@@ -35,10 +35,17 @@ html:not([data-theme-ready]) .app,html:not([data-theme-ready]) .bottom-nav{visib
 .sync-run-heading>[data-i18n]{flex:none}
 .sync-run-heading [data-sync="run-result"]{flex:1;min-width:0;block-size:1.5em;line-height:1.5;white-space:nowrap;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;text-align:right;font-weight:400}
 .sync-run-heading [data-error="true"]{color:var(--red)}
+#p-setup{max-width:680px;margin-inline:auto}
 #p-setup .btn-row{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px}
-#p-setup input,#p-setup select{max-width:100%}
+#p-setup .row>input,#p-setup .row>select,#p-setup .row>div{width:48%;max-width:100%}
+#p-setup .row>div :is(input,select){flex:1;min-width:140px;max-width:100%}
+#p-setup .row{gap:12px}
+#p-setup .sync-note{font-size:13px;line-height:1.45;overflow-wrap:anywhere}
+#setupNote{color:var(--text);margin-bottom:14px}
+#setupActions{margin-top:18px}
+#setupBack{margin-right:auto}
 #p-setup .card-header{margin-bottom:10px;gap:12px}
-#setupTitle{margin:0}
+#setupTitle{margin:0;text-transform:none;font-size:17px;letter-spacing:normal}
 #setupProgress{font-size:13px;font-variant-numeric:tabular-nums;color:var(--text-dim);white-space:nowrap}
 #setupTrack{display:flex;gap:4px;margin-bottom:18px}
 #setupTrack span{flex:1;height:4px;border-radius:4px;background:var(--border-light)}
@@ -506,8 +513,15 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
   .clinical-section .clinical-value select{width:max-content;min-width:min(var(--field-width),100%)}
   [data-config-form] .row{flex-direction:column;align-items:stretch;gap:8px}
   [data-config-form] .row input,[data-config-form] .row select{width:100%}
-  #p-setup .row{flex-direction:column;align-items:stretch;gap:8px}
-  #p-setup .row input{width:100%}
+  #p-setup .card{padding:16px}
+  #p-setup .row{flex-direction:column;align-items:stretch;gap:6px;padding:6px 0}
+  #p-setup .row>div,#p-setup .row input,#p-setup .row select{width:100%;min-height:36px}
+  #setup-nfs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));column-gap:12px}
+  #setup-nfs .row:not(:has([data-key="nfs_uid"],[data-key="nfs_gid"])){grid-column:1/-1}
+  #p-setup .btn{min-height:40px;padding:8px 12px}
+  #p-setup #setupActions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}
+  #setupBack{margin:0}
+  #setupSkip[hidden]+button{grid-column:1/-1}
   body{display:flex;flex-direction:column;min-height:0;height:100vh;height:100dvh}
   .app{grid-template-columns:1fr;grid-template-rows:minmax(0,1fr);height:auto;flex:1;min-height:0}
   .sidebar{display:none}
@@ -906,8 +920,8 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <div class="msg" id="setupMsg" role="status"></div>
           <div class="btn-row" id="setupActions">
             <button class="btn" id="setupBack" onclick="setupMove(-1)"><span data-i18n="common.back"></span></button>
-            <button class="btn" id="setupSkip" onclick="setupMove(1, true)"><span data-i18n="common.skip"></span></button>
             <button class="btn btn-accent" id="setupNext" onclick="setupMove(1)"><span data-i18n="common.next"></span></button>
+            <button class="btn" id="setupSkip" onclick="setupMove(1, true)"><span data-i18n="common.skip"></span></button>
             <button class="btn" onclick="showTab('device')"><span data-i18n="common.later"></span></button>
           </div>
         </div>
@@ -1639,6 +1653,16 @@ function setupHasForm() {
   return setupStep !== 'airsense' && setupStep !== 'exports';
 }
 
+// Config and Sync keep the full sections, including scheduling and oximetry.
+function setupFieldKeys(destination) {
+  if (setupStep === 'access') return ['http_user', 'http_pass'];
+  if (!destination) return null;
+  const connection = ['smb_endpoint', 'smb_user', 'sleephq_client_id',
+    'nfs_host', 'nfs_export', 'nfs_dir', 'nfs_uid', 'nfs_gid'];
+  return destination.keys.filter(key => key === destination.id + '_enabled' ||
+    destination.secrets?.includes(key) || connection.includes(key));
+}
+
 function renderSetupProgress() {
   const steps = setupSteps();
   const index = steps.indexOf(setupStep);
@@ -1730,7 +1754,8 @@ async function renderSetup() {
   setupLock(true);
   try {
     renderSetupProgress();
-    uiText(document.getElementById('setupTitle'), uiMessage('setup.' + setupStep + '.title'));
+    const destination = CFG_SECTIONS.find(section => section.storage && section.id === setupStep);
+    uiText(document.getElementById('setupTitle'), uiMessage(destination ? 'config.section.' + setupStep : 'setup.' + setupStep + '.title'));
     uiText(document.getElementById('setupNote'), uiMessage('setup.' + setupStep + '.note'));
     document.getElementById('setupNetwork').hidden = setupStep !== 'network';
     document.getElementById('setupDevice').hidden = setupStep !== 'airsense';
@@ -1753,7 +1778,7 @@ async function renderSetup() {
       }
       root.hidden = false;
       if (!root.children.length || root.dataset.stale === '1')
-        await loadConfigFields(root, setupStep, 'setupMsg');
+        await loadConfigFields(root, setupStep, 'setupMsg', setupFieldKeys(destination));
       if (setupStep === 'network') {
         const mode = root.querySelector('[data-key="wifi_mode"]');
         if (mode) {
@@ -6550,6 +6575,7 @@ let configSection = 'network';
 
 function renderConfigFields(root, d, oxiSources = []) {
   root.innerHTML = '';
+  const setup = root.id.startsWith('setup-');
   var lastGroup = '';
   const category = key => {
     const index = CFG_SECTIONS.findIndex(section => section.keys.includes(key));
@@ -6557,12 +6583,10 @@ function renderConfigFields(root, d, oxiSources = []) {
   };
   const entries = Object.entries(d).sort((a,b) => category(a[0]) - category(b[0]));
   for (const [k,v] of entries) {
-    // Setup completion accepts only credentials; advanced access stays in Config.
-    if (root.id === 'setup-access' && !['http_user','http_pass'].includes(k)) continue;
     const categoryInfo = CFG_SECTIONS[category(k)];
     if (!configStorageSupported && categoryInfo?.storage) continue;
     const group = categoryInfo?.id || 'other';
-    if (group !== lastGroup) {
+    if (!setup && group !== lastGroup) {
       lastGroup = group;
       const heading = document.createElement('h4');
       heading.className = 'config-section-title';
@@ -6581,11 +6605,14 @@ function renderConfigFields(root, d, oxiSources = []) {
     }
     var label = document.createElement('label');
     var title = document.createElement('span');
-    uiText(title, uiMessage('config.label.' + k, {}, k));
+    const helpKey = 'config.help.' + k;
+    let labelKey = 'config.label.' + k;
+    if (setup) labelKey = UI_CATALOGS.en['setup.field.' + k] ? 'setup.field.' + k : helpKey;
+    uiText(title, uiMessage(labelKey, {}, k));
     label.appendChild(title);
-    if (UI_CATALOGS.en['config.help.' + k]) {
+    if (labelKey !== helpKey && UI_CATALOGS.en[helpKey]) {
       var help = document.createElement('small');
-      uiText(help, uiMessage('config.help.' + k));
+      uiText(help, uiMessage(helpKey));
       label.appendChild(help);
     }
     row.appendChild(label);
@@ -6836,15 +6863,16 @@ function collectConfigChanges(root) {
   return changes;
 }
 
-async function loadConfigFields(root, section, messageId) {
+async function loadConfigFields(root, section, messageId, keys = null) {
   if (root.dataset.loading === '1' || root.dataset.saving === '1') return;
   root.dataset.loading = '1';
   delete root.dataset.stale;
   try {
     const r = await api('/api/config' + (section ? '?section=' + encodeURIComponent(section) : ''));
     if (!r) { root.dataset.stale = '1'; return; }
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error || 'config_read_failed');
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || 'config_read_failed');
+    const d = keys ? Object.fromEntries(Object.entries(data).filter(([key]) => keys.includes(key))) : data;
     let sources = [];
     if (configStorageSupported && Object.keys(d).some(k => k.endsWith('_oximetry_source'))) {
       try {

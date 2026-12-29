@@ -52,10 +52,15 @@ pio run -e m5stamp-pico -t upload
 On a fresh installation, connect to the `airbridge_...` WiFi access point
 (password `airbridge`) and open `http://192.168.4.1/`.
 
-Log in with username `admin` and password `airbridge`. The setup wizard guides
-you through your WiFi network, AirSense connection, time, optional sync
-destinations, and Web UI credentials. Use **Save & next**, then **Finish**.
-You can reopen the wizard from **Config > Initial setup**.
+Log in with username `admin` and password `airbridge`. Follow the wizard to
+set up WiFi, check the AirSense connection and set the time.
+
+On boards with SD support, **Sync** lets you choose which destinations to
+configure. Leave all unchecked to skip this step. Each destination has its
+own **Enabled** setting. Use **Save & next** to save that destination.
+
+Set your Web UI credentials under **Access** and choose **Finish**. You can
+reopen the wizard from **Config > Initial setup**.
 
 When flashing with PlatformIO, you can instead copy `provision.env.example`
 to `provision.env` and fill in your WiFi credentials before flashing. These
