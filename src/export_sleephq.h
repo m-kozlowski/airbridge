@@ -47,7 +47,7 @@ struct SleepHqInventory : MonthlyTarget {
 
 ConnectionCheck *check_sleephq(const SleepHqProfile &, RunContext &);
 bool start_sleephq(const SleepHqProfile &, TransferSlot &);
-uint32_t sleephq_retry_delay(const char *, uint8_t);
+FailureKind sleephq_failure(const char *error);
 void restore_sleephq_repair(const SleepHqProfile &);
 void reset_sleephq_retry(const SleepHqProfile &, uint32_t);
 

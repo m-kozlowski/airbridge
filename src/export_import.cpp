@@ -42,7 +42,7 @@ void verified(const TokenProfile &profile, const aircannect::ExportAccount &acco
 
 void record_backoff(const TokenProfile &profile, aircannect::CloudImportClient &client, uint32_t revision) {
     profile.state.retry_after(revision, client.retry_after_ms());
-    if (!strcmp(client.last_error(), "http_401") || !strcmp(client.last_error(), "http_403"))
+    if (import_failure(client.last_error()) == FailureKind::Account)
         profile.state->verified = false;
 }
 

@@ -655,7 +655,6 @@
   "error.oxi_action_failed": "Operacja oksymetrii nie powiodła się",
   "error.oxi_status_failed": "Nie udało się odczytać stanu oksymetrii",
   "error.preempted": "Operacja przerwana przez zadanie o wyższym priorytecie",
-  "error.preempted_or_timed_out": "Operacja przerwana lub przekroczono limit czasu",
   "error.queue_full": "Kolejka operacji jest pełna",
   "error.remote_inventory_changed": "Lista zdalnych plików zmieniła się podczas synchronizacji",
   "error.remote_not_directory": "Zdalna ścieżka nie jest folderem",

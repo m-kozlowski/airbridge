@@ -259,7 +259,6 @@ struct RetryHooks {
     // Build the retained operation, or publish a later due time and
     // return the remaining delay when a local resource is unavailable.
     uint32_t (*prepare)(Request &request) = nullptr;
-    uint32_t (*resource_wait)(const char *error) = nullptr;
     void (*restore)() = nullptr;
     ServerDelay *server = nullptr;
 };
@@ -285,14 +284,59 @@ struct MaintenanceStamp {
     }
 };
 
+// Let a changing set of recordings settle before selecting files again.
+inline constexpr uint32_t RecordingQuietMs = 3000;
+
+enum class FailureKind : uint8_t {
+    Interrupted, Network, Allocation, Throttled, TlsMemory, Account, WriteDenied, Changed, Terminal,
+};
+
+struct ExportFailure {
+    const char *error;
+    FailureKind kind;
+};
+
+struct RetryPlan {
+    uint32_t delay_ms = 0;
+    const char *source = "none";
+
+    static RetryPlan decide(ExportFailure failure, uint8_t &attempt, uint32_t server,
+                            uint32_t recheck_ms = 0) {
+        switch (failure.kind) {
+            case FailureKind::TlsMemory: return {ExportRetry::HeapCheckMs, "tls_heap"};
+            case FailureKind::Changed: return {RecordingQuietMs, "source_changed"};
+            case FailureKind::Allocation:
+            case FailureKind::Network:
+            case FailureKind::Throttled: break;
+            default: return {};
+        }
+        const uint8_t previous = attempt;
+        if (attempt < UINT8_MAX) ++attempt;
+        if (server) return {server, "Retry-After"};
+        if (!previous && recheck_ms && failure.kind != FailureKind::Throttled)
+            return {recheck_ms, "recheck"};
+        return {export_retry_delay(previous), "backoff"};
+    }
+};
+
 struct Schedule {
     PostScope post;
-    uint32_t (*retry_delay)(const char *error, uint8_t attempt);
-    const char *access_denied = nullptr;
+    FailureKind (*classify)(const char *error);
     const RetryHooks *retry = nullptr;
     SourceWindow (*supplement)() = nullptr;
     bool sync_confirms_readiness = false;
     const MaintenanceStamp *(*verification)() = nullptr;
+
+    ExportFailure failure(const char *error) const {
+        if (!strcmp(error, "operation_timeout") || !strcmp(error, "wifi_disconnected"))
+            return {error, FailureKind::Network};
+        if (!strcmp(error, "allocation_failed") || !strcmp(error, "upload_buffer_alloc"))
+            return {error, FailureKind::Allocation};
+        if (!strcmp(error, "preempted") || !strcmp(error, "configuration_changed") ||
+            !strcmp(error, "standby_required")) return {error, FailureKind::Interrupted};
+        if (!strcmp(error, "source_changed")) return {error, FailureKind::Changed};
+        return {error, classify(error)};
+    }
 
     ExportRetry *job() const { return retry ? retry->job() : nullptr; }
     bool retry_pending() const { const auto *r = job(); return r && r->pending; }
@@ -374,13 +418,11 @@ struct IdleBackfill {
             return;
         }
         if (request.kind != RequestKind::Startup || !online) return;
-        const auto *retry = policy.retry;
-        const auto wait = retry && retry->resource_wait ? retry->resource_wait(error) : 0;
+        const auto failure = policy.failure(error);
+        if (failure.kind == FailureKind::Interrupted) return;
         check.since_ms = now;
-        check.delay_ms = policy.server_wait(revision, now);
-        if (!check.delay_ms) check.delay_ms = wait ? wait : policy.retry_delay(error, check.attempts);
+        check.delay_ms = RetryPlan::decide(failure, check.attempts, policy.server_wait(revision, now)).delay_ms;
         check.blocked = !check.delay_ms;
-        if (!wait && !check.blocked && check.attempts < 2) ++check.attempts;
     }
 
     void completed(const Schedule &policy, const Request &request, bool success,
@@ -404,7 +446,8 @@ struct IdleBackfill {
             if (supplement) retry_supplement = true;
             return;
         }
-        if (!success && policy.access_denied && !strcmp(error, policy.access_denied)) {
+        const auto failure = !success && !policy.retry ? policy.failure(error) : ExportFailure{};
+        if (failure.kind == FailureKind::WriteDenied) {
             pending = transfer.blocked = true;
             return;
         }
@@ -421,10 +464,9 @@ struct IdleBackfill {
         else if (full && success) retry_supplement = false;
         transfer.since_ms = now;
         if (!success && !policy.retry) {
-            transfer.delay_ms = policy.retry_delay(error, transfer.attempts);
+            transfer.delay_ms = RetryPlan::decide(failure, transfer.attempts, 0).delay_ms;
             if (supplement) retry_supplement = transfer.delay_ms != 0;
             else pending = transfer.delay_ms != 0;
-            if (transfer.delay_ms && transfer.attempts < UINT8_MAX) ++transfer.attempts;
         } else {
             transfer.delay_ms = transfer.attempts = 0;
         }
@@ -573,8 +615,8 @@ struct Coordinator {
         if (!idle || recent_reader) idle_since = now;
         idle = true;
         const uint32_t elapsed = now - idle_since;
-        if (elapsed >= 3000) return true;
-        wait_ms = std::min(wait_ms, 3000 - elapsed);
+        if (elapsed >= RecordingQuietMs) return true;
+        wait_ms = std::min(wait_ms, RecordingQuietMs - elapsed);
         return false;
     }
 };

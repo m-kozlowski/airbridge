@@ -78,9 +78,7 @@ constexpr auto share_destination() {
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return start_share(profile, s); }, profile.state->status);
         },
-        {PostScope::SessionAndStr, share_retry_delay,
-         std::holds_alternative<ShareProfile::Nfs>(profile.fields) ? "nfs_access_denied" : "smb_access_denied",
-         nullptr, share_recordings,
+        {PostScope::SessionAndStr, share_failure, nullptr, share_recordings,
          true, []() -> const MaintenanceStamp * { return &profile.state->verification; }}}};
 }
 
@@ -89,7 +87,7 @@ inline constexpr RetryHooks sleephq_hooks{
     []() -> ExportRetry * { return profile.state.data ? &profile.state->retry : nullptr; },
     [](uint32_t revision) { reset_sleephq_retry(profile, revision); },
     [](Request &request) { return prepare_import_retry(*profile.state, request); },
-    cloud_resource_wait, [] { restore_sleephq_repair(profile); }, &profile.state.server};
+    [] { restore_sleephq_repair(profile); }, &profile.state.server};
 
 template<const SleepHqProfile &profile>
 constexpr auto sleephq_destination() {
@@ -102,7 +100,7 @@ constexpr auto sleephq_destination() {
             return run_logged(slot, [](TransferSlot &s) { return start_sleephq(profile, s); },
                               profile.state->status, false);
         },
-        {PostScope::Day, sleephq_retry_delay, nullptr, &sleephq_hooks<profile>, cloud_recordings}}};
+        {PostScope::Day, sleephq_failure, &sleephq_hooks<profile>, cloud_recordings}}};
 }
 
 inline ProfileOwner<ShareState> smb_state{};
@@ -132,7 +130,7 @@ inline constexpr RetryHooks token_hooks{
     []() -> ExportRetry * { return profile.state.data ? &profile.state->retry : nullptr; },
     [](uint32_t revision) { reset_token_retry(*profile.state, revision); },
     [](Request &request) { return prepare_import_retry(*profile.state, request); },
-    cloud_resource_wait, nullptr, &profile.state.server};
+    nullptr, &profile.state.server};
 
 template<const TokenProfile &profile, class Client>
 constexpr auto token_destination() {
@@ -147,7 +145,7 @@ constexpr auto token_destination() {
             return run_logged(slot, [](TransferSlot &s) { return profile.start(profile, s); },
                               profile.state->status, false);
         },
-        {PostScope::Day, import_retry_delay, nullptr, &token_hooks<profile>, cloud_recordings}}};
+        {PostScope::Day, import_failure, &token_hooks<profile>, cloud_recordings}}};
 }
 
 inline TokenOwner aerivue{};

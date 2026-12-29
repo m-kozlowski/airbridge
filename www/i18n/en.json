@@ -653,7 +653,6 @@
   "error.oxi_action_failed": "Oximetry action failed",
   "error.oxi_status_failed": "Oximetry status read failed",
   "error.preempted": "Operation interrupted by higher-priority work",
-  "error.preempted_or_timed_out": "Operation interrupted or timed out",
   "error.queue_full": "Operation queue is full",
   "error.remote_inventory_changed": "Remote file inventory changed during sync",
   "error.remote_not_directory": "Remote path is not a folder",

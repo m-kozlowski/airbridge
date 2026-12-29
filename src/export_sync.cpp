@@ -494,8 +494,9 @@ static bool run_check(TransferSlot &slot) {
         run.operation.ctx = &run;
     }
     const auto inputs = TaskCoordination::conditions();
-    if (run.operation.stop_reason(millis()) != aircannect::BackgroundOperationStop::None) {
-        copy_text(error, sizeof(error), "preempted_or_timed_out");
+    const auto stop = run.operation.stop_reason(millis());
+    if (stop != aircannect::BackgroundOperationStop::None) {
+        copy_text(error, sizeof(error), aircannect::background_operation_stop_error(stop));
     } else if (Config::revision(run.section) != request.config_revision) {
         copy_text(error, sizeof(error), "configuration_changed");
     } else if (!inputs.online) {

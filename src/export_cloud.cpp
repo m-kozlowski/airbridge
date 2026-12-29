@@ -34,48 +34,36 @@ void set_import_retry(ImportState &state, uint32_t delay_ms) {
     publish_import_retry(state);
 }
 
-uint32_t cloud_resource_wait(const char *error) {
-    return !strcmp(error, "tls_heap_guard") ? ImportRetry::HeapCheckMs : 0;
-}
-
-static bool import_account_error(const char *error) {
-    return !strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
+FailureKind import_failure(const char *error) {
+    if (!strcmp(error, "tls_heap_guard")) return FailureKind::TlsMemory;
+    if (!strcmp(error, "http_429")) return FailureKind::Throttled;
+    if (!strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
         !strcmp(error, "configuration_too_long") || !strcmp(error, "account_changed") ||
         !strcmp(error, "invalid_team_or_device_id") || !strcmp(error, "device_not_in_team") ||
-        !strcmp(error, "http_401") || !strcmp(error, "http_403");
-}
-
-uint32_t import_retry_delay(const char *error, uint8_t attempt) {
-    if (import_account_error(error)) return 0;
-    return export_retry_delay(attempt);
+        !strcmp(error, "http_401") || !strcmp(error, "http_403")) return FailureKind::Account;
+    if (!strcmp(error, "request_too_large") || !strcmp(error, "request_url_too_long") ||
+        !strcmp(error, "response_too_large") || !strcmp(error, "tls_allocator_install"))
+        return FailureKind::Terminal;
+    // Named errors such as http_client_alloc_failed are not status codes.
+    unsigned code;
+    char extra;
+    if (sscanf(error, "http_%u%c", &code, &extra) == 1 &&
+        code != 404 && code != 408 && !(code >= 500 && code <= 599)) return FailureKind::Terminal;
+    return FailureKind::Network;
 }
 
 void fail_import(Engine id, ImportState &state, const ImportFailure &failure) {
     const auto &engine = *engine_adapter(id);
     auto &retry = state.retry;
-    const auto *error = failure.error;
+    auto result = engine.schedule.failure(failure.error);
+    if (failure.block_account) result.kind = FailureKind::Account;
+    const auto *error = result.error;
     const auto server = engine.schedule.server_wait(retry.config_revision, millis());
-    const auto wait = cloud_resource_wait(error);
-    retry.blocked = failure.block_account || import_account_error(error);
-    retry.deferred = wait != 0;
-    uint32_t delay = 0;
-    retry.delay_source = "none";
-    if (!retry.blocked) {
-        if (server) {
-            delay = server;
-            retry.delay_source = "Retry-After";
-        } else if (wait) {
-            delay = wait;
-            retry.delay_source = "tls_heap";
-        } else if (!retry.attempt && failure.recheck_ms) {
-            delay = failure.recheck_ms;
-            retry.delay_source = "recheck";
-        } else {
-            delay = engine.schedule.retry_delay(error, retry.attempt);
-            if (delay) retry.delay_source = "backoff";
-        }
-    }
-    if (delay && !retry.deferred && retry.attempt < UINT8_MAX) ++retry.attempt;
+    retry.blocked = result.kind == FailureKind::Account;
+    retry.deferred = result.kind == FailureKind::TlsMemory;
+    const auto plan = RetryPlan::decide(result, retry.attempt, server, failure.recheck_ms);
+    const auto delay = plan.delay_ms;
+    retry.delay_source = plan.source;
 
     const auto *progress = failure.progress;
     const char *phase = progress && progress->phase ? progress->phase : "admission";

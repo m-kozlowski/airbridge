@@ -171,7 +171,7 @@ struct ImportFailure {
     uint32_t recheck_ms = 0;
 };
 
-uint32_t import_retry_delay(const char *error, uint8_t attempt);
+FailureKind import_failure(const char *error);
 void fail_import(Engine id, ImportState &state, const ImportFailure &failure);
 void log_import_retry(Engine id, RequestKind kind, const ImportRetry &retry);
 

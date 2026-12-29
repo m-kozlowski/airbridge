@@ -983,18 +983,20 @@ ConnectionCheck *check_share(const ShareProfile &profile, RunContext &run) {
     return new (std::nothrow) ShareCheck(profile, run);
 }
 
-static bool share_transport_failure(const char *error) {
+FailureKind share_failure(const char *error) {
+    if (!strcmp(error, "smb_access_denied") || !strcmp(error, "nfs_access_denied"))
+        return FailureKind::WriteDenied;
+    for (const auto *allocation : {"request_alloc_failed", "smb_context_alloc", "smb_operation_alloc",
+                                   "nfs_auth_alloc", "nfs_context_alloc", "nfs_session_alloc", "rpc_alloc"})
+        if (!strcmp(error, allocation)) return FailureKind::Allocation;
     for (const char *prefix : {"dns_", "connect:", "poll:", "service:", "socket_"})
-        if (!strncmp(error, prefix, strlen(prefix))) return true;
-    return !strcmp(error, "smb_transport") || !strcmp(error, "nfs_transport") ||
-           !strcmp(error, "nfs_disconnected") || !strcmp(error, "nfs_poll_failed") ||
-           !strcmp(error, "write:verifier_changed") || !strcmp(error, "commit:verifier_changed") ||
-           !strcmp(error, "operation_timeout") || !strcmp(error, "not_connected") ||
-           !strcmp(error, "host_not_resolved");
-}
-
-uint32_t share_retry_delay(const char *error, uint8_t attempt) {
-    return share_transport_failure(error) ? export_retry_delay(attempt) : 0;
+        if (!strncmp(error, prefix, strlen(prefix))) return FailureKind::Network;
+    if (!strcmp(error, "smb_transport") || !strcmp(error, "nfs_transport") ||
+        !strcmp(error, "nfs_disconnected") || !strcmp(error, "nfs_poll_failed") ||
+        !strcmp(error, "write:verifier_changed") || !strcmp(error, "commit:verifier_changed") ||
+        !strcmp(error, "not_connected") || !strcmp(error, "host_not_resolved"))
+        return FailureKind::Network;
+    return FailureKind::Terminal;
 }
 
 void ShareInventory::invalidate_files() {

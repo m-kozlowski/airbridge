@@ -75,22 +75,15 @@ static bool snapshot_sleephq_config(const SleepHqProfile &profile, SleepHqSync::
     return true;
 }
 
-uint32_t sleephq_retry_delay(const char *error, uint8_t attempt) {
-    // A named transport error such as http_client_alloc_failed is not a status code.
-    unsigned code;
-    char extra;
-    if (sscanf(error, "http_%u%c", &code, &extra) == 1 &&
-        code != 404 && code != 408 && code != 429 && !(code >= 500 && code <= 599)) return 0;
-
+FailureKind sleephq_failure(const char *error) {
     static const char *const terminal[] = {
         "day_not_found", "invalid_day_or_config", "invalid_filename", "import_team_changed",
         "inflight_invalid", "oximetry_journal_invalid", "oximetry_device_invalid", "oximetry_device_missing",
-        "request_too_large", "request_url_too_long", "response_too_large", "file_list_item_too_large",
-        "tls_allocator_install",
+        "file_list_item_too_large",
     };
     for (const char *name : terminal)
-        if (!strcmp(error, name)) return 0;
-    return import_retry_delay(error, attempt);
+        if (!strcmp(error, name)) return FailureKind::Terminal;
+    return import_failure(error);
 }
 
 void restore_sleephq_repair(const SleepHqProfile &profile) {

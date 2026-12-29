@@ -353,7 +353,7 @@ struct EngineAdapter {
             delay |= rule.action == Action::Sync && !schedule.retry;
         }
         return enabled && automatic && configured && check == bool(check_connection) &&
-            (!transfer || run) && (!delay || schedule.retry_delay) &&
+            (!transfer || run) && (!delay || schedule.classify) &&
             retry == bool(schedule.retry) && (!retry || (schedule.retry->job && schedule.retry->reset));
     }
 };
