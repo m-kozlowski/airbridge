@@ -75,7 +75,12 @@ static bool snapshot_sleephq_config(const SleepHqProfile &profile, SleepHqSync::
     return true;
 }
 
-FailureKind sleephq_failure(const char *error) {
+static bool oauth_request(const char *request) {
+    return !strcmp(request, "POST /oauth/token");
+}
+
+FailureKind sleephq_failure(const char *error, bool login) {
+    if (login && !strcmp(error, "http_400")) return FailureKind::Account;
     static const char *const terminal[] = {
         "day_not_found", "invalid_day_or_config", "invalid_filename", "import_team_changed",
         "inflight_invalid", "oximetry_journal_invalid", "oximetry_device_invalid", "oximetry_device_missing",
@@ -83,7 +88,7 @@ FailureKind sleephq_failure(const char *error) {
     };
     for (const char *name : terminal)
         if (!strcmp(error, name)) return FailureKind::Terminal;
-    return import_failure(error);
+    return import_failure(error, login);
 }
 
 void restore_sleephq_repair(const SleepHqProfile &profile) {
@@ -99,25 +104,10 @@ void restore_sleephq_repair(const SleepHqProfile &profile) {
 }
 
 void reset_sleephq_retry(const SleepHqProfile &profile, uint32_t revision) {
-    auto &retry = profile.state->retry;
-    auto &status = profile.state->status;
-    if (retry.config_revision != revision || retry.mount != SdStorage::mount_revision()) {
-        profile.state->failed = {};
+    if (reset_import_retry(*profile.state, revision)) {
         profile.state->invalid = {};
-        profile.state->oximetry = {};
-        portENTER_CRITICAL(&profile.state.mux);
-        status.failed_days = 0;
-        status.first_failed_day[0] = 0;
-        status.invalid_journals = 0;
-        status.first_invalid_day[0] = 0;
-        status.failed_oximetry_files = 0;
-        status.first_failed_oximetry_day[0] = 0;
-        portEXIT_CRITICAL(&profile.state.mux);
+        profile.state->suspended_repair = {};
     }
-    retry = {};
-    retry.config_revision = revision;
-    retry.mount = SdStorage::mount_revision();
-    set_import_retry(*profile.state);
 }
 
 static void sleephq_failed(const SleepHqProfile &profile, const char *error, const SleepHqSync::Progress &progress = {},
@@ -126,7 +116,7 @@ static void sleephq_failed(const SleepHqProfile &profile, const char *error, con
     snprintf(number, sizeof(number), "%lu", (unsigned long)progress.import_id);
     ImportFailure failure{error, &progress, progress.current_day, number, request};
     // A terminal result for one file must not block other recordings.
-    failure.block_account = !strcmp(error, "http_400") && !strcmp(request, "POST /oauth/token");
+    failure.login = oauth_request(request);
     fail_import(profile.id, *profile.state, failure);
 }
 
@@ -575,6 +565,7 @@ struct SleepHqCheck final : ConnectionCheck {
             return Step::Failed;
         bool done;
         if (!account.step(config, run.operation, error, sizeof(error), done)) {
+            run.authenticating = oauth_request(account.client.last_request());
             profile.state.retry_after(run.config_revision, account.client.retry_after_ms());
             return Step::Failed;
         }

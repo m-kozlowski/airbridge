@@ -38,6 +38,7 @@ struct RunContext {
     uint32_t generation;
     BackgroundOperationControl operation;
     bool network_only;
+    bool authenticating = false;
     uint32_t config_revision;
     Config::Section section;
     // Reservation expiry cannot undo cancellation already observed by I/O.

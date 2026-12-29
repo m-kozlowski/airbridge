@@ -167,11 +167,12 @@ struct ImportFailure {
     const char *day = "";
     const char *import_id = "";
     const char *request = "";
-    bool block_account = false;
+    bool login = false;
     uint32_t recheck_ms = 0;
 };
 
-FailureKind import_failure(const char *error);
+FailureKind import_failure(const char *error, bool login);
+bool reset_import_retry(ImportState &state, uint32_t revision);
 void fail_import(Engine id, ImportState &state, const ImportFailure &failure);
 void log_import_retry(Engine id, RequestKind kind, const ImportRetry &retry);
 

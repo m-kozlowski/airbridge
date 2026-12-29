@@ -524,8 +524,9 @@ static bool run_check(TransferSlot &slot) {
         success = false;
         copy_text(error, sizeof(error), "preempted");
     } else {
+        const auto failure = success ? ExportFailure{} : engine.schedule.failure(error, run.authenticating);
         engine.work().backfill.checked(engine.schedule, request, success,
-                                       TaskCoordination::conditions().online, error, millis());
+                                       TaskCoordination::conditions().online, failure, millis());
     }
     set_check(request.engine, request.generation, success ? CheckState::Passed : CheckState::Failed,
               request.config_revision, success ? "" : error[0] ? error : "check_failed");
@@ -1208,14 +1209,14 @@ static void publish_run_outcome(const EngineAdapter &engine, T &status, const T 
 }
 
 static void record_backfill_outcome(const Request &request, bool success, bool interrupted,
-                                    const char *error) {
+                                    ExportFailure failure, bool wrote) {
     const auto &engine = *engine_adapter(request.engine);
     auto &work = engine.work().backfill;
     const auto settings = engine.settings();
     if (!settings.automatic || !settings.enabled || settings.revision != request.config_revision) return;
-    work.completed(engine.schedule, request, success, interrupted, error, millis());
+    work.completed(engine.schedule, request, success, interrupted, failure, millis(), wrote);
     if (success || interrupted) return;
-    if (work.transfer.blocked)
+    if (work.access.denied())
         Log::logf(log_category(engine.id), LOG_WARN, "Backfill blocked: access denied\n");
     else if ((work.pending || work.retry_supplement) && work.transfer.delay_ms)
         Log::logf(log_category(engine.id), LOG_WARN, "Backfill retry=%lus attempt=%u\n",
@@ -1278,7 +1279,7 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     }
     const auto started = slot.started;
     auto *job = engine.schedule.job();
-    if (job && (job->pending || job->blocked)) {
+    if (job && job->pending) {
         job->mount = request.mount;
         job->recent = request.history.first != 0;
     }
@@ -1291,7 +1292,9 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     portENTER_CRITICAL(&engine.published.owner.mux);
     result = status;
     portEXIT_CRITICAL(&engine.published.owner.mux);
-    record_backfill_outcome(request, success, run_interrupted(context), result.last_error);
+    const auto failure = success || retry ? ExportFailure{} :
+        engine.schedule.failure(result.last_error, context.authenticating);
+    record_backfill_outcome(request, success, run_interrupted(context), failure, result.files_uploaded != 0);
     const bool retry_pending = job && job->pending;
     if (!success && !run_interrupted(context) && result.state == State::Error &&
         !(retry_pending && job->deferred))
@@ -1407,13 +1410,13 @@ static void refresh_retries() {
         if (!retained) continue;
         const auto revision = Config::revision(engine.section);
         auto &job = *retained;
-        if (!job.pending && !job.blocked && retry->restore) retry->restore();
+        if (!job.pending && !engine.work().backfill.access.denied() && retry->restore) retry->restore();
         const bool network_only = engine.network_only(job.action, RequestKind::Retry);
         if (job.config_revision != revision ||
             (job.mount != coordinator.mount && !network_only) ||
             (job.selecting && job.selection_revision != Config::selection_revision(engine.section))) {
             engine.work().end_diagnostics();
-            const bool failed = job.pending || job.blocked;
+            const bool failed = job.pending;
             retry->reset(revision);
             job.mount = coordinator.mount;
             if (failed && __atomic_load_n(&engine.published.get()->state, __ATOMIC_ACQUIRE) == State::Error)
@@ -1434,7 +1437,7 @@ static bool take_retry(Request &request, uint32_t &wait_ms,
     for (size_t index = choice.begin_index(); index < choice.end_index(); ++index) {
         const auto &engine = engines[index];
         const auto *retained = engine.schedule.job();
-        if (!retained || !retained->pending) continue;
+        if (!retained || !retained->pending || engine.work().backfill.access.denied()) continue;
         const auto &retry = *engine.schedule.retry;
         const auto &job = *retained;
         if (job.recent && !coordinator.history.available()) continue;
@@ -1643,9 +1646,11 @@ static uint32_t schedule_destinations(bool startup = false) {
         auto &work = profile.backfill;
         const bool same_profile = !startup && work.revision == settings.revision;
         const auto previous = work.check;
+        const auto access = work.access;
         work = {};
         profile.supplement = {};
         work.revision = settings.revision;
+        if (same_profile) work.access = access;
         auto &state = engine.published.get()->state;
         if (startup || __atomic_load_n(&state, __ATOMIC_ACQUIRE) == State::Error)
             engine.set_state(State::Idle);
@@ -1920,7 +1925,7 @@ struct Dispatcher {
                 slot.cursor->release_transport();
                 slot.cursor.reset();
                 adapter.set_state(State::Idle);
-                record_backfill_outcome(request, false, true, "");
+                record_backfill_outcome(request, false, true, {}, false);
             }
             settle_request(request);
         }

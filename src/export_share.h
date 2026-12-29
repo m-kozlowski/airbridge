@@ -90,6 +90,6 @@ struct ShareInventory : MonthlyTarget {
 SourceWindow share_recordings();
 ConnectionCheck *check_share(const ShareProfile &, RunContext &);
 bool start_share(const ShareProfile &, TransferSlot &);
-FailureKind share_failure(const char *error);
+FailureKind share_failure(const char *error, bool login);
 
 }  // namespace ExportSync::Worker

@@ -42,7 +42,7 @@ void verified(const TokenProfile &profile, const aircannect::ExportAccount &acco
 
 void record_backoff(const TokenProfile &profile, aircannect::CloudImportClient &client, uint32_t revision) {
     profile.state.retry_after(revision, client.retry_after_ms());
-    if (import_failure(client.last_error()) == FailureKind::Account)
+    if (import_failure(client.last_error(), false) == FailureKind::Account)
         profile.state->verified = false;
 }
 
@@ -94,24 +94,7 @@ Step TokenCheck::check(aircannect::CloudImportClient &client) {
     if (run_aborted(&run)) return Step::Failed;
     verified(profile, account, run.config_revision);
     profile.state->premium(0, false);
-    if (profile.state->retry.blocked) reset_token_retry(*profile.state, run.config_revision);
     return Step::Done;
-}
-
-void reset_token_retry(TokenState &state, uint32_t revision) {
-    auto &retry = state.retry;
-    const auto mount = SdStorage::mount_revision();
-    if (retry.config_revision != revision || retry.mount != mount) {
-        state.failed = {};
-        state.oximetry = {};
-        portENTER_CRITICAL(&state.mux);
-        static_cast<ImportStatus &>(state.status) = {};
-        portEXIT_CRITICAL(&state.mux);
-    }
-    retry = {};
-    retry.config_revision = revision;
-    retry.mount = mount;
-    set_import_retry(state);
 }
 
 bool RecordingSelection::load(const TokenProfile &profile) {
@@ -1232,7 +1215,7 @@ bool TokenTransfer::finish(bool success) {
     }
     auto &status = profile.state->status;
     if (unrelated || (request.recordings_deferred && !status.files_seen)) {
-        reset_token_retry(*profile.state, run.config_revision);
+        reset_import_retry(*profile.state, run.config_revision);
         engine.set_state(State::Idle);
         return true;
     }
@@ -1252,7 +1235,7 @@ bool TokenTransfer::finish(bool success) {
     status.last_error[0] = 0;
     capture_run_outcome(status.last_run, status, true, now);
     portEXIT_CRITICAL(&profile.state.mux);
-    reset_token_retry(*profile.state, run.config_revision);
+    reset_import_retry(*profile.state, run.config_revision);
     engine.set_state(State::Idle);
     return true;
 }
@@ -1262,7 +1245,7 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
     auto &run = slot.context;
     auto &retry = profile.state->retry;
     if (request.kind != RequestKind::Retry || retry.config_revision != run.config_revision)
-        reset_token_retry(*profile.state, run.config_revision);
+        reset_import_retry(*profile.state, run.config_revision);
     log_import_retry(profile.id, request.kind, retry);
     retry.supplement = request.scope() == SyncScope::Supplement;
     retry.window = request.window;

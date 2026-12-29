@@ -128,7 +128,7 @@ constexpr Operation token_operations[] = {
 template<const TokenProfile &profile>
 inline constexpr RetryHooks token_hooks{
     []() -> ExportRetry * { return profile.state.data ? &profile.state->retry : nullptr; },
-    [](uint32_t revision) { reset_token_retry(*profile.state, revision); },
+    [](uint32_t revision) { reset_import_retry(*profile.state, revision); },
     [](Request &request) { return prepare_import_retry(*profile.state, request); },
     nullptr, &profile.state.server};
 

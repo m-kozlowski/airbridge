@@ -34,7 +34,28 @@ void set_import_retry(ImportState &state, uint32_t delay_ms) {
     publish_import_retry(state);
 }
 
-FailureKind import_failure(const char *error) {
+bool reset_import_retry(ImportState &state, uint32_t revision) {
+    auto &retry = state.retry;
+    const auto mount = SdStorage::mount_revision();
+    const bool changed = retry.config_revision != revision || retry.mount != mount;
+    if (changed) {
+        state.failed = {};
+        state.oximetry = {};
+        portENTER_CRITICAL(&state.mux);
+        auto &status = static_cast<ImportStatus &>(state.status);
+        const bool premium = retry.config_revision == revision && status.oximetry_requires_premium;
+        status = {};
+        status.oximetry_requires_premium = premium;
+        portEXIT_CRITICAL(&state.mux);
+    }
+    retry = {};
+    retry.config_revision = revision;
+    retry.mount = mount;
+    set_import_retry(state);
+    return changed;
+}
+
+FailureKind import_failure(const char *error, bool) {
     if (!strcmp(error, "tls_heap_guard")) return FailureKind::TlsMemory;
     if (!strcmp(error, "http_429")) return FailureKind::Throttled;
     if (!strcmp(error, "credentials_missing") || !strcmp(error, "not_configured") ||
@@ -55,11 +76,10 @@ FailureKind import_failure(const char *error) {
 void fail_import(Engine id, ImportState &state, const ImportFailure &failure) {
     const auto &engine = *engine_adapter(id);
     auto &retry = state.retry;
-    auto result = engine.schedule.failure(failure.error);
-    if (failure.block_account) result.kind = FailureKind::Account;
+    const auto result = engine.schedule.failure(failure.error, failure.login);
     const auto *error = result.error;
     const auto server = engine.schedule.server_wait(retry.config_revision, millis());
-    retry.blocked = result.kind == FailureKind::Account;
+    state.backfill.deny(result.kind);
     retry.deferred = result.kind == FailureKind::TlsMemory;
     const auto plan = RetryPlan::decide(result, retry.attempt, server, failure.recheck_ms);
     const auto delay = plan.delay_ms;

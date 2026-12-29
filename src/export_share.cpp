@@ -99,6 +99,7 @@ struct ShareConnection {
             phase = Phase::Resolve;
         }
         const bool resolve = phase == Phase::Resolve;
+        run.authenticating = !resolve;
         const auto result = share_request(run, [&] {
             return resolve ? client().resolve_host(error, capacity) :
                 client().step_connect(error, capacity, &run.operation);
@@ -106,6 +107,7 @@ struct ShareConnection {
         if (result == Result::Error) return Step::Failed;
         if (result == Result::Waiting) return Step::Next;
         run.operation.note_progress(millis());
+        run.authenticating = false;
         phase = resolve ? Phase::Connect : Phase::Ready;
         if (resolve) advance_export(run, 0, "connect");
         return Step::Next;
@@ -983,9 +985,9 @@ ConnectionCheck *check_share(const ShareProfile &profile, RunContext &run) {
     return new (std::nothrow) ShareCheck(profile, run);
 }
 
-FailureKind share_failure(const char *error) {
+FailureKind share_failure(const char *error, bool login) {
     if (!strcmp(error, "smb_access_denied") || !strcmp(error, "nfs_access_denied"))
-        return FailureKind::WriteDenied;
+        return login ? FailureKind::Account : FailureKind::WriteDenied;
     for (const auto *allocation : {"request_alloc_failed", "smb_context_alloc", "smb_operation_alloc",
                                    "nfs_auth_alloc", "nfs_context_alloc", "nfs_session_alloc", "rpc_alloc"})
         if (!strcmp(error, allocation)) return FailureKind::Allocation;

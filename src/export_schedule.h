@@ -231,7 +231,6 @@ struct ExportRetry {
     uint32_t due_ms;
     Action action;
     bool pending;
-    bool blocked;
     bool deferred;
     bool selecting;
     bool recent;
@@ -321,13 +320,13 @@ struct RetryPlan {
 
 struct Schedule {
     PostScope post;
-    FailureKind (*classify)(const char *error);
+    FailureKind (*classify)(const char *error, bool login);
     const RetryHooks *retry = nullptr;
     SourceWindow (*supplement)() = nullptr;
     bool sync_confirms_readiness = false;
     const MaintenanceStamp *(*verification)() = nullptr;
 
-    ExportFailure failure(const char *error) const {
+    ExportFailure failure(const char *error, bool login = false) const {
         if (!strcmp(error, "operation_timeout") || !strcmp(error, "wifi_disconnected"))
             return {error, FailureKind::Network};
         if (!strcmp(error, "allocation_failed") || !strcmp(error, "upload_buffer_alloc"))
@@ -335,7 +334,7 @@ struct Schedule {
         if (!strcmp(error, "preempted") || !strcmp(error, "configuration_changed") ||
             !strcmp(error, "standby_required")) return {error, FailureKind::Interrupted};
         if (!strcmp(error, "source_changed")) return {error, FailureKind::Changed};
-        return {error, classify(error)};
+        return {error, classify(error, login)};
     }
 
     ExportRetry *job() const { return retry ? retry->job() : nullptr; }
@@ -354,7 +353,6 @@ struct RetryDelay {
     uint32_t delay_ms = 0;
     uint32_t since_ms = 0;
     uint8_t attempts = 0;
-    bool blocked = false;
 
     bool due(uint32_t now, uint32_t &wait_ms) const {
         const uint32_t elapsed = now - since_ms;
@@ -367,8 +365,14 @@ struct RetryDelay {
 // The check belongs to the connection profile. The transfer and its
 // retries belong to the current card.
 struct IdleBackfill {
+    struct Access {
+        bool credentials = false;
+        bool write = false;
+        bool denied() const { return credentials || write; }
+    } access;
     struct Check : RetryDelay {
         bool required = false;
+        bool terminal = false;
     } check;
     RetryDelay transfer;
     // The displayed backlog can be cleared or invalidated by receipt writes.
@@ -397,36 +401,44 @@ struct IdleBackfill {
     }
 
     bool ready(uint32_t config) const {
-        return revision == config && !check.required && !transfer.blocked;
+        return revision == config && !check.required && !access.denied();
     }
 
     bool allows(const Schedule &policy, RequestKind kind, uint32_t config) const {
-        if (kind == RequestKind::Manual || kind == RequestKind::Retry) return true;
-        if (revision == config && (transfer.blocked || check.blocked)) return false;
+        if (kind == RequestKind::Manual) return true;
+        if (revision == config && (access.denied() || check.terminal)) return false;
+        if (kind == RequestKind::Retry) return true;
         const auto *job = policy.job();
         if (!job || job->config_revision != config) return true;
         // A new recording supersedes a transient retry. Permanent failures
         // need operator intervention or a change of destination.
-        return !job->blocked && (!job->pending || kind == RequestKind::PostTherapy);
+        return !job->pending || kind == RequestKind::PostTherapy;
+    }
+
+    void deny(FailureKind cause) {
+        if (cause == FailureKind::Account) access.credentials = true;
+        if (cause == FailureKind::WriteDenied) access.write = true;
+        if (access.denied()) pending = true;
     }
 
     void checked(const Schedule &policy, const Request &request, bool success,
-                 bool online, const char *error, uint32_t now) {
-        if (!check.required || revision != request.config_revision) return;
+                 bool online, ExportFailure failure, uint32_t now) {
+        if (revision != request.config_revision) return;
         if (success) {
+            access.credentials = false;
             check = {};
             return;
         }
-        if (request.kind != RequestKind::Startup || !online) return;
-        const auto failure = policy.failure(error);
-        if (failure.kind == FailureKind::Interrupted) return;
+        if (!online || failure.kind == FailureKind::Interrupted) return;
+        deny(failure.kind);
+        if (access.denied() || !check.required || request.kind != RequestKind::Startup) return;
         check.since_ms = now;
         check.delay_ms = RetryPlan::decide(failure, check.attempts, policy.server_wait(revision, now)).delay_ms;
-        check.blocked = !check.delay_ms;
+        check.terminal = !check.delay_ms;
     }
 
     void completed(const Schedule &policy, const Request &request, bool success,
-                   bool interrupted, const char *error, uint32_t now) {
+                   bool interrupted, ExportFailure failure, uint32_t now, bool wrote = false) {
         const bool maintenance = request.kind == RequestKind::Maintenance;
         if (maintenance && !policy.verification) {
             if (!interrupted && revision == request.config_revision) {
@@ -446,14 +458,18 @@ struct IdleBackfill {
             if (supplement) retry_supplement = true;
             return;
         }
-        const auto failure = !success && !policy.retry ? policy.failure(error) : ExportFailure{};
-        if (failure.kind == FailureKind::WriteDenied) {
-            pending = transfer.blocked = true;
-            return;
+        if (!success) {
+            deny(failure.kind);
+            if (access.denied()) return;
+        } else if (policy.sync_confirms_readiness) {
+            if (full || wrote) {
+                access.credentials = false;
+                check = {};
+            }
+            if (wrote) access.write = false;
+            if (access.denied()) return;
         }
         if (!full && !post && !supplement) return;
-        if (success && full && policy.sync_confirms_readiness) check = {};
-        transfer.blocked = false;
         // A terminal failure ends this pass. A new inventory change can
         // schedule another one without spinning on the same local error.
         if (!supplement) pending = !full || (!success && (!policy.retry || policy.retry_pending()));
