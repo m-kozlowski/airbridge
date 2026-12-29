@@ -287,10 +287,15 @@ input::file-selector-button{font:inherit}
   background:var(--bg,Canvas);padding-block:6px;justify-content:flex-end;color:var(--text-dim)}
 /* Leave the 44px touch targets, toolbar padding and focus ring clear. */
 .report-chart-stack :is(button,input,canvas){scroll-margin-top:60px}
-.report-chart-actions{display:flex;align-items:center;gap:8px;border:0;padding:0;min-width:0}
+.report-chart-actions{display:flex;align-items:center;gap:8px;border:0;padding:0;margin:0;min-width:0}
 #reportChartsCard[data-empty] #reportEventStrip,#reportChartsCard[data-empty] .report-plot-overlay{visibility:hidden}
 .report-chart-actions .btn{padding:8px 12px;min-width:36px;transition-property:color,background-color,border-color,opacity}
-@media(max-width:600px){.report-chart-actions{flex-wrap:wrap;gap:4px}.report-chart-actions .btn{min-width:44px;min-height:44px}}
+#reportClearPin{display:flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap;font-variant-numeric:tabular-nums}
+@media(max-width:600px){
+  .report-chart-actions{gap:4px}
+  .report-chart-actions .btn{min-width:44px;min-height:44px;padding:8px 5px}
+}
+@media(max-width:350px){#reportPinTime{display:none}}
 #reportSessions{margin:10px 0 0}
 #reportCursor{min-width:8ch;color:var(--text);font-variant-numeric:tabular-nums}
 .row input[type=number]{width:100px}
@@ -787,7 +792,9 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
             <fieldset class="report-chart-actions" id="reportZoom">
               <button class="btn" id="reportPanLeft" disabled data-i18n-aria-label="report.panEarlier" data-i18n-title="report.panEarlier" onclick="panReportViewport(-1)">&larr;</button>
               <button class="btn" id="reportPanRight" disabled data-i18n-aria-label="report.panLater" data-i18n-title="report.panLater" onclick="panReportViewport(1)">&rarr;</button>
-              <button class="btn" data-i18n-aria-label="report.zoomIn" onclick="zoomReportViewport(0.5)">+</button><button class="btn" data-i18n-aria-label="report.zoomOut" onclick="zoomReportViewport(2)">-</button><button class="btn" onclick="resetReportViewport()" title="" data-i18n-title="report.resetZoom"><span data-i18n="common.reset"></span></button>
+              <button class="btn" data-i18n-aria-label="report.zoomIn" onclick="zoomReportViewport(0.5)">+</button><button class="btn" data-i18n-aria-label="report.zoomOut" onclick="zoomReportViewport(2)">-</button>
+              <button class="btn" onclick="resetReportViewport()" data-i18n-aria-label="report.resetZoom" data-i18n-title="report.resetZoom">&#8634;</button>
+              <button class="btn" id="reportClearPin" disabled onclick="setReportPin(null)" data-i18n-aria-label="report.clearPin" data-i18n-title="report.clearPin"><span id="reportPinTime">--:--:--</span><span aria-hidden="true">&times;</span></button>
             </fieldset>
           </div>
           <div class="report-chart-stack" id="reportChartStack">
@@ -2972,7 +2979,7 @@ function saveReportChartPrefs() {
 let reportDisplayedSource = null;
 const reportPlot = {summary:null, selection:null, full:null, view:null, direction:0, fullSeries:null, series:null,
   history:null, historyMetric:null, historyPending:false, periodTrend:{},
-  pending:null, flight:null, serial:0, cursor:null, frame:null, request:false, redraw:false, rows:[], resizeObserver:null,
+  pending:null, flight:null, serial:0, cursor:null, pin:null, frame:null, request:false, redraw:false, rows:[], resizeObserver:null,
   axes:null, hiddenSessions:new Set(), nightOxiExceptions:new Set(), subsetOxiExceptions:new Set(), excluded:'', pointers:new Map(), gesture:null,
   subset:false, ...readReportChartPrefs(), availableChannels:[]};
 
@@ -4245,13 +4252,18 @@ function recordingSelected(key) {
   return defaultOn !== exceptions.has(key);
 }
 
+function* reportSelectedRecordings() {
+  for (const s of reportSessions()) if (reportHasChart(s) && !reportPlot.hiddenSessions.has(s.id)) yield s;
+  for (const r of reportRecordingChoices()) if (recordingSelected(r.key)) yield r;
+}
+
 function reportSignalRanges() {
-  const ranges=reportSessions().filter(s=>reportHasChart(s) && !reportPlot.hiddenSessions.has(s.id))
-    .map(s=>[s.start_ms,s.end_ms]);
-  for (const r of reportRecordingChoices()) {
-    if (recordingSelected(r.key)) ranges.push([r.start_ms,r.end_ms]);
-  }
-  return mergeReportRanges(ranges);
+  return mergeReportRanges(Array.from(reportSelectedRecordings(),s=>[s.start_ms,s.end_ms]));
+}
+
+function reportContainsTime(time) {
+  for (const s of reportSelectedRecordings()) if (time>=s.start_ms && time<s.end_ms) return true;
+  return false;
 }
 
 function reportSessionRange() {
@@ -4555,9 +4567,11 @@ function renderEdfReport(data) {
   const preferred = sameNight ? reportPlot.oxi?.device : null;
   const subset=sameNight ? reportPlot.subset : prefs?.subset;
   const metric=sameNight ? reportPlot.historyMetric : prefs?.metric;
+  const pin=sameNight ? reportPlot.pin : null;
   const nightOxi=new Set(sameNight ? reportPlot.nightOxiExceptions : Array.isArray(prefs?.nightOxi) ? prefs.nightOxi : []);
   const subsetOxi=new Set(sameNight ? reportPlot.subsetOxiExceptions : Array.isArray(prefs?.subsetOxi) ? prefs.subsetOxi : []);
   clearReportPlots();
+  reportPlot.pin=pin;
   reportPlot.restoreView = view;
   reportPlot.preferredOxi = preferred;
   reportPlot.selection = selection;
@@ -4846,7 +4860,7 @@ function clearReportPlots() {
   uiText(document.getElementById('reportHistoryNote'), '');
   reportPlot.summary = reportPlot.selection = reportPlot.full = reportPlot.view = null;
   reportPlot.direction=0;
-  reportPlot.fullSeries = reportPlot.series = reportPlot.pending = reportPlot.cursor = null;
+  reportPlot.fullSeries = reportPlot.series = reportPlot.pending = reportPlot.cursor = reportPlot.pin = null;
   reportPlot.axes = null;
   reportPlot.nightOxiExceptions.clear(); reportPlot.subsetOxiExceptions.clear();
   reportPlot.hiddenSessions.clear(); reportPlot.excluded = '';
@@ -4896,11 +4910,18 @@ function setReportViewport(from, to, direction=0) {
   reportPlot.prefetch?.abort();
 }
 
+function setReportPin(time) {
+  reportPlot.pin = time;
+  reportPlot.cursor = null;
+  scheduleReportDraw(false,false);
+}
+
 function zoomReportViewport(factor) {
   if (reportLoading || reportPlot.gesture || !reportPlot.full || !reportPlot.view) return;
   const [from,to] = reportPlot.view, span = reportPlot.full[1]-reportPlot.full[0];
   const width = Math.max(Math.min(1000,span), Math.min(span,(to-from)*factor));
-  const center = (from+to)/2, serial = reportPlot.serial;
+  const pin = reportPlot.pin;
+  const center = pin!==null && pin>=from && pin<to ? pin : (from+to)/2, serial = reportPlot.serial;
   setReportViewport(center-width/2,center+width/2);
   if (reportPlot.serial !== serial) scheduleReportDraw(true);
 }
@@ -5540,6 +5561,7 @@ function reportPlotData() {
 
 function drawReportPlots() {
   const data = reportPlotData(), view = reportPlot.view;
+  if (reportPlot.pin!==null && !reportContainsTime(reportPlot.pin)) reportPlot.pin=null;
   document.getElementById('reportPanLeft').disabled = !(view && reportPlot.full && view[0]>reportPlot.full[0]);
   document.getElementById('reportPanRight').disabled = !(view && reportPlot.full && view[1]<reportPlot.full[1]);
   reportPlot.axes = reportAxes((data?.channels || []).filter(reportTrackVisible),view);
@@ -5561,8 +5583,13 @@ function drawReportPlots() {
 
 function drawReportInteraction(data = reportPlotData()) {
   const view = reportPlot.view;
-  const cursor = reportPlot.cursor !== null && reportPlot.summary.sessions.some(s => !reportPlot.hiddenSessions.has(s.id)
-    && reportPlot.cursor >= s.start_ms && reportPlot.cursor < s.end_ms) ? reportPlot.cursor : null;
+  const time=reportPlot.cursor ?? reportPlot.pin;
+  const cursor = time!==null && time>=view[0] && time<view[1] && reportContainsTime(time) ? time : null;
+  const pinTime=reportPlot.pin===null ? '--:--:--' : reportTime(reportPlot.pin).slice(11);
+  const label=document.getElementById('reportPinTime');
+  if (label.textContent!==pinTime) label.textContent=pinTime;
+  const clear=document.getElementById('reportClearPin');
+  if (clear.disabled!==(reportPlot.pin===null)) clear.disabled=reportPlot.pin===null;
   const clock=cursor===null ? '' : reportTime(cursor).slice(11);
   const position = time => Math.max(0,Math.min(100,100*(time-view[0])/(view[1]-view[0])));
   const update = canvas => {
@@ -5637,7 +5664,7 @@ function bindReportPlot(canvas) {
     const minimum = 5/(logicalWidth-52);
     reportPlot.gesture = {canvas,mode,view:[...view],points:[...reportPlot.pointers.values()],
       initialView:reportPlot.gesture?.initialView || [...view],initialSerial:reportPlot.gesture?.initialSerial ?? reportPlot.serial,
-      minimum,selection:null,awaitDirection:e.pointerType === 'touch' && reportPlot.pointers.size === 1,
+      minimum,selection:null,tap:mode==='select',awaitDirection:e.pointerType === 'touch' && reportPlot.pointers.size === 1,
       origin:[e.clientX,e.clientY]};
     if (reportPlot.pointers.size === 2) for (const id of reportPlot.pointers.keys()) canvas.setPointerCapture(id);
     scheduleReportDraw(false,false);
@@ -5645,16 +5672,17 @@ function bindReportPlot(canvas) {
   const move = e => {
     if (reportLoading || !reportPlot.view) return;
     const gesture = reportPlot.gesture;
-    if (gesture?.canvas === canvas && gesture.awaitDirection) {
+    if (gesture?.canvas === canvas && gesture.tap) {
       const dx = Math.abs(e.clientX-gesture.origin[0]), dy = Math.abs(e.clientY-gesture.origin[1]);
-      if (dy >= 5 && dy > dx) { release(e,true); return; }
-      if (dx < 5) return;
-      gesture.awaitDirection = false;
-      canvas.setPointerCapture(e.pointerId);
+      if (Math.max(dx,dy)>=5) gesture.tap=false;
+      if (gesture.awaitDirection) {
+        if (dy >= 5 && dy > dx) { release(e,true); return; }
+        if (dx < 5) return;
+        gesture.awaitDirection = false;
+        canvas.setPointerCapture(e.pointerId);
+      }
     }
     const x = reportPointerX(canvas,e.clientX);
-    const range = reportPlot.view;
-    reportPlot.cursor = range[0]+x*(range[1]-range[0]);
     if (gesture && gesture.canvas === canvas && reportPlot.pointers.has(e.pointerId)) {
       reportPlot.pointers.set(e.pointerId,x);
       const points = [...reportPlot.pointers.values()], base = gesture.points, view = gesture.view;
@@ -5685,10 +5713,15 @@ function bindReportPlot(canvas) {
       setReportViewport(...gesture.initialView);
     } else {
       move(e);
+      if (reportPlot.gesture!==gesture) return;
       reportPlot.pointers.delete(e.pointerId);
       if (canvas.hasPointerCapture(e.pointerId)) canvas.releasePointerCapture(e.pointerId);
       if (reportPlot.pointers.size) return;
       if (gesture.selection) setReportViewport(...gesture.selection);
+      else if (gesture.tap) {
+        const [from,to]=gesture.view, time=from+gesture.points[0]*(to-from);
+        if (reportContainsTime(time)) setReportPin(time);
+      }
       reportPlot.gesture = null;
     }
     if (reportPlot.pending) reportPlot.pending = {...reportPlot.pending,view:[...reportPlot.view],serial:reportPlot.serial};
@@ -5698,7 +5731,7 @@ function bindReportPlot(canvas) {
     const needsData = reportPlot.serial !== gesture.initialSerial
       && (!data || (data.requested_from_ms ?? data.from_ms) !== Math.floor(reportPlot.view[0])
         || (data.requested_to_ms ?? data.to_ms) !== Math.ceil(reportPlot.view[1]));
-    scheduleReportDraw(changed || needsData);
+    scheduleReportDraw(changed || needsData,!gesture.tap || changed || needsData);
     if (!reportPlot.request) drainReportSeries();
   };
   canvas.addEventListener('pointerup', release);
