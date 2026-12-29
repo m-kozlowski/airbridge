@@ -131,7 +131,7 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
 
     std::unique_ptr<ViHealthCsv, Batch::Free> csv{nullptr, aircannect::Memory::free};
 
-    Step measure_csv(const File &file, const char *path) {
+    Step measure_csv(File &file, const char *path) {
         phase("convert", path);
         SdStorage::Reader reader;
         if (!reader.open(storage, path) || reader.size() != file.version.size) return storage_error("local_open");
@@ -143,11 +143,11 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
             if (!reader.read_at(0, csv->block, n)) return storage_error("source_read_failed");
             const std::string_view header(reinterpret_cast<const char *>(csv->block), n);
             if (!OximetryCsv::clock_offset(header.substr(0, header.find_first_of("\r\n")), csv->offset))
-                return settle("invalid_oximetry_csv");
+                return finish_recording(file, {"invalid_oximetry_csv"});
             csv->restart();
         }
         const auto start = file.version.offset + sizeof(OximetryCsv::Columns) - 1;
-        if (start >= reader.size()) return settle("invalid_oximetry_csv");
+        if (start >= reader.size()) return finish_recording(file, {"invalid_oximetry_csv"});
         if (!reader.seek(start + csv->c.raw)) return storage_error("source_seek_failed");
         const auto read = [&](uint8_t *block, size_t n, size_t &got) {
             if (!run.budget.take()) return true;
@@ -161,9 +161,9 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         };
         size_t bytes;
         if (!csv->convert(reader.size() - start, read, nullptr, SIZE_MAX, bytes))
-            return *error ? Step::Failed : settle("invalid_oximetry_csv");
+            return *error ? Step::Failed : finish_recording(file, {"invalid_oximetry_csv"});
         csv->size += bytes;
-        if (csv->size > batch.file_limit(account)) return settle("file_too_large");
+        if (csv->size > batch.file_limit(account)) return finish_recording(file, {"file_too_large"});
         if (csv->c.done) {
             csv->restart();
             csv->measured = true;
@@ -205,7 +205,8 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
     };
 
     Step recording() {
-        const auto &file = batch.files[0];
+        if (batch.header.count != Client::Format.recordings) return fail("bad_upload_request");
+        auto &file = batch.files[0];
         Recording body{FileReader<Progress>(progress), csv.get()};
         auto &reader = body.reader;
         batch.path(file, reader.path);
@@ -217,7 +218,7 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
         }
 
         phase("upload", reader.path);
-        aircannect::ExportUploadFiles files{1, &body, Recording::describe, file.version.hash};
+        aircannect::ExportUploadFiles files{batch.header.count, &body, Recording::describe, file.version.hash};
         Batch::Reason refusal{};
         const auto sent = send([&] { return client.upload_oximetry(key, files, refusal, run.operation); });
         if (sent != Step::Done) {
@@ -226,7 +227,15 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
             if (after_batch != Work::Recover) after_batch = Work::Done;
             return next(Work::Clear);
         }
-        return settle(refusal);
+        return finish_recording(file, refusal);
+    }
+
+    Step finish_recording(File &file, const Batch::Reason &reason) {
+        if (!reason) file.version.outcome = Outcome::Confirmed;
+        else if (!batch.reject(file, Outcome::Refused, reason)) return fail("allocation_failed");
+        if (csv && !reason) batch.group.csv_bytes = csv->size;
+        csv.reset();
+        return finish_request(reason);
     }
 
     struct Parts {
@@ -363,12 +372,13 @@ struct BreathingRoomTransfer final : TokenClientTransfer<Client> {
             if (outcome != Outcome::Pending && outcome != Outcome::Stored) continue;
             if (!reason) outcome = Outcome::Confirmed;
             else if (batch.group.deferred) outcome = Outcome::Retry;
-            else if (!batch.reject(file, batch.oximetry() ? Outcome::Refused : Outcome::Failed, reason))
-                return fail("allocation_failed");
+            else if (!batch.reject(file, Outcome::Failed, reason)) return fail("allocation_failed");
         }
         batch.group = {};
-        if (csv && !reason) batch.group.csv_bytes = csv->size;
-        csv.reset();
+        return finish_request(reason);
+    }
+
+    Step finish_request(const Batch::Reason &reason) {
         publish(reason ? "failed" : "done");
         batch.id = {};
         batch.sessions.reset();

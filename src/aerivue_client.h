@@ -18,6 +18,8 @@ struct AerivueImportResult {
 
 class AerivueClient final : public CloudImportClient {
 public:
+    static constexpr ImportFormat Format{ImportFormat::Ids::Import, ImportFormat::MaxRecordings, false};
+
     AerivueClient() : CloudImportClient("aerivue.app", ExportSync::Engine::Aerivue) {}
 
     bool check_account(const char *key, ExportAccount &account,

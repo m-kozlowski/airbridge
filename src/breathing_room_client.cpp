@@ -159,7 +159,8 @@ bool BreathingRoomClient::upload_oximetry(const char *token, const ExportUploadF
                                           const BackgroundOperationControl &operation) {
     rejection = {};
     ExportUpload file;
-    if (files.count != 1 || !files.describe || !files.describe(files.ctx, 0, file) || !file.name)
+    if (files.count != Format.recordings || !files.describe ||
+        !files.describe(files.ctx, 0, file) || !file.name)
         return error("bad_upload_request");
 
     ExportJsonReply reply;
@@ -169,7 +170,7 @@ bool BreathingRoomClient::upload_oximetry(const char *token, const ExportUploadF
     if (!reply.parse(http_, 200, "invalid_oximetry_reply")) return false;
 
     const auto rows = reply.document["results"].as<JsonArrayConst>();
-    if (rows.size() != 1 || rows[0]["filename"] != file.name)
+    if (rows.size() != files.count || rows[0]["filename"] != file.name)
         return error("invalid_oximetry_reply");
 
     const auto result = rows[0]["status"];

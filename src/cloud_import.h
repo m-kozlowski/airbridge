@@ -24,13 +24,11 @@ struct Binding {
 // registered protocol and are shared by inventory, transfer and recovery.
 struct Rules {
     enum class Files : uint8_t { All, ResMed };
-    static constexpr unsigned MaxRecordings = 24;
+    aircannect::ImportFormat format{};
     Files files = Files::All;
     bool identification_crc = true;
     bool join_noon = false;
     bool group_sessions = false;
-    bool convert_csv = false;
-    uint8_t recordings = MaxRecordings;
     uint8_t oximetry_mib = 4;
 
     bool include_root(unsigned i) const {
@@ -82,7 +80,7 @@ struct File {
 
 struct Batch {
     // Split on session boundaries to bound the active list to 4 KiB.
-    static constexpr unsigned Sessions = 4, Recordings = Rules::MaxRecordings;
+    static constexpr unsigned Sessions = 4, Recordings = aircannect::ImportFormat::MaxRecordings;
     static constexpr unsigned Limit = RecordingFiles::RootCount + Sessions * RecordingFiles::PerSession;
     // Reserve room for all distinct CPAP refusals in a saved batch.
     // Every oximeter recording can have its own error.
@@ -128,6 +126,9 @@ struct Batch {
     std::unique_ptr<aircannect::ExportUuid[], Free> sessions{nullptr, aircannect::Memory::free};
 
     bool oximetry() const { return header.source[0]; }
+    bool fits(const Rules &rules) const {
+        return header.count <= (oximetry() ? rules.format.recordings : Limit);
+    }
     bool terminal() const { return header.phase == Phase::Terminal; }
     uint32_t file_limit(const Account &account) const {
         return (!oximetry() ? 50u : account.rules.oximetry_mib) * 1024 * 1024;
@@ -141,7 +142,7 @@ struct Batch {
     size_t retained_bytes() const;
     bool reject(File &file, Outcome outcome, const Reason &reason);
 
-    bool load(const Session &sd, const Account &account, Slot slot);
+    ExportRecords::State load(const Session &sd, const Account &account, Slot slot);
     bool save(const Session &sd, const Account &account, Slot slot) const;
 };
 

@@ -11,6 +11,22 @@
 
 namespace aircannect {
 
+// How one request is acknowledged. Session grouping is a separate
+// decision made when selecting CPAP files.
+struct ImportFormat {
+    static constexpr unsigned MaxRecordings = 24;
+    enum class Ids : uint8_t { Import, Sessions };
+    Ids ids;
+    uint8_t recordings;
+    bool convert_csv;
+
+    constexpr bool session_ids() const { return ids == Ids::Sessions; }
+    constexpr bool supports(const ImportFormat &requested) const {
+        return ids == requested.ids && convert_csv == requested.convert_csv &&
+               requested.recordings && requested.recordings <= recordings;
+    }
+};
+
 // Check the complete server message before fitting it into a journal row.
 struct ImportReason {
     char text[48];

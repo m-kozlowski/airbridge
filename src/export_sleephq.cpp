@@ -86,7 +86,7 @@ FailureKind sleephq_failure(const char *error, RemoteAccess operation) {
         return FailureKind::Storage;
     static const char *const terminal[] = {
         "day_not_found", "invalid_day_or_config", "invalid_filename", "import_team_changed",
-        "inflight_invalid", "oximetry_journal_invalid", "oximetry_device_invalid", "oximetry_device_missing",
+        "oximetry_journal_invalid", "oximetry_device_invalid", "oximetry_device_missing",
         "file_list_item_too_large",
     };
     for (const char *name : terminal)

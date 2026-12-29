@@ -171,16 +171,18 @@ struct Journal {
         if (index == 0) {
             if (strcmp(row.key, "selection2") || row.size != sizeof(h)) return false;
             memcpy(&h, row.data, sizeof(h));
-            if (!h.count || h.count > (batch.oximetry() ? account.rules.recordings : Batch::Limit) ||
+            if (!h.count || !batch.fits(account.rules) ||
                 h.reasons > h.count || h.reasons > batch.reason_limit()) return false;
             if (h.reasons && !batch.reserve_reasons()) { no_memory = true; return false; }
             expected = h.count;
             h.count = 0;
-            return (h.phase <= Batch::Phase::Terminal || h.phase == Batch::Phase::Preparing ||
-                    (account.rules.group_sessions && h.phase == Batch::Phase::Verifying)) &&
-                   !h.source[sizeof(h.source)-1] && !h.day[8] && (!h.day[0] || EdfSessionName::day(h.day));
+            if (h.source[sizeof(h.source)-1] || h.day[8] || (h.day[0] && !EdfSessionName::day(h.day))) return false;
+            if (h.phase == Batch::Phase::Verifying)
+                return account.rules.format.session_ids() && !batch.oximetry();
+            if (h.phase == Batch::Phase::Receiving) return !account.rules.format.session_ids();
+            return h.phase <= Batch::Phase::Terminal || h.phase == Batch::Phase::Preparing;
         }
-        if (index == 1 && account.rules.group_sessions) {
+        if (index == 1 && account.rules.format.session_ids()) {
             auto &group = batch.group;
             if (strcmp(row.key, "group") || row.size != sizeof(group)) return false;
             memcpy(&group, row.data, sizeof(group));
@@ -188,7 +190,7 @@ struct Journal {
                 bool(group.count) != (h.phase == Batch::Phase::Processing) ||
                 (batch.oximetry() && group.count) ||
                 (group.csv_bytes && (!batch.oximetry() || !batch.terminal() ||
-                                     !account.rules.convert_csv || group.csv_bytes > batch.file_limit(account)))) return false;
+                                     !account.rules.format.convert_csv || group.csv_bytes > batch.file_limit(account)))) return false;
             if (group.count) {
                 batch.sessions.reset(static_cast<aircannect::ExportUuid *>(
                     aircannect::Memory::alloc_large(group.count * sizeof(aircannect::ExportUuid), false)));
@@ -243,7 +245,7 @@ struct Journal {
         };
         if (index == 0) return encode("selection2", batch.header);
         if (index == 1)
-            return journal.account.rules.group_sessions ? encode("group", batch.group) : encode("id", batch.id.text);
+            return journal.account.rules.format.session_ids() ? encode("group", batch.group) : encode("id", batch.id.text);
         if (index - 2 < batch.group.count) return encode("session", batch.sessions[index - 2].text);
         index -= batch.group.count;
         if (index - 2 < batch.header.reasons) return encode("reason", batch.reasons[index - 2]);
@@ -253,18 +255,23 @@ struct Journal {
 };
 }  // namespace
 
-bool Batch::load(const Session &sd, const Account &account, Slot slot) {
+ExportRecords::State Batch::load(const Session &sd, const Account &account, Slot slot) {
     *this = {};
     StorageMonths::Owned<Table> work;
     const auto path = journal(account, slot);
-    if (!work.value || path.empty()) return false;
+    if (!work.value || path.empty()) return State::Failed;
     Journal decoder{*this, account};
     const auto state = Table::scan_on(sd, path.c_str(), *work.value, Journal::visit, &decoder);
-    if (state == State::Failed || decoder.no_memory) return false;
-    if (state == State::Missing || (state == State::Ready && decoder.valid &&
-        header.count == decoder.expected && decoder.rows == Journal::row_count(*this))) return true;
+    if (state == State::Failed || decoder.no_memory) return State::Failed;
+    if (state == State::Missing) return state;
+    if (state == State::Ready && decoder.valid && header.count == decoder.expected &&
+        decoder.rows == Journal::row_count(*this)) return state;
 
+    // An intact bank can describe a request this protocol cannot resume.
+    // Keep that evidence of a possible upload and do not start a new one.
     *this = {};
+    if (state == State::Ready) return State::Invalid;
+
     auto bad = path + ".bad";
     if (sd.run([&](fs::FS &fs) { return fs.exists(bad.c_str()); })) {
         char suffix[40];
@@ -274,10 +281,11 @@ bool Batch::load(const Session &sd, const Account &account, Slot slot) {
     Log::logf(log_category(account.destination), LOG_WARN, "Damaged import journal\n");
     return sd.mutate(path.c_str(), bad.c_str(), [&](fs::FS &fs) {
         return fs.rename(path.c_str(), bad.c_str());
-    });
+    }) ? State::Missing : State::Failed;
 }
 
 bool Batch::save(const Session &sd, const Account &account, Slot slot) const {
+    if (!fits(account.rules)) return false;
     StorageMonths::Owned<Table> work;
     const auto path = journal(account, slot);
     if (!work.value || path.empty()) return false;

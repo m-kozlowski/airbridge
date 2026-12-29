@@ -26,6 +26,8 @@ struct BreathingRoomStatus {
 
 class BreathingRoomClient final : public CloudImportClient {
 public:
+    static constexpr ImportFormat Format{ImportFormat::Ids::Sessions, 1, true};
+
     BreathingRoomClient() : CloudImportClient("breathingroom.io", ExportSync::Engine::BreathingRoom, "Breathing-Room-Version", "2026-09-28") {}
 
     bool check_account(const char *token, ExportAccount &account,

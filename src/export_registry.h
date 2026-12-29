@@ -136,7 +136,8 @@ inline constexpr RetryHooks token_hooks{
 
 template<const TokenProfile &profile, class Client>
 constexpr auto token_destination() {
-    static_assert(profile.rules.recordings && profile.rules.recordings <= CloudImport::Batch::Recordings);
+    static_assert(Client::Format.supports(profile.rules.format), "Unsupported import format");
+    static_assert(profile.rules.format.recordings <= CloudImport::Batch::Recordings);
     static_assert(profile.group_limit() <= SessionBundle::Limit);
     auto fields = EndpointStatus::bind<profile.state>();
     fields.import_fields.uuid = true;
@@ -159,16 +160,14 @@ inline constexpr TokenProfile aerivue_profile{
     Engine::Aerivue, Config::Section::Aerivue, aerivue,
     &AirBridgeConfig::aerivue_enabled, &AirBridgeConfig::aerivue_auto_after_therapy,
     &AirBridgeConfig::aerivue_key, &AirBridgeConfig::aerivue_oximetry_source,
-    &AirBridgeConfig::aerivue_prefer_bin, start_aerivue, {120, 750}, {}};
+    &AirBridgeConfig::aerivue_prefer_bin, start_aerivue, {120, 750}, {aircannect::AerivueClient::Format}};
 
 inline constexpr auto room_rules = [] {
-    CloudImport::Rules rules;
+    CloudImport::Rules rules{aircannect::BreathingRoomClient::Format};
     rules.files = CloudImport::Rules::Files::ResMed;
     rules.identification_crc = false;
     rules.join_noon = true;
     rules.group_sessions = true;
-    rules.convert_csv = true;
-    rules.recordings = 1;
     rules.oximetry_mib = 8;
     return rules;
 }();

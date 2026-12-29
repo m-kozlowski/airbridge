@@ -436,9 +436,17 @@ Step TokenTransfer::start_plan() {
 
 bool TokenTransfer::load_journal(Batch::Slot slot) {
     journal = slot;
-    if (!batch.load(storage, account, journal)) return false;
+    const auto state = batch.load(storage, account, journal);
+    if (state == ExportRecords::State::Failed) {
+        storage_error("journal_read");
+        return false;
+    }
+    if (state == ExportRecords::State::Invalid) {
+        fail("inflight_invalid");
+        return false;
+    }
     // A restart lost the partial hash. Preparing cannot have issued a POST.
-    if (batch.header.phase == Batch::Phase::Preparing) batch = {};
+    if (work == Work::Recover && batch.header.phase == Batch::Phase::Preparing) batch = {};
     return true;
 }
 
@@ -463,7 +471,7 @@ bool TokenTransfer::select_journal() {
 Step TokenTransfer::recover() {
     phase("existing_import");
     if (const auto *error = account.bind(storage)) return fail(error);
-    if (!select_journal()) return storage_error("journal_read");
+    if (!select_journal()) return Step::Failed;
     if (!batch.header.count) return start_plan();
     // Finish an interrupted post-therapy upload before reusing its
     // journal for the next therapy date.
@@ -702,7 +710,7 @@ Step TokenTransfer::recordings() {
             memcpy(h.day, day, 8);
             h.day[8] = 0;
         } else if (strcmp(o.source, h.source) || strncmp(day, h.day, 8) ||
-                   h.count == profile.rules.recordings) {
+                   h.count >= profile.rules.format.recordings) {
             boundary = true;
             return Visit::Deferred;
         }
@@ -876,7 +884,7 @@ Step TokenTransfer::scan_file() {
         changed = true;
     }
     // A Breathing Room CSV is limited by the converted bytes.
-    const bool converted = batch.oximetry() && profile.rules.convert_csv && v.offset;
+    const bool converted = batch.oximetry() && profile.rules.format.convert_csv && v.offset;
     if (!hashing) {
         v.size = reader.size();
         v.modified = modified;
@@ -1122,7 +1130,8 @@ Step TokenTransfer::advance() {
     if (batch.header.count && !batch.files) {
         const auto expected = batch.id;
         const auto expected_phase = batch.header.phase;
-        if (!batch.load(storage, account, journal) || !batch.header.count || batch.header.phase != expected_phase ||
+        if (!load_journal(journal)) return Step::Failed;
+        if (!batch.header.count || batch.header.phase != expected_phase ||
             strcmp(batch.id.text, expected.text)) return storage_error("journal_read");
         if (expected_phase == Batch::Phase::Preparing) batch.header.phase = Batch::Phase::Planned;
     }

@@ -44,8 +44,9 @@ FailureKind import_failure(const char *error, RemoteAccess) {
         !strcmp(error, "configuration_too_long") || !strcmp(error, "account_changed") ||
         !strcmp(error, "invalid_team_or_device_id") || !strcmp(error, "device_not_in_team") ||
         !strcmp(error, "http_401") || !strcmp(error, "http_403")) return FailureKind::Account;
-    if (!strcmp(error, "request_too_large") || !strcmp(error, "request_url_too_long") ||
-        !strcmp(error, "response_too_large") || !strcmp(error, "tls_allocator_install"))
+    if (!strcmp(error, "inflight_invalid") || !strcmp(error, "request_too_large") ||
+        !strcmp(error, "request_url_too_long") || !strcmp(error, "response_too_large") ||
+        !strcmp(error, "tls_allocator_install"))
         return FailureKind::Terminal;
     // Named errors such as http_client_alloc_failed are not status codes.
     unsigned code;
