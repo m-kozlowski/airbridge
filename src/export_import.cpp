@@ -1190,14 +1190,12 @@ bool TokenTransfer::finish(bool success) {
         return false;
     }
     if (!success) {
-        ImportFailure failure{*error ? error : "import_result_incomplete", &progress,
-                              batch.header.day, batch.id.text, api().last_request()};
-        failure.cause = run.failure;
         // Recover an uncertain submission from its journal before a normal backoff.
         if (lost_reply || !strcmp(error, "response_header_failed") ||
             !strcmp(error, "response_incomplete") || !strcmp(error, "http_404"))
-            failure.recheck_ms = PollMs;
-        fail_import(profile.id, *profile.state, failure);
+            run.recheck_ms = PollMs;
+        engine.set_state(State::Error, *error ? error : "import_result_incomplete");
+        log_import_failure(profile.id, progress, batch.header.day, batch.id.text, api().last_request());
         return false;
     }
     auto &status = profile.state->status;
@@ -1239,7 +1237,7 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
     retry.selecting = retry.deferred = false;
     // A retry carries only the date. Resolve the noon prefix while we still have it.
     const bool valid_day = profile.day(request.entry, retry.therapy_day);
-    set_import_retry(*profile.state);
+    retry.pending = false;
     auto &status = profile.state->status;
     portENTER_CRITICAL(&profile.state.mux);
     status.start_transfer();
@@ -1260,7 +1258,7 @@ bool start_token_transfer(const TokenProfile &profile, TransferSlot &slot, Token
     if (error) {
         run.transfer_progress = nullptr;
         delete transfer;
-        fail_import(profile.id, *profile.state, {error});
+        engine_adapter(profile.id)->set_state(State::Error, error);
         return false;
     }
     memcpy(transfer->date, retry.therapy_day, sizeof(transfer->date));

@@ -235,7 +235,13 @@ struct ExportRetry {
     bool deferred;
     bool selecting;
     bool recent;
+    uint8_t attempt;
     uint32_t selection_revision;
+
+    void delay(uint32_t now, uint32_t ms) {
+        pending = ms != 0;
+        due_ms = now + ms;
+    }
 };
 
 // A server limit applies to every operation on this profile, including
@@ -404,8 +410,8 @@ struct IdleBackfill {
         bool terminal = false;
     } check;
     RetryDelay transfer;
-    // The displayed backlog can be cleared or invalidated by receipt writes.
-    // Remember the inputs of the last successful count independently.
+    // A transfer can start before its first count. Receipt writes and
+    // recounts do not change the source behind a stopped transfer.
     uint32_t catalog = 0, recordings = 0, observations = 0;
     uint32_t revision = 0;
     uint32_t maintained_ms = 0;
@@ -417,16 +423,30 @@ struct IdleBackfill {
     Step inventory = Step::Done;
     bool recount = false;
     bool counted = false;
+    bool stopped = false;
+    bool new_inputs = false;
 
     bool counting() const { return inventory == Step::Next || inventory == Step::Paused; }
 
-    void observe(uint32_t generation, uint32_t files, uint32_t audit, bool outstanding) {
-        const bool changed = !counted || catalog != generation || recordings != files || observations != audit;
-        counted = true;
+    void observe_inputs(uint32_t generation, uint32_t files, uint32_t audit) {
+        if (catalog == generation && recordings == files && observations == audit) return;
+        source_changed();
+        counted = false;
         catalog = generation;
         recordings = files;
         observations = audit;
-        if (changed && outstanding) pending = true;
+    }
+
+    void observe(uint32_t generation, uint32_t files, uint32_t audit, bool outstanding) {
+        observe_inputs(generation, files, audit);
+        if (!stopped && !counted && outstanding) pending = true;
+        counted = true;
+    }
+
+    void source_changed() {
+        if (stopped) counted = false;
+        stopped = false;
+        new_inputs = true;
     }
 
     bool ready(uint32_t config) const {
@@ -437,6 +457,7 @@ struct IdleBackfill {
         if (kind == RequestKind::Manual) return true;
         if (revision == config && (access.denied() || check.terminal)) return false;
         if (kind == RequestKind::Retry) return true;
+        if (stopped && (kind == RequestKind::IdleBackfill || kind == RequestKind::Supplement)) return false;
         const auto *job = policy.job();
         if (!job || job->config_revision != config) return true;
         // A new recording supersedes a transient retry. Permanent failures
@@ -480,50 +501,67 @@ struct IdleBackfill {
         check.terminal = !check.delay_ms;
     }
 
-    void completed(const Schedule &policy, const Request &request, bool success,
-                   bool interrupted, ExportFailure failure, uint32_t now,
-                   RemoteAccess proof = RemoteAccess::None, bool automatic = true) {
-        if (revision != request.config_revision) return;
-        if (!interrupted) {
-            if (success) {
-                access.confirmed(proof);
-                if (proof != RemoteAccess::None && request.scope() != SyncScope::Range) check = {};
-            } else deny(failure.kind);
+    RetryPlan completed(const Schedule &policy, const Request &request, bool success,
+                        bool interrupted, ExportFailure failure, uint32_t now,
+                        RemoteAccess proof = RemoteAccess::None, bool automatic = true,
+                        uint32_t recheck_ms = 0) {
+        if (revision != request.config_revision) return {};
+        const auto scope = request.scope();
+        const bool post = scope == SyncScope::Recording;
+        const bool supplement = scope == SyncScope::Supplement;
+        if (interrupted) {
+            if (automatic && post) pending = true;
+            if (automatic && supplement) retry_supplement = true;
+            return {};
         }
-        if (!automatic || access.denied()) return;
+        if (success) {
+            access.confirmed(proof);
+            if (proof != RemoteAccess::None && scope != SyncScope::Range) check = {};
+        } else deny(failure.kind);
+
         const bool maintenance = request.kind == RequestKind::Maintenance;
         if (maintenance && !policy.verification) {
-            if (!interrupted && revision == request.config_revision) {
-                maintained = true;
-                maintained_ms = now;
+            maintained = true;
+            maintained_ms = now;
+            return {};
+        }
+        if (!maintenance && request.action == Action::Reconcile) return {};
+
+        // An explicitly requested import keeps its own scope and can retry
+        // even with automatic history disabled. Shares retry through history.
+        auto *job = policy.job();
+        RetryPlan plan{};
+        if (!success && (job || (automatic && !maintenance && request.action == Action::Sync))) {
+            auto &attempts = job ? job->attempt : transfer.attempts;
+            plan = RetryPlan::decide(failure, attempts, policy.server_wait(revision, now), recheck_ms);
+            if (job) {
+                job->config_revision = revision;
+                job->mount = request.mount;
+                job->action = request.action;
+                job->recent = request.history.first != 0;
+                job->deferred = failure.kind == FailureKind::TlsMemory;
+                job->delay_source = plan.source;
+                job->delay(now, plan.delay_ms);
             }
-            return;
         }
-        if (!maintenance && request.action == Action::Reconcile) return;
-        const bool full = !maintenance && request.action == Action::Sync && request.scope() == SyncScope::Full;
-        const bool post = request.kind == RequestKind::PostTherapy && request.entry.file_prefix[0];
-        const bool supplement = request.scope() == SyncScope::Supplement;
-        if (interrupted) {
-            if (post) pending = true;
-            if (supplement) retry_supplement = true;
-            return;
-        }
-        if (!full && !post && !supplement) return;
-        // A terminal failure ends this pass. A new inventory change can
-        // schedule another one without spinning on the same local error.
-        if (!supplement) pending = !full || (!success && (!policy.retry || policy.retry_pending()));
-        // An unrelated command can replace a protocol retry. The source
-        // still owns its batch until a covering run has finished.
-        if (supplement && policy.supplement && request.window == policy.supplement())
-            retry_supplement = !success && policy.retry_pending();
-        else if (full && success) retry_supplement = false;
-        if (!success && !policy.retry) {
-            transfer.start(RetryPlan::decide(failure, transfer.attempts, 0), now);
-            if (supplement) retry_supplement = transfer.delay_ms != 0;
-            else pending = transfer.delay_ms != 0;
+        if (!automatic || access.denied() || maintenance || request.action != Action::Sync ||
+            scope == SyncScope::Range) return plan;
+        if (!success && !job && plan.delay_ms) transfer.start(plan, now);
+        else transfer = {};
+
+        // Full sync also recovers the post-therapy and supplement journals.
+        // Leave those intact, but do not replay them through another scope.
+        stopped = !success && failure.kind == FailureKind::Terminal && !new_inputs;
+        if (stopped) {
+            pending = retry_supplement = false;
+        } else if (supplement) {
+            if (policy.supplement && request.window == policy.supplement())
+                retry_supplement = plan.delay_ms != 0;
         } else {
-            transfer = {};
+            pending = post || plan.delay_ms || (!success && new_inputs);
+            if (!post && success) retry_supplement = false;
         }
+        return plan;
     }
 };
 

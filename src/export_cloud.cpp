@@ -14,12 +14,6 @@ SourceWindow cloud_recordings() {
             ReportOximetry::export_identity().version, OxiBle::recordings_revision()};
 }
 
-void set_import_retry(ImportState &state, uint32_t delay_ms) {
-    auto &retry = state.retry;
-    retry.pending = delay_ms != 0;
-    retry.due_ms = millis() + delay_ms;
-}
-
 bool reset_import_retry(ImportState &state, uint32_t revision) {
     auto &retry = state.retry;
     const auto mount = SdStorage::mount_revision();
@@ -37,7 +31,6 @@ bool reset_import_retry(ImportState &state, uint32_t revision) {
     retry = {};
     retry.config_revision = revision;
     retry.mount = mount;
-    set_import_retry(state);
     return changed;
 }
 
@@ -62,34 +55,13 @@ FailureKind import_failure(const char *error, RemoteAccess) {
     return FailureKind::Network;
 }
 
-void fail_import(Engine id, ImportState &state, const ImportFailure &failure) {
-    const auto &engine = *engine_adapter(id);
-    auto &retry = state.retry;
-    const auto result = engine.schedule.failure(failure.error, failure.operation, failure.cause);
-    const auto *error = result.error;
-    const auto server = engine.schedule.server_wait(retry.config_revision, millis());
-    state.backfill.deny(result.kind);
-    retry.deferred = result.kind == FailureKind::TlsMemory;
-    const auto plan = RetryPlan::decide(result, retry.attempt, server, failure.recheck_ms);
-    const auto delay = plan.delay_ms;
-    retry.delay_source = plan.source;
-
-    const auto *progress = failure.progress;
-    const char *phase = progress && progress->phase ? progress->phase : "admission";
-    if (state.diagnostics)
-        note_export_progress(state.diagnostics->progress, phase, delay ? "retry_backoff" : "failed", delay != 0);
-    engine.set_state(State::Error, error);
-    set_import_retry(state, delay);
-
+void log_import_failure(Engine id, const TransferProgress &progress, const char *day,
+                        const char *import_id, const char *request) {
     const auto cat = log_category(id);
-    const auto level = delay ? LOG_WARN : LOG_ERROR;
-    Log::logf(cat, level, "Sync %s: %s\n", retry.deferred ? "deferred" : "failed", error);
-    Log::logf(cat, level, "day=%s phase=%s import=%s\n",
-              *failure.day ? failure.day : "-", phase, *failure.import_id ? failure.import_id : "-");
-    Log::logf(cat, level, "retry=%lus source=%s attempt=%u\n",
-              (unsigned long)(delay / 1000), retry.delay_source, unsigned(retry.attempt));
-    if (*failure.request) Log::logf(cat, level, "request=%.118s\n", failure.request);
-    if (progress && progress->file[0]) Log::logf(cat, level, "file=%.121s\n", progress->file);
+    Log::logf(cat, LOG_WARN, "day=%s phase=%s import=%s\n", *day ? day : "-",
+              progress.phase ? progress.phase : "admission", *import_id ? import_id : "-");
+    if (*request) Log::logf(cat, LOG_WARN, "request=%.118s\n", request);
+    if (*progress.file) Log::logf(cat, LOG_WARN, "file=%.121s\n", progress.file);
 }
 
 void log_import_retry(Engine id, RequestKind kind, const ImportRetry &retry) {
@@ -101,7 +73,7 @@ void log_import_retry(Engine id, RequestKind kind, const ImportRetry &retry) {
 uint32_t prepare_import_retry(ImportState &state, Request &request) {
     const auto &job = state.retry;
     if (job.deferred && !aircannect::TlsMemory::admission().available) {
-        set_import_retry(state, ImportRetry::HeapCheckMs);
+        state.retry.delay(millis(), ImportRetry::HeapCheckMs);
         return ImportRetry::HeapCheckMs;
     }
     request.retry_supplement = job.supplement;

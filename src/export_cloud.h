@@ -20,7 +20,6 @@ struct TherapyDate {
 };
 
 struct ImportRetry : ExportRetry {
-    uint8_t attempt;
     bool supplement;
     SourceWindow window;
     char therapy_day[9], from_day[9], to_day[9];
@@ -160,25 +159,14 @@ struct ImportOwner : ProfileOwner<State> {
     }
 };
 
-struct ImportFailure {
-    const char *error;
-    const TransferProgress *progress = nullptr;
-    const char *day = "";
-    const char *import_id = "";
-    const char *request = "";
-    RemoteAccess operation = RemoteAccess::None;
-    FailureKind cause = FailureKind::Unclassified;
-    uint32_t recheck_ms = 0;
-};
-
 FailureKind import_failure(const char *error, RemoteAccess operation);
 bool reset_import_retry(ImportState &state, uint32_t revision);
-void fail_import(Engine id, ImportState &state, const ImportFailure &failure);
+void log_import_failure(Engine id, const TransferProgress &progress, const char *day,
+                        const char *import_id, const char *request);
 void log_import_retry(Engine id, RequestKind kind, const ImportRetry &retry);
 
 SourceWindow cloud_recordings();
 uint32_t cloud_resource_wait(const char *error);
-void set_import_retry(ImportState &state, uint32_t delay_ms = 0);
 uint32_t prepare_import_retry(ImportState &state, Request &request);
 bool stop_recording_walk(RunContext &run, uint32_t policy);
 

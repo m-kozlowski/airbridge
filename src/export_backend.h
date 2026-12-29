@@ -40,6 +40,7 @@ struct RunContext {
     bool network_only;
     RemoteAccess attempted = RemoteAccess::None, confirmed = RemoteAccess::None;
     FailureKind failure = FailureKind::Unclassified;
+    uint32_t recheck_ms = 0;
     uint32_t config_revision;
     Config::Section section;
     // Reservation expiry cannot undo cancellation already observed by I/O.
@@ -139,6 +140,11 @@ struct ProfileRuntime {
         SourceWindow observed{};
         uint32_t pending = 0, generation = 0, selection = 0, deadline = 0;
         bool sent = false, counted = false;
+
+        bool matches(uint32_t revision, const SourceWindow &window) const {
+            return selection == revision && observed == window;
+        }
+        bool expired() const { return deadline && time(nullptr) >= deadline; }
     } supplement;
     // Keep diagnostics across a scheduled retry, never the SD context.
     struct Diagnostics {

@@ -576,9 +576,8 @@ static Backlog published_backlog(const EngineAdapter &engine) {
 // Only the source interprets its window (e.g. a range of queue positions).
 static bool supplement_changed(const EngineAdapter &engine, Step inventory) {
     const auto &batch = engine.work().supplement;
-    if (engine.schedule.supplement && (batch.selection != Config::selection_revision(engine.section) ||
-        (batch.deadline && time(nullptr) >= batch.deadline) ||
-        batch.observed != engine.schedule.supplement())) return true;
+    if (engine.schedule.supplement && (batch.expired() ||
+        !batch.matches(Config::selection_revision(engine.section), engine.schedule.supplement()))) return true;
     // A paused or failed count can leave an old snapshot. Only a
     // change to the batch itself should interrupt a peer again.
     if (inventory != Step::Done || !engine.inventory_current) return false;
@@ -606,21 +605,25 @@ static bool source_ready(const EngineAdapter &engine, RequestKind kind, const Se
     return choice.verification != engine.id;
 }
 
+static void refresh_supplement(const EngineAdapter &engine) {
+    if (!engine.schedule.supplement || !engine.published.runtime()) return;
+    auto &batch = engine.work().supplement;
+    const auto revision = Config::selection_revision(engine.section);
+    const auto window = engine.schedule.supplement();
+    const bool recount = window != batch.observed || batch.expired();
+    if (!batch.matches(revision, window)) engine.work().backfill.source_changed();
+    else if (!recount) return;
+    // A new window needs its own successful count. Never attach a
+    // previous count to it if the new inventory pauses or fails.
+    batch = {};
+    batch.selection = revision;
+    batch.observed = window;
+    if (recount && !engine.inventory_current) request_target_count(engine.id, true);
+}
+
 static void refresh_supplements(InventoryPlan plan = InventoryPlan()) {
-    for (const auto &engine : engines) {
-        if (!engine.schedule.supplement || !plan.includes(engine) || !engine.published.runtime()) continue;
-        auto &batch = engine.work().supplement;
-        const auto revision = Config::selection_revision(engine.section);
-        const auto window = engine.schedule.supplement();
-        const bool changed = window != batch.observed || (batch.deadline && time(nullptr) >= batch.deadline);
-        if (batch.selection == revision && !changed) continue;
-        // A new window needs its own successful count. Never attach a
-        // previous count to it if the new inventory pauses or fails.
-        batch = {};
-        batch.selection = revision;
-        batch.observed = window;
-        if (changed && !engine.inventory_current) request_target_count(engine.id, true);
-    }
+    for (const auto &engine : engines)
+        if (plan.includes(engine)) refresh_supplement(engine);
 }
 
 static bool occupied(const EngineAdapter &engine, bool manual = false) {
@@ -1239,24 +1242,32 @@ static void publish_run_outcome(const EngineAdapter &engine, T &status, const T 
 }
 
 static void record_backfill_outcome(const Request &request, bool success, bool interrupted,
-                                    ExportFailure failure, RemoteAccess proof = RemoteAccess::None) {
+                                    ExportFailure failure, RemoteAccess proof = RemoteAccess::None,
+                                    uint32_t recheck_ms = 0) {
     const auto &engine = *engine_adapter(request.engine);
     auto &work = engine.work().backfill;
     const auto settings = engine.settings();
     if (!settings.enabled || settings.revision != request.config_revision) return;
-    work.completed(engine.schedule, request, success, interrupted, failure, millis(), proof, settings.automatic);
+    const auto plan = work.completed(engine.schedule, request, success, interrupted, failure,
+                                     millis(), proof, settings.automatic, recheck_ms);
     if (success || interrupted) return;
-    if (work.access.denied())
-        Log::logf(log_category(engine.id), LOG_WARN, "Backfill blocked: access denied\n");
-    else if ((work.pending || work.retry_supplement) && work.transfer.delay_ms)
-        Log::logf(log_category(engine.id), LOG_WARN, "Backfill retry=%lus attempt=%u\n",
-                  (unsigned long)(work.transfer.delay_ms / 1000),
-                  unsigned(work.transfer.attempts));
+    const auto category = log_category(engine.id);
+    const auto *error = failure.error;
+    Log::logf(category, plan.delay_ms ? LOG_WARN : LOG_ERROR, "Sync %s: %s\n",
+              failure.kind == FailureKind::TlsMemory ? "deferred" : "failed",
+              !strncmp(error, "local_open:", 11) ? "local_open" : error);
+    if (work.access.denied()) Log::logf(category, LOG_WARN, "Backfill blocked: access denied\n");
+    if (plan.delay_ms) {
+        const auto *job = engine.schedule.job();
+        Log::logf(category, LOG_WARN, "retry=%lus source=%s attempt=%u\n",
+                  (unsigned long)(plan.delay_ms / 1000), plan.source,
+                  unsigned(job ? job->attempt : work.transfer.attempts));
+    }
 }
 
 template <typename T>
 static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
-                            T &status, bool generic_error) {
+                            T &status) {
     const auto &request = slot.request;
     auto &context = slot.context;
     const auto category = log_category(request.engine);
@@ -1275,6 +1286,19 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
                 return RunResult::Finished;
             }
             slot.request.recordings_deferred = true;
+        }
+        // A post-therapy request can beat the first inventory. Record its
+        // actual inputs now so that counting its receipts cannot restart it.
+        auto &work = engine.work().backfill;
+        if (request.action == Action::Sync) {
+            refresh_supplement(engine);
+            if (destination_keys[size_t(engine.id)].catalog) {
+                EdfCatalog::Status catalog;
+                EdfCatalog::get_status(catalog);
+                work.observe_inputs(catalog.generation, SdStorage::files_revision(SdStorage::FileScope::Recording),
+                                    EdfCatalog::Sources::revision());
+            }
+            work.new_inputs = false;
         }
         slot.started = millis();
         Log::logf(category, LOG_INFO, "Sync started reason=%s wait=%lums\n",
@@ -1309,10 +1333,6 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     }
     const auto started = slot.started;
     auto *job = engine.schedule.job();
-    if (job && job->pending) {
-        job->mount = request.mount;
-        job->recent = request.history.first != 0;
-    }
     if (context.trace_sd)
         Log::logf(category, LOG_DEBUG, "network without SD=%llums attempt=%lums\n",
             (unsigned long long)(context.network_us / 1000), (unsigned long)(millis() - started));
@@ -1322,12 +1342,13 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
     portENTER_CRITICAL(&engine.published.owner.mux);
     result = status;
     portEXIT_CRITICAL(&engine.published.owner.mux);
-    const auto failure = success || retry ? ExportFailure{} :
+    const bool interrupted = run_interrupted(context);
+    const auto failure = success || interrupted ? ExportFailure{} :
         engine.schedule.failure(result.last_error, context.attempted, context.failure);
-    record_backfill_outcome(request, success, run_interrupted(context), failure, context.confirmed);
+    record_backfill_outcome(request, success, interrupted, failure, context.confirmed, context.recheck_ms);
     engine.publish_retry();
     const bool retry_pending = job && job->pending;
-    if (!success && !run_interrupted(context) && result.state == State::Error &&
+    if (!success && !interrupted && result.state == State::Error &&
         !(retry_pending && job->deferred))
         publish_run_outcome(engine, status, result, false);
     if (success && result.state != State::Disabled) {
@@ -1343,13 +1364,9 @@ static RunResult run_logged(TransferSlot &slot, bool (*start)(TransferSlot &),
         Log::logf(category, LOG_INFO, "Sync interrupted: %s\n",
                   Config::revision(section) != config_revision ? "configuration changed" :
                   generation_aborted(request.generation) ? "therapy started" : "storage changed");
-    } else if (!success) {
-        if (generic_error)
-            Log::logf(category, LOG_ERROR, "Sync failed: %s\n",
-                      !strncmp(result.last_error, "local_open:", 11) ? "local_open" : result.last_error);
-    } else if (result.state == State::Disabled) {
+    } else if (success && result.state == State::Disabled) {
         Log::logf(category, LOG_DEBUG, "Sync skipped: disabled\n");
-    } else {
+    } else if (success) {
         char reused[64];
         if constexpr (std::is_base_of<ImportStatus, T>::value)
             snprintf(reused, sizeof(reused), "attached=%u present=%u", result.files_attached, result.files_skipped);

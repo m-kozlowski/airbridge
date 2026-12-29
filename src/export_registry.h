@@ -17,7 +17,7 @@ namespace ExportSync::Worker {
 static Step refresh_catalog(CatalogTargets targets, CatalogPass &pass, RunContext &run);
 template <typename T>
 static RunResult run_logged(TransferSlot &, bool (*)(TransferSlot &),
-                            T &, bool generic_error = true);
+                            T &);
 
 constexpr Operation manual_sync{Action::Sync, RequestKind::Manual, Priority::Interactive};
 constexpr Operation manual_check{Action::Check, RequestKind::Manual, Priority::Interactive};
@@ -100,7 +100,7 @@ constexpr auto sleephq_destination() {
         [](RunContext &run) { return check_sleephq(profile, run); },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return start_sleephq(profile, s); },
-                              profile.state->status, false);
+                              profile.state->status);
         },
         {PostScope::Day, sleephq_failure, &sleephq_hooks<profile>, cloud_recordings}}};
 }
@@ -149,7 +149,7 @@ constexpr auto token_destination() {
         [](RunContext &run) -> ConnectionCheck * { return new (std::nothrow) CheckToken<Client>(profile, run); },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return profile.start(profile, s); },
-                              profile.state->status, false);
+                              profile.state->status);
         },
         {PostScope::Day, import_failure, &token_hooks<profile>, cloud_recordings}}};
 }

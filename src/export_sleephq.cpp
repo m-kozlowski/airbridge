@@ -112,16 +112,6 @@ void reset_sleephq_retry(const SleepHqProfile &profile, uint32_t revision) {
     }
 }
 
-static void sleephq_failed(const SleepHqProfile &profile, const char *error, const SleepHqSync::Progress &progress = {},
-                           const char *request = "", FailureKind cause = FailureKind::Unclassified) {
-    char number[11];
-    snprintf(number, sizeof(number), "%lu", (unsigned long)progress.import_id);
-    ImportFailure failure{error, &progress, progress.current_day, number, request};
-    failure.cause = cause;
-    if (oauth_request(request)) failure.operation = RemoteAccess::Account;
-    fail_import(profile.id, *profile.state, failure);
-}
-
 template<class Visit>
 static bool selected_oximetry(const std::string &account, const char *preference, const char *from,
                          const char *to, bool prefer_bin, bool count_only, Visit visit, RunContext &run,
@@ -439,8 +429,13 @@ struct SleepHqTransfer final : TransferSteps {
 
         if (!success || run_interrupted(run)) {
             if (run_interrupted(run)) engine.set_state(State::Idle);
-            else sleephq_failed(profile, error[0] ? error : "sleephq_sync_failed",
-                                progress, sync.last_request(), run.failure);
+            else {
+                if (oauth_request(sync.last_request())) run.attempted = RemoteAccess::Account;
+                engine.set_state(State::Error, error[0] ? error : "sleephq_sync_failed");
+                char number[11];
+                snprintf(number, sizeof(number), "%lu", (unsigned long)progress.import_id);
+                log_import_failure(profile.id, progress, progress.current_day, number, sync.last_request());
+            }
             run.transfer_progress = nullptr;
             return false;
         }
@@ -513,16 +508,16 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     // If therapy interrupts an active repair retry, keep its original
     // range due until finish() records an outcome.
     if (request.kind != RequestKind::Retry || request.action != Action::Repair)
-        set_import_retry(*profile.state);
+        retry.pending = false;
     char error[96] = {};
     SleepHqSync::Config config = {};
     if (!snapshot_sleephq_config(profile, config, run.config_revision, error, sizeof(error))) {
-        if (error[0]) sleephq_failed(profile, error);
+        if (error[0]) engine.set_state(State::Error, error);
         else engine.set_state(State::Disabled);
         return !error[0];
     }
     if (!aircannect::TlsMemory::status().installed) {
-        sleephq_failed(profile, "tls_allocator_install");
+        engine.set_state(State::Error, "tls_allocator_install");
         return false;
     }
 
@@ -533,7 +528,7 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
     EdfCatalog::Status catalog;
     EdfCatalog::get_status(catalog);
     if (!catalog.ready) {
-        sleephq_failed(profile, "catalog_not_ready");
+        engine.set_state(State::Error, "catalog_not_ready");
         return false;
     }
 
@@ -546,7 +541,7 @@ bool start_sleephq(const SleepHqProfile &profile, TransferSlot &slot) {
 
     slot.cursor.reset(new (std::nothrow) SleepHqTransfer(profile, slot, catalog, files_revision, config));
     if (slot.cursor) return true;
-    sleephq_failed(profile, "allocation_failed");
+    engine.set_state(State::Error, "allocation_failed");
     return false;
 }
 
