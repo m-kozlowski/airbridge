@@ -237,7 +237,7 @@ struct SleepHqTransfer final : TransferSteps {
 
     bool includes(const char *day) const {
         if (scope == SyncScope::Recording) return !strcmp(day, request.entry.therapy_day);
-        return scope == SyncScope::Full || (strcmp(day, request.from_day) >= 0 && strcmp(day, request.to_day) <= 0);
+        return !request.has_range() || (strcmp(day, request.from_day) >= 0 && strcmp(day, request.to_day) <= 0);
     }
 
     bool continue_after_date(bool ok) {
@@ -270,8 +270,7 @@ struct SleepHqTransfer final : TransferSteps {
             return Step::Next;
         }
         // Keep the selected date across yields and earlier confirmations.
-        const bool history = (scope == SyncScope::Full || scope == SyncScope::Range) &&
-            request.action == Action::Sync;
+        const bool history = scope == SyncScope::Combined && request.action == Action::Sync;
         if (phase == Phase::Catalog && !remaining) {
             while (month_index < pending.used && !pending.rows[month_index].mask) ++month_index;
             if (month_index < pending.used) {
@@ -441,7 +440,7 @@ struct SleepHqTransfer final : TransferSteps {
         }
 
         // A range repair proves only its selected days, never the global queue.
-        const Backlog completed = pending_dates || scope != SyncScope::Full ? Backlog{} :
+        const Backlog completed = pending_dates || !request.covers_history() ? Backlog{} :
             completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
         auto &account_state = *profile.state;
         if (scope != SyncScope::Recording) account_state.oximetry.replace(oximetry, request);
@@ -453,7 +452,7 @@ struct SleepHqTransfer final : TransferSteps {
         portENTER_CRITICAL(&profile.state.mux);
         status.last_sync_epoch = epoch;
         status.current_day[0] = 0;
-        if (scope != SyncScope::Range && !pending_dates) status.backlog = completed;
+        if (!request.has_range() && !pending_dates) status.backlog = completed;
         account_state.oximetry.publish(status.failed_oximetry_files, status.first_failed_oximetry_day);
         account_state.failed.publish(status.failed_days, status.first_failed_day);
         account_state.invalid.publish(status.invalid_journals, status.first_invalid_day);

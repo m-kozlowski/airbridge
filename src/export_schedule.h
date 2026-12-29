@@ -89,7 +89,8 @@ struct Operations {
 // Next commits a cursor advance. Paused repeats only the unfinished step.
 enum class Step : uint8_t { Next, Paused, Done, Failed };
 
-enum class SyncScope : uint8_t { Full, Recording, Range, Supplement };
+// The data selected for transfer is independent of the requested dates.
+enum class SyncScope : uint8_t { Combined, Recording, Supplement };
 
 // Source-defined selection. The worker compares snapshots for equality
 // and hands the original one to the transfer, even if more files arrive.
@@ -134,14 +135,16 @@ struct Request {
     History history;
 
     bool shares_turn() const { return History::shared(kind, priority, history.first != 0); }
+    bool has_range() const { return from_day[0] || to_day[0]; }
+    bool covers_history() const { return !has_range() && scope() == SyncScope::Combined; }
 
     SyncScope scope() const {
         if (recordings_deferred || kind == RequestKind::Supplement || (kind == RequestKind::Retry && retry_supplement))
             return SyncScope::Supplement;
-        if (from_day[0] || to_day[0]) return SyncScope::Range;
+        if (has_range()) return SyncScope::Combined;
         if ((kind == RequestKind::PostTherapy && !network_only) || entry.therapy_day[0] || entry.file_prefix[0])
             return SyncScope::Recording;
-        return SyncScope::Full;
+        return SyncScope::Combined;
     }
 };
 
@@ -536,7 +539,7 @@ struct IdleBackfill {
             return {};
         }
         observe_access(proof, failure);
-        if (success && proof != RemoteAccess::None && scope != SyncScope::Range) check = {};
+        if (success && proof != RemoteAccess::None && !request.has_range()) check = {};
 
         const bool maintenance = request.kind == RequestKind::Maintenance;
         if (maintenance && !policy.verification) {
@@ -564,7 +567,7 @@ struct IdleBackfill {
             }
         }
         if (!automatic || access.denied() || maintenance || request.action != Action::Sync ||
-            scope == SyncScope::Range) return plan;
+            request.has_range()) return plan;
         if (!success && !job && plan.delay_ms) transfer.start(plan, now);
         else transfer = {};
 

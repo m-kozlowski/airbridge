@@ -900,7 +900,7 @@ struct ShareTransfer final : TransferSteps {
                 return false;
             }
         }
-        const Backlog completed = verifying || request.scope() != SyncScope::Full ? Backlog{} :
+        const Backlog completed = verifying || !request.covers_history() ? Backlog{} :
             completed_backlog(request.engine, run, catalog, files_revision, waiting_sessions);
         portENTER_CRITICAL(&profile.state.mux);
         if (!verifying || status.files_uploaded) status.last_sync_epoch = epoch;

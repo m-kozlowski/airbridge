@@ -105,7 +105,7 @@ struct WarningDates : DateMasks {
 
     void replace(WarningDates &pass, const Request &request, const char *group_day = nullptr) {
         const auto scope = request.scope();
-        if (count && (scope == SyncScope::Range || scope == SyncScope::Recording || request.history.first)) {
+        if (count && (request.has_range() || scope == SyncScope::Recording || request.history.first)) {
             const char *one = scope == SyncScope::Recording ?
                 (group_day ? group_day : request.entry.therapy_day) : nullptr;
             const auto from = request.history.first ? request.history.first : strtoul(one ? one : request.from_day, nullptr, 10);
