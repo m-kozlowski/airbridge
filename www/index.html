@@ -267,6 +267,7 @@ input::file-selector-button{font:inherit}
 .report-plots canvas:focus{outline:none}
 .report-plots canvas:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
 .report-chart-surface{position:relative}
+.report-chart-surface canvas[data-report-deferred]{opacity:0}
 .report-plot-overlay{position:absolute;inset:18px 8px 0 44px;overflow:hidden;pointer-events:none;--axis-height:22px}
 .report-plot-cursor{position:absolute;inset:0}
 .report-plot-cursor::before{content:"";position:absolute;left:var(--cursor-x);top:0;bottom:var(--axis-height);border-left:1px dashed var(--cursor);transform:translateX(-.5px)}
@@ -3029,7 +3030,8 @@ function saveReportChartPrefs() {
 let reportDisplayedSource = null;
 const reportPlot = {summary:null, selection:null, full:null, view:null, direction:0, fullSeries:null, series:null,
   history:null, historyMetric:null, historyPending:false, periodTrend:{},
-  pending:null, flight:null, serial:0, cursor:null, pin:null, frame:null, redraw:false, rows:[], resizeObserver:null,
+  pending:null, flight:null, serial:0, cursor:null, pin:null, frame:null, redraw:false, rows:[],
+  resizeObserver:null, revealObserver:null,
   axes:null, hiddenSessions:new Set(), nightOxiExceptions:new Set(), subsetOxiExceptions:new Set(), excluded:'', pointers:new Map(), gesture:null,
   subset:false, ...readReportChartPrefs(), availableChannels:[]};
 
@@ -4890,6 +4892,14 @@ function toggleReportSession(id, selectAll) {
   scheduleReportDraw(true);
 }
 
+function stopReportDrawing() {
+  reportPlot.resizeObserver?.disconnect(); reportPlot.resizeObserver = null;
+  reportPlot.revealObserver?.disconnect(); reportPlot.revealObserver = null;
+  if (reportPlot.frame !== null) cancelAnimationFrame(reportPlot.frame);
+  reportPlot.frame = null;
+  reportPlot.redraw = false;
+}
+
 function clearReportPlots() {
   reportPlot.selectionHistory=null;
   reportPlot.statsRead?.abort(); reportPlot.selectedStats = null;
@@ -4901,7 +4911,7 @@ function clearReportPlots() {
   reportOxiNotice('');
   document.getElementById('reportChartRetry').hidden = true;
   reportPlot.oxi = null;
-  reportPlot.resizeObserver?.disconnect(); reportPlot.resizeObserver = null;
+  stopReportDrawing();
   reportPlot.prefetch?.abort();
   cancelReportSeries();
   reportPlot.serial++;
@@ -4927,7 +4937,7 @@ function clearReportPlots() {
 }
 
 function suspendReport() {
-  reportPlot.resizeObserver?.disconnect(); reportPlot.resizeObserver = null;
+  stopReportDrawing();
   reportGeneration++;
   if (reportController) reportController.abort();
   reportPlot.pending = null;
@@ -5109,6 +5119,7 @@ function presentReportChannels(data) {
     }
     if (reportPlot.availableChannels.map(c => c.id).join('|') !== channels.map(channel => channel.id).join('|')) {
       reportPlot.availableChannels = channels.map(({id,label,unit}) => ({id,label,unit}));
+      reportPlot.revealObserver?.disconnect();
       plots.replaceChildren(); reportPlot.rows = [];
       const groups = [];
       for (const channel of channels) {
@@ -5414,7 +5425,6 @@ function prepareReportCanvas(canvas) {
   const W = Math.max(100, canvas.getBoundingClientRect().width);
   const H = Number(canvas.dataset.reportHeight ||= canvas.getAttribute('height') || canvas.height);
   const dpr = window.devicePixelRatio || 1;
-  canvas.style.height = H + 'px';
   if (canvas.width !== Math.round(W*dpr)) canvas.width = Math.round(W*dpr);
   if (canvas.height !== Math.round(H*dpr)) canvas.height = Math.round(H*dpr);
   const ctx = canvas.getContext('2d');
@@ -5635,20 +5645,41 @@ function drawReportPlots() {
   document.getElementById('reportPanLeft').disabled = !(view && reportPlot.full && view[0]>reportPlot.full[0]);
   document.getElementById('reportPanRight').disabled = !(view && reportPlot.full && view[1]<reportPlot.full[1]);
   reportPlot.axes = reportAxes((data?.channels || []).filter(reportTrackVisible),view);
-  if (!reportPlot.hiddenCharts.has('Events') && !reportPlot.folded.has('Events'))
-    drawEdfChart(document.getElementById('reportEventStrip'),null,data,chartPalette.cyan);
+  drawReportCanvases(data);
+  drawReportInteraction(data);
+}
+
+function drawReportCanvases(data, deferredOnly = false) {
+  const observer = reportPlot.revealObserver;
+  const ready = canvas => {
+    if (deferredOnly && !canvas.dataset.reportDeferred) return false;
+    if (observer) {
+      const rect = canvas.getBoundingClientRect();
+      if (!rect.width || !rect.height || rect.top > window.innerHeight || rect.bottom < 0) {
+        if (!canvas.dataset.reportDeferred) canvas.dataset.reportDeferred = '1';
+        observer.observe(canvas);
+        return false;
+      }
+    }
+    if (canvas.dataset.reportDeferred) {
+      observer?.unobserve(canvas);
+      delete canvas.dataset.reportDeferred;
+    }
+    return true;
+  };
+  const strip = document.getElementById('reportEventStrip');
+  if (!reportPlot.hiddenCharts.has('Events') && !reportPlot.folded.has('Events') && ready(strip))
+    drawEdfChart(strip,null,data,chartPalette.cyan);
   reportPlot.rows.forEach(row => {
     const members = row.channels || [{id:row.channel,title:row.title,value:row.value}];
     const shown = members.filter(member => !reportPlot.hiddenChannels.has(member.id));
     if (row.card) row.card.hidden = reportPlot.hiddenCharts.has(row.key);
     for (const member of members) if (member.title) member.title.hidden = !shown.includes(member);
-    if (row.card?.hidden || row.canvas.parentElement?.hidden) return;
+    if (row.card?.hidden || row.canvas.parentElement?.hidden || !ready(row.canvas)) return;
     if (!shown.length) {row.canvas.getContext('2d').clearRect(0,0,row.canvas.width,row.canvas.height);return;}
     const channels = shown.map(member => data?.channels?.find(c => c.id === member.id) || {id:member.id});
     drawEdfChart(row.canvas,channels,data,reportChannelColor(shown[0].id));
-
   });
-  drawReportInteraction(data);
 }
 
 function drawReportInteraction(data = reportPlotData()) {
@@ -5702,14 +5733,23 @@ function reportPointerX(canvas, clientX) {
 
 function bindReportPlot(canvas) {
   if (!reportPlot.resizeObserver && typeof ResizeObserver === 'function') {
-    reportPlot.resizeObserver = new ResizeObserver(entries => {
-      if (reportPlot.view && entries.some(entry => entry.contentRect.width > 0 && entry.contentRect.height > 0)) scheduleReportDraw();
+    const resize = reportPlot.resizeObserver = new ResizeObserver(entries => {
+      if (resize === reportPlot.resizeObserver && reportPlot.view &&
+          entries.some(entry => entry.contentRect.width > 0 && entry.contentRect.height > 0)) scheduleReportDraw();
     });
-    reportPlot.resizeObserver.observe(document.getElementById('reportChartStack'));
-    reportPlot.resizeObserver.observe(document.getElementById('reportEventCard'));
+    resize.observe(document.getElementById('reportChartStack'));
+    resize.observe(document.getElementById('reportEventCard'));
+  }
+  if (!reportPlot.revealObserver && typeof IntersectionObserver === 'function') {
+    reportPlot.revealObserver = new IntersectionObserver((entries, observer) => {
+      if (observer === reportPlot.revealObserver && reportPlot.view && !reportPlot.redraw &&
+          entries.some(entry => entry.isIntersecting)) drawReportCanvases(reportPlotData(),true);
+    });
   }
   if (canvas.dataset.reportBound) return;
   canvas.dataset.reportBound = '1';
+  // Keep the layout stable even before a chart gets its first bitmap.
+  canvas.style.height = canvas.height + 'px';
   const surface = document.createElement('div'); surface.className = 'report-chart-surface';
   canvas.replaceWith(surface); surface.append(canvas);
   const overlay = document.createElement('div'); overlay.className = 'report-plot-overlay';
