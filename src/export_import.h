@@ -20,7 +20,6 @@ struct TokenState : ImportState {
 struct TokenOwner : ImportOwner<TokenState> {
     // The test, sync and recovery requests all use the same API key.
     uint32_t last_call_ms = 0, debt_ms = 0;
-    uint32_t request_wait(uint32_t now);
 };
 
 struct TokenProfile {
@@ -32,7 +31,12 @@ struct TokenProfile {
     String AirBridgeConfig::*key, AirBridgeConfig::*source;
     bool AirBridgeConfig::*prefer_bin;
     bool (*start)(const TokenProfile &, TransferSlot &);
+    struct RequestLimit {
+        uint32_t burst, interval_ms;
+    } requests;
     bool bundled = false;
+
+    uint32_t request_wait(uint32_t now) const;
 
     bool include_root(unsigned i) const { return !bundled || i != RecordingFiles::IdentificationCrc; }
     bool day(const EdfCatalog::Entry &entry, char (&date)[9]) const;

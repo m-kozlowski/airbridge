@@ -66,25 +66,28 @@ void TokenState::premium(uint32_t selection, bool required) {
     publish_change();
 }
 
-uint32_t TokenOwner::request_wait(uint32_t now) {
-    // At most 120 requests in a burst, then 4800 per hour.
-    constexpr uint32_t interval = 750, burst = 120 * interval;
-    debt_ms -= std::min(debt_ms, uint32_t(now - last_call_ms));
-    last_call_ms = now;
-    if (debt_ms >= burst) return debt_ms - burst + 1;
-    debt_ms += interval;
+uint32_t TokenProfile::request_wait(uint32_t now) const {
+    if (!requests.burst) return 0;
+    auto &debt = state.debt_ms;
+    debt -= std::min(debt, uint32_t(now - state.last_call_ms));
+    state.last_call_ms = now;
+
+    // Reserve room for a whole request, including the first after a burst.
+    const auto available = (requests.burst - 1) * requests.interval_ms;
+    if (debt > available) return debt - available;
+    debt += requests.interval_ms;
     return 0;
 }
 
 Step TokenCheck::check(aircannect::CloudImportClient &client) {
     Key key;
     auto *failure = snapshot_key(profile, key, run.config_revision);
-    if (!failure && !profile.bundled && profile.state.request_wait(millis())) failure = "rate_limited";
     if (!failure && !aircannect::TlsMemory::status().installed) failure = "tls_allocator_install";
     if (failure) {
         copy_text(error, sizeof(error), failure);
         return Step::Failed;
     }
+    if ((wait_ms = profile.request_wait(millis()))) return Step::Paused;
     aircannect::ExportAccount account;
     if (!client.check_account(key, account, &run.operation)) {
         record_backoff(profile, client, run.config_revision);
@@ -1143,7 +1146,7 @@ Step TokenTransfer::advance() {
     }
     if (work == Work::Account || work == Work::Missing || work == Work::Create ||
         work == Work::Status || work == Work::Process || (work == Work::Upload && !api().upload_active())) {
-        if (!profile.bundled && (wait_ms = profile.state.request_wait(millis()))) {
+        if ((wait_ms = profile.request_wait(millis()))) {
             throttled = true;
             return Step::Paused;
         }

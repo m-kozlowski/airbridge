@@ -508,11 +508,14 @@ static bool run_check(TransferSlot &slot) {
         run.network_generation = TaskCoordination::conditions().network_generation;
         run.config_revision = request.config_revision;
         run.section = engine.section;
-        // Waiting behind a protected transfer spends no connection timeout.
-        run.operation.started_ms = millis();
         run.operation.timeout_ms = OPERATION_IDLE_TIMEOUT_MS;
         run.operation.should_abort = run_aborted;
         run.operation.ctx = &run;
+    }
+    // Waiting for a request credit or another transfer precedes the connection.
+    if (!slot.cursor || slot.cursor->deferred()) {
+        run.operation.started_ms = millis();
+        if (slot.cursor) slot.cursor->wait_ms = 0;
     }
     const auto inputs = TaskCoordination::conditions();
     const auto stop = run.operation.stop_reason(millis());
@@ -530,7 +533,7 @@ static bool run_check(TransferSlot &slot) {
         else {
             auto &check = static_cast<ConnectionCheck &>(*slot.cursor);
             const auto result = check.step();
-            if (result == Step::Next) return false;
+            if (result == Step::Next || result == Step::Paused) return false;
             success = result == Step::Done;
             copy_text(error, sizeof(error), check.error);
         }
@@ -1998,6 +2001,8 @@ struct Dispatcher {
             (!slot.cursor || !slot.cursor->durable_state_pending())) return discard(slot);
         const bool deferred = slot.cursor->deferred();
         slot.paused_at = millis();
+        // A deferred connection check has no open transfer or progress record.
+        if (slot.request.action == Action::Check) return release();
         run.storage_yielded = !deferred;
         const bool saved = current(slot) && slot.cursor->pause(deferred || wait);
         if (!saved) return discard(slot);
@@ -2121,7 +2126,8 @@ struct Dispatcher {
             if (run_check(slot)) {
                 transfers[size_t(running)].reset();
                 release();
-            } else if (slot.context.off_card) wait_for_work(10);
+            } else if (slot.cursor->deferred()) park(slot);
+            else if (slot.context.off_card) wait_for_work(10);
             return;
         }
         auto &run = slot.context;

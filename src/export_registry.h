@@ -153,14 +153,14 @@ inline constexpr TokenProfile aerivue_profile{
     Engine::Aerivue, Config::Section::Aerivue, aerivue,
     &AirBridgeConfig::aerivue_enabled, &AirBridgeConfig::aerivue_auto_after_therapy,
     &AirBridgeConfig::aerivue_key, &AirBridgeConfig::aerivue_oximetry_source,
-    &AirBridgeConfig::aerivue_prefer_bin, start_aerivue};
+    &AirBridgeConfig::aerivue_prefer_bin, start_aerivue, {120, 750}};
 
 inline TokenOwner breathing_room{};
 inline constexpr TokenProfile breathing_room_profile{
     Engine::BreathingRoom, Config::Section::BreathingRoom, breathing_room,
     &AirBridgeConfig::breathingroom_enabled, &AirBridgeConfig::breathingroom_auto_after_therapy,
     &AirBridgeConfig::breathingroom_token, &AirBridgeConfig::breathingroom_oximetry_source,
-    &AirBridgeConfig::breathingroom_prefer_bin, start_breathing_room, true};
+    &AirBridgeConfig::breathingroom_prefer_bin, start_breathing_room, {}, true};
 
 constexpr Registry registry{
     share_destination<smb_profile>(),
