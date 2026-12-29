@@ -80,6 +80,13 @@ StorageBrowser::StartResult open_artifact(const char *day, const char *digest,
     bool document, StorageBrowser::Request &ranges, StorageBrowser::Ready ready,
     std::weak_ptr<StorageBrowser::Transfer> &active);
 
+#if AB_STORAGE_HAS_SDCARD
+// A zero size starts a stream. The last sample count is released only after
+// the worker has checked the source revisions. Ready can also run inline.
+bool open_window(const Request &request, StorageBrowser::Ready ready,
+    std::weak_ptr<StorageBrowser::Transfer> &active, const char **error);
+#endif
+
 // Two work jobs, plus one Days slot when background work fills admission.
 // Identical active requests coalesce without waiting for the work mutex.
 // Completed Reindex requests never coalesce; other result reuse is bounded

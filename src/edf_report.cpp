@@ -97,11 +97,14 @@ Result::Result(Result &&other) noexcept
 #include <array>
 #include <cstdarg>
 #include <cstdio>
+#include <mutex>
 #include <new>
 
 namespace EdfReport {
+namespace { struct WindowReader; }
 enum class Delivery { CompletionOnly, Http };
-static bool submit_job(const Request &request, uint32_t &id, Delivery delivery, const char **error = nullptr);
+static bool submit_job(const Request &request, uint32_t &id, Delivery delivery, const char **error = nullptr,
+                       const std::shared_ptr<WindowReader> &reader = {});
 
 namespace {
 constexpr uint32_t STATS_CACHE_VERSION = 9;
@@ -413,6 +416,70 @@ struct Payload : aircannect::LargeTextBuffer {
     }
 };
 
+// The worker lends complete records to HTTP, then moves the same allocation
+// into the usual retained result. No socket or mutex stays in the cache.
+struct WindowOutput : ReportWork {
+    Payload bytes;
+    std::mutex growth;
+    std::atomic<size_t> visible{0};
+};
+
+struct WindowReader : StorageBrowser::Transfer {
+    StorageBrowser::Ready ready;
+    std::shared_ptr<WindowOutput> output;
+    Result result;
+    std::atomic<int> code{0};
+    std::atomic<bool> cancelled{false};
+    size_t position = 0;
+
+    explicit WindowReader(StorageBrowser::Ready callback) : ready(std::move(callback)) {}
+    void cancel() override;
+    bool failed() const override { return cancelled || code >= 400; }
+    bool finished() const override { return code == 200 && position == result.length(); }
+
+    size_t read(uint8_t *out, size_t capacity) override {
+        // The worker can relocate bytes on append. AsyncTCP must never
+        // block on the allocator. Arm before rechecking to avoid lost wakes.
+        auto signal = reader_.lock();
+        for (unsigned attempt = 0; attempt < 2; ++attempt) {
+            if (failed()) return 0;
+            if (code == 200) {
+                const size_t count = result.read(position, reinterpret_cast<char *>(out), capacity);
+                position += count;
+                return count;
+            }
+            if (position < output->visible) {
+                std::unique_lock<std::mutex> lock(output->growth, std::try_to_lock);
+                if (lock && position < output->visible) {
+                    const size_t count = std::min(capacity, output->visible.load() - position);
+                    memcpy(out, output->bytes.c_str() + position, count);
+                    position += count;
+                    return count;
+                }
+            }
+            if (!signal || attempt) break;
+            signal->arm();
+        }
+        return 0;
+    }
+
+    static void send(const std::shared_ptr<WindowReader> &reader, const std::shared_ptr<WindowOutput> &data,
+                     uint32_t id = 0, const char *error = nullptr) {
+        if (!reader) return;
+        if (id) reader->code = poll(id, reader->result);
+        if (reader->cancelled) return;
+        if (reader->ready) {
+            auto start = std::exchange(reader->ready, {});
+            if (reader->failed()) {
+                start(reader->code, reader->code == 409 ? "report_inputs_changed" : error, nullptr, 0);
+                return;
+            }
+            reader->output = data;
+            start(200, nullptr, reader, id ? reader->result.length() : 0);
+        } else if (auto signal = reader->reader_.lock()) signal->notify();
+    }
+};
+
 enum class JobState : uint8_t { Free, Queued, Running, Complete };
 using OximetryInputs = std::array<uint32_t, 2>;
 
@@ -486,6 +553,8 @@ struct Job {
     std::unique_ptr<HistoryWork> history;
     std::unique_ptr<PrepareWork> preparation;
     std::unique_ptr<WindowWork> window;
+    std::shared_ptr<WindowOutput> output;
+    std::array<std::shared_ptr<WindowReader>, SLOT_COUNT> streams;
 
     bool pinned() const { return readers || gc_pin; }
 };
@@ -610,6 +679,11 @@ struct JobPool {
     Job *end() { return data + count; }
 } jobs;
 SemaphoreHandle_t mutex = nullptr, wake = nullptr;
+
+void WindowReader::cancel() {
+    if (!cancelled.exchange(true) && !code && wake) xSemaphoreGive(wake);
+}
+
 std::atomic<bool> retry_requested{false};
 TaskHandle_t worker_task = nullptr;
 portMUX_TYPE status_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -976,6 +1050,20 @@ bool reusable(const Job &job) {
         !job.pinned() && (job.cancelled || uint32_t(millis() - job.completed_ms) >=
             (job.code == 200 && !job.issue ? RETAIN_MS : DELIVERY_MS)));
 }
+
+// A joined GET has an independent cursor. Stop only when every consumer
+// was a stream and all of them disconnected. Admission uses the same lock.
+bool abandoned_window(Job &job) {
+    if (job.request.action != Action::Window) return false;
+    portENTER_CRITICAL(&status_mux);
+    unsigned gone = 0;
+    for (auto &reader : job.streams) if (reader && reader->cancelled) ++gone;
+    const bool abandoned = gone && gone == job.consumers;
+    if (abandoned) __atomic_store_n(&job.cancelled, true, __ATOMIC_RELEASE);
+    portEXIT_CRITICAL(&status_mux);
+    return abandoned;
+}
+
 bool reset_job(Job &job) {
     const size_t slot = &job - jobs.data;
     portENTER_CRITICAL(&status_mux);
@@ -1034,6 +1122,13 @@ void complete_job(Job &job, uint32_t generation) {
     publish_demand_locked();
     ++status.revision;
     portEXIT_CRITICAL(&status_mux);
+    if (job.request.action == Action::Window) {
+        for (auto &reader : job.streams) {
+            WindowReader::send(reader, nullptr, job.id, job.error);
+            reader.reset();
+        }
+        job.output.reset();
+    }
     TaskCoordination::changed(TaskCoordination::Change::Reports);
 }
 
@@ -3612,7 +3707,8 @@ void update_demand(bool foreground = false) {
     portEXIT_CRITICAL(&status_mux);
 }
 
-bool join_active(const Request &request, uint32_t &id, bool &full, Delivery delivery) {
+bool join_active(const Request &request, uint32_t &id, bool &full, Delivery delivery,
+                 const std::shared_ptr<WindowReader> &reader) {
     uint32_t accepted = 0;
     bool promote = false;
     full = false;
@@ -3625,6 +3721,11 @@ bool join_active(const Request &request, uint32_t &id, bool &full, Delivery deli
             job.cancelled || !(job.request == request)) continue;
         if (delivery == Delivery::Http) {
             if (job.consumers == UINT16_MAX) { full = true; break; }
+            if (reader) {
+                auto slot = std::find(job.streams.begin(), job.streams.end(), nullptr);
+                if (slot == job.streams.end()) { full = true; break; }
+                *slot = reader;
+            }
             ++job.consumers;
         }
         job.shared = true;
@@ -4596,6 +4697,7 @@ void error_body(Job &job, int code, const char *error) {
 }
 
 struct WindowWork : ReportWork {
+    static constexpr uint32_t SampleLimit = 32768;
     Input input;
     size_t session = 0;
     uint16_t pressure_session = UINT16_MAX;
@@ -4608,7 +4710,7 @@ struct WindowWork : ReportWork {
 
     WindowWork(const SdStorage::Session &session, Job &job) : input(session, job) {}
 
-    bool write_block(Payload &out, const ReportEdf::RecordSamples &data, uint16_t ordinal,
+    bool write_block(WindowOutput &out, const ReportEdf::RecordSamples &data, uint16_t ordinal,
                      uint8_t id, uint32_t slot, uint8_t count) {
         uint8_t block[8 + 16 + 32] = {};
         SdStorage::put_le16(block, ordinal);
@@ -4661,31 +4763,44 @@ struct WindowWork : ReportWork {
         flush();
         const bool compressed = used < raw_bytes;
         block[2] = compressed ? id | 0x80 : id;
-        return out.write(block, header + (count + 7) / 8) &&
-            out.write(compressed ? encoded : data.data + slot * 2, compressed ? used : raw_bytes);
+        std::lock_guard<std::mutex> lock(out.growth);
+        return out.bytes.write(block, header + (count + 7) / 8) &&
+            out.bytes.write(compressed ? encoded : data.data + slot * 2, compressed ? used : raw_bytes);
     }
 
     bool write_samples(Job &job, const ReportEdf::RecordSamples &data, uint16_t ordinal,
                        uint8_t id, uint32_t first, uint32_t end) {
-        if (end - first > 32768 - samples) {
+        if (end - first > SampleLimit - samples) {
             error_body(job, 413, "window_too_large");
             return false;
         }
         samples += end - first;
         for (uint32_t slot = first; slot < end;) {
             const uint8_t count = std::min<uint32_t>(end - slot, UINT8_MAX);
-            if (!write_block(job.body, data, ordinal, id, slot, count)) return false;
+            if (!write_block(*job.output, data, ordinal, id, slot, count)) return false;
             slot += count;
         }
         return true;
+    }
+
+    void publish_record(Job &job) {
+        if (!samples) return;
+        // A joined reader starts at byte zero, including any earlier records.
+        portENTER_CRITICAL(&status_mux);
+        auto readers = job.streams;
+        portEXIT_CRITICAL(&status_mux);
+        if (!readers[0]) return;
+
+        auto &out = *job.output;
+        if (out.visible && out.bytes.length() - out.visible < 4096) return;
+        out.visible = out.bytes.length();
+        for (auto &reader : readers) WindowReader::send(reader, job.output);
     }
 };
 
 bool window_binary(const SdStorage::Session &session, Job &job) {
     const auto &request = job.request;
     if (!job.window) {
-        job.window.reset(new (std::nothrow) WindowWork(session, job));
-        if (!job.window) return note_issue(job, "window_alloc");
         uint8_t header[46] = {}, key[32];
         if (!dataset(session) || !sample_key(request.day, key))
             return note_issue(job, "publication_key");
@@ -4693,23 +4808,41 @@ bool window_binary(const SdStorage::Session &session, Job &job) {
         SdStorage::put_le16(header + 8, request.day);
         SdStorage::put_le32(header + 10, request.channels);
         memcpy(header + 14, key, sizeof(key));
-        if (!job.body.write(header, sizeof(header))) return false;
+        job.output.reset(new (std::nothrow) WindowOutput);
+        if (!job.output) return note_issue(job, "window_alloc");
+        if (!job.output->bytes.write(header, sizeof(header))) return false;
+        job.window.reset(new (std::nothrow) WindowWork(session, job));
+        if (!job.window) return note_issue(job, "window_alloc");
     }
     auto &work = *job.window;
     auto &input = work.input;
     auto range = sessions_between(request.day, request.day);
+    // Pressure shares Flow's sample axis, even when requested on its own.
+    const bool paired_pressure = request.channels & (1u << BRP_PRESSURE);
+    std::array<uint16_t, 3> masks{};
+    masks[0] = (request.channels & 1u) || paired_pressure;
+    for (size_t c = 1; c <= CHANNEL_COUNT; ++c)
+        masks[CHANNELS[c - 1].file] |= request.channels & (1u << c);
+    const auto selected = [&](const IndexedSession &entry, size_t kind) {
+        return masks[kind] && (entry.key.present & (1u << kind)) && !entry.samples[kind].outside(request);
+    };
+    // Overlapping recordings can require a 413 so the browser can split
+    // the range. Find the last possible input using only the in-memory index.
+    size_t last = range.size() * masks.size();
+    while (last) {
+        const auto ordinal = range.first[(last - 1) / masks.size()];
+        if (selected(index[ordinal], (last - 1) % masks.size())) break;
+        --last;
+    }
+
     for (; work.session < range.size(); ++work.session, work.kind = 0) {
         const auto ordinal = range.first[work.session];
         const auto &entry = index[ordinal];
         for (; work.kind < entry.samples.size(); ++work.kind, work.started = false) {
-            if (!(entry.key.present & (1u << work.kind)) || entry.samples[work.kind].outside(request)) continue;
-            uint16_t mask = 0;
-            for (size_t c = 0; c <= CHANNEL_COUNT; ++c)
-                if ((!c ? 0 : CHANNELS[c - 1].file) == work.kind) mask |= (1u << c);
-            // record_samples exposes Press.40ms alongside Flow on the same axis.
-            const bool pressure = work.kind == 0 && (request.channels & (1u << BRP_PRESSURE));
-            mask &= request.channels | (pressure ? 1u : 0u);
-            if (!mask) continue;
+            if (!selected(entry, work.kind)) continue;
+            const auto mask = masks[work.kind];
+            const bool pressure = !work.kind && paired_pressure;
+            const bool final_input = work.session * masks.size() + work.kind + 1 == last;
             if (!input.open(session, entry, work.kind)) return false;
             const auto &h = *input.header;
             const uint64_t origin = h.start_seconds * 1000ull;
@@ -4730,7 +4863,7 @@ bool window_binary(const SdStorage::Session &session, Job &job) {
                 signals[c] = (mask & (1u << c)) ? ReportEdf::find_signal(h, c ? CHANNELS[c-1].signal : "Flow.40ms") : -1;
             const uint32_t stop = (to + us - 1) / us;
             for (; work.record < stop; ++work.record) {
-                if (!input.load_record(work.record)) return false;
+                if (abandoned_window(job) || !input.load_record(work.record)) return false;
                 const uint64_t begin = uint64_t(work.record) * us;
                 for (size_t c = 0; c <= CHANNEL_COUNT; ++c) {
                     if (signals[c] < 0) continue;
@@ -4749,13 +4882,14 @@ bool window_binary(const SdStorage::Session &session, Job &job) {
                         if (!work.write_samples(job, paired, ordinal, BRP_PRESSURE, first, end)) return false;
                     }
                 }
+                // Every remaining sample occupies at least one EDF word.
+                const auto remaining = uint64_t(stop - work.record - 1) * (h.record_bytes / 2);
+                if (final_input && remaining <= WindowWork::SampleLimit - work.samples) work.publish_record(job);
             }
             input.file.close();
         }
     }
-    uint8_t total[4];
-    SdStorage::put_le32(total, work.samples);
-    return job.body.write(total, sizeof(total)) && job.body.good();
+    return job.output->bytes.good();
 }
 Job::~Job() = default;
 
@@ -6343,7 +6477,8 @@ bool work_turn() {
     Job *foreground = nullptr, *days = nullptr, *backfill = nullptr, *early_job = nullptr, *early_history = nullptr;
     xSemaphoreTake(mutex, portMAX_DELAY);
     for (auto &candidate : jobs) {
-        if (candidate.state != JobState::Free && reusable(candidate)) reset_job(candidate);
+        if (candidate.state == JobState::Queued && abandoned_window(candidate)) reset_job(candidate);
+        else if (candidate.state != JobState::Free && reusable(candidate)) reset_job(candidate);
         else if (!before && space_cleanup.pending && candidate.state == JobState::Queued) {
             // Their scratch can be collected only after releasing resume state.
             candidate.build.reset();
@@ -6679,6 +6814,8 @@ bool work_turn() {
     unlock_jobs();
     bool success = false;
     if (__atomic_load_n(&job->cancelled, __ATOMIC_ACQUIRE)) error_body(*job, 410, "cancelled");
+    else if (job->output && job->output->visible && !job->window)
+        error_body(*job, 409, "report_inputs_changed");
     else if (job->request.revision && job->request.revision != job->data_revision)
         error_body(*job, 409, "stale_revision");
     else {
@@ -6783,9 +6920,11 @@ bool work_turn() {
     }
     finish_backfill_turn(success);
     xSemaphoreTake(mutex, portMAX_DELAY);
-    if (job->cancelled) error_body(*job, 410, "cancelled");
+    if (job->cancelled || abandoned_window(*job)) error_body(*job, 410, "cancelled");
+    else if (job->output && job->output->visible && (changed || interrupted))
+        error_body(*job, 409, "report_inputs_changed");
     else if (interrupted || changed || yielded) {
-        if (lost_scope) clear_assembly(*job);
+        if (lost_scope || (changed && job->window)) clear_assembly(*job);
         if (!job->preparation && !job->summary && !job->history && !job->window) {
             job->body.~Payload();
             new (&job->body) Payload;
@@ -6801,6 +6940,16 @@ bool work_turn() {
         return yielded;
     } else if (!success && !job->code) error_body(*job, 503, job->issue && !strcmp(job->issue, "recording_headroom") ?
         "recording_headroom" : "report_build_failed");
+    if (job->code == 200 && job->window) {
+        {
+            std::lock_guard<std::mutex> lock(job->output->growth);
+            job->output->visible = 0;
+            job->body.swap(job->output->bytes);
+        }
+        uint8_t total[4];
+        SdStorage::put_le32(total, job->window->samples);
+        if (!job->body.write(total, sizeof(total))) error_body(*job, 503, "report_build_failed");
+    }
     if (success && !job->cancelled) report_progress(*job, {UINT64_MAX, 0}, false);
     job->build.reset();
     clear_assembly(*job);
@@ -7029,7 +7178,18 @@ bool submit(const Request &request, uint32_t &id, const char **error) {
     return submit_job(request, id, Delivery::Http, error);
 }
 
-static bool submit_job(const Request &request, uint32_t &id, Delivery delivery, const char **error) {
+bool open_window(const Request &request, StorageBrowser::Ready ready,
+                 std::weak_ptr<StorageBrowser::Transfer> &active, const char **error) {
+    if (request.action != Action::Window || !ready) return false;
+    auto reader = std::shared_ptr<WindowReader>(new (std::nothrow) WindowReader(std::move(ready)));
+    if (!reader) { if (error) *error = "report_allocation_failed"; return false; }
+    active = reader;
+    uint32_t id;
+    return submit_job(request, id, Delivery::Http, error, reader);
+}
+
+static bool submit_job(const Request &request, uint32_t &id, Delivery delivery, const char **error,
+                       const std::shared_ptr<WindowReader> &reader) {
     auto reject = [&](const char *reason) { if (error) *error = reason; return false; };
     if (!valid(request)) return reject("request_invalid");
     Status publication;
@@ -7047,7 +7207,7 @@ static bool submit_job(const Request &request, uint32_t &id, Delivery delivery, 
     }
     const bool locked = mutex && xSemaphoreTake(mutex, 0) == pdTRUE;
     bool full = false;
-    if (join_active(request, id, full, delivery)) {
+    if (join_active(request, id, full, delivery, reader)) {
         if (locked) unlock_jobs();
         return true;
     }
@@ -7084,6 +7244,7 @@ static bool submit_job(const Request &request, uint32_t &id, Delivery delivery, 
             }
             id = job.id;
             unlock_jobs();
+            WindowReader::send(reader, nullptr, id);
             if (delivery == Delivery::CompletionOnly) return true;
             update_demand(true);
             portENTER_CRITICAL(&status_mux);
@@ -7129,6 +7290,7 @@ static bool submit_job(const Request &request, uint32_t &id, Delivery delivery, 
     if (!reset_job(*slot)) { unlock_jobs(); return reject("busy"); }
     slot->request = request;
     slot->consumers = delivery == Delivery::Http;
+    slot->streams[0] = reader;
     slot->id = next_id++;
     if (!next_id) next_id = 1;
     slot->state = JobState::Queued;
@@ -7214,7 +7376,7 @@ void cancel(uint32_t id) {
     for (auto &job : jobs) {
         if (job.id != id) continue;
         portENTER_CRITICAL(&status_mux);
-        const bool sole = !job.shared && !job.pinned();
+        const bool sole = !job.shared && !job.pinned() && !job.streams[0];
         if (sole) __atomic_store_n(&job.cancelled, true, __ATOMIC_RELEASE);
         portEXIT_CRITICAL(&status_mux);
         if (!sole) break;

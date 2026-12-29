@@ -1185,6 +1185,21 @@ static void sendReportResult(AsyncWebServerRequest *request, SleepReport::Source
     }
 }
 
+static int reportAdmissionCode(const char *error) {
+    return error && (!strcmp(error, "stale_revision") || !strcmp(error, "not_idle")) ? 409 : 503;
+}
+
+static String reportErrorBody(const char *error) {
+    String body = "{";
+    jsonAddString(body, "error", error ? error : "report_busy", false);
+    body += '}';
+    return body;
+}
+
+#if AB_STORAGE_HAS_SDCARD
+static void handleReportWindow(AsyncWebServerRequest *request, const EdfReport::Request &local);
+#endif
+
 static void handleReport(AsyncWebServerRequest *request) {
     if (!checkAuth(request)) return;
     auto invalid = [&]() {
@@ -1323,15 +1338,13 @@ static void handleReport(AsyncWebServerRequest *request) {
         return;
     }
     if (!EdfReport::valid(local)) { invalid(); return; }
+#if AB_STORAGE_HAS_SDCARD
+    if (local.action == EdfReport::Action::Window) return handleReportWindow(request, local);
+#endif
     uint32_t id = 0;
     const char *error = nullptr;
     if (!SleepReport::submit(local, id, &error)) {
-        String body = "{";
-        jsonAddString(body, "error", error ? error : "report_busy", false);
-        body += '}';
-        const int code = error && (!strcmp(error, "stale_revision") || !strcmp(error, "not_idle"))
-            ? 409 : 503;
-        request->send(code, "application/json", body);
+        request->send(reportAdmissionCode(error), "application/json", reportErrorBody(error));
         return;
     }
     sendReportResult(request, source, id);
@@ -2840,14 +2853,15 @@ class StorageResponse : public AsyncAbstractResponse {
 public:
     StorageResponse(const std::shared_ptr<AsyncDeferredResponse::State> &deferred,
                     std::shared_ptr<StorageBrowser::Transfer> transfer,
-                    StorageBrowser::Kind kind, uint64_t size, int code = 200) : transfer_(std::move(transfer)) {
+                    StorageBrowser::Kind kind, uint64_t size, int code = 200, bool stream = false)
+        : transfer_(std::move(transfer)) {
         deferred->set_ack_idle_timeout(60000);
         transfer_->set_reader(deferred);
         _code = code;
         _contentType = kind == StorageBrowser::Kind::List ? "application/json" :
             kind == StorageBrowser::Kind::Archive ? "application/zip" : "application/octet-stream";
         _contentLength = size;
-        _chunked = kind == StorageBrowser::Kind::Archive;
+        _chunked = stream || kind == StorageBrowser::Kind::Archive;
         _sendContentLength = !_chunked;
     }
     ~StorageResponse() override { transfer_->cancel(); }
@@ -2859,6 +2873,30 @@ public:
 private:
     std::shared_ptr<StorageBrowser::Transfer> transfer_;
 };
+
+static void handleReportWindow(AsyncWebServerRequest *request, const EdfReport::Request &local) {
+    auto deferred = deferResponse(request);
+    if (!deferred) return;
+    std::weak_ptr<StorageBrowser::Transfer> active;
+    auto ready = [deferred](int code, const char *error, std::shared_ptr<StorageBrowser::Transfer> transfer,
+                            uint64_t size) {
+        std::unique_ptr<AsyncWebServerResponse> response;
+        if (transfer) {
+            response.reset(new(std::nothrow) StorageResponse(
+                deferred, transfer, StorageBrowser::Kind::Immutable, size, code, !size));
+            if (!response) transfer->cancel();
+        } else response.reset(new(std::nothrow) AsyncBasicResponse(code, "application/json", reportErrorBody(error)));
+        deferred->publish(std::move(response));
+    };
+    const char *error = nullptr;
+    if (!EdfReport::open_window(local, ready, active, &error)) {
+        ready(reportAdmissionCode(error), error, nullptr, 0);
+        return;
+    }
+    request->onDisconnect([active]() {
+        if (auto transfer = active.lock()) transfer->cancel();
+    });
+}
 
 static bool reportRanges(const String &text, StorageBrowser::Request &out) {
     if (!text.startsWith("bytes=")) return false;
