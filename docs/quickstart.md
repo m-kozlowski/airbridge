@@ -58,10 +58,8 @@ set up WiFi, check the AirSense connection and set the time.
 On boards with SD support, **Sync** lets you choose which destinations to
 configure. Leave all unchecked to skip this step.
 
-For each destination, you can use **Test connection** before saving. The
-test only uses the values on the form, so enter any required password or
-token even if you saved it earlier. To turn on sync for that destination,
-select **Enabled** and choose **Save & next**.
+For each destination, select **Enabled** and enter the connection details.
+You can use **Test connection** before choosing **Save & next**.
 
 Set your Web UI credentials under **Access** and choose **Finish**. You can
 reopen the wizard from **Config > Initial setup**.

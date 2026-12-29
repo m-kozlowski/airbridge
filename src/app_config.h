@@ -127,12 +127,19 @@ namespace Config {
     bool get_value(const char *key, String &out);
     bool set_value(const char *key, const char *value);
 
-    // A standalone section starts at its defaults, including empty secrets.
-    // It never reads or publishes live settings.
+    // A standalone section starts at its defaults and never publishes changes.
     class SectionDraft {
     public:
         explicit SectionDraft(Section section);
         bool set_value(const char *key, const char *value);
+        // The destination selects its one login secret under Config::Guard.
+        // An explicitly empty value also takes precedence over the saved one.
+        bool inherit_secret(const AirBridgeConfig &saved, String AirBridgeConfig::*field) {
+            if (!field || secret_supplied_) return true;
+            auto &target = values_.*field;
+            target = saved.*field;
+            return target == saved.*field;
+        }
         const AirBridgeConfig &values() const { return values_; }
         const Section section;
 
@@ -142,6 +149,7 @@ namespace Config {
         static void operator delete(void *ptr) noexcept { aircannect::Memory::free(ptr); }
 
     private:
+        bool secret_supplied_ = false;
         AirBridgeConfig values_{};
     };
 

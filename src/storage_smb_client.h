@@ -1,6 +1,7 @@
 #pragma once
 
 #include "storage_remote_client.h"
+#include "storage_smb_endpoint.h"
 
 struct smb2_context;
 struct smb2fh;
@@ -9,7 +10,6 @@ namespace aircannect {
 
 struct StorageSmbPendingOperation;
 
-static constexpr size_t AC_STORAGE_SMB_SHARE_MAX = 64;
 static constexpr size_t AC_STORAGE_SMB_USER_MAX = 65;
 static constexpr size_t AC_STORAGE_SMB_PASSWORD_MAX = 129;
 
@@ -90,9 +90,6 @@ private:
         Verify,
     };
 
-    bool parse_endpoint(const char *endpoint,
-                        char *error_out,
-                        size_t error_out_size);
     bool begin_operation(OperationKind kind,
                          char *error_out,
                          size_t error_out_size);

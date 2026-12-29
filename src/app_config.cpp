@@ -755,7 +755,9 @@ Config::SectionDraft::SectionDraft(Section section) : section(section) {
 }
 
 bool Config::SectionDraft::set_value(const char *key, const char *value) {
-    return section != Section::All && assign_value(values_, section, key, value);
+    if (section == Section::All || !assign_value(values_, section, key, value)) return false;
+    if (is_sensitive(key)) secret_supplied_ = true;
+    return true;
 }
 
 bool Config::parse_section(const char *name, Section &out) {

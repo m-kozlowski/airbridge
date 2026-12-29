@@ -90,6 +90,7 @@ constexpr auto share_destination(ImportFields::Attachments attachments = ImportF
         [](const auto &cfg) { return profile.configured(cfg); },
         fields,
         [](RunContext &run) { return check_share(profile, run); },
+        [](const auto &saved, const auto &draft) { return profile.test_secret(saved, draft); },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return start_share(profile, s); }, profile.state->status);
         },
@@ -113,6 +114,7 @@ constexpr auto sleephq_destination() {
         [](const auto &cfg) { return !(cfg.*profile.client_id).isEmpty() && !(cfg.*profile.client_secret).isEmpty(); },
         fields,
         [](RunContext &run) { return check_sleephq(profile, run); },
+        [](const auto &, const auto &) { return profile.client_secret; },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) { return start_sleephq(profile, s); },
                               profile.state->status);
@@ -171,6 +173,7 @@ constexpr auto token_destination() {
         [](const auto &cfg) { return !(cfg.*profile.key).isEmpty(); },
         fields,
         [](RunContext &run) -> ConnectionCheck * { return new (std::nothrow) CheckToken<Client>(profile, run); },
+        [](const auto &, const auto &) { return profile.key; },
         [](TransferSlot &slot) {
             return run_logged(slot, [](TransferSlot &s) {
                 return start_token_transfer(profile, s, TokenClientTransfer<Client>::create(profile, s));

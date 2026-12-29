@@ -397,8 +397,13 @@ returns `409` with an `error`.
 On SD builds, `action=test` checks the supplied settings even for a disabled
 destination. Send a JSON object of string values (up to 4096 bytes in total)
 using that destination's [configuration keys](configuration.md).
-Omitted fields use their defaults.
-Include any required credentials, as saved secrets are never substituted.
+An omitted SleepHQ client secret, Aerivue key or Breathing Room token
+uses the saved value for that destination. An omitted SMB password uses
+the saved password only when the server and port in `smb_endpoint` match
+the saved endpoint. The comparison ignores case and excludes the share
+and folder. A different server or port leaves the password empty.
+An explicit empty string clears the credential for this test only.
+All other omitted fields use their defaults.
 
 ```http
 POST /api/export/smb?action=test

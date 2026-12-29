@@ -4,6 +4,7 @@
 #include "oxi_export.h"
 #include "storage_nfs_client.h"
 #include "storage_smb_client.h"
+#include "storage_smb_endpoint.h"
 
 #include <variant>
 
@@ -58,6 +59,15 @@ struct ShareProfile {
         const auto &n = std::get<Nfs>(fields);
         return !(cfg.*n.host).isEmpty() && !(cfg.*n.volume).isEmpty();
     }
+
+    EndpointStatus::Field test_secret(const AirBridgeConfig &saved, const AirBridgeConfig &draft) const {
+        const auto *smb = std::get_if<Smb>(&fields);
+        if (!smb) return nullptr;
+        const auto endpoint = smb->endpoint;
+        return aircannect::SmbEndpoint::same_server((saved.*endpoint).c_str(), (draft.*endpoint).c_str())
+            ? smb->password : nullptr;
+    }
+
     String address(const AirBridgeConfig &cfg) const;
     log_cat_t category() const { return log_category(id); }
 };

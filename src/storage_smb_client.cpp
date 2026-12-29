@@ -86,11 +86,6 @@ bool is_path_not_found_status_hint(int status) {
     return status == -ENOENT || status == -ENOTDIR;
 }
 
-bool valid_endpoint_char(char c) {
-    const unsigned char u = static_cast<unsigned char>(c);
-    return u >= 0x20 && u < 0x7F && c != '\\';
-}
-
 bool split_server_authority(const char *server,
                             char *host,
                             size_t host_size,
@@ -249,72 +244,22 @@ void StorageSmbClient::set_smb_error(char *error_out,
     snprintf(error_out, error_out_size, "%s:smb_error", operation);
 }
 
-bool StorageSmbClient::parse_endpoint(const char *endpoint,
-                                      char *error_out,
-                                      size_t error_out_size) {
-    server_[0] = '\0';
-    share_[0] = '\0';
-    base_path_[0] = '\0';
-
-    if (!endpoint || strncmp(endpoint, "//", 2) != 0) {
-        set_error(error_out, error_out_size, "bad_endpoint");
-        return false;
-    }
-    for (const char *p = endpoint; *p; ++p) {
-        if (!valid_endpoint_char(*p)) {
-            set_error(error_out, error_out_size, "bad_endpoint_char");
-            return false;
-        }
-    }
-
-    const char *host_start = endpoint + 2;
-    const char *share_start = strchr(host_start, '/');
-    if (!share_start || share_start == host_start) {
-        set_error(error_out, error_out_size, "missing_smb_host");
-        return false;
-    }
-    const size_t host_len = static_cast<size_t>(share_start - host_start);
-    if (host_len >= sizeof(server_)) {
-        set_error(error_out, error_out_size, "smb_host_too_long");
-        return false;
-    }
-    memcpy(server_, host_start, host_len);
-    server_[host_len] = '\0';
-
-    share_start++;
-    const char *base_start = strchr(share_start, '/');
-    const size_t share_len =
-        base_start ? static_cast<size_t>(base_start - share_start)
-                   : strlen(share_start);
-    if (share_len == 0 || share_len >= sizeof(share_)) {
-        set_error(error_out, error_out_size, "bad_smb_share");
-        return false;
-    }
-    memcpy(share_, share_start, share_len);
-    share_[share_len] = '\0';
-
-    if (base_start && base_start[1] != '\0') {
-        base_start++;
-        size_t base_len = strlen(base_start);
-        while (base_len > 0 && base_start[base_len - 1] == '/') base_len--;
-        if (base_len >= sizeof(base_path_)) {
-            set_error(error_out, error_out_size, "smb_base_too_long");
-            return false;
-        }
-        memcpy(base_path_, base_start, base_len);
-        base_path_[base_len] = '\0';
-    }
-
-    return true;
-}
-
 bool StorageSmbClient::configure(const char *endpoint,
                                  const char *user,
                                  const char *password,
                                  char *error_out,
                                  size_t error_out_size) {
     abort_connection();
-    if (!parse_endpoint(endpoint, error_out, error_out_size)) return false;
+    SmbEndpoint path;
+    if (const char *error = path.parse(endpoint)) {
+        server_[0] = share_[0] = base_path_[0] = '\0';
+        set_error(error_out, error_out_size, error);
+        return false;
+    }
+
+    server_[path.server.copy(server_, sizeof(server_) - 1)] = '\0';
+    share_[path.share.copy(share_, sizeof(share_) - 1)] = '\0';
+    base_path_[path.base.copy(base_path_, sizeof(base_path_) - 1)] = '\0';
     copy_cstr(user_, sizeof(user_), user);
     copy_cstr(password_, sizeof(password_), password);
 

@@ -57,7 +57,7 @@ html:not([data-theme-ready]) .app,html:not([data-theme-ready]) .bottom-nav{visib
 #setupExports input{width:18px;height:18px;accent-color:var(--accent);cursor:pointer}
 #setupTestPanel{display:flex;align-items:center;gap:10px 14px;flex-wrap:wrap;margin-top:12px}
 #setupTestResult{flex:1 1 180px;font-size:13px;line-height:1.4;overflow-wrap:anywhere}
-#setupTestResult:empty{display:none}
+#setupNote:empty,#setupTestResult:empty{display:none}
 #setupTestResult.ok{color:var(--green)}
 #setupTestResult.err{color:var(--red)}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:var(--bg,Canvas);color:var(--text,CanvasText);min-height:100vh;overflow:hidden}
@@ -1834,7 +1834,7 @@ async function renderSetup() {
     renderSetupProgress();
     const destination = CFG_SECTIONS.find(section => section.storage && section.id === setupStep);
     uiText(document.getElementById('setupTitle'), uiMessage(destination ? 'config.section.' + setupStep : 'setup.' + setupStep + '.title'));
-    uiText(document.getElementById('setupNote'), uiMessage('setup.' + setupStep + '.note'));
+    uiText(document.getElementById('setupNote'), destination ? '' : uiMessage('setup.' + setupStep + '.note'));
     document.getElementById('setupNetwork').hidden = setupStep !== 'network';
     document.getElementById('setupDevice').hidden = setupStep !== 'airsense';
     document.getElementById('setupExports').hidden = setupStep !== 'exports';

@@ -312,6 +312,8 @@ struct EngineAdapter {
     bool (*configured)(const AirBridgeConfig &);
     EndpointStatus published;
     ConnectionCheck *(*check_connection)(RunContext &);
+    // Only the protocol knows whether a draft still targets the saved server.
+    EndpointStatus::Field (*test_secret)(const AirBridgeConfig &saved, const AirBridgeConfig &draft);
     RunResult (*run)(TransferSlot &);
     Schedule schedule;
     // Use the remaining allowance. Next needs another turn immediately,

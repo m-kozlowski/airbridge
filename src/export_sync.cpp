@@ -3057,6 +3057,13 @@ uint32_t request_test(Engine id, TestSettings settings, const char *&error) {
         return 0;
     }
     Config::Guard guard;
+    const auto &saved = Config::get();
+    const auto secret = engine->test_secret ? engine->test_secret(saved, settings->values()) : nullptr;
+    if (!settings->inherit_secret(saved, secret)) {
+        error = "allocation_failed";
+        return 0;
+    }
+
     error = action_reason(*engine, Action::Check, TaskCoordination::conditions(), false,
                           engine->configured(settings->values()), occupied(*engine, true));
     uint32_t test_id = 0;
