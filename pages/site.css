@@ -1,0 +1,120 @@
+:root {
+  color-scheme: light;
+  font: 100%/1.6 system-ui, sans-serif;
+  --bg: #fbfcfe;
+  --ink: #12122a;
+  --text: #41475e;
+  --accent: #006d5c;
+  --button: #00d4aa;
+  --line: #dce1ea;
+  --tint: #e6f4f1;
+  --warn: #fff3dc;
+  --warn-text: #663d07;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #101023;
+    --ink: #f5f7fa;
+    --text: #c1c6d9;
+    --accent: #47e2c6;
+    --line: #32344d;
+    --tint: #1c3440;
+    --warn: #352b23;
+    --warn-text: #ffd49a;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; color: var(--text); background: var(--bg); }
+.wrap { width: min(69rem, calc(100% - 4rem)); margin: auto; }
+a { color: var(--accent); text-underline-offset: .2em; }
+a:hover { text-decoration-thickness: .14em; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px; }
+header { border-bottom: 1px solid var(--line); }
+nav, .links, footer .wrap, .actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 1rem 2rem;
+}
+nav { padding-block: 1.15rem; font-size: .95rem; font-weight: 600; }
+nav a { color: var(--ink); text-decoration: none; }
+nav a:hover { text-decoration: underline; }
+.brand { margin-right: auto; }
+.brand img { display: block; }
+.button, button {
+  color: #0c1930;
+  background: var(--button);
+  border: none;
+  border-radius: .55rem;
+  padding: .6rem 1.1rem;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+.button:hover, button:enabled:hover { background: #38eac3; text-decoration: none; }
+button:disabled { background: var(--line); color: var(--text); cursor: default; }
+main { padding-block: clamp(2rem, 6vw, 4.5rem); }
+h1, h2, strong, label { color: var(--ink); }
+h1, h2 { margin: 0; line-height: 1.1; letter-spacing: -.035em; text-wrap: balance; }
+h1 { font-size: clamp(2rem, 3.65vw, 2.85rem); }
+h2 { font-size: 2rem; }
+p { margin: 0; }
+.home {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  column-gap: 2.5%;
+}
+.home h1, .home p { grid-column: 1 / 6; }
+.home h1 { align-self: end; }
+.home p { margin-top: 1.2rem; font-size: 1.1rem; }
+.home p:has(img) { grid-column: 6 / -1; grid-row: 1 / 4; align-self: center; margin: 0; }
+.home img { display: block; width: 100%; border-radius: 1.2rem; }
+.home h2, .home ul { margin: clamp(2.5rem, 6vw, 4.5rem) 0 0; }
+.home h2 { grid-column: 1 / 5; }
+.home ul { grid-column: 5 / -1; padding: 0; list-style: none; }
+.home li { border-top: 1px solid var(--line); padding-block: 1.15rem; }
+.home li:last-child { padding-bottom: 0; }
+.changes { max-width: 48rem; overflow-wrap: anywhere; }
+.changes h2 { margin-top: 2rem; }
+.changes li { margin-block: .35rem; }
+.install { max-width: 40rem; }
+.version { font-size: .95rem; margin-bottom: .65rem; }
+.install h1 { font-size: clamp(2.25rem, 6vw, 3rem); }
+.install h1 + p, .install h2 + p { margin-top: 1rem; }
+.selector { display: flex; flex-wrap: wrap; align-items: center; margin-top: 1.8rem; }
+.selector a { margin-left: auto; font-size: .92rem; }
+label { font-weight: 650; }
+select {
+  margin-top: .5rem;
+  width: 100%;
+  min-width: 0;
+  padding: .75rem;
+  font: inherit;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--text);
+  border-radius: .5rem;
+}
+.warning { margin-block: 1.4rem; padding: 1rem; background: var(--warn); border-radius: .5rem; }
+.warning, .warning strong, [role=alert] { color: var(--warn-text); }
+esp-web-install-button:not(:defined) span { display: none; }
+.install h2 { font-size: 1.45rem; border-top: 1px solid var(--line); margin-top: 2.5rem; padding-top: 2rem; }
+code { padding: .1em .3em; background: var(--tint); color: var(--ink); border-radius: .25rem; }
+footer { border-top: 1px solid var(--line); }
+footer .wrap { padding-block: 1.3rem; font-size: .9rem; }
+footer a:first-child { margin-right: auto; color: var(--ink); font-weight: 650; text-decoration: none; }
+@media (max-width: 53rem) {
+  .wrap { width: min(40rem, calc(100% - 2.5rem)); }
+  nav, .links, footer .wrap { gap: .75rem 1.2rem; }
+  .home { display: block; }
+  .home h1 { font-size: clamp(1.7rem, 8.6vw, 2.85rem); }
+  .home p:has(img) { margin-top: 1.8rem; }
+  .home ul { margin-top: 1.4rem; }
+}
+@media (max-width: 43rem) {
+  .links { order: 1; flex-basis: 100%; font-size: .88rem; gap: .8rem; }
+  .brand img { width: min(41vw, 144px); height: auto; }
+  nav .button { padding: .45rem .7rem; font-size: .88rem; }
+  footer a:first-child { flex-basis: 100%; }
+}

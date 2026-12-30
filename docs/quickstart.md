@@ -14,16 +14,14 @@ Hand-wired: [hardware_wiring.md](hardware_wiring.md).
 
 ## Flash firmware
 
-Download the `-initial.zip` matching your board from the
+Connect the board over USB. M5Stamp Pico needs a 3.3 V USB-to-serial adapter.
+Open the [AirBridge USB installer](https://airbridge.empeka.pl/install/) in
+Chrome or Edge, select your board and choose **Connect via USB**.
+
+For manual installation, extract the `-initial.zip` for your board from the
 [latest release](https://github.com/m-kozlowski/airbridge/releases/latest)
-and extract the `-initial.bin` image.
-
-Open [ESPWebTool](https://esptool.spacehuhn.com/) in Chrome or Edge:
-
-1. Connect the board over USB. M5Stamp Pico needs a 3.3 V USB-to-serial adapter.
-2. Select **Connect** and choose its serial port.
-3. Add the extracted `-initial.bin` at address `0x0`.
-4. Select **Program** and wait for flashing to finish.
+and flash the `-initial.bin` at address `0x0` with
+[ESPWebTool](https://esptool.spacehuhn.com/).
 
 ### Build from source instead
 

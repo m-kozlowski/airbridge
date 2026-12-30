@@ -11,17 +11,25 @@ import pathlib
 import re
 import shutil
 import subprocess
+from typing import NamedTuple
 import zipfile
 import zlib
 
 
+class ReleaseBoard(NamedTuple):
+    label: str
+    chip: str
+    installer_order: int
+
+
 PROJECT_DIR = pathlib.Path(__file__).resolve().parents[2]
-DEFAULT_ENVIRONMENTS = (
-    "m5stamp-pico",
-    "xiao-esp32s3-plus",
-    "xiao-esp32s3-plus-sdmmc4",
-    "waveshare-esp32-s3-geek",
-)
+RELEASE_BOARDS = {
+    "m5stamp-pico": ReleaseBoard("M5Stamp Pico", "ESP32", installer_order=4),
+    "xiao-esp32s3-plus": ReleaseBoard("XIAO S3 Plus · no SD", "ESP32-S3", installer_order=3),
+    "xiao-esp32s3-plus-sdmmc4": ReleaseBoard("XIAO S3 Plus · PCB / SD", "ESP32-S3", installer_order=1),
+    "waveshare-esp32-s3-geek": ReleaseBoard("Waveshare ESP32-S3-GEEK", "ESP32-S3", installer_order=2),
+}
+DEFAULT_ENVIRONMENTS = tuple(RELEASE_BOARDS)
 MANIFEST_FILENAME = "airbridge-release.json"
 MANIFEST_SCHEMA = 1
 READ_CHUNK_BYTES = 256 * 1024
@@ -51,6 +59,10 @@ def source_identity() -> tuple[str, str, int]:
 def filename_component(value: str) -> str:
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-.")
     return sanitized or "unknown"
+
+
+def artifact_stem(version: str, target: str) -> str:
+    return f"airbridge-{filename_component(version)}-{filename_component(target)}"
 
 
 def release_notes_name(version: str) -> str:
@@ -85,10 +97,11 @@ def compress_zlib(source_path: pathlib.Path,
         destination.write(compressor.flush())
 
 
-def validate_esp32_image(path: pathlib.Path) -> None:
+def validate_esp32_image(path: pathlib.Path, offset: int = 0) -> None:
     if not path.is_file() or path.stat().st_size == 0:
         raise RuntimeError(f"firmware image is missing or empty: {path}")
     with path.open("rb") as source:
+        source.seek(offset)
         if source.read(1) != b"\xe9":
             raise RuntimeError(f"not an ESP32 image: {path}")
 
@@ -125,11 +138,7 @@ def package_firmware(
     environment_name: str,
     version: str,
 ) -> dict[str, object]:
-    stem = "-".join((
-        "airbridge",
-        filename_component(version),
-        filename_component(environment_name),
-    ))
+    stem = artifact_stem(version, environment_name)
     output_path = output_dir / f"{stem}.bin"
     compressed_path = output_dir / f"{stem}.bin.zlib"
     shutil.copyfile(firmware_path, output_path)

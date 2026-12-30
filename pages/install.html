@@ -1,0 +1,26 @@
+<p class="version"><a href="$release">AirBridge $tag</a></p>
+<h1>Install over USB</h1>
+<p>Connect your board with a USB data cable. M5Stamp Pico needs a 3.3 V USB-to-serial adapter.</p>
+<div class="selector">
+  <label for="board">Board</label>
+  <a href="$repo/blob/HEAD/docs/hardware.md">Which board?</a>
+  <select id="board">
+    <option value="">Select your board</option>
+    $options
+  </select>
+</div>
+<p class="warning"><strong>USB installation erases settings.</strong> Use OTA to keep them.</p>
+<div class="actions">
+  <esp-web-install-button>
+    <button type="button" slot="activate" disabled>Connect via USB</button>
+    <span slot="unsupported">For USB installation, use Chrome or Edge on a computer.</span>
+    <span slot="not-allowed">Open this page over HTTPS to connect via USB.</span>
+  </esp-web-install-button>
+  <a hidden id="download">Download initial ZIP</a>
+</div>
+<p id="error" role="alert" hidden>Could not load the USB installer. Reload the page or download the ZIP.</p>
+<noscript>Enable JavaScript to install over USB or <a href="$release">download the initial ZIP</a>.</noscript>
+<h2>After installation</h2>
+<p>Connect to the <code>airbridge_...</code> WiFi network with password <code>airbridge</code>.
+Open <code>http://192.168.4.1/</code> and sign in as <code>admin</code> with password <code>airbridge</code>.</p>
+<script type="module" src="install.js"></script>

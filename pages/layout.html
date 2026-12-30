@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>$title</title>
+  <link rel="icon" href="${root}favicon.ico" sizes="any">
+  <link rel="icon" href="${root}favicon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="${root}apple-touch-icon.png">
+  <link rel="stylesheet" href="${root}assets/site.css">
+</head>
+<body>
+  <header>
+    <nav class="wrap" aria-label="Main">
+      <a class="brand" href="$root">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="${root}assets/airbridge-logo-dark-bg.svg">
+          <img src="${root}assets/airbridge-logo-light-bg.svg" width="172" height="34" alt="AirBridge">
+        </picture>
+      </a>
+      <div class="links">
+        <a href="$repo/blob/HEAD/docs/quickstart.md">Quick Start</a>
+        <a href="$repo/blob/HEAD/docs/hardware.md">Hardware</a>
+        <a href="$repo">GitHub <span aria-hidden="true">↗</span></a>
+      </div>
+      <a class="button" href="${root}install/"$current>USB installer</a>
+    </nav>
+  </header>
+  <main class="wrap $page">
+    $content
+  </main>
+  <footer>
+    <div class="wrap">
+      <a href="$release">AirBridge $tag</a>
+      <a href="$repo/blob/HEAD/docs/configuration.md">Configuration</a>
+      <a href="$repo/blob/HEAD/docs/http_api.md">HTTP API</a>
+      <a href="$repo/blob/HEAD/LICENSE">GPL v3</a>
+    </div>
+  </footer>
+</body>
+</html>
