@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import subprocess
 import sys
 
+from build_release import release_notes_name, repository_url
+
 
 PROJECT_DIR = pathlib.Path(__file__).resolve().parents[2]
+OTA_NOTES_LIMIT = 32 * 1024
 VERSION_TAG_RE = re.compile(
     r"^v(?P<major>[0-9]+)\.(?P<minor>[0-9]+)\.(?P<patch>[0-9]+)"
     r"(?P<suffix>[-+][0-9A-Za-z][0-9A-Za-z.-]*)?$"
@@ -314,9 +318,40 @@ def build_release_notes(
     return render_release_notes(previous_tag, subjects, preface), previous_tag
 
 
+def shorten_ota_notes(data: bytes, full_url: str) -> str:
+    footer = f"Full changelog at <{full_url}>\n"
+    budget = OTA_NOTES_LIMIT - len(footer.encode("utf-8")) - 2
+    # Keep whole list entries, including continuation lines, and whole paragraphs.
+    end = 0
+    for boundary in re.finditer(rb"\n(?=- |\n)", data):
+        if boundary.start() > budget:
+            break
+        end = boundary.start()
+    prefix = data[:end].rstrip()
+    while prefix.rpartition(b"\n")[2].startswith(b"#"):
+        prefix = prefix.rpartition(b"\n")[0].rstrip()
+    return prefix.decode("utf-8") + "\n\n" + footer if prefix else footer
+
+
+def write_ota_notes(path: pathlib.Path, notes: str, tag: str) -> None:
+    manifest = json.loads(path.read_bytes())
+    version = "v" + manifest["version"]
+    asset = release_notes_name(version)
+    if manifest["release_notes_url"] != asset or tag != version:
+        raise ReleaseNotesError(f"release notes do not match {path}")
+
+    data = notes.encode("utf-8")
+    if len(data) > OTA_NOTES_LIMIT:
+        full_url = f"{repository_url()}/releases/tag/{tag}"
+        notes = shorten_ota_notes(data, full_url)
+    (path.parent / asset).write_text(notes, encoding="utf-8")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("tag", help="release tag to describe")
+    parser.add_argument("--ota-manifest", type=pathlib.Path,
+                        help="also write the bounded device description named by this manifest")
     parser.add_argument(
         "--output",
         required=True,
@@ -346,7 +381,9 @@ def main() -> int:
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(notes, encoding="utf-8")
-    except (OSError, ReleaseNotesError) as exc:
+        if args.ota_manifest:
+            write_ota_notes(args.ota_manifest, notes, args.tag)
+    except (OSError, ValueError, ReleaseNotesError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 

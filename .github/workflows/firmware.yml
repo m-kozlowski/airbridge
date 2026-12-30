@@ -70,9 +70,8 @@ jobs:
         run: |
           python3 python/tools/build_release_notes.py \
             "$GITHUB_REF_NAME" \
-            --output dist/RELEASE_NOTES.md
-          notes_asset="$(python3 -c 'import json; print(json.load(open("dist/airbridge-release.json"))["release_notes_url"])')"
-          cp dist/RELEASE_NOTES.md "dist/$notes_asset"
+            --output dist/RELEASE_NOTES.md \
+            --ota-manifest dist/airbridge-release.json
 
       - name: Publish GitHub release
         env:

@@ -68,7 +68,8 @@ jobs:
         run: |
           python3 python/tools/build_release_notes.py \
             "$GITHUB_REF_NAME" \
-            --output dist/RELEASE_NOTES.md
+            --output dist/RELEASE_NOTES.md \
+            --ota-manifest dist/airbridge-release.json
 
       - name: Publish Gitea release
         uses: https://gitea.com/actions/gitea-release-action@b8d9144f302c68610911db1aaf722708d5c02d94
@@ -82,4 +83,5 @@ jobs:
             dist/airbridge-*.elf
             dist/airbridge-release.json
             dist/RELEASE_NOTES.md
+            dist/airbridge-*-RELEASE_NOTES.md
             dist/SHA256SUMS

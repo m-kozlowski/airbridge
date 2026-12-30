@@ -510,6 +510,7 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .release-notes-body :is(h1,h2,h3,h4,h5,h6){font-size:14px;line-height:1.4;margin:20px 0 10px;color:var(--accent)}
 .release-notes-body h1{font-size:18px}.release-notes-body h2{font-size:16px}
 .release-notes-body>:first-child{margin-top:0}
+.release-notes-body a{color:var(--accent)}
 .release-notes-body p,.release-notes-body ul,.release-notes-body pre{margin:10px 0}
 .release-notes-body ul{padding-left:22px}.release-notes-body li{margin:5px 0}
 .release-notes-body code{font:12px 'SF Mono',Consolas,monospace;background:var(--surface);border-radius:4px;padding:2px 4px}
@@ -7893,13 +7894,19 @@ let otaNotes = null;
 let espSubmitting = false, espReady = false, espUnconfirmed = null;
 
 function appendReleaseNotesInline(parent, value) {
-  const token = /(\*\*[^*]+\*\*|\x60[^\x60]+\x60)/g;
+  const token = /\*\*[^*]+\*\*|\x60[^\x60]+\x60|<(https:\/\/[\w.-]+\/[\w./+-]+)>/g;
   let offset = 0, match;
   while ((match = token.exec(value)) !== null) {
     parent.append(document.createTextNode(value.slice(offset, match.index)));
-    const element = document.createElement(match[0][0] === '`' ? 'code' : 'strong');
-    const trim = match[0][0] === '`' ? 1 : 2;
+    const type = match[1] ? 'a' : match[0][0] === '`' ? 'code' : 'strong';
+    const element = document.createElement(type);
+    const trim = type === 'strong' ? 2 : 1;
     element.textContent = match[0].slice(trim, -trim);
+    if (match[1]) {
+      element.href = match[1];
+      element.target = '_blank';
+      element.rel = 'noopener noreferrer';
+    }
     parent.append(element);
     offset = token.lastIndex;
   }

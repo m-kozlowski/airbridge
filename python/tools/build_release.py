@@ -33,6 +33,14 @@ def git_output(*args: str) -> str:
     ).strip()
 
 
+def repository_url() -> str:
+    server = os.environ.get("GITHUB_SERVER_URL", "").strip().rstrip("/")
+    repository = os.environ.get("GITHUB_REPOSITORY", "").strip().strip("/")
+    if not server or not repository:
+        raise ValueError("GITHUB_SERVER_URL and GITHUB_REPOSITORY are required for repository links")
+    return f"{server}/{repository}"
+
+
 def source_identity() -> tuple[str, str, int]:
     version = git_output("describe", "--tags", "--always", "--dirty")
     commit = git_output("rev-parse", "HEAD")
@@ -43,6 +51,10 @@ def source_identity() -> tuple[str, str, int]:
 def filename_component(value: str) -> str:
     sanitized = re.sub(r"[^A-Za-z0-9._-]+", "-", value).strip("-.")
     return sanitized or "unknown"
+
+
+def release_notes_name(version: str) -> str:
+    return f"airbridge-{filename_component(version)}-RELEASE_NOTES.md"
 
 
 def manifest_version(source_version: str) -> str:
@@ -152,7 +164,7 @@ def write_release_manifest(
         "schema": MANIFEST_SCHEMA,
         "product": "airbridge",
         "version": manifest_version(version),
-        "release_notes_url": f"airbridge-{filename_component(version)}-RELEASE_NOTES.md",
+        "release_notes_url": release_notes_name(version),
         "targets": targets,
     }
     if migrate_url:
