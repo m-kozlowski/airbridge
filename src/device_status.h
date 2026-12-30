@@ -22,6 +22,7 @@ struct Therapy {
     system_state_t sys = SYS_IDLE;
     int rop = 0, mhr = 0, mop = -1;
     char mode[24] = {};
+    AirSenseState::WarmupAction warmup_action = AirSenseState::WarmupAction::Disabled;
 };
 
 struct Health {

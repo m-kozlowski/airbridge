@@ -24,6 +24,7 @@ uint32_t last_rop_poll = 0, last_health_poll = 0, last_mhr_poll = 0;
 uint32_t consecutive_timeouts = 0, airsense_seen_ms = 0;
 bool airsense_present = false;
 std::atomic<int> cached_rop{-1}, cached_mhr{-1}, cached_mop{-1};
+std::atomic<WarmupAction> cached_warmup{WarmupAction::Disabled};
 std::atomic<bool> refresh_requested{true};
 DeviceUptime::Tracker device_uptime;
 Identity device_identity;
@@ -31,7 +32,7 @@ portMUX_TYPE identity_mux = portMUX_INITIALIZER_UNLOCKED;
 std::atomic<uint32_t> device_revision{0};
 const char *identity_failed_tag = nullptr, *identity_failure = nullptr;
 
-enum class ReadStep : uint8_t { None, Rop, Stk, Srn, Mid, Vid, Pna, Mop, Mhr, Bls };
+enum class ReadStep : uint8_t { None, Rop, Stk, Srn, Mid, Vid, Pna, Mop, Mhr, Bls, Zrm, Hus, Hon };
 ReadStep read_step = ReadStep::None;
 uart_transaction_t *read_ticket = nullptr;
 uint32_t read_generation = 0;
@@ -39,7 +40,9 @@ Identity identity_read;
 bool health_requested = false, mhr_requested = false;
 
 static const char *read_tag() {
-    static const char *tags[] = {"", "ROP", "STK", "SRN", "MID", "VID", "PNA", "MOP", "MHR", "BLS"};
+    static const char *const tags[] = {
+        "", "ROP", "STK", "SRN", "MID", "VID", "PNA", "MOP", "MHR", "BLS", "ZRM", "HUS", "HON"
+    };
     return tags[static_cast<unsigned>(read_step)];
 }
 
@@ -131,6 +134,7 @@ static void accept_read(const char *text, Arbiter::VarResult result,
     switch (read_step) {
         case ReadStep::Rop:
             accept_rop(text, result, trace);
+            if (!airsense_present || !device_standby()) cached_warmup = WarmupAction::Disabled;
             break;
         case ReadStep::Stk: {
             const bool valid = ok && DeviceUptime::parse(text, raw);
@@ -208,6 +212,30 @@ static void accept_read(const char *text, Arbiter::VarResult result,
             }
             read_step = ReadStep::None;
             break;
+        case ReadStep::Zrm:
+            if (ok && !strcmp(text, "0001")) {
+                read_step = ReadStep::Hus;
+                break;
+            }
+            cached_warmup = WarmupAction::Disabled;
+            read_step = ReadStep::None;
+            break;
+        case ReadStep::Hus:
+            // Standby and cooling allow a fresh start. Warming and ready
+            // allow stopping even if the heater is no longer enabled.
+            if (ok && (!strcmp(text, "0001") || !strcmp(text, "0004"))) {
+                read_step = ReadStep::Hon;
+                break;
+            }
+            cached_warmup = ok && (!strcmp(text, "0002") || !strcmp(text, "0003"))
+                ? WarmupAction::Stop : WarmupAction::Disabled;
+            read_step = ReadStep::None;
+            break;
+        case ReadStep::Hon:
+            cached_warmup = ok && !strcmp(text, "0001")
+                ? WarmupAction::Start : WarmupAction::Disabled;
+            read_step = ReadStep::None;
+            break;
         case ReadStep::None:
             break;
     }
@@ -215,7 +243,10 @@ static void accept_read(const char *text, Arbiter::VarResult result,
 
 }  // namespace
 
-void request_refresh() { refresh_requested = true; }
+void request_refresh() {
+    cached_warmup = WarmupAction::Disabled;
+    refresh_requested = true;
+}
 
 bool identity(Identity &out) {
     portENTER_CRITICAL(&identity_mux);
@@ -247,6 +278,9 @@ void invalidate_identity() {
 int rop() { return cached_rop.load(); }
 int mhr() { return cached_mhr.load(); }
 int mop() { return cached_mop.load(); }
+WarmupAction warmup_action() {
+    return device_standby() ? cached_warmup.load() : WarmupAction::Disabled;
+}
 
 bool present_recently() {
     return airsense_present && millis() - airsense_seen_ms <= HEALTH_POLL_INTERVAL_MS;
@@ -274,11 +308,15 @@ bool live_oximetry_allowed() {
 void poll() {
     const auto state = Arbiter::get_state();
     const bool allowed = state == SYS_IDLE || state == SYS_THERAPY || state == SYS_ERROR;
-    if (!allowed || (read_step != ReadStep::None && read_generation != identity_generation())) {
+    const bool warmup_probe = read_step == ReadStep::Zrm || read_step == ReadStep::Hus ||
+                              read_step == ReadStep::Hon;
+    if (!allowed || (read_step != ReadStep::None && read_generation != identity_generation()) ||
+        (warmup_probe && (!device_standby() || refresh_requested.load()))) {
         if (read_ticket) Arbiter::cancel_transaction(read_ticket);
         read_ticket = nullptr;
         read_step = ReadStep::None;
-        if (!allowed) return;
+        cached_warmup = WarmupAction::Disabled;
+        return;
     }
 
     if (read_step == ReadStep::None) {
@@ -297,7 +335,7 @@ void poll() {
     auto result = Arbiter::VarResult::Failed;
     if (!read_ticket) {
         const bool urgent = read_step == ReadStep::Rop || read_step == ReadStep::Bls;
-        const uart_send_window_t window = {0, 0, false, !urgent};
+        const uart_send_window_t window = {0, 0, warmup_probe, !urgent};
         read_ticket = Arbiter::begin_var(read_tag(), CMD_SRC_INTERNAL,
             urgent ? CMD_PRIO_HIGH : CMD_PRIO_NORMAL, sizeof(response), HEALTH_TIMEOUT_MS, window);
         if (read_ticket) return;
@@ -316,10 +354,12 @@ void poll() {
         return;
     }
     accept_read(response, result, trace);
-    if (read_step == ReadStep::None && airsense_present && health_requested) {
+    if (read_step != ReadStep::None || warmup_probe || !airsense_present) return;
+    if (health_requested) {
         Air10Clock::poll_status();
         LiveStream::resync();
     }
+    if (device_standby() && !refresh_requested.load()) read_step = ReadStep::Zrm;
 }
 
 }  // namespace AirSenseState

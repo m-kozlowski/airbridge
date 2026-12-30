@@ -467,10 +467,13 @@ static void appendWifiAddresses(Output &json, uint32_t sta, uint32_t ap) {
 template<class Output>
 static void appendStatusGroup(Output &json, const DeviceStatus::Therapy &status,
                               bool http_details = false) {
+    using AirSenseState::WarmupAction;
     jsonAddString(json, "system", system_state_name(status.sys));
     jsonAddInt(json, "rop", status.rop);
     jsonAddInt(json, "mhr", status.mhr);
     jsonAddString(json, "mode", status.mode);
+    jsonAddString(json, "warmup_action", status.warmup_action == WarmupAction::Start ? "start" :
+                                         status.warmup_action == WarmupAction::Stop ? "stop" : "disabled");
 }
 
 template<class Output>
@@ -2194,7 +2197,7 @@ static void queueWebCommand(AsyncWebServerRequest *request, const String &cmd) {
             return;
         }
         slot->transaction = transaction;
-        slot->refresh_therapy = cmd.startsWith("P S #ROP ");
+        slot->refresh_therapy = cmd.startsWith("P S #ROP ") || cmd.startsWith("P S #WUP ");
     }
     xSemaphoreGive(command_mutex);
     if (!transaction)
@@ -3285,7 +3288,8 @@ void WebUI::init(uint16_t port) {
 
 static uint16_t statusChanges(const DeviceStatus::Therapy &a,
                              const DeviceStatus::Therapy &b) {
-    if (a.rop != b.rop || a.sys != b.sys || a.mhr != b.mhr || a.mop != b.mop || strcmp(a.mode, b.mode)) return STATUS_THERAPY;
+    if (a.rop != b.rop || a.sys != b.sys || a.mhr != b.mhr || a.mop != b.mop ||
+        a.warmup_action != b.warmup_action || strcmp(a.mode, b.mode)) return STATUS_THERAPY;
     return 0;
 }
 

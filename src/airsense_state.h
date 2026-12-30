@@ -13,6 +13,8 @@ struct Identity {
     char mid_text[9] = {}, vid_text[9] = {};
 };
 
+enum class WarmupAction : uint8_t { Disabled, Start, Stop };
+
 // Run from the main loop; UART work remains serialized by Arbiter.
 void poll();
 void request_refresh();
@@ -27,6 +29,7 @@ void invalidate_identity();
 int rop();
 int mhr();
 int mop();
+WarmupAction warmup_action();
 bool present_recently();
 
 bool system_idle();

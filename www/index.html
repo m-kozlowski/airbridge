@@ -344,6 +344,9 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .btn-danger{background:var(--danger-bg);color:var(--danger-ink);border-color:var(--danger-bg)}
 .btn-danger:hover{background:var(--danger-hover)}
 .btn-group{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
+.device-actions{container-type:inline-size;display:grid;grid-template-columns:repeat(4,1fr)}
+.device-actions .btn{font-size:11px;padding:6px;white-space:nowrap}
+@container (max-width:340px){.device-actions .btn{grid-column:span 2}}
 .btn-row{margin-top:12px;text-align:right}
 .icon-button{display:inline-flex;align-items:center;justify-content:center;width:32px;height:30px;padding:4px;flex:none}
 .icon-button svg{width:18px;height:18px}
@@ -662,10 +665,11 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
               <span class="label"><span data-i18n="status.motorHours"></span></span>
               <span class="value" id="dashMhr">--</span>
             </div>
-            <div class="btn-group">
-              <button class="btn" onclick="ropCmd('start')" id="btnTherapy" style="font-size:11px;padding:6px 14px"><span data-i18n="common.therapy"></span></button>
-              <button class="btn" onclick="ropCmd('standby')" id="btnStandby" style="font-size:11px;padding:6px 14px"><span data-i18n="common.standby"></span></button>
-              <button class="btn" onclick="ropCmd('energy_save')" id="btnPwrSave" style="font-size:11px;padding:6px 14px"><span data-i18n="status.powerSave"></span></button>
+            <div class="btn-group device-actions">
+              <button class="btn" onclick="ropCmd('start')" id="btnTherapy"><span data-i18n="common.therapy"></span></button>
+              <button class="btn" onclick="ropCmd('standby')" id="btnStandby"><span data-i18n="common.standby"></span></button>
+              <button class="btn" onclick="ropCmd('energy_save')" id="btnPwrSave"><span data-i18n="status.powerSave"></span></button>
+              <button class="btn" onclick="toggleWarmup()" id="btnWarmup" disabled aria-pressed="false" data-i18n-title="status.warmupStart"><span data-i18n="status.warmup"></span></button>
             </div>
           </div>
 
@@ -1502,6 +1506,8 @@ function initSSE() {
     if (setupActive() && setupStep === 'network') loadSetupWifi();
   });
   evtSrc.onerror = () => {
+    delete lastStatus.warmup_action;
+    renderWarmup();
     reportReconnect();
     resmedDisconnected();
     if (themeTarget === null) applyUiTheme('auto');
@@ -2167,6 +2173,7 @@ function renderStatus(d) {
       if (b) b.className = (ropBtns[d.rop] === id) ? 'btn btn-accent' : 'btn';
     });
   }
+  if (d.warmup_action !== undefined) renderWarmup();
   el = document.getElementById('dashEspTime');
   if (el && d.esp_time !== undefined) uiText(el, uiClockMessage(d.esp_time));
   el = document.getElementById('dashResmedTime');
@@ -2196,11 +2203,49 @@ function loadStatus() {
   return statusRead;
 }
 
+function postDeviceCmd(cmd) {
+  return api('/api/cmd', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd})});
+}
+
 async function ropCmd(action) {
   const cmds = {start:'P S #ROP 0001',standby:'P S #ROP 0000',energy_save:'P S #ROP 0003'};
   try {
-    await api('/api/cmd', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd:cmds[action]})});
+    await postDeviceCmd(cmds[action]);
   } catch(e) { console.error(e); }
+}
+
+let warmupPending = false;
+function warmupAction() {
+  if (evtSrc?.readyState !== EventSource.OPEN) return null;
+  const action = lastStatus.warmup_action;
+  return action === 'start' || action === 'stop' ? action : null;
+}
+
+function renderWarmup() {
+  const button = document.getElementById('btnWarmup');
+  const action = warmupAction();
+  const active = action === 'stop';
+  button.disabled = warmupPending || !action;
+  button.className = active ? 'btn btn-accent' : 'btn';
+  button.setAttribute('aria-pressed', String(active));
+  uiText(button, uiMessage(active ? 'status.warmupStop' : 'status.warmupStart'), 'title');
+}
+
+async function toggleWarmup() {
+  const action = warmupAction();
+  if (warmupPending || !action) return;
+  warmupPending = true;
+  renderWarmup();
+  try {
+    const r = await postDeviceCmd(action === 'start' ? 'P S #WUP 0001' : 'P S #WUP 0000');
+    if (!r || (r.ok && (await r.json()).ok === true)) return;
+  } catch(e) {
+    console.error(e);
+  } finally {
+    warmupPending = false;
+    renderWarmup();
+  }
+  showMsg(null, uiMessage('status.warmupFailed'), 'err');
 }
 
 async function timeAction(action) {
@@ -7873,7 +7918,7 @@ async function sendCmd() {
   cmdHistory.push(cmd); histIdx = cmdHistory.length; inp.value = '';
   cmdLog('> ' + cmd, 'var(--text-dim)');
   try {
-    const r = await api('/api/cmd', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({cmd})});
+    const r = await postDeviceCmd(cmd);
     if (!r) return;
     const d = await r.json();
     if (d.error || (d.ok !== true && d.ok !== 'true'))

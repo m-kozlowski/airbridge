@@ -19,6 +19,7 @@ void read(Therapy &out) {
     out.rop = AirSenseState::rop();
     out.mhr = AirSenseState::mhr();
     out.mop = out.sys == SYS_IDLE || out.sys == SYS_THERAPY ? AirSenseState::mop() : -1;
+    out.warmup_action = AirSenseState::warmup_action();
     ClinicalSettings::mode_label(out.mop, out.mode, sizeof(out.mode));
 }
 
