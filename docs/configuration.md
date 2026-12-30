@@ -92,7 +92,7 @@ to `off`. VPN settings take effect after saving the complete profile.
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `update_url` | GitHub latest-release manifest | Release manifest URL. A release can move this setting to a verified manifest for this board. Empty disables update checks. |
+| `update_url` | [Stable channel](https://airbridge.empeka.pl/ota/airbridge-release.json) | Release manifest URL. A release can move this setting to a verified manifest for this board. Empty disables update checks. |
 
 For development builds, use `https://airbridge.empeka.pl/ota/dev/airbridge-release.json`.
 Update checks are automatic. Installing an available update requires

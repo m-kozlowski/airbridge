@@ -130,7 +130,5 @@
 #endif
 
 #ifndef AB_DEFAULT_UPDATE_URL
-#define AB_DEFAULT_UPDATE_URL                                                \
-    "https://github.com/m-kozlowski/airbridge/releases/latest/download/"   \
-    "airbridge-release.json"
+#define AB_DEFAULT_UPDATE_URL "https://airbridge.empeka.pl/ota/airbridge-release.json"
 #endif
