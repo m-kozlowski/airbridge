@@ -74,4 +74,4 @@ Both boards: 4 layers, 1.6 mm. Tinned (HASL) edge fingers are good enough.
 BOM/CPL are in JLCPCB format with LCSC part numbers. Not included: the XIAO
 module and the interboard pins, both soldered by hand.
 
-Enclosure: [airbridge-xiao.stl](../hardware/enclosure/xiao/airbridge-xiao.stl).
+Enclosure: [hardware.md](hardware.md#enclosure).

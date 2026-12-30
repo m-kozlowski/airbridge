@@ -121,7 +121,9 @@ eFuse soft-start; see [hardware_pcb.md](hardware_pcb.md#power).
 ## Enclosure
 
 3D-printable enclosure for the PCB variant:
-[airbridge-xiao.stl](../hardware/enclosure/xiao/airbridge-xiao.stl).
+[chassis](../hardware/enclosure/xiao/airbridge-xiao-chassis.stl) and
+[lid](../hardware/enclosure/xiao/airbridge-xiao-lid.stl), also as a
+[multicolor lid](../hardware/enclosure/xiao/airbridge-xiao-lid-multicolor.stl).
 
 ## Sources
 
