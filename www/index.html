@@ -42,6 +42,9 @@ html:not([data-theme-ready]) .app,html:not([data-theme-ready]) .bottom-nav{visib
 #p-setup .row{gap:12px}
 #p-setup .sync-note{font-size:13px;line-height:1.45;overflow-wrap:anywhere}
 #setupNote{color:var(--text);margin-bottom:14px}
+#setupDeviceInfo{white-space:pre-line}
+#setupDeviceWarning{border-left:3px solid var(--orange);padding-left:12px;color:var(--text)}
+#setupDeviceWarning strong{display:block;color:var(--orange);font-size:14px;margin-bottom:4px}
 #setupActions{margin-top:18px}
 #setupBack{margin-right:auto}
 #p-setup .card-header{margin-bottom:10px;gap:12px}
@@ -917,7 +920,13 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
             <div class="sync-note"><span data-i18n="setup.keepNetworks"></span></div>
             <a id="setupWifiLink" class="btn" hidden></a>
           </div>
-          <div id="setupDevice" class="sync-note" aria-live="polite" hidden></div>
+          <div id="setupDevice" class="sync-note" aria-live="polite" aria-atomic="true" hidden>
+            <div id="setupDeviceWarning" hidden>
+              <strong data-i18n="setup.deviceUnknown"></strong>
+              <span data-i18n="setup.deviceContinue"></span>
+            </div>
+            <div id="setupDeviceInfo" hidden></div>
+          </div>
           <div id="setupExports" role="group" aria-labelledby="setupNote" hidden></div>
           <div id="setupForms" oninput="setSetupTest(null)" onchange="setSetupTest(null)"></div>
           <div id="setupTestPanel" hidden>
@@ -925,7 +934,6 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
             <span id="setupTestResult" role="status"></span>
           </div>
           <div id="setupFinish" hidden>
-            <p><span data-i18n="setup.saved"></span></p>
             <div class="btn-row"><a class="btn btn-accent" href="/"><span data-i18n="setup.dashboard"></span></a><a class="btn" href="/#bluetooth"><span data-i18n="setup.oximetry"></span></a></div>
           </div>
           <div class="msg" id="setupMsg" role="status"></div>
@@ -1743,14 +1751,11 @@ function renderSetupTest() {
     // Older results can precede our first event. Once seen, only a new test
     // or a reboot can replace the owner's latest result for this destination.
     if (setupTest.seen || setupTest.reconnecting)
-      setSetupTest(null, uiMessage('setup.testExpired'), 'err');
+      setSetupTest(null, uiMessage('setup.testUnavailable'), 'err');
     return;
   }
   if (test.state === 'passed') {
-    const key = 'setup.' + destination + '.passed';
-    const message = test.team_id ? uiMessage('setup.testTeam', {team:String(test.team_id)}) :
-      uiMessage(UI_CATALOGS.en[key] ? key : 'setup.testAccount');
-    setSetupTest(null, message, 'ok');
+    setSetupTest(null, uiMessage('setup.testPassed'), 'ok');
   } else if (test.state === 'failed') {
     setSetupTest(null, test.error ? uiError(test.error) : uiMessage('sync.checkFailed'), 'err');
   } else {
@@ -1774,7 +1779,7 @@ async function testSetupConnection() {
     if (!response?.ok || !data?.ok || !Number.isInteger(data.id) || data.id <= 0) {
       const error = data?.error;
       const reason = error === 'not_configured' ? uiMessage('setup.' + attempt.destination + '.required') :
-        error ? uiError(error) : uiMessage('setup.testRequestFailed');
+        error ? uiError(error) : uiMessage('setup.testUnavailable');
       setSetupTest(null, reason, 'err');
       return;
     }
@@ -1782,16 +1787,23 @@ async function testSetupConnection() {
     // The matching exports event can arrive before the POST response.
     renderSetupTest();
   } catch(e) {
-    if (attempt === setupTest) setSetupTest(null, uiMessage('setup.testRequestFailed'), 'err');
+    if (attempt === setupTest) setSetupTest(null, uiMessage('setup.testUnavailable'), 'err');
   }
 }
 
 function renderSetupDevice() {
-  const el = document.getElementById('setupDevice');
-  const state = lastStatus.system;
-  const identity = [lastStatus.pna, lastStatus.srn].filter(Boolean).join(' | ');
-  uiText(el, uiMessage(!state || state === 'ERROR' ? 'setup.deviceUnknown' : 'setup.deviceStatus',
-    {state:uiMessage('state.' + state, {}, state), identity}));
+  if (document.getElementById('setupDevice').hidden) return;
+  const {system, rop, pna, srn} = lastStatus;
+  // The arbiter starts in IDLE before the first ROP response.
+  const missing = !system || system === 'ERROR' || (system === 'IDLE' && rop < 0);
+  const info = document.getElementById('setupDeviceInfo');
+  document.getElementById('setupDeviceWarning').hidden = !missing;
+  info.hidden = missing;
+  if (missing) return;
+
+  const state = uiMessage('state.' + system, {}, system);
+  const status = pna ? uiMessage('setup.deviceStatus', {model:pna.replace(/_/g, ' '), state}) : state;
+  uiText(info, srn ? uiMessage('setup.deviceSerial', {status, srn}) : status);
 }
 
 function setupNetworkSelected() {
@@ -1833,15 +1845,15 @@ async function renderSetup() {
     document.getElementById('setupTestPanel').hidden = true;
     renderSetupProgress();
     const destination = CFG_SECTIONS.find(section => section.storage && section.id === setupStep);
+    const noteKey = 'setup.' + setupStep + '.note';
     uiText(document.getElementById('setupTitle'), uiMessage(destination ? 'config.section.' + setupStep : 'setup.' + setupStep + '.title'));
-    uiText(document.getElementById('setupNote'), destination ? '' : uiMessage('setup.' + setupStep + '.note'));
+    uiText(document.getElementById('setupNote'), UI_CATALOGS.en[noteKey] ? uiMessage(noteKey) : '');
     document.getElementById('setupNetwork').hidden = setupStep !== 'network';
     document.getElementById('setupDevice').hidden = setupStep !== 'airsense';
     document.getElementById('setupExports').hidden = setupStep !== 'exports';
     document.getElementById('setupSkip').hidden = !setupHasForm();
     uiText(document.getElementById('setupNext'), uiMessage(!setupHasForm() ? 'common.next' :
       setupStep === 'access' ? 'setup.finish' : 'setup.saveNext'));
-    uiText(document.getElementById('setupSkip'), uiMessage(setupStep === 'access' ? 'setup.keepAccess' : 'common.skip'));
     uiText(document.getElementById('setupMsg'), '');
     document.getElementById('setupMsg').className = 'msg';
     const forms = document.getElementById('setupForms');
@@ -1936,7 +1948,10 @@ async function setupMove(direction, skip = false) {
         document.getElementById('setupForms').innerHTML = '';
         document.getElementById('setupActions').hidden = true;
         document.getElementById('setupFinish').hidden = false;
-        uiText(document.getElementById('setupNote'), uiMessage(Object.keys(changes).length ? 'setup.credentials' : 'setup.complete'));
+        const title = document.getElementById('setupTitle');
+        uiText(title, uiMessage('setup.complete'));
+        uiText(document.getElementById('setupNote'), Object.keys(changes).length ? uiMessage('setup.credentials') : '');
+        title.focus();
         return;
       }
       if (skip && root) root.innerHTML = '';
