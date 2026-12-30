@@ -1,5 +1,5 @@
 """
-Pre-build script: minify JavaScript, compact HTML and gzip into a build header.
+Pre-build script: minify the WebUI and embed the page, themes and icons in flash.
 """
 
 import gzip
@@ -19,6 +19,12 @@ except NameError:
 PROJECT_DIR = (os.path.abspath(env.get("PROJECT_DIR", ".")) if env is not None
                else os.path.dirname(os.path.abspath(__file__)))
 RJS_MIN_PATH = os.path.join(PROJECT_DIR, "third_party", "rjsmin", "rjsmin.py")
+ICON_TYPES = {
+    '.ico': 'image/x-icon',
+    '.png': 'image/png',
+    '.svg': 'image/svg+xml',
+    '.webmanifest': 'application/manifest+json',
+}
 
 
 def load_js_minifier():
@@ -204,24 +210,35 @@ def generate_header(project_dir, output_dir):
     minified = minify_html(raw)
     compressed = gzip.compress(minified.encode("utf-8"), compresslevel=9, mtime=0)
     lines = [
-        "// Auto-generated from www/index.html, do not edit!\n",
+        "// Auto-generated from www, do not edit!\n",
         "#pragma once\n",
         "#include <stdint.h>\n",
         "#include <stddef.h>\n\n",
         f"#define HTML_PAGE_GZ_SIZE {len(compressed)}\n\n",
     ]
-    assets = [('HTML_PAGE_GZ', compressed)] + [
-        (f'UI_THEME_{index}_GZ', gzip.compress(theme['css'], compresslevel=9, mtime=0))
-        for index, theme in enumerate(themes)]
-    for name, payload in assets:
+
+    def emit_array(name, payload):
         lines.append(f'static const uint8_t {name}[] PROGMEM = {{\n')
         for offset in range(0, len(payload), 16):
             lines.append('    ' + ', '.join(f'0x{byte:02x}' for byte in payload[offset:offset+16]) + ',\n')
         lines.append('};\n')
-    lines.append('\nstruct UiThemeAsset { const char *url; const uint8_t *data; size_t size; };\n'
-                 'static const UiThemeAsset UI_THEME_ASSETS[] = {\n')
-    for index, theme in enumerate(themes):
-        lines.append(f'    {{"{theme["url"]}", UI_THEME_{index}_GZ, sizeof(UI_THEME_{index}_GZ)}},\n')
+
+    emit_array('HTML_PAGE_GZ', compressed)
+    assets = [(theme['url'], 'text/css; charset=utf-8', theme['css'], True) for theme in themes]
+    for path in sorted(Path(project_dir, 'www', 'icons').glob('*')):
+        if path.suffix in ICON_TYPES:
+            assets.append(('/' + path.name, ICON_TYPES[path.suffix], path.read_bytes(), False))
+
+    entries = []
+    for index, (url, media_type, data, immutable) in enumerate(assets):
+        name = f'UI_ASSET_{index}_GZ'
+        emit_array(name, gzip.compress(data, compresslevel=9, mtime=0))
+        entries.append(f'    {{{json.dumps(url)}, "{media_type}", {name}, sizeof({name}), '
+                       f'{"true" if immutable else "false"}}},\n')
+    lines.append('\nstruct UiAsset { const char *url; const char *mediaType; '
+                 'const uint8_t *data; size_t size; bool immutable; };\n'
+                 'static const UiAsset UI_ASSETS[] = {\n')
+    lines.extend(entries)
     lines.append('};\n')
     content = "".join(lines)
     header = Path(header_path)

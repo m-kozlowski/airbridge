@@ -4,6 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>AirBridge</title>
+<link rel="icon" href="/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml" sizes="any">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
+<link rel="mask-icon" href="/safari-pinned-tab.svg" color="teal">
+<link rel="manifest" href="/site.webmanifest" crossorigin="use-credentials">
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 :root{color-scheme:light dark}
@@ -71,7 +76,7 @@ input::file-selector-button{font:inherit}
 /* Sidebar */
 .sidebar{background:var(--surface);border-right:1px solid var(--border);display:flex;flex-direction:column;overflow-y:auto}
 .sidebar .brand{padding:20px 16px;border-bottom:1px solid var(--border)}
-.sidebar .brand h1{font-size:24px;font-weight:700;color:var(--accent);letter-spacing:0.5px}
+.brand-logo{display:block;width:100%;margin-bottom:4px}
 .sidebar .brand small{font-size:11px;color:var(--text-dim);display:block;margin-top:2px}
 .update-notice{display:block;margin-top:9px;color:var(--orange);font-size:12px;font-weight:600;line-height:1.4;text-decoration:none;overflow-wrap:anywhere}
 .update-notice:hover{color:var(--text);text-decoration:underline}
@@ -574,7 +579,28 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 <div class="app">
   <aside class="sidebar">
     <div class="brand">
-      <h1>AirBridge</h1>
+      <h1 aria-label="AirBridge">
+        <svg class="brand-logo" aria-hidden="true" viewBox="-1 18 562 112" fill="none"
+             stroke="var(--accent,currentColor)" stroke-width="10" stroke-linecap="round" stroke-linejoin="round">
+          <g transform="translate(0 13) scale(.8)" stroke-width="13">
+            <path stroke="currentColor" d="M7 65 C9 34 15 25 25 25 C37 25 38 42 40 64 C42 88 43 104 54 104 C67 104 64 80 76 65"/>
+            <path d="M90.9 40 A36 36 0 0 1 90.9 90 M106 25.4 A57 57 0 0 1 106 104.6"/>
+          </g>
+          <g transform="translate(130 0)">
+            <g stroke="currentColor">
+              <path d="M0 100 L27 30 L54 100 M10 76 H44"/>
+              <path transform="translate(68 0)" d="M0 52 V100 M0 32 V32.01"/>
+              <path transform="translate(88 0)" d="M0 52 V100 M0 74 C0 60 8 52 22 52"/>
+            </g>
+            <path transform="translate(128 0)" d="M0 30 V100 H26 A19 19 0 0 0 26 62 H0 M0 30 H22 A16 16 0 0 1 22 62"/>
+            <path transform="translate(189 0)" d="M0 52 V100 M0 74 C0 60 8 52 22 52"/>
+            <path transform="translate(225 0)" d="M0 52 V100 M0 32 V32.01"/>
+            <path transform="translate(243 0)" d="M48 30 V100 M48 76 A24 24 0 1 1 0 76 A24 24 0 1 1 48 76"/>
+            <path transform="translate(309 0)" d="M48 52 V102 C48 116 38 124 24 124 C15 124 8 121 4 116 M48 76 A24 24 0 1 1 0 76 A24 24 0 1 1 48 76"/>
+            <path transform="translate(375 0)" d="M0 76 H48 A24 24 0 1 0 41 93"/>
+          </g>
+        </svg>
+      </h1>
       <small id="ver"></small>
       <small id="verBuild" style="color:var(--text-faint)"></small>
       <a id="otaUpdateNotice" class="update-notice" href="#ota" data-tab="ota" hidden></a>

@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <title>AirBridge</title>
+  <path transform="scale(.125)" fill="none" stroke="#000" stroke-width="13" stroke-linecap="round" stroke-linejoin="round"
+        d="M7 65 C9 34 15 25 25 25 C37 25 38 42 40 64 C42 88 43 104 54 104 C67 104 64 80 76 65 M90.9 40 A36 36 0 0 1 90.9 90 M106 25.4 A57 57 0 0 1 106 104.6"/>
+</svg>

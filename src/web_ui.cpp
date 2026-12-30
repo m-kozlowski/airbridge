@@ -269,6 +269,22 @@ static void handleRoot(AsyncWebServerRequest *request) {
     request->send(response);
 }
 
+static void handleUiAsset(AsyncWebServerRequest *request) {
+    if (request->isHTTP() && request->method() == HTTP_GET) {
+        for (const auto &asset : UI_ASSETS) {
+            if (request->url() != asset.url) continue;
+            if (!checkAuth(request)) return;
+
+            auto *response = request->beginResponse(200, asset.mediaType, asset.data, asset.size);
+            response->addHeader("Content-Encoding", "gzip");
+            response->addHeader("Cache-Control", asset.immutable
+                ? "private, max-age=31536000, immutable" : "private, max-age=86400");
+            request->send(response);
+            return;
+        }
+    }
+    request->send(404, "text/plain", "Not found");
+}
 
 struct FixedJson {
     char *buf;
@@ -3169,15 +3185,8 @@ void WebUI::init(uint16_t port) {
 
     http->on("/", HTTP_GET, handleRoot);
     http->on("/wizard", HTTP_GET, handleRoot);
-    for (const auto &asset : UI_THEME_ASSETS) {
-        http->on(AsyncURIMatcher::exact(asset.url), HTTP_GET, [asset](AsyncWebServerRequest *request) {
-            if (!checkAuth(request)) return;
-            auto *response = request->beginResponse(200, "text/css; charset=utf-8", asset.data, asset.size);
-            response->addHeader("Content-Encoding", "gzip");
-            response->addHeader("Cache-Control", "private, max-age=31536000, immutable");
-            request->send(response);
-        });
-    }
+    // Keep asset paths in flash instead of allocating a request handler per file.
+    http->onNotFound(handleUiAsset);
     http->on("/api/onboarding", HTTP_POST, handleOnboardingComplete, NULL, handleJsonBody);
     http->on("/api/status", HTTP_GET, handleStatus);
     http->on(AsyncURIMatcher::exact("/api/crash"), HTTP_GET, handleCrashStatus);
