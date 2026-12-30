@@ -1,6 +1,16 @@
 --- a/lib/socket.c
 +++ b/lib/socket.c
-@@ -1411,7 +1411,7 @@
+@@ -127,7 +127,8 @@
+  * How hard rpc_set_sockaddr() tries when the resolver reports a transient
+  * failure. This runs on the caller's event loop thread, so keep it short.
+  */
+-#define RESOLVE_RETRIES      3
++/* StorageRemoteHost already resolved the hostname to a numeric address. */
++#define RESOLVE_RETRIES      1
+ #define RESOLVE_RETRY_NSECS  (100 * 1000 * 1000)
+ 
+ static int
+@@ -2335,7 +2336,7 @@
  #endif
  
  	if (rpc->old_fd) {
@@ -9,7 +19,7 @@
  		if (dup2(rpc->fd, rpc->old_fd) == -1) {
  			rpc_set_error(rpc, "dup2() failed: %s", strerror(errno));
  			return -1;
-@@ -1504,7 +1504,11 @@
+@@ -2432,7 +2433,11 @@
  		} while (rc != 0 && portOfs != startOfs);
  	}
  
@@ -22,15 +32,12 @@
  	set_nolinger(rpc->fd);
  
  #ifdef HAVE_NETINET_TCP_H
---- a/lib/pdu.c
-+++ b/lib/pdu.c
-@@ -539,7 +539,8 @@
-          * timeout, depending on the value of rpc->retrans.
-          */
- 	if (pdu->major_timeout == 0) {
--		pdu->major_timeout = now_msecs + (rpc->timeout * rpc->retrans);
-+		/* Without retransmits the first deadline is also the last. */
-+		pdu->major_timeout = now_msecs + rpc->timeout * (rpc->retrans ? rpc->retrans : 1);
- 		pdu->timeout = now_msecs + rpc->timeout;
- #ifndef HAVE_CLOCK_GETTIME
- 		pdu->major_timeout += 1000;
+@@ -2835,7 +2840,7 @@
+ static int
+ rpc_park_reconnect_fd(struct rpc_context *rpc)
+ {
+-#if !defined(WIN32) && !defined(PS3_PPU) && !defined(PS2_EE)
++#if !defined(ESP_PLATFORM) && !defined(WIN32) && !defined(PS3_PPU) && !defined(PS2_EE)
+ 	int pipefd[2];
+ 	int fd = rpc_get_fd(rpc);
+ 	int flags = fcntl(fd, F_GETFD);

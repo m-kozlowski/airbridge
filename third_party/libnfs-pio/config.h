@@ -1,5 +1,7 @@
 #pragma once
 
+#define LIBNFS_V3_ONLY 1
+
 #define HAVE_ARPA_INET_H 1
 #define HAVE_CLOCK_GETTIME 1
 #define HAVE_INTTYPES_H 1

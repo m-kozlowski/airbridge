@@ -1,0 +1,59 @@
+--- a/lib/socket.c
++++ b/lib/socket.c
+@@ -1825,6 +1825,7 @@
+ 	return delay;
+ }
+ 
++#ifndef LIBNFS_V3_ONLY
+ static void
+ nfs40_renew_cb(struct rpc_context *rpc, int status, void *command_data,
+                void *private_data)
+@@ -1958,12 +1959,16 @@
+ 	return -1;
+ }
+ 
++#endif /* !LIBNFS_V3_ONLY */
++
+ int
+ rpc_service(struct rpc_context *rpc, int revents)
+ {
+ 	assert(rpc->magic == RPC_CONTEXT_MAGIC);
++#ifndef LIBNFS_V3_ONLY
+ 	if (rpc_nfs40_check_state(rpc) < 0)
+ 		return -1;
++#endif
+ 
+ 	if (rpc->reconnect_due) {
+ 		/* Requests are back in outqueue; honor their timeout policy
+@@ -1992,7 +1997,9 @@
+ 		/* An AUTH_TLS probe timed out and gave up the connection */
+ 		return 0;
+ 	}
++#ifndef LIBNFS_V3_ONLY
+ 	rpc_nfs40_maybe_renew(rpc);
++#endif
+ 
+ #ifdef HAVE_NFS4_2
+ 	rpc_nfs4_maybe_renew_session(rpc);
+@@ -2018,8 +2025,10 @@
+ 		case RPC_RDMA_EV_DISCONNECTED:
+ 			return rpc_reconnect_requeue(rpc);
+ 		}
++#ifndef LIBNFS_V3_ONLY
+ 		if (rpc_nfs40_check_state(rpc) < 0)
+ 			return -1;
++#endif
+ 		if (rpc->is_rdma && rpc->is_connected &&
+ 		    rpc_outqueue_present(rpc) && rpc_write_to_socket(rpc) != 0) {
+ 			return rpc_reconnect_requeue(rpc);
+@@ -2166,8 +2175,10 @@
+ 		}
+ 	}
+ 
++#ifndef LIBNFS_V3_ONLY
+ 	if (rpc_nfs40_check_state(rpc) < 0)
+ 		return -1;
++#endif
+ 
+ #ifdef HAVE_TLS
+ 	/*

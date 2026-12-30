@@ -76,7 +76,11 @@ struct StorageNfsClient::Session {
 
     explicit Session(const NfsExportConfig &settings) : config(settings) {}
     ~Session() {
-        if (rpc) rpc_destroy_context(rpc);
+        if (!rpc) return;
+
+        // Destroying the context alone leaves a pending TCP connect callback allocated.
+        if (pending) rpc_disconnect(rpc, "cancelled");
+        rpc_destroy_context(rpc);
     }
 
     Result connect(const char *address, Step step);
