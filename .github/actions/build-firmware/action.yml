@@ -1,0 +1,89 @@
+name: Build AirBridge firmware
+description: Restore PlatformIO dependencies and objects, then package the release
+inputs:
+  save-cache:
+    description: Save missing dependency and object caches after a successful build
+    default: 'false'
+  dev-version:
+    description: Version for the development OTA feed
+    default: ''
+  dependency-paths:
+    description: PlatformIO and pip directories shared by the release builds
+    default: |
+      ~/.cache/pip
+      ~/.platformio/.cache
+      ~/.platformio/packages
+      ~/.platformio/platforms
+      .pio/libdeps
+runs:
+  using: composite
+  steps:
+    - name: Identify the toolchain and checked-out sources
+      id: keys
+      shell: bash
+      env:
+        PLATFORMIO_VERSION: '6.1.19'
+        INPUTS_HASH: >-
+          ${{ hashFiles('platformio.ini', 'patches/**', 'lib/libsmb2/**',
+          'third_party/libnfs-pio/**', 'python/tools/build_libnfs.py',
+          'python/tools/library_patches.py', 'python/tools/patch_*.py',
+          'python/tools/extend_asyncwebserver.py') }}
+      run: |
+        commit=$(git rev-parse HEAD)
+        {
+          echo "version=$PLATFORMIO_VERSION"
+          echo "prefix=$RUNNER_OS-pio-$PLATFORMIO_VERSION"
+          echo "inputs=$INPUTS_HASH"
+          echo "commit=$commit"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Restore PlatformIO dependencies
+      id: deps
+      continue-on-error: true
+      uses: actions/cache/restore@v6
+      with:
+        path: ${{ inputs.dependency-paths }}
+        key: ${{ steps.keys.outputs.prefix }}-deps-${{ steps.keys.outputs.inputs }}
+        restore-keys: ${{ steps.keys.outputs.prefix }}-deps-
+
+    - name: Restore PlatformIO build objects
+      id: objects
+      continue-on-error: true
+      uses: actions/cache/restore@v6
+      with:
+        path: .pio/build-cache
+        key: ${{ steps.keys.outputs.prefix }}-build-${{ steps.keys.outputs.inputs }}-${{ steps.keys.outputs.commit }}
+        restore-keys: |
+          ${{ steps.keys.outputs.prefix }}-build-${{ steps.keys.outputs.inputs }}-
+          ${{ steps.keys.outputs.prefix }}-build-
+
+    - name: Build firmware artifacts
+      shell: bash
+      env:
+        PLATFORMIO_VERSION: ${{ steps.keys.outputs.version }}
+        PLATFORMIO_BUILD_CACHE_DIR: ${{ github.workspace }}/.pio/build-cache
+        DEV_VERSION: ${{ inputs.dev-version }}
+      run: |
+        python3 -m venv .ci-venv
+        .ci-venv/bin/python -m pip install --disable-pip-version-check "platformio==$PLATFORMIO_VERSION"
+        args=()
+        if [[ -n "$DEV_VERSION" ]]; then
+          args+=(--dev-version "$DEV_VERSION")
+        fi
+        .ci-venv/bin/python python/tools/build_release.py --pio .ci-venv/bin/pio "${args[@]}"
+
+    - name: Save PlatformIO dependencies
+      if: inputs.save-cache == 'true' && steps.deps.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v6
+      with:
+        path: ${{ inputs.dependency-paths }}
+        key: ${{ steps.deps.outputs.cache-primary-key }}
+
+    - name: Save PlatformIO build objects
+      if: inputs.save-cache == 'true' && steps.objects.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: actions/cache/save@v6
+      with:
+        path: .pio/build-cache
+        key: ${{ steps.objects.outputs.cache-primary-key }}
