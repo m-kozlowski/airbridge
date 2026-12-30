@@ -24,8 +24,8 @@ runs:
       env:
         PLATFORMIO_VERSION: '6.1.19'
         INPUTS_HASH: >-
-          ${{ hashFiles('platformio.ini', 'patches/**', 'lib/libsmb2/**',
-          'third_party/libnfs-pio/**', 'python/tools/build_libnfs.py',
+          ${{ hashFiles('platformio.ini', 'patches/**', 'third_party/libsmb2-pio/**',
+          'third_party/libnfs-pio/**', 'python/tools/build_file_clients.py',
           'python/tools/library_patches.py', 'python/tools/patch_*.py',
           'python/tools/extend_asyncwebserver.py') }}
       run: |
