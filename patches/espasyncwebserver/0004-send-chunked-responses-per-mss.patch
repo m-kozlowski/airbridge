@@ -1,0 +1,84 @@
+--- a/WebResponses.cpp
++++ b/WebResponses.cpp
+@@ -398,10 +398,40 @@
+
+   size_t payloadlen{0};  // amount of data to be written to tcp sockbuff during this call, used as return value of this method
+
++  // Give the peer separate segments to ACK without waiting between them.
++  // Headers and chunk framing share the same MSS and send budget as the body.
++  auto *client = request->client();
++  const size_t mss = _chunked ? client->getMss() : 0;
++  size_t remaining = mss ? client->space() : SIZE_MAX;
++  size_t pending = 0;
++  const auto queue = [&](const char *data, size_t count) {
++    if (!mss) {
++      return client->add(data, count);
++    }
++    count = std::min(count, remaining);
++    size_t accepted = 0;
++    while (accepted < count) {
++      const size_t n = client->add(data + accepted, std::min(count - accepted, mss - pending));
++      accepted += n;
++      pending += n;
++      if (pending < mss) {
++        break;  // End of input or a short write. The caller retains the suffix.
++      }
++      if (!client->send()) {
++        // TCP owns these bytes. Stop adding data and leave the final flush to the caller.
++        remaining = 0;
++        return accepted;
++      }
++      pending = 0;
++    }
++    remaining -= accepted;
++    return accepted;
++  };
++
+   // send http headers first
+   if (_state == RESPONSE_HEADERS) {
+     // copy headers buffer to sock buffer
+-    size_t const pcb_written = request->client()->add(_assembled_headers.c_str() + _writtenHeadersLength, _assembled_headers.length() - _writtenHeadersLength);
++    size_t const pcb_written = queue(_assembled_headers.c_str() + _writtenHeadersLength, _assembled_headers.length() - _writtenHeadersLength);
+     _writtenHeadersLength += pcb_written;
+     if (_writtenHeadersLength < _assembled_headers.length()) {
+       // The final header fragment is already counted in payloadlen below.
+@@ -413,7 +443,7 @@
+         --_in_flight_credit;  // take a credit only for queued data
+       }
+ #endif
+-      if (!request->client()->send()) {
++      if ((!mss || pending) && !client->send()) {
+         // something is wrong, what should we do here?
+         request->client()->close();
+         return 0;
+@@ -435,7 +465,7 @@
+       if (_send_buffer_len && _send_buffer) {
+         // data is pending in buffer from a previous call or previous iteration
+         size_t const added_len =
+-          request->client()->add(reinterpret_cast<char *>(_send_buffer->data() + _send_buffer_offset), _send_buffer_len - _send_buffer_offset);
++          queue(reinterpret_cast<char *>(_send_buffer->data() + _send_buffer_offset), _send_buffer_len - _send_buffer_offset);
+         payloadlen += added_len;
+         if (added_len != _send_buffer_len - _send_buffer_offset) {
+           // we were not able to add entire buffer's content to tcp buffs, leave it for later
+@@ -452,7 +482,8 @@
+         _state = RESPONSE_WAIT_ACK;
+         break;
+       }
+-      auto tcp_win = request->client()->space();
++      // TCP may return space before the ACK callback runs. Keep this turn bounded.
++      const size_t tcp_win = std::min(client->space(), remaining);
+       if (tcp_win == 0) {
+         break;  // no room left
+       }
+@@ -513,8 +544,9 @@
+       }
+     } while (_send_buffer_len);  // go on till we have something in buffer pending to send
+
+-    // execute sending whatever we have in sock buffs now
+-    request->client()->send();
++    if (!mss || pending) {
++      client->send();
++    }
+     _writtenLength += payloadlen;
+ #if ASYNCWEBSERVER_USE_CHUNK_INFLIGHT
+     _in_flight += payloadlen;
