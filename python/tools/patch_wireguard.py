@@ -1,4 +1,4 @@
-"""Build the patched esp_wireguard platform source without editing its install."""
+"""Build the patched WireGuard platform source without editing its install."""
 
 from library_patches import build_patched_source
 
@@ -15,4 +15,4 @@ if "Import" in globals():
     )
     if str(definitions.get("AB_WIREGUARD_ENABLED")) == "1":
         env.AppendUnique(LINKFLAGS=["-Wl,--wrap=ip4_route_src_hook"])
-        env.AddBuildMiddleware(build_source, "*/esp_wireguard/src/wireguard-platform.c")
+        env.AddBuildMiddleware(build_source, "*/wireguard/src/wireguard-platform.c")
