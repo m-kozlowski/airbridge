@@ -105,6 +105,8 @@ using DecodedFrame = Air10Stream::Frame;
 using Air10Stream::schema_has_field;
 using Air10Stream::decoded_value;
 using Air10Stream::decoded_value32;
+using Air10Edf::parse_decimal_field;
+using Air10Edf::valid_str_record;
 
 struct TimedFrame {
     uint32_t received_ms;
@@ -329,21 +331,6 @@ static bool post_processing_cancelled() {
 
 static bool parse_hex_value(const char *text, size_t width, uint32_t &value) {
     return aircannect::parse_hex(text, width, value);
-}
-
-static bool parse_decimal_field(const uint8_t *text, size_t width,
-                                uint32_t &value) {
-    value = 0;
-    bool found_digit = false;
-    for (size_t i = 0; i < width; i++) {
-        if (text[i] == ' ') continue;
-        if (text[i] < '0' || text[i] > '9') return false;
-        const uint32_t digit = text[i] - '0';
-        if (value > (UINT32_MAX - digit) / 10) return false;
-        value = value * 10 + digit;
-        found_digit = true;
-    }
-    return found_digit;
 }
 
 static bool has_suffix(const char *text, const char *suffix) {
@@ -1023,17 +1010,6 @@ static bool render_str_header(uint16_t first_day, uint32_t records,
            written == Air10Edf::header_size(Air10Edf::str_schema());
 }
 
-static bool valid_str_record(const uint8_t *record, size_t size) {
-    return record && size >= 4 &&
-           SdStorage::get_le16(record + size - 2) == crc16_ccitt(record, size - 2);
-}
-
-static bool valid_str_record(const uint8_t *record, size_t size,
-                             uint16_t expected_day) {
-    return record && SdStorage::get_le16(record) == expected_day &&
-           valid_str_record(record, size);
-}
-
 static bool parse_edf_start_day(const uint8_t *text, uint16_t &epoch_day) {
     if (!text || text[2] != '.' || text[5] != '.') return false;
     const uint8_t digit_offsets[] = {0, 1, 3, 4, 6, 7};
@@ -1079,42 +1055,9 @@ static bool str_contains_day(const char *therapy_day) {
     uint16_t wanted_day = 0;
     if (!parse_therapy_day(therapy_day, wanted_day)) return false;
 
-    const Air10Edf::Schema &schema = Air10Edf::str_schema();
-    const size_t header_size = Air10Edf::header_size(schema);
-    const size_t record_size = Air10Edf::record_size(schema);
     fs::File file = storage->open("/STR.edf", FILE_READ);
-    uint8_t fixed[256];
-    uint32_t stored_header_size = 0;
-    uint32_t records = 0;
-    uint32_t signal_count = 0;
-    if (!file || file.read(fixed, sizeof(fixed)) != sizeof(fixed) ||
-        !parse_decimal_field(fixed + 184, 8, stored_header_size) ||
-        !parse_decimal_field(fixed + 236, 8, records) ||
-        !parse_decimal_field(fixed + 252, 4, signal_count) || records == 0 ||
-        stored_header_size != header_size ||
-        signal_count != schema.signal_count ||
-        file.size() != header_size + records * record_size) {
-        if (file) file.close();
-        return false;
-    }
-
-    uint8_t *record = static_cast<uint8_t *>(aircannect::Memory::alloc_large(record_size));
-    bool present = false;
-    if (record && file.seek(header_size) &&
-        file.read(record, record_size) == record_size) {
-        const uint16_t first_day = SdStorage::get_le16(record);
-        const uint32_t offset = wanted_day >= first_day
-            ? static_cast<uint32_t>(wanted_day - first_day) : UINT32_MAX;
-        if (valid_str_record(record, record_size, first_day) &&
-            offset < records &&
-            file.seek(header_size + static_cast<size_t>(offset) * record_size) &&
-            file.read(record, record_size) == record_size) {
-            present = valid_str_record(record, record_size, wanted_day);
-        }
-    }
-    aircannect::Memory::free(record);
-    file.close();
-    return present;
+    Air10Edf::StrRecord record;
+    return file && record.read(file, wanted_day);
 }
 
 enum class LocalStrRead : uint8_t { Missing, Ready, Failed, Cancelled };
@@ -1152,14 +1095,10 @@ static LocalStrRead read_str_header(fs::File &file, uint8_t *header,
     const size_t header_size = Air10Edf::header_size(schema);
     const size_t record_size = Air10Edf::record_size(schema);
     uint8_t fixed[256];
-    uint32_t bytes = 0, signals = 0;
     if (!header || !work || file.read(fixed, sizeof(fixed)) != sizeof(fixed) ||
-        !parse_decimal_field(fixed + 184, 8, bytes) || bytes != header_size ||
-        !parse_decimal_field(fixed + 236, 8, records) || records > Air10StrTimeline::RECORD_LIMIT ||
-        !parse_decimal_field(fixed + 252, 4, signals) || signals != schema.signal_count ||
+        !Air10Edf::str_layout(fixed, file.size(), records) || records > Air10StrTimeline::RECORD_LIMIT ||
         !parse_edf_start_day(fixed + 168, first) ||
-        uint32_t(first) + records > UINT16_MAX ||
-        file.size() != header_size + records * record_size) return LocalStrRead::Failed;
+        uint32_t(first) + records > UINT16_MAX) return LocalStrRead::Failed;
 
     // Metadata belongs to this file, never to the currently connected device.
     char saved_recording[81] = {}, saved_date[9] = {};

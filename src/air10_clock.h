@@ -71,6 +71,14 @@ inline bool parse_calendar(const char *dac, const char *tic, Calendar &out) {
     return true;
 }
 
+// A DATALOG date or the first eight bytes of a session prefix use YYYYMMDD.
+inline bool parse_file_time(const char *date, const char *time, Calendar &out) {
+    if (!date || strnlen(date, 8) != 8) return false;
+    const char native[] = {date[6], date[7], date[4], date[5],
+                           date[0], date[1], date[2], date[3], 0};
+    return parse_calendar(native, time, out);
+}
+
 inline int32_t civil_epoch_day(int year, unsigned month, unsigned day) {
     year -= month <= 2;
     const int era = (year >= 0 ? year : year - 399) / 400;

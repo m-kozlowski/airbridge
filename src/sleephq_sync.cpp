@@ -13,6 +13,8 @@
 #include <algorithm>
 #include <string_view>
 
+#include "air10_clock.h"
+#include "air10_edf.h"
 #include "crc.h"
 #include "edf_session_name.h"
 #include "export_files.h"
@@ -443,12 +445,13 @@ struct DayFile {
     uint8_t root_bit = 0;
     bool optional_crc = false, missing = false, deferred = false;
     bool present = false;
-    bool available = false;
+    bool processed = false, keep_processed = false;
     bool seen = false;
     bool counted = false;
     FileMatch page_match = FileMatch::Missing, remote_match = FileMatch::Missing;
 
     bool is_str() const { return root_bit == RecordingFiles{RecordingFiles::Str}.root_bit(); }
+    bool covered() const { return present || keep_processed; }
 
     FileMatch compare(const SleepHqRemoteFile &remote) {
         if (remote.size != size) return FileMatch::NameOnly;
@@ -536,6 +539,73 @@ struct DaySnapshot {
     uint32_t count = 0;
     DayFiles files;
     ~DaySnapshot() { free(entries); }
+
+    // SleepHQ replaces the graph for a mask interval when it processes
+    // any recording in it. Keep every member of an affected interval.
+    // Exclude files only after matching the entire date.
+    void select_attachments(SdStorage::Session &storage, bool submitted) {
+        if (count < 2) return;
+        bool affected = false, reusable = false;
+        for (size_t i = 0; i < files.count; ++i) {
+            const auto &file = files.items[i];
+            if (file.root_bit) continue;
+            // After a lost process reply the whole date may now be
+            // processed. The verified submission identifies its members.
+            affected |= !file.processed || (submitted && file.present);
+            reusable |= file.processed && !file.present;
+        }
+        // A correction to STR alone has no known subset of affected EDFs.
+        if (!reusable || !affected) return;
+
+        Air10Clock::Calendar calendar;
+        if (!Air10Clock::parse_file_time(entries[0].therapy_day, "120000", calendar)) return;
+        const auto noon = Air10Clock::civil_seconds(calendar);
+        const auto day = noon / 86400;
+        if (day < 0 || day >= UINT16_MAX) return;
+        Air10Edf::StrRecord record;
+        Air10Edf::StrRecord::Intervals masks;
+        SdStorage::Reader reader;
+        if (!reader.open(storage, RecordingFiles::Roots[RecordingFiles::Str]) ||
+            !record.read(reader, day, &masks)) return;
+
+        // Both arrays are sorted by prefix. Missing sidecars were removed,
+        // so find each recording's actual file range in a single pass.
+        const auto &sad = Air10Edf::sad_schema();
+        struct Group { uint16_t end = 0; bool changed = false; };
+        Group groups[Air10Edf::StrRecord::MaskCount];
+        unsigned mask = 0;
+        size_t pos = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto &entry = entries[i];
+            const auto &prefix = entry.file_prefix;
+            if (!(entry.flags & EdfCatalog::ENTRY_STR_READY) ||
+                !EdfSessionName::valid(entry.therapy_day, prefix) ||
+                !Air10Clock::parse_file_time(prefix, prefix + 9, calendar)) return;
+            const auto seconds = Air10Clock::civil_seconds(calendar) - noon;
+            if (seconds < 0 || seconds >= 86400) return;
+            const auto minute = seconds / 60;
+            while (mask < Air10Edf::StrRecord::MaskCount && minute >= masks[mask].off) ++mask;
+            if (mask == Air10Edf::StrRecord::MaskCount || minute < masks[mask].on) return;
+            auto &group = groups[mask];
+            const size_t first = pos;
+            while (pos < files.count && !strncmp(files.items[pos].name, prefix, sizeof(prefix) - 1)) {
+                const auto &file = files.items[pos++];
+                // SAD has a fixed layout and one record per complete minute.
+                // Its known size can disprove a match without reopening it.
+                if (!strcmp(file.name + sizeof(prefix), "SAD.edf") &&
+                    file.size > Air10Edf::header_size(sad) +
+                                (masks[mask].off - minute) * Air10Edf::record_size(sad)) return;
+                group.changed |= !file.processed || file.remote_match != FileMatch::Missing;
+            }
+            if (first == pos) return;
+            group.end = pos;
+        }
+        if (pos < files.count && !files.items[pos].root_bit) return;
+        pos = 0;
+        for (const auto &group : groups) {
+            while (pos < group.end) files.items[pos++].keep_processed = !group.changed;
+        }
+    }
 
     SessionMarkers markers(const char *month, bool external) const {
         const auto end = entries + count;
@@ -1139,7 +1209,6 @@ struct Run::DayWork {
             f.remote_match = std::max(f.remote_match, f.page_match);
             f.present = (shared_roots && f.root_bit) || f.remote_match == FileMatch::Exact ||
                 (f.is_str() && !pending_manifest && state.retains_str(f.remote_match, fingerprint));
-            if (date_search) f.available |= f.present;
         }
         progress.checkpoint_units = (uint64_t(remote_page++) << 32) | UINT32_MAX;
         operation.note_progress(millis());
@@ -1172,7 +1241,6 @@ struct Run::DayWork {
             if (!strcmp(candidate, file.hash)) {
                 file.remote_match = FileMatch::Exact;
                 file.present = true;
-                if (phase == Phase::Probe) file.available = true;
             } else if (file.remote_match == FileMatch::Candidate) {
                 file.remote_match = FileMatch::SameSize;
             }
@@ -1373,7 +1441,7 @@ bool Run::resume_reply(SdStorage::Session &storage, Progress &progress, char *er
         }
         work.destination_pending = false;
         work.advance(work.shared_roots && !work.resuming_target ?
-                     DayWork::Phase::Files : DayWork::Phase::WaitTarget);
+                     DayWork::Phase::Target : DayWork::Phase::WaitTarget);
     }
     return true;
 }
@@ -2120,6 +2188,14 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             Log::logf(SleepHqLog, LOG_DEBUG, "Day %s creating import reason=%s%s%s\n",
                       day, reason, filename ? " file=" : "", filename ? filename : "");
         }
+        // The date listing proves processing, not membership in this
+        // import. A new member of an open month skips the target GET.
+        for (size_t i = 0; !complete && i < snapshot.files.count; ++i) {
+            auto &file = snapshot.files.items[i];
+            file.processed = file.present;
+            file.present = file.keep_processed = false;
+            file.remote_match = FileMatch::Missing;
+        }
         work.advance(complete ? Phase::Confirm : Phase::Destination);
         return progress.again();
     }
@@ -2170,7 +2246,8 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
     };
     if (work.phase == Phase::Target) {
         checkpoint(progress, WorkStage::Target, "target_inventory");
-        if (!work.match_files(storage, client_, team_id_, operation, progress, error, error_size)) return false;
+        if ((!work.shared_roots || work.resuming_target) &&
+            !work.match_files(storage, client_, team_id_, operation, progress, error, error_size)) return false;
         auto *str = snapshot.files.find(STR_NAME);
         if (!str) {
             set_error(error, error_size, "source_changed");
@@ -2187,10 +2264,11 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             work.advance(Phase::Files);
             return progress.again();
         }
+        snapshot.select_attachments(storage, state.submitted() && state.fingerprint == work.fingerprint);
         bool changed = false;
         for (size_t i = 0; i < snapshot.files.count; ++i) {
             const auto &file = snapshot.files.items[i];
-            if (!file.is_str()) changed |= !file.present;
+            if (!file.is_str()) changed |= !file.covered();
         }
         if (has_str && work.grouping && state.phase == DayState::Joined && str->present && !changed) {
             // This open import already has the current files. Verify the
@@ -2239,7 +2317,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             f.seen = true;
             file_path(day, f, progress.file, sizeof(progress.file));
             checkpoint(progress, WorkStage::Files, "attach", (i + 1) * 4);
-            if (f.present) {
+            if (f.covered()) {
                 if (!counted) ++progress.files_skipped;
                 f.counted = true;
                 ++progress.checkpoint_step;
@@ -2259,9 +2337,9 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
             // hash, including in repair, to avoid listing years of STR files.
             // After a lost acknowledgement an unprocessed object may exist
             // outside the destination. Try its hash before repeating the body.
-            const bool speculative = !f.available && (f.root_bit || (work.resuming_target && !f.deferred));
+            const bool speculative = !f.processed && (f.root_bit || (work.resuming_target && !f.deferred));
             bool attached = false;
-            if (f.available || (speculative && !work.hash_rejected)) {
+            if (f.processed || (speculative && !work.hash_rejected)) {
                 if (!send_file(client_, upload, result, work.ack_page, operation, progress, error, error_size,
                                &work.upload_unknown, speculative ? &work.hash_rejected : nullptr)) return false;
                 if (work.hash_rejected) return progress.again();
@@ -2297,7 +2375,6 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
                 progress.bytes_uploaded += result.bytes;
             }
             work.hash_rejected = false;
-            f.available = true;
             operation.note_progress(millis());
             progress.checkpoint_units = UINT64_MAX;
             f.present = f.counted = true;
@@ -2313,7 +2390,7 @@ bool Run::sync_day(SdStorage::Session &storage, const char *day, bool repair,
         if (!work.match_files(storage, client_, team_id_, operation, progress, error, error_size)) return false;
         for (size_t i = 0; i < snapshot.files.count; ++i) {
             const auto &file = snapshot.files.items[i];
-            if (!file.present && !(work.grouping && file.is_str() && month_.str == Month::Str::Pending)) {
+            if (!file.covered() && !(work.grouping && file.is_str() && month_.str == Month::Str::Pending)) {
                 set_error(error, error_size, "remote_inventory_changed");
                 return false;
             }

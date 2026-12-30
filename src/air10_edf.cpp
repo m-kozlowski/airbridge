@@ -160,10 +160,7 @@ size_t header_size(const Schema &schema) {
 }
 
 size_t record_size(const Schema &schema) {
-    size_t samples = 0;
-    for (uint8_t i = 0; i < schema.signal_count; i++)
-        samples += schema.signals[i].samples_per_record;
-    return samples * sizeof(int16_t);
+    return record_size(schema.signals, schema.signal_count);
 }
 
 size_t numeric_sample_count(const Schema &schema) {
@@ -172,6 +169,93 @@ size_t numeric_sample_count(const Schema &schema) {
     for (uint8_t i = 0; i + 1 < schema.signal_count; i++)
         samples += schema.signals[i].samples_per_record;
     return samples;
+}
+
+bool parse_decimal_field(const uint8_t *text, size_t width, uint32_t &value) {
+    value = 0;
+    bool found_digit = false;
+    for (size_t i = 0; i < width; i++) {
+        if (text[i] == ' ') continue;
+        if (text[i] < '0' || text[i] > '9') return false;
+        const uint32_t digit = text[i] - '0';
+        if (value > (UINT32_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+        found_digit = true;
+    }
+    return found_digit;
+}
+
+static uint16_t read_le16(const uint8_t *p) {
+    return p[0] | uint16_t(p[1]) << 8;
+}
+
+bool valid_str_record(const uint8_t *record, size_t size) {
+    return record && size >= 4 && read_le16(record + size - 2) == crc16_ccitt(record, size - 2);
+}
+
+bool valid_str_record(const uint8_t *record, size_t size, uint16_t day) {
+    return valid_str_record(record, size) && read_le16(record) == day;
+}
+
+bool str_layout(const uint8_t *fixed, uint64_t file_size, uint32_t &records) {
+    uint32_t header, signals;
+    return parse_decimal_field(fixed + 184, 8, header) && header == header_size(STR) &&
+        parse_decimal_field(fixed + 252, 4, signals) && signals == STR.signal_count &&
+        parse_decimal_field(fixed + EDF_RECORD_COUNT_OFFSET, EDF_RECORD_COUNT_WIDTH, records) &&
+        file_size == header + uint64_t(records) * record_size(STR);
+}
+
+bool StrRecord::daily_header() const {
+    return !memcmp(bytes + 176, "12.00.00", 8) && !memcmp(bytes + 244, "86400.00", 8);
+}
+
+bool StrRecord::offset(uint16_t day, uint32_t records, uint32_t &index) const {
+    const auto first = read_le16(bytes);
+    index = uint32_t(day) - first;
+    return day >= first && index < records && valid_str_record(bytes, sizeof(bytes));
+}
+
+bool StrRecord::mask_labels() const {
+    for (unsigned i = 0; i < 4; ++i) {
+        const auto *label = STR_SIGNALS[i].label;
+        const auto n = strlen(label);
+        const auto *field = bytes + 16 * i;
+        if (memcmp(field, label, n)) return false;
+        for (auto k = n; k < 16; ++k)
+            if (field[k] != ' ') return false;
+    }
+    return true;
+}
+
+bool StrRecord::mask_widths() const {
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t width;
+        if (!parse_decimal_field(bytes + 8 * i, 8, width) ||
+            width != STR_SIGNALS[i].samples_per_record) return false;
+    }
+    return true;
+}
+
+bool StrRecord::intervals(Intervals &out) const {
+    // Date, MaskOn[], MaskOff[], MaskEvents. MSE can exceed the two
+    // arrays' capacity even when all ten visible pairs look complete.
+    static_assert(STR_SIGNALS[2].samples_per_record == MaskCount);
+    const auto *on = bytes + 2;
+    const auto *off = on + 2 * MaskCount;
+    const auto events = read_le16(off + 2 * MaskCount);
+    if (!events || events % 2 || events > 2 * MaskCount) return false;
+    for (unsigned i = 0; i < MaskCount; ++i) {
+        auto &m = out[i];
+        m = {read_le16(on + i * 2), read_le16(off + i * 2)};
+        if (i >= events / 2) {
+            if (m.on != UINT16_MAX || m.off != UINT16_MAX) return false;
+        } else {
+            // STR has minute resolution. A shared boundary minute cannot
+            // distinguish a late start in one interval from the next.
+            if (m.on >= m.off || m.off > 1440 || (i && m.on <= out[i - 1].off)) return false;
+        }
+    }
+    return true;
 }
 
 bool render_header(const Schema &schema, const HeaderInfo &info,

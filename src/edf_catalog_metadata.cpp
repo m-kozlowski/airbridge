@@ -80,18 +80,14 @@ static LivePublication live_snapshot() {
 
 static bool valid_day(const char *day) {
     if (!day || strnlen(day, 9) != 8) return false;
-    const char native[] = {day[6], day[7], day[4], day[5],
-                           day[0], day[1], day[2], day[3], 0};
     Air10Clock::Calendar calendar;
-    return Air10Clock::parse_calendar(native, "000000", calendar) && calendar.year >= 1970;
+    return Air10Clock::parse_file_time(day, "000000", calendar) && calendar.year >= 1970;
 }
 
 static bool parse_prefix(const char *prefix, int64_t &seconds) {
     if (!EdfSessionName::prefix({prefix, strnlen(prefix, 16)})) return false;
-    const char date[] = {prefix[6], prefix[7], prefix[4], prefix[5],
-                         prefix[0], prefix[1], prefix[2], prefix[3], 0};
     Air10Clock::Calendar calendar;
-    if (!Air10Clock::parse_calendar(date, prefix + 9, calendar)) return false;
+    if (!Air10Clock::parse_file_time(prefix, prefix + 9, calendar)) return false;
     seconds = Air10Clock::civil_seconds(calendar);
     return true;
 }

@@ -231,8 +231,55 @@ const Schema &str_schema();
 const char *str_signal_tag(size_t signal_index);
 
 size_t header_size(const Schema &schema);
+constexpr size_t record_size(const SignalSpec *signals, size_t count) {
+    size_t samples = 0;
+    for (size_t i = 0; i < count; ++i) samples += signals[i].samples_per_record;
+    return samples * sizeof(int16_t);
+}
 size_t record_size(const Schema &schema);
 size_t numeric_sample_count(const Schema &schema);
+
+bool parse_decimal_field(const uint8_t *text, size_t width, uint32_t &value);
+bool str_layout(const uint8_t *fixed, uint64_t file_size, uint32_t &records);
+bool valid_str_record(const uint8_t *record, size_t size);
+bool valid_str_record(const uint8_t *record, size_t size, uint16_t day);
+
+// Direct lookup on our continuous STR timeline. Both the recorder's File
+// and the exporter's SdStorage::Reader open at offset zero.
+struct StrRecord {
+    static constexpr unsigned MaskCount = STR_SIGNALS[1].samples_per_record;
+    struct Mask { uint16_t on, off; };
+    using Intervals = Mask[MaskCount];
+
+    template<class File>
+    bool read(File &file, uint16_t day, Intervals *masks = nullptr) {
+        static_assert(sizeof(bytes) >= 256);
+        const auto header = header_size(str_schema());
+        uint32_t records, index;
+        if (file.read(bytes, 256) != 256 || !str_layout(bytes, file.size(), records) || !records)
+            return false;
+        if (masks) {
+            // Same-sized foreign layouts need not use the same leading signals.
+            if (!daily_header() || file.read(bytes, 64) != 64 || !mask_labels() ||
+                !file.seek(256 + 216 * str_schema().signal_count) ||
+                file.read(bytes, 32) != 32 || !mask_widths()) return false;
+        }
+        if (!file.seek(header) || file.read(bytes, sizeof(bytes)) != sizeof(bytes) ||
+            !offset(day, records, index)) return false;
+        if (index && (!file.seek(header + index * sizeof(bytes)) ||
+            file.read(bytes, sizeof(bytes)) != sizeof(bytes) ||
+            !valid_str_record(bytes, sizeof(bytes), day))) return false;
+        return !masks || intervals(*masks);
+    }
+
+private:
+    uint8_t bytes[record_size(STR_SIGNALS, sizeof(STR_SIGNALS) / sizeof(STR_SIGNALS[0]))];
+    bool daily_header() const;
+    bool offset(uint16_t day, uint32_t records, uint32_t &index) const;
+    bool mask_labels() const;
+    bool mask_widths() const;
+    bool intervals(Intervals &out) const;
+};
 
 bool render_header(const Schema &schema, const HeaderInfo &info,
                    uint8_t *dst, size_t capacity, size_t &written);
