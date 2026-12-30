@@ -1,4 +1,9 @@
-# AirBridge
+<h1 id="airbridge">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/branding/airbridge-logo-dark-bg.svg">
+    <img src="docs/branding/airbridge-logo-light-bg.svg" alt="AirBridge" width="320">
+  </picture>
+</h1>
 
 ESP32 bridge for ResMed AirSense 10 CPAP.
 
