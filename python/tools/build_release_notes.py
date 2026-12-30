@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 
-from build_release import release_notes_name, repository_url
+from build_release import DEV_VERSION, dev_feed_url, release_notes_name, repository_url
 
 
 PROJECT_DIR = pathlib.Path(__file__).resolve().parents[2]
@@ -318,6 +318,14 @@ def build_release_notes(
     return render_release_notes(previous_tag, subjects, preface), previous_tag
 
 
+def development_notes(repository: pathlib.Path, baseline: str) -> str:
+    changes = release_subjects(repository, "HEAD", baseline)
+    label = baseline if VERSION_TAG_RE.fullmatch(baseline) else "the previous development build"
+    if not changes:
+        return f"No changes listed since {label}.\n"
+    return render_release_notes(label, changes)
+
+
 def shorten_ota_notes(data: bytes, full_url: str) -> str:
     footer = f"Full changelog at <{full_url}>\n"
     budget = OTA_NOTES_LIMIT - len(footer.encode("utf-8")) - 2
@@ -333,23 +341,27 @@ def shorten_ota_notes(data: bytes, full_url: str) -> str:
     return prefix.decode("utf-8") + "\n\n" + footer if prefix else footer
 
 
-def write_ota_notes(path: pathlib.Path, notes: str, tag: str) -> None:
+def write_ota_notes(path: pathlib.Path, notes: str, tag: str | None) -> None:
     manifest = json.loads(path.read_bytes())
     version = "v" + manifest["version"]
     asset = release_notes_name(version)
-    if manifest["release_notes_url"] != asset or tag != version:
+    if manifest["release_notes_url"] != asset or (tag and tag != version):
         raise ReleaseNotesError(f"release notes do not match {path}")
+    if not tag and not DEV_VERSION.fullmatch(version):
+        raise ReleaseNotesError(f"invalid development version: {version}")
 
     data = notes.encode("utf-8")
     if len(data) > OTA_NOTES_LIMIT:
-        full_url = f"{repository_url()}/releases/tag/{tag}"
+        full_url = f"{repository_url()}/releases/tag/{tag}" if tag else dev_feed_url(f"{version}/")
         notes = shorten_ota_notes(data, full_url)
     (path.parent / asset).write_text(notes, encoding="utf-8")
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("tag", help="release tag to describe")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("tag", nargs="?", help="release tag to describe")
+    source.add_argument("--dev-since", metavar="REV", help="describe changes from REV to HEAD")
     parser.add_argument("--ota-manifest", type=pathlib.Path,
                         help="also write the bounded device description named by this manifest")
     parser.add_argument(
@@ -376,9 +388,13 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     args = parse_args()
     try:
-        notes, previous_tag = build_release_notes(
-            args.repository, args.tag, args.notes_dir
-        )
+        if args.dev_since:
+            previous_tag = args.dev_since
+            notes = development_notes(args.repository, previous_tag)
+        else:
+            notes, previous_tag = build_release_notes(
+                args.repository, args.tag, args.notes_dir
+            )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(notes, encoding="utf-8")
         if args.ota_manifest:
@@ -388,7 +404,7 @@ def main() -> int:
         return 1
 
     baseline = previous_tag or "initial release"
-    print(f"release notes for {args.tag} use baseline {baseline}")
+    print(f"release notes for {args.tag or 'HEAD'} use baseline {baseline}")
     return 0
 
 
