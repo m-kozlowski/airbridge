@@ -1,0 +1,82 @@
+name: Development firmware
+
+on:
+  schedule:
+    - cron: '43 2 * * *'
+  workflow_dispatch:
+
+permissions: {}
+
+# Read the previous build only after its Pages deployment has completed.
+concurrency:
+  group: development-firmware
+  queue: max
+
+jobs:
+  build:
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: read
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - name: Check out the public development branch
+        uses: actions/checkout@v6
+        with:
+          ref: refs/heads/dev
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Read the Pages site URL
+        id: pages
+        uses: actions/configure-pages@v6
+
+      - name: Choose a version if dev has changed
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          stable=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          python3 python/tools/development_feed.py --next "$stable" >> "$GITHUB_OUTPUT"
+
+      - name: Build development OTA images and refresh caches
+        if: steps.source.outputs.version != ''
+        uses: ./.github/actions/build-firmware
+        with:
+          save-cache: 'true'
+          dev-version: ${{ steps.source.outputs.version }}
+
+      - name: Describe changes since the previous development build
+        if: steps.source.outputs.version != ''
+        env:
+          BASELINE: ${{ steps.source.outputs.baseline }}
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          python3 python/tools/build_release_notes.py \
+            --dev-since "$BASELINE" --output dist/RELEASE_NOTES.md \
+            --ota-manifest dist/airbridge-release.json
+
+      - name: Pass the development feed to Pages
+        id: upload
+        if: steps.source.outputs.version != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: dev-ota-${{ github.run_attempt }}
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: needs.build.outputs.artifact != ''
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/pages.yml
+    with:
+      dev_artifact_id: ${{ needs.build.outputs.artifact }}

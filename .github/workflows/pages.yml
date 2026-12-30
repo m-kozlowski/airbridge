@@ -5,9 +5,16 @@ on:
     workflows: [firmware]
     types: [completed]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      dev_artifact_id:
+        description: OTA files from the development firmware job
+        type: string
+        required: true
 
 permissions: {}
 
+# Each deployment replaces the entire site, including both OTA channels.
 concurrency:
   group: github-pages
   queue: max
@@ -20,6 +27,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      pages: read
     steps:
       - uses: actions/checkout@v6
         with:
@@ -39,7 +47,26 @@ jobs:
           (cd "$RUNNER_TEMP/release" && sha256sum --check --ignore-missing SHA256SUMS)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
-      - name: Assemble homepage, USB installer and stable OTA feed
+      - name: Add the new development build
+        if: inputs.dev_artifact_id != ''
+        uses: actions/download-artifact@v8
+        with:
+          artifact-ids: ${{ inputs.dev_artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/dev
+
+      - name: Read the Pages site URL
+        if: inputs.dev_artifact_id == ''
+        id: pages
+        uses: actions/configure-pages@v6
+
+      - name: Preserve the published development build
+        if: inputs.dev_artifact_id == ''
+        env:
+          PAGES_BASE_URL: ${{ steps.pages.outputs.base_url }}
+        run: python3 python/tools/development_feed.py --restore "$RUNNER_TEMP/dev"
+
+      - name: Assemble homepage, USB installer and OTA feeds
         env:
           TAG: ${{ steps.stable.outputs.tag }}
         run: |
@@ -49,6 +76,7 @@ jobs:
           "$RUNNER_TEMP/pages-venv/bin/pip" install markdown-it-py==3.0.0
           "$RUNNER_TEMP/pages-venv/bin/python" python/tools/build_pages.py \
             --release-dir "$RUNNER_TEMP/release" --tag "$TAG" \
+            --dev-dir "$RUNNER_TEMP/dev" \
             --esp-web-tools "$RUNNER_TEMP/package" --output _site
 
       - uses: actions/upload-pages-artifact@v5

@@ -14,7 +14,7 @@ import zipfile
 from markdown_it import MarkdownIt
 
 from build_release import (
-    MANIFEST_FILENAME, MANIFEST_SCHEMA, PROJECT_DIR, RELEASE_BOARDS,
+    DEV_FEED_PATH, DEV_VERSION, MANIFEST_FILENAME, MANIFEST_SCHEMA, PROJECT_DIR, RELEASE_BOARDS,
     artifact_stem, manifest_version, release_notes_name, repository_url, validate_esp32_image,
 )
 
@@ -98,7 +98,30 @@ def publish_stable(release_dir: Path, ota: Path, tag: str) -> None:
     shutil.copyfile(release_dir / MANIFEST_FILENAME, ota / MANIFEST_FILENAME)
 
 
-def build(tag: str, release_dir: Path, esp_web_tools: Path, output: Path) -> None:
+def publish_dev(source: Path, output: Path, layout: Template, repo: str) -> None:
+    manifest = json.loads((source / MANIFEST_FILENAME).read_bytes())
+    version = "v" + manifest["version"]
+    if not DEV_VERSION.fullmatch(version):
+        raise ValueError(f"invalid development version: {version}")
+    dest = output / DEV_FEED_PATH
+    shutil.copytree(source, dest)
+    full = (source / "RELEASE_NOTES.md").read_text(encoding="utf-8")
+    if full == (source / release_notes_name(version)).read_text(encoding="utf-8"):
+        return
+
+    # Development builds have no GitHub release page for the full changelog.
+    changelog = dest / version
+    changelog.mkdir()
+    markdown = MarkdownIt("commonmark", {"html": False}).disable("image")
+    write_page(
+        output, changelog, layout, page="changes", repo=repo, tag=version,
+        release=f"{repo}/commit/{manifest['source_commit']}",
+        title=f"AirBridge {version}", content=f"<h1>AirBridge {version}</h1>" + markdown.render(full),
+    )
+
+
+def build(tag: str, release_dir: Path, esp_web_tools: Path, output: Path,
+          dev_dir: Path | None = None) -> None:
     if manifest_version(tag) == tag:
         raise ValueError(f"invalid release tag: {tag!r}")
     repo = repository_url()
@@ -126,6 +149,8 @@ def build(tag: str, release_dir: Path, esp_web_tools: Path, output: Path) -> Non
     )
 
     layout = Template((PAGES / "layout.html").read_text(encoding="utf-8"))
+    if dev_dir is not None and dev_dir.exists():
+        publish_dev(dev_dir, output, layout, repo)
 
     links = {"repo": repo, "release": f"{repo}/releases/tag/{tag}", "tag": tag}
     installer = Template((PAGES / "install.html").read_text(encoding="utf-8"))
@@ -143,6 +168,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True)
     parser.add_argument("--release-dir", type=Path, required=True)
+    parser.add_argument("--dev-dir", type=Path)
     parser.add_argument("--esp-web-tools", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     try:
