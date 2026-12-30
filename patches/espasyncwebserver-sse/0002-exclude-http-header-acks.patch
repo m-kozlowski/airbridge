@@ -1,0 +1,49 @@
+--- a/AsyncEventSource.cpp
++++ b/AsyncEventSource.cpp
+@@ -152,13 +152,6 @@
+
+   _client->setRxTimeout(0);
+   _client->onError(NULL, NULL);
+-  _client->onAck(
+-    [](void *r, AsyncClient *c, size_t len, uint32_t time) {
+-      (void)c;
+-      static_cast<AsyncEventSourceClient *>(r)->_onAck(len, time);
+-    },
+-    this
+-  );
+   _client->onPoll(
+     [](void *r, AsyncClient *c) {
+       (void)c;
+@@ -181,7 +174,6 @@
+     this
+   );
+
+-  _server->_addClient(this);
+   _client->setNoDelay(true);
+ }
+
+@@ -479,8 +471,20 @@
+   if (request->hasHeader(T_Last_Event_ID)) {
+     lastId = strtoul(request->getHeader(T_Last_Event_ID)->value().c_str(), nullptr, 10);
+   }
+-  request->client()->write(out.c_str(), _headLength);
+-  // Add a new AsyncEventSourceClient to the server's list of clients
+-  // This adopts the ownership of the AsyncTCP's client pointer from `request` parameter
+-  new AsyncEventSourceClient(request->clientRelease(), _server, lastId);
++  size_t pendingHead = request->client()->write(out.c_str(), _headLength);
++  AsyncEventSource *server = _server;
++  AsyncClient *tcp = request->clientRelease();
++  auto *client = new AsyncEventSourceClient(tcp, server, lastId);
++
++  // The first ACKs can cover both the HTTP head and queued events.
++  // Install the per-connection counter before onConnect can send data.
++  tcp->onAck(
++    [pendingHead](void *arg, AsyncClient *, size_t len, uint32_t time) mutable {
++      const size_t headAck = std::min(pendingHead, len);
++      pendingHead -= headAck;
++      static_cast<AsyncEventSourceClient *>(arg)->_onAck(len - headAck, time);
++    },
++    client
++  );
++  server->_addClient(client);
+ }
