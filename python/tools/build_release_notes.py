@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import html
 import json
 import pathlib
 import re
@@ -285,37 +286,32 @@ def render_release_notes(
         )
 
     if preface:
-        heading = (
-            f"## Detailed changes since {previous_tag}"
-            if previous_tag
-            else "## Detailed changes"
-        )
+        title = f"Detailed changes since {previous_tag}" if previous_tag else "Detailed changes"
+        lines = [preface, "", "<details>", f"<summary>{title}</summary>"]
+        level = "####"
     else:
-        heading = (
-            f"## Changes since {previous_tag}"
-            if previous_tag
-            else "## Initial release"
-        )
-    generated_lines = [heading]
+        lines = [f"## Changes since {previous_tag}" if previous_tag else "## Initial release"]
+        level = "###"
     for label, entries in group_subjects(subjects):
-        generated_lines.extend(("", f"### {label}", ""))
-        generated_lines.extend(f"- {entry}" for entry in entries)
-
-    generated = "\n".join(generated_lines)
-    sections = [section for section in (preface, generated) if section]
-    return "\n\n".join(sections) + "\n"
+        lines.extend(("", f"{level} {label}", ""))
+        for entry in entries:
+            # A commit title mentioning </details> must not close the list.
+            lines.append("- " + (html.escape(entry, quote=False) if preface else entry))
+    if preface:
+        lines.extend(("", "</details>"))
+    return "\n".join(lines) + "\n"
 
 
 def build_release_notes(
     repository: pathlib.Path, tag: str, notes_directory: pathlib.Path
-) -> tuple[str, str | None]:
+) -> tuple[str, str | None, str]:
     repository = repository.resolve()
     validate_release_tag(repository, tag)
 
     previous_tag = previous_release_tag(repository, tag)
     subjects = release_subjects(repository, tag, previous_tag)
     preface = manual_notes(repository, notes_directory, tag)
-    return render_release_notes(previous_tag, subjects, preface), previous_tag
+    return render_release_notes(previous_tag, subjects, preface), previous_tag, preface
 
 
 def development_notes(repository: pathlib.Path, baseline: str) -> str:
@@ -326,22 +322,23 @@ def development_notes(repository: pathlib.Path, baseline: str) -> str:
     return render_release_notes(label, changes)
 
 
-def shorten_ota_notes(data: bytes, full_url: str) -> str:
-    footer = f"Full changelog at <{full_url}>\n"
-    budget = OTA_NOTES_LIMIT - len(footer.encode("utf-8")) - 2
-    # Keep whole list entries, including continuation lines, and whole paragraphs.
-    end = 0
-    for boundary in re.finditer(rb"\n(?=- |\n)", data):
-        if boundary.start() > budget:
-            break
-        end = boundary.start()
-    prefix = data[:end].rstrip()
-    while prefix.rpartition(b"\n")[2].startswith(b"#"):
-        prefix = prefix.rpartition(b"\n")[0].rstrip()
-    return prefix.decode("utf-8") + "\n\n" + footer if prefix else footer
+def linked_ota_notes(data: bytes, full_url: str) -> bytes:
+    footer = f"Full changelog at <{full_url}>\n".encode("utf-8")
+    budget = OTA_NOTES_LIMIT - len(footer) - 2
+    if len(data) > budget:
+        # Keep whole list entries, including continuation lines, and whole paragraphs.
+        end = 0
+        for boundary in re.finditer(rb"\n(?=- |\n)", data):
+            if boundary.start() > budget:
+                break
+            end = boundary.start()
+        data = data[:end].rstrip()
+        while data.rpartition(b"\n")[2].startswith(b"#"):
+            data = data.rpartition(b"\n")[0].rstrip()
+    return data + b"\n\n" + footer if data else footer
 
 
-def write_ota_notes(path: pathlib.Path, notes: str, tag: str | None) -> None:
+def write_ota_notes(path: pathlib.Path, notes: str, tag: str | None, *, preface: str = "") -> None:
     manifest = json.loads(path.read_bytes())
     version = "v" + manifest["version"]
     asset = release_notes_name(version)
@@ -350,11 +347,11 @@ def write_ota_notes(path: pathlib.Path, notes: str, tag: str | None) -> None:
     if not tag and not DEV_VERSION.fullmatch(version):
         raise ReleaseNotesError(f"invalid development version: {version}")
 
-    data = notes.encode("utf-8")
-    if len(data) > OTA_NOTES_LIMIT:
+    data = (preface or notes).encode("utf-8")
+    if preface or len(data) > OTA_NOTES_LIMIT:
         full_url = f"{repository_url()}/releases/tag/{tag}" if tag else dev_feed_url(f"{version}/")
-        notes = shorten_ota_notes(data, full_url)
-    (path.parent / asset).write_text(notes, encoding="utf-8")
+        data = linked_ota_notes(data, full_url)
+    (path.parent / asset).write_bytes(data)
 
 
 def parse_args() -> argparse.Namespace:
@@ -391,14 +388,15 @@ def main() -> int:
         if args.dev_since:
             previous_tag = args.dev_since
             notes = development_notes(args.repository, previous_tag)
+            preface = ""
         else:
-            notes, previous_tag = build_release_notes(
+            notes, previous_tag, preface = build_release_notes(
                 args.repository, args.tag, args.notes_dir
             )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(notes, encoding="utf-8")
         if args.ota_manifest:
-            write_ota_notes(args.ota_manifest, notes, args.tag)
+            write_ota_notes(args.ota_manifest, notes, args.tag, preface=preface)
     except (OSError, ValueError, ReleaseNotesError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
