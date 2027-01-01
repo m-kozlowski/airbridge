@@ -1,21 +1,14 @@
 #pragma once
+
 #include "o2ring_import.h"
 #include "oxi_ble_measurement.h"
 #include "oximetry_csv.h"
+#include "wifi_setup.h"
+#include <freertos/FreeRTOS.h>
+#include <functional>
 
 namespace O2Ring {
 using OximetryCsv::Root;
-using Send = bool (*)(Command, uint16_t, const uint8_t *, size_t);
-using Sample = void (*)(const OxiBleMeasurement::ViatomReading &);
-
-void begin(const char *address, bool byte_addressed = false);
-void end();
-void downloads(bool enabled);
-// Notification callback copies fragments only. All I/O runs outside the callback.
-void notify(const uint8_t *data, size_t length);
-bool poll(uint32_t now, Send send, Sample sample);
-bool keep_connected(uint32_t now);
-bool off_finger_timeout(uint32_t now);
 void start_archive();
 
 namespace Oxyii {
@@ -25,11 +18,75 @@ struct Request {
     uint8_t cmd = 0, payload[20]{};
     size_t length = 0;
 };
-void expect(uint8_t cmd, uint8_t sequence);
-uint8_t *take_frame(size_t &length);
-bool off_finger_file_open();
-void contact(bool worn, bool charging, uint32_t now);
-bool next(uint32_t now, Request &request);
-bool reply(uint8_t cmd, uint8_t *payload, size_t length, uint32_t sent_ms, uint32_t now);
 }
+
+class History {
+public:
+    using Send = std::function<bool(Command, uint16_t, const uint8_t *, size_t)>;
+    using Sample = std::function<void(const OxiBleMeasurement::ViatomReading &)>;
+
+    explicit History(const char *address, bool byte_addressed = false);
+    ~History();
+    History(const History &) = delete;
+    History &operator=(const History &) = delete;
+
+    void downloads(bool enabled);
+    bool keep_connected(uint32_t now) const;
+    bool off_finger_timeout(uint32_t now) const;
+
+    // Notifications stage one reply. Only the BLE owner advances the protocol.
+    void notify(const uint8_t *data, size_t length);
+    bool poll(uint32_t now, const Send &send, const Sample &sample);
+
+    void expect(uint8_t cmd, uint8_t sequence);
+    uint8_t *take_frame(size_t &length);
+    bool off_finger_file_open() const;
+    void contact(bool worn, bool charging, uint32_t now);
+    bool next(uint32_t now, Oxyii::Request &request);
+    bool reply(uint8_t cmd, uint8_t *payload, size_t length, uint32_t sent_ms, uint32_t now);
+
+private:
+    enum class Clock { Probe, NeedInfo, Saving, Done };
+    enum class SStep { Idle, CloseForList, List, Footer, Release };
+    enum class Result { Busy, Failed, Done };
+    // Envelope plus a padded 255-entry OxyII list.
+    static constexpr size_t Capacity = 8 + 16 * (UINT8_MAX + 1);
+
+    void listen(uint8_t cmd = 0, uint8_t seq = 0);
+    bool send_command(const Send &send, Command cmd, uint32_t now,
+                      const uint8_t *data = nullptr, size_t n = 0);
+    bool reply(Command cmd, uint32_t now, const Sample &sample);
+    void identify(std::string_view sn);
+    bool observe_clock(std::string_view ids, int64_t rtc, WiFiSetup::WallTime wall, uint32_t rtt);
+    bool info(const uint8_t *p, size_t n, bool before_set, uint32_t now);
+    Result storage(uint32_t now);
+    void stage_block(const uint8_t *p, size_t n);
+
+    Import history;
+    std::string peer, serial, source, observation, clock_path, final_path, part_path;
+    uint32_t input_revision = 0;
+    bool remote_open = false, has_partial = false;
+    size_t block_bytes = 0;
+
+    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    uint8_t live_rx[64];
+    uint8_t *rx;
+    size_t used = 0, want = 0;
+    bool listening = false, bad_frame = false;
+    uint8_t expected_opcode = 0, expected_seq = 0;
+
+    Clock clock_step = Clock::Probe;
+    Command pending = None;
+    bool probed = false, charging = false;
+    uint32_t sent = 0;
+    OxiBleMeasurement::ViatomLive viatom;
+
+    struct {
+        SStep step = SStep::Idle;
+        bool need_identity = true, need_clock = true, removed = false;
+        int64_t rtc = 0;
+        WiFiSetup::WallTime wall{};
+        uint32_t rtt = 0, size = 0, read_offset = 0;
+    } modern;
+};
 }

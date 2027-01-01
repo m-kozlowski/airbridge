@@ -3,6 +3,7 @@
 #include "oxi_measurement.h"
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 
 namespace OxiBleMeasurement {
 inline OxiMeasurement vitals(int oxygen, int pulse, int max_pulse, float pi) {
@@ -61,6 +62,14 @@ inline ViatomReading ring(Wear &wear, uint32_t now, bool contact, bool charging,
 struct ViatomLive {
     Wear wear;
     LivePoll poll;
+
+    static size_t set_time(char (&json)[48]) {
+        time_t t = time(nullptr);
+        tm local{};
+        return localtime_r(&t, &local)
+            ? strftime(json, sizeof(json), "{\"SetTIME\":\"%Y-%m-%d,%H:%M:%S\"}", &local)
+            : 0;
+    }
 
     ViatomReading read(const uint8_t *p, uint32_t now) {
         return ring(wear, now, p[11] & 1, p[8] == 1 || p[8] == 2,

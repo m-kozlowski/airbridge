@@ -12,35 +12,8 @@
 #include <ctime>
 
 namespace O2Ring {
-namespace {
-Import history;
-std::string peer, serial, source, observation, clock_path, final_path, part_path;
-enum class Clock { Probe, NeedInfo, Saving, Done } clock_step;
-Command pending = None;
-bool probed, charging, remote_open, has_partial;
-uint32_t sent;
-OxiBleMeasurement::ViatomLive viatom;
-uint32_t input_revision;
-constexpr size_t Capacity = 8 + 16 * (UINT8_MAX + 1); // Envelope plus a padded 255-entry OxyII list.
-uint8_t live_rx[64];
-uint8_t *rx;
-portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-size_t used, want;
-bool listening, bad_frame;
-uint8_t block[Import::Block];
-size_t block_bytes;
 
-enum class SStep { Idle, CloseForList, List, Footer, Release };
-struct {
-    SStep step = SStep::Idle;
-    bool need_identity = true, need_clock = true, removed = false;
-    int64_t rtc = 0;
-    WiFiSetup::WallTime wall{};
-    uint32_t rtt = 0, size = 0, read_offset = 0;
-} modern;
-uint8_t expected_opcode, expected_seq;
-
-void listen(uint8_t cmd = 0, uint8_t seq = 0) {
+void History::listen(uint8_t cmd, uint8_t seq) {
     portENTER_CRITICAL(&mux);
     used = want = 0;
     bad_frame = false;
@@ -50,14 +23,15 @@ void listen(uint8_t cmd = 0, uint8_t seq = 0) {
     portEXIT_CRITICAL(&mux);
 }
 
-bool send_command(Send send, Command cmd, uint32_t now, const uint8_t *data = nullptr, size_t n = 0) {
+bool History::send_command(const Send &send, Command cmd, uint32_t now,
+                           const uint8_t *data, size_t n) {
     listen();
     pending = cmd;
     sent = now;
     return send(cmd, cmd == Read ? history.offset / Import::Block : 0, data, n);
 }
 
-int64_t rtc_seconds(int y, int m, int d, int h, int i, int s) {
+static int64_t rtc_seconds(int y, int m, int d, int h, int i, int s) {
     char date[10], tic[8];
     if (y < 2000 || y > 2099 ||
         snprintf(date, sizeof(date), "%02d%02d%04d", d, m, y) != 8 ||
@@ -66,11 +40,11 @@ int64_t rtc_seconds(int y, int m, int d, int h, int i, int s) {
     return Air10Clock::parse_calendar(date, tic, civil) ? Air10Clock::civil_seconds(civil) : 0;
 }
 
-void identify(std::string_view sn) {
+void History::identify(std::string_view sn) {
     if (valid_source(sn)) serial = source = sn;
 }
 
-bool observe_clock(std::string_view ids, int64_t rtc, WiFiSetup::WallTime wall, uint32_t rtt) {
+bool History::observe_clock(std::string_view ids, int64_t rtc, WiFiSetup::WallTime wall, uint32_t rtt) {
     if (!rtc || wall.source == WiFiSetup::ClockSource::Unknown || !WiFiSetup::plausible_epoch(wall.seconds)) return false;
     char month[12], zone[8];
     time_t t = wall.seconds;
@@ -100,7 +74,7 @@ bool observe_clock(std::string_view ids, int64_t rtc, WiFiSetup::WallTime wall, 
     return true;
 }
 
-bool info(const uint8_t *p, size_t n, bool before_set, uint32_t now) {
+bool History::info(const uint8_t *p, size_t n, bool before_set, uint32_t now) {
     aircannect::JsonAllocator alloc;
     JsonDocument doc(&alloc);
     if (deserializeJson(doc, p, n)) return false;
@@ -119,8 +93,7 @@ bool info(const uint8_t *p, size_t n, bool before_set, uint32_t now) {
     return true;
 }
 
-enum class Result { Busy, Failed, Done };
-Result storage(uint32_t now) {
+History::Result History::storage(uint32_t now) {
     SdStorage::Session sd;
     if (!sd.begin(SdStorage::Access::Exclusive)) {
         sd.end();
@@ -165,7 +138,7 @@ Result storage(uint32_t now) {
     } else if (history.step == Step::Write) {
         SdStorage::Writer out;
         ok = out.open(sd, part_path.c_str(), history.offset, has_partial) &&
-             out.write(block, block_bytes) && out.finish(history.offset + block_bytes);
+             out.write(rx + Capacity, block_bytes) && out.finish(history.offset + block_bytes);
         if (ok) {
             has_partial = true;
             history.written(now, block_bytes);
@@ -181,13 +154,13 @@ Result storage(uint32_t now) {
     return ok ? Result::Done : Result::Failed;
 }
 
-void stage_block(const uint8_t *p, size_t n) {
-    memcpy(block, p, n);
+void History::stage_block(const uint8_t *p, size_t n) {
+    memcpy(rx + Capacity, p, n);
     block_bytes = n;
     history.step = Step::Write;
 }
 
-bool reply(Command cmd, uint32_t now, Sample sample) {
+bool History::reply(Command cmd, uint32_t now, const Sample &sample) {
     if (rx[0] != 0x55 || rx[2] != uint8_t(~rx[1]) || crc8_ccitt(rx, want - 1) != rx[want - 1])
         return false;
     const uint8_t *p = rx + 7;
@@ -247,34 +220,20 @@ bool reply(Command cmd, uint32_t now, Sample sample) {
     }
     return true;
 }
-}
 
-void begin(const char *address, bool byte_addressed) {
-    end();
-    peer = source = address;
+History::History(const char *address, bool byte_addressed) : peer(address), source(address) {
     source.erase(std::remove(source.begin(), source.end(), ':'), source.end());
-    rx = static_cast<uint8_t *>(aircannect::Memory::alloc_large(Capacity));
+    // Keep an uncommitted SD block separate from incoming live replies.
+    rx = static_cast<uint8_t *>(aircannect::Memory::alloc_large(Capacity + Import::Block, false));
     if (!rx) rx = live_rx;
-    viatom = {};
-    clock_step = Clock::Probe;
     history.byte_addressed = byte_addressed;
-    modern = {};
 }
 
-void end() {
-    portENTER_CRITICAL(&mux);
-    listening = false;
-    portEXIT_CRITICAL(&mux);
+History::~History() {
     if (rx != live_rx) aircannect::Memory::free(rx);
-    rx = nullptr;
-    history = {};
-    std::string().swap(observation);
-    serial.clear();
-    pending = None;
-    probed = remote_open = charging = false;
 }
 
-void downloads(bool enabled) {
+void History::downloads(bool enabled) {
     enabled &= rx != live_rx;
     if (history.enabled == enabled) return;
     history.enabled = enabled;
@@ -282,20 +241,19 @@ void downloads(bool enabled) {
     history.window = Import::Unknown;
 }
 
-bool keep_connected(uint32_t now) {
+bool History::keep_connected(uint32_t now) const {
     return history.needs_connection(now);
 }
 
-bool off_finger_timeout(uint32_t now) {
+bool History::off_finger_timeout(uint32_t now) const {
     return history.enabled && history.window == Import::Removed && now - history.idle_since >= 30000;
 }
 
-namespace Oxyii {
-void expect(uint8_t cmd, uint8_t sequence) {
+void History::expect(uint8_t cmd, uint8_t sequence) {
     listen(cmd, sequence);
 }
 
-uint8_t *take_frame(size_t &length) {
+uint8_t *History::take_frame(size_t &length) {
     portENTER_CRITICAL(&mux);
     length = !listening && used == want ? used : 0;
     if (length) used = want = 0;
@@ -303,12 +261,12 @@ uint8_t *take_frame(size_t &length) {
     return length ? rx : nullptr;
 }
 
-bool off_finger_file_open() {
+bool History::off_finger_file_open() const {
     // T8520 reports state 3 while serving a file, including on an unworn ring.
     return remote_open && modern.removed;
 }
 
-void contact(bool worn, bool on_charger, uint32_t now) {
+void History::contact(bool worn, bool on_charger, uint32_t now) {
     modern.removed = on_charger || !worn;
     history.contact(worn, on_charger, now);
     if (!modern.removed) {
@@ -317,34 +275,34 @@ void contact(bool worn, bool on_charger, uint32_t now) {
     }
 }
 
-bool next(uint32_t now, Request &r) {
+bool History::next(uint32_t now, Oxyii::Request &r) {
     r = {};
     if (rx == live_rx) return true;
     if (modern.need_identity) {
         modern.need_identity = false;
-        r.cmd = Identity;
+        r.cmd = Oxyii::Identity;
         return true;
     }
     if (!observation.empty()) {
         const auto result = storage(now);
-        if (result == Result::Done && modern.removed && WiFiSetup::time_synced()) r.cmd = SetTime;
+        if (result == Result::Done && modern.removed && WiFiSetup::time_synced()) r.cmd = Oxyii::SetTime;
         if (result == Result::Failed)
             Log::logf(CAT_OXI, LOG_WARN, "O2Ring-S clock not set: observation not saved\n");
         return true;
     }
     if (!modern.removed) {
-        if (remote_open) r.cmd = Close;
+        if (remote_open) r.cmd = Oxyii::Close;
         return true;
     }
     if (modern.step == SStep::CloseForList || modern.step == SStep::Release)
-        r.cmd = Close;
+        r.cmd = Oxyii::Close;
     else if (modern.step == SStep::List)
-        r.cmd = List;
+        r.cmd = Oxyii::List;
     else if (remote_open && history.step == Step::Idle) {
         modern.step = SStep::Release;
-        r.cmd = Close;
+        r.cmd = Oxyii::Close;
     } else if (modern.step == SStep::Footer) {
-        r.cmd = Read;
+        r.cmd = Oxyii::Read;
         SdStorage::put_le32(r.payload, modern.size - RingBinLayout::SFooter);
         r.length = 4;
     } else if (history.step == Step::Stat || history.step == Step::Write ||
@@ -354,25 +312,25 @@ bool next(uint32_t now, Request &r) {
         const auto work = history.next(now);
         if (work == O2Ring::Info || (modern.need_clock && !history.enabled)) {
             modern.step = SStep::CloseForList;
-            r.cmd = modern.need_clock ? Identity : Close;
+            r.cmd = modern.need_clock ? Oxyii::Identity : Oxyii::Close;
             modern.need_clock = false;
         } else if (work == O2Ring::Open) {
-            r.cmd = Open;
+            r.cmd = Oxyii::Open;
             memcpy(r.payload, history.id, 14);
             r.length = sizeof(r.payload); // 16-byte name followed by file type 0.
         } else if (work == O2Ring::Read) {
-            r.cmd = Read;
+            r.cmd = Oxyii::Read;
             modern.read_offset = history.offset;
             SdStorage::put_le32(r.payload, modern.read_offset);
             r.length = 4;
         } else if (work == O2Ring::Close)
-            r.cmd = Close;
+            r.cmd = Oxyii::Close;
     }
     return true;
 }
 
-bool reply(uint8_t cmd, uint8_t *p, size_t n, uint32_t sent_ms, uint32_t now) {
-    if (cmd == Close) {
+bool History::reply(uint8_t cmd, uint8_t *p, size_t n, uint32_t sent_ms, uint32_t now) {
+    if (cmd == Oxyii::Close) {
         remote_open = false;
         if (modern.step == SStep::CloseForList)
             modern.step = SStep::List;
@@ -383,7 +341,7 @@ bool reply(uint8_t cmd, uint8_t *p, size_t n, uint32_t sent_ms, uint32_t now) {
         }
         return true;
     }
-    if (cmd == Identity) {
+    if (cmd == Oxyii::Identity) {
         if (n >= 38 && p[37] <= n - 38) identify({reinterpret_cast<const char *>(p + 38), p[37]});
         if (modern.step == SStep::CloseForList && modern.removed) {
             modern.rtc =
@@ -393,9 +351,9 @@ bool reply(uint8_t cmd, uint8_t *p, size_t n, uint32_t sent_ms, uint32_t now) {
         }
         return true;
     }
-    if (cmd == Open) remote_open = true;
+    if (cmd == Oxyii::Open) remote_open = true;
     if (!modern.removed) return true;
-    if (cmd == List) {
+    if (cmd == Oxyii::List) {
         if (!n || n != 1u + 16u * p[0]) return false;
         const size_t count = p[0];
         for (size_t i = 0; i < count; ++i) {
@@ -418,18 +376,18 @@ bool reply(uint8_t cmd, uint8_t *p, size_t n, uint32_t sent_ms, uint32_t now) {
         modern.step = remote_open ? SStep::Release : SStep::Idle;
         return true;
     }
-    if (cmd == Open) {
+    if (cmd == Oxyii::Open) {
         modern.size = n >= 4 ? SdStorage::get_le32(p) : 0;
         if (modern.size >= RingBinLayout::SMinSize) {
             modern.step = SStep::Footer;
             return true;
         }
-    } else if (cmd == Read && modern.step == SStep::Footer) {
+    } else if (cmd == Oxyii::Read && modern.step == SStep::Footer) {
         if (RingBinLayout::s_footer_matches(p, n, modern.size)) {
             modern.step = SStep::Idle;
             return history.opened(modern.size);
         }
-    } else if (cmd == Read) {
+    } else if (cmd == Oxyii::Read) {
         if (history.step != Step::Read || modern.read_offset != history.offset || !n ||
             n > std::min(Import::Block, history.size - history.offset))
             return false;
@@ -443,9 +401,8 @@ bool reply(uint8_t cmd, uint8_t *p, size_t n, uint32_t sent_ms, uint32_t now) {
     modern.step = SStep::Release;
     return true;
 }
-}
 
-void notify(const uint8_t *data, size_t n) {
+void History::notify(const uint8_t *data, size_t n) {
     portENTER_CRITICAL(&mux);
     if (listening) {
         const size_t cap = rx == live_rx ? sizeof(live_rx) : Capacity;
@@ -473,7 +430,7 @@ void notify(const uint8_t *data, size_t n) {
     portEXIT_CRITICAL(&mux);
 }
 
-bool poll(uint32_t now, Send send, Sample sample) {
+bool History::poll(uint32_t now, const Send &send, const Sample &sample) {
     if (!rx) return false;
     if (pending != None) {
         portENTER_CRITICAL(&mux);
@@ -497,13 +454,8 @@ bool poll(uint32_t now, Send send, Sample sample) {
             clock_step = Clock::Done;
             if (result == Result::Done && !charging && WiFiSetup::time_synced()) {
                 char json[48];
-                time_t t = time(nullptr);
-                tm local{};
-                if (localtime_r(&t, &local)) {
-                    const auto n =
-                        strftime(json, sizeof(json), "{\"SetTIME\":\"%Y-%m-%d,%H:%M:%S\"}", &local);
-                    if (n) return send_command(send, Set, now, reinterpret_cast<uint8_t *>(json), n);
-                }
+                const auto n = OxiBleMeasurement::ViatomLive::set_time(json);
+                if (n) return send_command(send, Set, now, reinterpret_cast<uint8_t *>(json), n);
             }
             if (result == Result::Failed)
                 Log::logf(CAT_OXI, LOG_WARN, "O2Ring clock not set: observation not saved\n");
