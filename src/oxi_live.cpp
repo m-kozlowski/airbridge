@@ -30,8 +30,7 @@ struct Sample {
     float pi;
     uint16_t ms, pulse, poll_ms;
     int16_t motion = -1;
-    uint8_t oxygen, peer[6];
-    bool ble;
+    uint8_t oxygen;
     int64_t epoch_ms() const { return int64_t(utc) * 1000 + ms; }
     bool measured() const { return oxygen != 255 || pulse != 255 || pi >= 0 || motion >= 0; }
 };
@@ -63,7 +62,6 @@ enum class Result { Idle, More, Busy, Retry, Error };
 bool awaiting_publish = false; // Owned by oxi_csv; the directory survives reset.
 struct Recording {
     std::string part, final;
-    uint8_t peer[6]{};
     char *buf = nullptr;
     size_t used = 0;
     uint32_t committed = 0, first = 0, last = 0, dirty = 0;
@@ -144,15 +142,8 @@ struct Recording {
         return result;
     }
     bool start(const Sample &s, int64_t day, int64_t delta, bool edf, uint32_t now,
-               const char *source, bool allow_internal) {
-        char ble[17], addr[18]{}, date[12], id[48];
-        if (s.ble) {
-            const auto *p = s.peer;
-            snprintf(addr, sizeof(addr), "%02x:%02x:%02x:%02x:%02x:%02x", p[5], p[4], p[3], p[2], p[1],
-                     p[0]);
-            if (!OximetryCsv::ble_source(addr, ble)) return false;
-            source = ble;
-        }
+               const char *source, const char *addr, bool allow_internal) {
+        char date[12], id[48];
         time_t utc = s.utc;
         tm local{};
         if (!localtime_r(&utc, &local) || !strftime(date, sizeof(date), "%Y%m%d", &local)) return false;
@@ -172,7 +163,6 @@ struct Recording {
         poll_ms = s.poll_ms;
         paired = edf;
         night = day;
-        memcpy(peer, s.peer, sizeof(peer));
         return true;
     }
 };
@@ -180,12 +170,14 @@ struct Recording {
 struct Stream {
     Recording file;
     QueueHandle_t queue = nullptr;
-    OxiUdp::Source source{};
+    OxiId::Id source{};
+    char address[18]{};
     bool allow_internal = true;
 
-    bool init(const char *id = OxiUdp::Legacy, bool fallback = true) {
+    bool init(const char *id = OxiUdp::Legacy, const char *peer = nullptr, bool fallback = true) {
         constexpr unsigned depth = 32;
         strlcpy(source, id, sizeof(source));
+        if (peer) strlcpy(address, peer, sizeof(address));
         allow_internal = fallback;
         queue = xQueueCreateWithCaps(depth, sizeof(Sample), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!queue && allow_internal)
@@ -200,26 +192,31 @@ struct Stream {
     }
 };
 
-std::array<Stream, 2> fixed; // Legacy UDP and the connected BLE peripheral.
+Stream legacy_udp;
+template<size_t N> using Streams = std::array<std::unique_ptr<Stream>, N>;
+// A previous peer may still have queued rows or a pending SD retry.
+Streams<OxiId::KnownBle + OxiId::BleLinks> peers;
 std::mutex sources_mutex;
-std::array<std::unique_ptr<Stream>, OxiSources::Limit> named;
+Streams<OxiSources::Limit> named;
 
 // Only the CSV worker retires streams. Its snapshot remains valid during
-// SD operations, which must never hold up the UDP receiver.
+// SD operations, which must never hold up either receiver.
 auto streams() {
-    std::array<Stream *, fixed.size() + named.size()> all;
-    for (size_t i = 0; i < fixed.size(); ++i) all[i] = &fixed[i];
+    std::array<Stream *, 1 + peers.size() + named.size()> all{&legacy_udp};
+    size_t index = 1;
     std::lock_guard<std::mutex> lock(sources_mutex);
-    for (size_t i = 0; i < named.size(); ++i) all[i + fixed.size()] = named[i].get();
+    for (auto &entry : peers) all[index++] = entry.get();
+    for (auto &entry : named) all[index++] = entry.get();
     return all;
 }
 
 void retire(size_t index) {
-    if (index < fixed.size()) return;
+    if (!index) return;
+    --index;
     std::unique_ptr<Stream> idle;
     {
         std::lock_guard<std::mutex> lock(sources_mutex);
-        auto &stream = named[index - fixed.size()];
+        auto &stream = index < peers.size() ? peers[index] : named[index - peers.size()];
         // A sample may have arrived while the worker closed the file.
         Sample pending;
         if (xQueuePeek(stream->queue, &pending, 0)) return;
@@ -235,7 +232,7 @@ Result append(Stream &stream, const Sample &s, uint32_t now, const Segment &axis
     const auto zone = OximetryCsv::timezone_offset(s.utc);
     const auto offset = axis.paired ? axis.offset : zone;
     const int64_t night = (int64_t(s.utc) + zone - 43200) / 86400;
-    const bool split = f.buf && (memcmp(f.peer, s.peer, sizeof(s.peer)) || !s.utc || s.epoch_ms() < f.last_utc ||
+    const bool split = f.buf && (!s.utc || s.epoch_ms() < f.last_utc ||
                                  s.tick - f.first >= DayMs || s.tick - f.last >= GapMs || f.night != night ||
                                  f.offset != offset || f.segment != axis.id || f.poll_ms != s.poll_ms);
     if (!s.utc || ((!f.buf || split) && !s.measured()))
@@ -252,7 +249,7 @@ Result append(Stream &stream, const Sample &s, uint32_t now, const Segment &axis
         const auto result = f.store(now, true);
         if (result != Result::Idle) return result;
     }
-    if (!f.buf && !f.start(s, night, offset, axis.paired, now, stream.source, stream.allow_internal))
+    if (!f.buf && !f.start(s, night, offset, axis.paired, now, stream.source, stream.address, stream.allow_internal))
         return Result::Error;
     f.segment = axis.id;
     if (f.used + n > WRITE_CHUNK_BYTES) {
@@ -382,65 +379,67 @@ bool open_partial(const char *path) {
 }
 
 void init() {
-    if (fixed[0].queue) return;
-    if (fixed[0].init() && fixed[1].init() &&
+    if (legacy_udp.queue) return;
+    if (legacy_udp.init() &&
         (xTaskCreatePinnedToCoreWithCaps(task, "oxi_csv", 6144, nullptr, 1, &worker, tskNO_AFFINITY,
                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) == pdPASS ||
          xTaskCreate(task, "oxi_csv", 6144, nullptr, 1, &worker) == pdPASS)) {
         TaskCoordination::subscribe(TaskCoordination::Worker::LiveCsv, [] { xTaskNotifyGive(worker); });
         return;
     }
-    for (auto &stream : fixed) stream.clear();
+    legacy_udp.clear();
     Log::logf(CAT_OXI, LOG_WARN, "Live CSV capture unavailable: out of memory\n");
 }
 
-static bool enqueue_udp(const char *source, const Sample &s) {
+template<size_t N>
+static bool enqueue(Streams<N> &slots, const char *source, const char *address, const Sample &s) {
     std::lock_guard<std::mutex> lock(sources_mutex);
-    size_t empty = named.size();
-    for (size_t i = 0; i < named.size(); ++i) {
-        if (!named[i]) {
-            if (empty == named.size()) empty = i;
-        } else if (!strcmp(named[i]->source, source)) {
-            return xQueueSend(named[i]->queue, &s, 0);
+    size_t empty = slots.size();
+    for (size_t i = 0; i < slots.size(); ++i) {
+        if (!slots[i]) {
+            if (empty == slots.size()) empty = i;
+        } else if (!strcmp(slots[i]->source, source)) {
+            return xQueueSend(slots[i]->queue, &s, 0);
         }
     }
 
     if (!s.measured() || !s.utc) return true;
-    if (empty == named.size()) return false;
+    if (empty == slots.size()) return false;
     auto stream = std::unique_ptr<Stream>(new (std::nothrow) Stream);
     if (!stream) return false;
-    // Allow two senders without PSRAM. If PSRAM is present but full,
+    // Allow two senders per transport without PSRAM. If PSRAM is present but full,
     // preserve internal memory for UART and BLE.
     constexpr size_t InternalSenders = 2;
     const bool fallback = empty < InternalSenders && !aircannect::Memory::psram_available();
-    if (!stream->init(source, fallback)) return false;
-    named[empty] = std::move(stream);
-    return xQueueSend(named[empty]->queue, &s, 0);
+    if (!stream->init(source, address, fallback)) return false;
+    slots[empty] = std::move(stream);
+    return xQueueSend(slots[empty]->queue, &s, 0);
 }
 
-static void submit(const OxiMeasurement &sample, const uint8_t *peer, uint16_t poll_ms, const char *source) {
-    auto q = fixed[peer != nullptr].queue;
-    if (!q || !sample.updated || !mounted() || !local_access_allowed()) return;
+static void submit(const OxiMeasurement &sample, const char *address, uint16_t poll_ms, const char *source) {
+    if (!legacy_udp.queue || !sample.updated || !mounted() || !local_access_allowed()) return;
     Sample s{};
     s.oxygen = sample.has_oxygen() ? sample.oxygen : 255;
     s.pulse = sample.has_pulse() ? sample.pulse : 255;
     s.pi = (sample.updated & OxiMeasurement::Pi) ? sample.pi : -1;
     s.motion = (sample.updated & OxiMeasurement::Motion) ? sample.motion : -1;
     s.poll_ms = poll_ms;
-    s.ble = peer != nullptr;
-    if (peer) memcpy(s.peer, peer, sizeof(s.peer));
     s.tick = millis();
     const auto wall = WiFiSetup::wall_time_at(s.tick);
     s.utc = wall.seconds;
     s.ms = wall.milliseconds;
     s.media = mount_revision();
-    const bool queued = source ? enqueue_udp(source, s) : xQueueSend(q, &s, 0);
+    bool queued;
+    if (address) queued = enqueue(peers, source, address, s);
+    else if (source) queued = enqueue(named, source, nullptr, s);
+    else queued = xQueueSend(legacy_udp.queue, &s, 0);
     if (!queued) ++lost;
     else if (worker) xTaskNotifyGive(worker);
 }
 
-void observe_ble(const uint8_t *peer, const OxiMeasurement &sample, uint16_t poll_ms) {
-    submit(sample, peer, poll_ms, nullptr);
+void observe_ble(const char *peer, const OxiMeasurement &sample, uint16_t poll_ms) {
+    OxiId::Id source;
+    if (OxiId::ble_source(peer, source)) submit(sample, peer, poll_ms, source);
 }
 
 void observe_udp(const char *source, const OxiMeasurement &sample) {

@@ -5,10 +5,12 @@
 #include "crc.h"
 #include "debug_log.h"
 #include "json_util.h"
+#include "oximetry_csv.h"
 #include "sd_storage.h"
 #include "ring_bin_layout.h"
 #include "wifi_setup.h"
 #include <FS.h>
+#include <atomic>
 #include <ctime>
 
 namespace O2Ring {
@@ -70,7 +72,7 @@ bool History::observe_clock(std::string_view ids, int64_t rtc, WiFiSetup::WallTi
         return false;
     }
     clock_path =
-        std::string(Root) + "/" + source + "/clock/" + month + "/" + std::to_string(utc) + ".json";
+        std::string(OximetryCsv::Root) + "/" + source + "/clock/" + month + "/" + std::to_string(utc) + ".json";
     return true;
 }
 
@@ -131,8 +133,8 @@ History::Result History::storage(uint32_t now) {
             return true;
         });
         if (conflict) Log::logf(CAT_OXI, LOG_WARN, "Keeping conflicting SD recording %s\n", history.id);
-        input_revision = SdStorage::files_revision(SdStorage::FileScope::Oximetry);
-    } else if (input_revision != SdStorage::files_revision(SdStorage::FileScope::Oximetry)) {
+        input_revision = SdStorage::files_revision(SdStorage::FileScope::RingSamples);
+    } else if (input_revision != SdStorage::files_revision(SdStorage::FileScope::RingSamples)) {
         // A new connection must reopen the ring file against the current card.
         ok = false;
     } else if (history.step == Step::Write) {
@@ -230,7 +232,34 @@ History::History(const char *address, bool byte_addressed) : peer(address), sour
 }
 
 History::~History() {
+    release_download();
     if (rx != live_rx) aircannect::Memory::free(rx);
+}
+
+// Only the BLE owner starts transfers. A failed subscription may also
+// destroy an unused History on the GATT setup task.
+static std::atomic<History *> downloading{nullptr};
+
+void History::release_download() {
+    if (downloading == this) downloading = nullptr;
+    waiting_turn = false;
+}
+
+bool History::download_turn(uint32_t now) {
+    if (history.step == Step::Idle || history.step == Step::Settle) {
+        if (!remote_open) release_download();
+        return true;
+    }
+    if (downloading == this) return true;
+    if (downloading) {
+        waiting_turn = true;
+        return false;
+    }
+    downloading = this;
+    // Time spent behind another ring does not consume the transfer window.
+    if (waiting_turn) history.idle_since = now;
+    waiting_turn = false;
+    return true;
 }
 
 void History::downloads(bool enabled) {
@@ -242,7 +271,7 @@ void History::downloads(bool enabled) {
 }
 
 bool History::keep_connected(uint32_t now) const {
-    return history.needs_connection(now);
+    return history.needs_connection(now, waiting_turn);
 }
 
 bool History::off_finger_timeout(uint32_t now) const {
@@ -290,6 +319,7 @@ bool History::next(uint32_t now, Oxyii::Request &r) {
             Log::logf(CAT_OXI, LOG_WARN, "O2Ring-S clock not set: observation not saved\n");
         return true;
     }
+    if (!download_turn(now)) return true;
     if (!modern.removed) {
         if (remote_open) r.cmd = Oxyii::Close;
         return true;
@@ -445,6 +475,7 @@ bool History::poll(uint32_t now, const Send &send, const Sample &sample) {
     if (viatom.poll.take(now)) return send_command(send, Live, now);
     if (!probed || !viatom.poll.room_for_history(now)) return true;
     if (clock_step == Clock::NeedInfo) return send_command(send, Info, now);
+    if (!download_turn(now)) return true;
     if (!observation.empty() || history.step == Step::Stat || history.step == Step::Write ||
         history.step == Step::Publish) {
         const bool saving = clock_step == Clock::Saving;

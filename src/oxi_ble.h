@@ -46,8 +46,8 @@ namespace OxiBle {
 
     void start_scan();
     void stop_scan();
-    void connect(const char *addr = nullptr);
-    void disconnect();
+    bool connect(const char *addr = nullptr);
+    bool disconnect(const char *addr = nullptr);
     void enable();
     void disable();
 
@@ -75,6 +75,6 @@ namespace OxiBle {
 
     // Async: enqueue a deletion request. Actual stop-scan / disconnect /
     // unpair happens in the BLE task. Safe to call from any context.
-    void request_remove_known(const char *addr);
-    void request_clear_all_known();
+    bool request_remove_known(const char *addr);
+    bool request_clear_all_known();
 }

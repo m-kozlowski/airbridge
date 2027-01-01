@@ -7,6 +7,7 @@
 #include "debug_log.h"
 #include <stdint.h>
 #include <memory>
+#include <strings.h>
 
 // integer pow10 for exponent magnitudes 0-7
 static const int32_t pow10_int[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000};
@@ -449,12 +450,12 @@ static void select_custom(uint32_t now, bool auto_start) {
 static void select_auto(oxi_source_t src, const OxiMeasurement &sample, const char *id,
                         const LiveInput *input, uint32_t now, bool auto_start) {
     if (src_active != OXI_SRC_NONE &&
-        (src_active != src || (src == OXI_SRC_UDP && strcmp(source_id, id)))) return;
+        (src_active != src || (id && strcmp(source_id, id)))) return;
 
     const bool claim = src_active == OXI_SRC_NONE;
     if (claim) {
         if (!sample.pair()) {
-            if (src == OXI_SRC_BLE && (sample.updated & M::Pi)) {
+            if (src == OXI_SRC_BLE && (sample.updated & M::Pi) && (!id || !strcmp(source_id, id))) {
                 reading.pi_percent = sample.pi;
                 pi_time = now;
             }
@@ -499,23 +500,39 @@ static bool accept_legacy(const LiveInput &input, const char *ip, const OxiMeasu
     return true;
 }
 
-void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id,
+static std::unique_ptr<LiveInput> *ble_link(const char *id) {
+    auto *link = &ble_inputs;
+    if (!id) return *link && (*link)->next ? nullptr : link;
+    while (*link && strcasecmp((*link)->address(), id)) link = &(*link)->next;
+    return *link ? link : nullptr;
+}
+
+void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char *id,
                       OxiCapabilities channels) {
-    if (src == OXI_SRC_NONE || (src == OXI_SRC_UDP && (!udp_id || !*udp_id))) return;
+    if (src != OXI_SRC_BLE && (src != OXI_SRC_UDP || !id || !*id)) return;
 
     const bool auto_start = Config::get().oxi_auto_start;
     portENTER_CRITICAL(&reading_mux);
-    auto *input = src == OXI_SRC_UDP ? udp_input_locked(udp_id) : ble_inputs.get();
+    LiveInput *input;
+    if (src == OXI_SRC_BLE) {
+        auto *link = ble_link(id);
+        if (!link) {
+            portEXIT_CRITICAL(&reading_mux);
+            return;
+        }
+        input = link->get();
+        if (input) id = input->address();
+    } else input = udp_input_locked(id);
     const uint32_t now = millis();
     capture_sad(now);
-    if (input && (src != OXI_SRC_UDP || accept_legacy(*input, udp_id, sample, now))) {
+    if (input && (src != OXI_SRC_UDP || accept_legacy(*input, id, sample, now))) {
         input->observe(sample, channels, now);
         if (input->rule && ((input->rule->rank[M::OxygenIndex] && (sample.updated & M::Oxygen)) ||
                             (input->rule->rank[M::PulseIndex] && (sample.updated & M::Pulse))))
             last_activity = now;
     }
     if (priorities.custom) select_custom(now, auto_start);
-    else if (sample.updated) select_auto(src, sample, udp_id, input, now, auto_start);
+    else if (sample.updated) select_auto(src, sample, id, input, now, auto_start);
     portEXIT_CRITICAL(&reading_mux);
 }
 
@@ -570,37 +587,46 @@ oxi_source_t OxiArbiter::active_source() {
     return source;
 }
 
-void OxiArbiter::set_source(oxi_source_t source, const char *id, const char *name,
+bool OxiArbiter::set_source(oxi_source_t source, const char *id, const char *name,
                             OxiCapabilities channels) {
+    if (!id || (source != OXI_SRC_BLE && source != OXI_SRC_UDP)) return false;
     std::unique_ptr<LiveInput> entry;
-    if (source == OXI_SRC_BLE && id) {
+    if (source == OXI_SRC_BLE) {
         entry.reset(new (std::nothrow) LiveInput);
-        if (entry && !OxiId::ble_source(id, entry->info.id)) entry.reset();
-        if (entry) {
-            entry->peer.reset(new (std::nothrow) LiveInput::Peer);
-            if (!entry->peer) return;
-            strlcpy(entry->peer->address, id, sizeof(entry->peer->address));
-            strlcpy(entry->peer->name, name ? name : "", sizeof(entry->peer->name));
-            entry->info.channels = channels;
-            entry->info.online = true;
-        }
+        if (!entry || !OxiId::ble_source(id, entry->info.id)) return false;
+        entry->peer.reset(new (std::nothrow) LiveInput::Peer);
+        if (!entry->peer) return false;
+        strlcpy(entry->peer->address, id, sizeof(entry->peer->address));
+        strlcpy(entry->peer->name, name ? name : "", sizeof(entry->peer->name));
+        entry->info.channels = channels;
+        entry->info.online = true;
     }
+
     portENTER_CRITICAL(&reading_mux);
     if (entry) {
+        auto *tail = &ble_inputs;
+        size_t count = 0;
+        while (*tail) {
+            if (!strcmp((*tail)->info.id, entry->info.id)) break;
+            ++count;
+            tail = &(*tail)->next;
+        }
+        if (*tail || count >= OxiId::BleLinks) {
+            portEXIT_CRITICAL(&reading_mux);
+            return false;
+        }
         capture_sad(millis());
         ++inputs_revision;
         entry->rule = priorities.find(entry->info.id);
-        entry.swap(ble_inputs);
+        *tail = std::move(entry);
     }
-    if (priorities.custom || source == OXI_SRC_NONE || (src_active != OXI_SRC_NONE && src_active != source)) {
-        portEXIT_CRITICAL(&reading_mux);
-        return;
-    }
-    publish_source(source, id, name);
+    if (!priorities.custom && !*source_id && (src_active == OXI_SRC_NONE || src_active == source))
+        publish_source(source, id, name);
     portEXIT_CRITICAL(&reading_mux);
+    return true;
 }
 
-void OxiArbiter::release_source(oxi_source_t source) {
+void OxiArbiter::release_source(oxi_source_t source, const char *id) {
     if (source == OXI_SRC_NONE) return;
     bool feed_stopped = false;
     const bool auto_start = Config::get().oxi_auto_start;
@@ -608,7 +634,18 @@ void OxiArbiter::release_source(oxi_source_t source) {
     portENTER_CRITICAL(&reading_mux);
     const auto now = millis();
     capture_sad(now);
-    if (source == OXI_SRC_BLE) retired.swap(ble_inputs);
+    if (source == OXI_SRC_BLE) {
+        auto *link = ble_link(id);
+        if (!link) {
+            portEXIT_CRITICAL(&reading_mux);
+            return;
+        }
+        retired = std::move(*link);
+        if (retired) {
+            *link = std::move(retired->next);
+            id = retired->address();
+        }
+    }
     if (source == OXI_SRC_UDP) {
         legacy_ip[0] = 0;
         retired.swap(udp_inputs);
@@ -616,6 +653,10 @@ void OxiArbiter::release_source(oxi_source_t source) {
     if (retired) ++inputs_revision;
     if (priorities.custom) {
         select_custom(now, auto_start);
+        portEXIT_CRITICAL(&reading_mux);
+        return;
+    }
+    if (id && strcmp(source_id, id)) {
         portEXIT_CRITICAL(&reading_mux);
         return;
     }

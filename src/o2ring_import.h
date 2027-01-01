@@ -77,9 +77,9 @@ struct Import {
         if (step == Step::Settle && now - idle_since >= 12000) step = Step::List;
     }
 
-    bool needs_connection(uint32_t now) const {
+    bool needs_connection(uint32_t now, bool waiting = false) const {
         return step != Step::Idle && now - last_contact < 10000 &&
-               (now - idle_since < 30000 || (wrote && now - last_write < 3000));
+               (waiting || now - idle_since < 30000 || (wrote && now - last_write < 3000));
     }
 
     void listed(std::string_view ids) {

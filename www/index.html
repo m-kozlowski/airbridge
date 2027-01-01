@@ -936,10 +936,11 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <div class="status-grid" id="bleStatusGrid"></div>
           <div class="btn-group" style="justify-content:flex-end">
             <button class="btn btn-accent" id="btnFeed" onclick="bleAction('start_feed')"><span data-i18n="ble.startFeed"></span></button>
-            <button class="btn btn-danger" onclick="bleAction('disconnect')"><span data-i18n="common.disconnect"></span></button>
             <button class="btn" id="btnOxiToggle" onclick="toggleOxi()"><span data-i18n="common.disable"></span></button>
             <button class="btn" onclick="loadBle()"><span data-i18n="common.refresh"></span></button>
           </div>
+          <div class="btn-group" id="bleLinks" style="justify-content:flex-end" hidden></div>
+          <div class="msg" id="bleLinkMsg"></div>
         </div>
         <div class="card">
           <h3><span data-i18n="ble.scanDevices"></span></h3>
@@ -7984,11 +7985,27 @@ let oxiLoadedRevision = null, bleReadingOnly = false, bleFullRequested = false;
 function updateBleConnections() {
   const state = lastStatus.oxi;
   const links = (lastStatus.ble_links || []).map(addr => addr.toLowerCase());
+  const controls = document.getElementById('bleLinks');
+  controls.hidden = !links.length;
+  if (links.length !== controls.children.length ||
+      links.some((addr,i) => controls.children[i].dataset.addr !== addr)) {
+    controls.replaceChildren(...links.map(addr => {
+      const button = document.createElement('button');
+      button.className = 'btn btn-danger';
+      button.dataset.addr = addr;
+      const label = document.createElement('span');
+      uiText(label, uiMessage('common.disconnect'));
+      button.append(label, ' ' + addr);
+      button.onclick = () => bleAction('disconnect', addr, {}, 'bleLinkMsg');
+      return button;
+    }));
+  }
+  const full = links.length >= Number(controls.dataset.limit);
   document.querySelectorAll('#bleDevices [data-addr], #bleBonds [data-addr]').forEach(row => {
     const active = links.includes(row.dataset.addr);
     const button = row.querySelector('.ble-connect');
     uiText(button, uiMessage(active ? 'common.connected' : 'common.connect'));
-    button.disabled = active || ['DISABLED', 'CONNECTING', 'BONDING'].includes(state);
+    button.disabled = active || full || ['DISABLED', 'CONNECTING', 'BONDING'].includes(state);
   });
 }
 
@@ -8097,6 +8114,7 @@ function loadBle(readingsOnly = false) {
     if (ot) uiText(ot, uiMessage(d.state === 'DISABLED' ? 'common.enable' : 'common.disable'));
     const sp = document.getElementById('bleScanSpinner');
     sp.style.display = d.state === 'SCANNING' ? 'inline-block' : 'none';
+    document.getElementById('bleLinks').dataset.limit = d.ble_limit;
     renderBleDevices('bleDevices', d.devices || [], false);
     renderBleDevices('bleBonds', d.known || [], true);
     document.getElementById('bleForgetAll').hidden = !d.known || d.known.length < 2;

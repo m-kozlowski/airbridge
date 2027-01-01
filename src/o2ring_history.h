@@ -2,14 +2,11 @@
 
 #include "o2ring_import.h"
 #include "oxi_ble_measurement.h"
-#include "oximetry_csv.h"
 #include "wifi_setup.h"
 #include <freertos/FreeRTOS.h>
 #include <functional>
 
 namespace O2Ring {
-using OximetryCsv::Root;
-void start_archive();
 
 namespace Oxyii {
 enum Command : uint8_t { Identity = 0xe1, List = 0xf1, Open, Read, Close, SetTime = 0xc0 };
@@ -53,6 +50,8 @@ private:
     static constexpr size_t Capacity = 8 + 16 * (UINT8_MAX + 1);
 
     void listen(uint8_t cmd = 0, uint8_t seq = 0);
+    bool download_turn(uint32_t now);
+    void release_download();
     bool send_command(const Send &send, Command cmd, uint32_t now,
                       const uint8_t *data = nullptr, size_t n = 0);
     bool reply(Command cmd, uint32_t now, const Sample &sample);
@@ -65,7 +64,7 @@ private:
     Import history;
     std::string peer, serial, source, observation, clock_path, final_path, part_path;
     uint32_t input_revision = 0;
-    bool remote_open = false, has_partial = false;
+    bool remote_open = false, has_partial = false, waiting_turn = false;
     size_t block_bytes = 0;
 
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;

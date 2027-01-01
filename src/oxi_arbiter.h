@@ -51,12 +51,12 @@ namespace OxiArbiter {
     size_t snapshot(Output &out, Input *inputs = nullptr, size_t capacity = 0);
 
     // UDP claims its identity and first pair together.
-    void feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id = nullptr,
+    void feed(oxi_source_t src, const OxiMeasurement &sample, const char *id = nullptr,
               OxiCapabilities channels = {});
     // BLE publishes the connected peer's address and display name together.
-    void set_source(oxi_source_t source, const char *id, const char *name,
+    bool set_source(oxi_source_t source, const char *id, const char *name,
                     OxiCapabilities channels = {});
-    void release_source(oxi_source_t source);
+    void release_source(oxi_source_t source, const char *id = nullptr);
 
     void start_feed();
     // Transport cleanup stops only its own source; NONE is an explicit stop.

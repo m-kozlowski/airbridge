@@ -159,7 +159,7 @@ Exporting recordings requires SD support and a mounted card.
 | `oxi_feed_therapy_only` | false | Only inject readings during active therapy |
 | `oxi_interval_ms` | 500 | Injection interval in milliseconds |
 | `oxi_lframe_continuous` | true | Send L-frames even when no valid reading (keeps link alive) |
-| `oxi_priorities` | `auto` | `auto` uses the first sensor with a valid pair. `custom` uses the first available source in each channel’s priority list. |
+| `oxi_priorities` | `auto` | `auto` uses the first source with valid SpO₂ and pulse. `custom` follows each channel’s priority list. |
 | `udp_oxi_port` | 8025 | UDP oximetry listener port, 0 = disabled |
 
 Append four lists in the order SpO₂, pulse, PI and motion, for example
@@ -174,8 +174,6 @@ BLE oximeters are managed from the **Oximetry** tab. For UDP oximetry, see [udp_
 **History** (off by default, per O2Ring, O2Ring-S, Checkme O2 or Checkme O2 Max) saves stored recordings to the SD
 card after the ring is removed or placed on charge. It does not affect live
 readings.
-
-Only one source feeds at a time. First to deliver data wins, 10 seconds of silence releases.
 
 ### UART
 
@@ -206,7 +204,7 @@ All commands are prefixed with `$`. Anything without `$` is sent to the AirSense
 | `$OXI SCAN` | Scan for BLE oximeters |
 | `$OXI RESULTS` | Show scan results |
 | `$OXI CONNECT [addr]` | Connect to oximeter |
-| `$OXI DISCONNECT` | Disconnect oximeter |
+| `$OXI DISCONNECT [addr]` | Disconnect a sensor. Specify its address when two are connected. |
 | `$OXI START` / `STOP` | Start/stop data injection |
 | `$OXI STATUS` | Oximeter connection details |
 | `$CONFIG` | Dump all config |

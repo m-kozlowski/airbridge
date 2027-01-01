@@ -1,7 +1,8 @@
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
-#include "o2ring_history.h"
+#include "o2ring_archive.h"
 #include "o2ring_csv.h"
+#include "o2ring_import.h"
 #include "report_oximetry.h"
 #include "oxi_day_registry.h"
 #include "oxi_restart_probe.h"
@@ -16,6 +17,8 @@
 #include <new>
 
 namespace O2Ring {
+using OximetryCsv::Root;
+
 namespace {
 using namespace SdStorage;
 using namespace OxiArchive;

@@ -281,6 +281,8 @@ static void __attribute__((noinline)) command_oxi(
         const auto &r = status.reading;
         response = "state: " + String(oxi_state_name(status.oxi)) + "\n";
         response += "feeding: " + String(status.feeding ? "yes" : "no") + "\n";
+        for (const auto &addr : status.ble_links)
+            if (*addr) response += "ble: " + String(addr) + "\n";
         if (r.valid) {
             response += "spo2: " + String(r.spo2) + "\n";
             response += "pulse: " + String(r.pulse_bpm) + "\n";
@@ -329,18 +331,14 @@ static void __attribute__((noinline)) command_oxi(
             response = OxiBle::set_autoconnect(addr.c_str(), value == "ON")
                 ? "OK: autoconnect saved\n" : "ERR: unknown sensor or settings write failed\n";
         }
-    } else if (sub.startsWith("CONNECT")) {
-        String addr = cmd.substring(12);  // "OXI CONNECT <addr>"
+    } else if (sub == "CONNECT" || sub.startsWith("CONNECT ")) {
+        String addr = cmd.substring(11);
         addr.trim();
-        if (addr.length() > 0) {
-            OxiBle::connect(addr.c_str());
-        } else {
-            OxiBle::connect(nullptr);
-        }
-        response = "OK: connecting...\n";
-    } else if (sub == "DISCONNECT") {
-        OxiBle::disconnect();
-        response = "OK: disconnected\n";
+        response = OxiBle::connect(addr.c_str()) ? "OK: connecting...\n" : "ERR: sensor unavailable or busy\n";
+    } else if (sub == "DISCONNECT" || sub.startsWith("DISCONNECT ")) {
+        String addr = cmd.substring(14);
+        addr.trim();
+        response = OxiBle::disconnect(addr.c_str()) ? "OK: disconnecting...\n" : "ERR: specify a connected address\n";
     } else if (sub == "ENABLE") {
         OxiBle::enable();
         response = "OK: oximetry enabled\n";
@@ -847,7 +845,7 @@ static void __attribute__((noinline)) command_help(
                "  OXI KNOWN           List known sensors and autoconnect\n"
                "  OXI AUTOCONNECT <addr> ON|OFF\n"
                "  OXI CONNECT [addr]  Connect to oximeter\n"
-               "  OXI DISCONNECT      Disconnect oximeter\n"
+               "  OXI DISCONNECT [addr]  Select the address when two sensors are connected\n"
                "  OXI ENABLE|DISABLE  Enable/disable oximetry\n"
                "  CONFIG [key [val]]  Get/set config\n"
                "  CONFIG SAVE|RESET   Save/reset config\n"

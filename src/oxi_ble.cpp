@@ -1,15 +1,10 @@
 #include "oxi_ble.h"
-#include "task_coordination.h"
 #include "oxi_ble_policy.h"
 #include "oxi_ble_sensor.h"
 #include "oxi_pc60fw.h"
 #include "oxi_arbiter.h"
-#include "wifi_setup.h"
-#include "uart_arbiter.h"
 #include "debug_log.h"
 #include "app_config.h"
-#include "crc.h"
-#include "hex_util.h"
 
 #include <NimBLEDevice.h>
 #include <Preferences.h>
@@ -20,20 +15,24 @@
 #include "nvs_optional.h"
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
-#include "o2ring_history.h"
+#include "crc.h"
+#include "o2ring_archive.h"
+#include "o2ring_import.h"
 #include "oxi_sources.h"
+#include "task_coordination.h"
 #endif
 
 #define OXI_TASK_STACK      4096
 #define OXI_TASK_PRIO       4
 #define SCAN_DURATION_MS    10000
+static_assert(OxiId::BleLinks == NIMBLE_MAX_CONNECTIONS);
 
 // The 20 ms / 1 s observer missed an advertising O2Ring for tens of seconds.
 static constexpr uint16_t OBSERVE_INTERVAL_MS = 100;
 static constexpr uint16_t OBSERVE_WINDOW_MS = 50;
 
 static TaskHandle_t oxi_task_handle = nullptr;
-static volatile oxi_state_t state = OXI_DISABLED;
+static std::atomic<oxi_state_t> state{OXI_DISABLED};
 static std::atomic<uint32_t> status_revision{0};
 #if AB_STORAGE_HAS_SDCARD
 static std::atomic<uint32_t> recordings_policy_revision{0};
@@ -42,43 +41,90 @@ static inline void set_state(oxi_state_t s) {
     if (state == s) return;
     state = s;
 }
-static volatile bool scan_requested = false;
-static volatile bool active_scan_requested = false;
+static std::atomic<bool> scan_requested{false}, stop_scan_requested{false};
+static std::atomic<bool> disable_requested{false}, enable_requested{false};
+static std::atomic<bool> ble_suspended{false}, suspend_enter_requested{false};
+
 typedef enum { CONN_NONE, CONN_AUTO, CONN_USER } connect_mode_t;
 struct ConnectRequest {
     connect_mode_t mode = CONN_NONE;
-    char addr[18] = {};
+    char addr[18]{};
+    bool drop = false;
 };
-static ConnectRequest pending_connect;
+
+// A reservation lasts through GAP, discovery, retry and the final close.
+// A late disconnect cannot be applied to a different peer in the same slot.
+static ConnectRequest connections[OxiId::BleLinks];
 static portMUX_TYPE connect_mux = portMUX_INITIALIZER_UNLOCKED;
+static bool removing = false;
+static char remove_addr[18]{};
 
-static void request_connect(connect_mode_t mode, const char *addr) {
-    ConnectRequest request;
-    request.mode = mode;
-    snprintf(request.addr, sizeof(request.addr), "%s", addr ? addr : "");
+static bool request_connect(connect_mode_t mode, const char *addr) {
+    OxiId::Id id;
+    if (!addr || !OxiId::ble_source(addr, id)) return false;
+    ConnectRequest *free = nullptr;
     portENTER_CRITICAL(&connect_mux);
-    if (mode != CONN_AUTO || pending_connect.mode != CONN_USER)
-        pending_connect = request;
+    for (auto &request : connections) {
+        if (request.mode == CONN_NONE) {
+            if (!free) free = &request;
+        } else if (!strcasecmp(request.addr, addr)) {
+            free = nullptr;
+            break;
+        }
+    }
+    if (removing || ble_suspended || disable_requested) free = nullptr;
+    if (free) {
+        free->mode = mode;
+        memcpy(free->addr, addr, sizeof(free->addr));
+    }
     portEXIT_CRITICAL(&connect_mux);
+    return free != nullptr;
 }
 
-static bool take_connect_request(ConnectRequest &request) {
+static bool request_disconnect(const char *addr) {
+    ConnectRequest *target = nullptr;
     portENTER_CRITICAL(&connect_mux);
-    request = pending_connect;
-    pending_connect = {};
+    for (auto &request : connections) {
+        if (request.mode == CONN_NONE || (addr && *addr && strcasecmp(request.addr, addr))) continue;
+        if (target) {
+            target = nullptr;
+            break;
+        }
+        target = &request;
+    }
+    if (target) target->drop = true;
     portEXIT_CRITICAL(&connect_mux);
-    return request.mode != CONN_NONE;
+    return target != nullptr;
 }
 
-static volatile bool disconnect_requested = false;  // drop connection, stay enabled
-static volatile bool disable_requested = false;     // drop connection, disable scanning
-static std::atomic<bool> enable_requested{false};
-static volatile bool del_one_requested = false;
-static volatile bool del_all_requested = false;
-static char del_one_addr[18] = "";
-static volatile bool ble_suspended = false;
-static volatile bool suspend_enter_requested = false;  // handle entry side-effects in task
-static std::atomic<bool> stop_scan_requested{false};
+static bool request_remove(const char *addr) {
+    OxiId::Id id;
+    if (addr && !OxiId::ble_source(addr, id)) return false;
+    portENTER_CRITICAL(&connect_mux);
+    const bool accepted = !removing;
+    if (accepted) {
+        removing = true;
+        if (addr) memcpy(remove_addr, addr, sizeof(remove_addr));
+        else remove_addr[0] = 0;
+        for (auto &request : connections)
+            if (request.mode != CONN_NONE && (!addr || !strcasecmp(request.addr, addr))) request.drop = true;
+    }
+    portEXIT_CRITICAL(&connect_mux);
+    return accepted;
+}
+
+static ConnectRequest connection_request(size_t index) {
+    portENTER_CRITICAL(&connect_mux);
+    const auto request = connections[index];
+    portEXIT_CRITICAL(&connect_mux);
+    return request;
+}
+
+static void release_connection(size_t index) {
+    portENTER_CRITICAL(&connect_mux);
+    connections[index] = {};
+    portEXIT_CRITICAL(&connect_mux);
+}
 
 enum class MemoryPause { Ready, Requested, Releasing, Released, Rejected, Resume, Failed };
 static std::atomic<MemoryPause> memory_pause{MemoryPause::Ready};
@@ -86,8 +132,8 @@ static SemaphoreHandle_t lifecycle_mutex = nullptr;
 
 #define USER_CONNECT_RETRIES  3
 #define USER_RETRY_DELAY_MS   2000
-static volatile bool scan_complete = false;
-static int scan_end_reason = 0;
+static constexpr uint32_t SetupTimeoutMs = 30000;
+static std::atomic<int> scan_end_reason{0};
 
 static SemaphoreHandle_t scan_mutex = nullptr;
 static oxi_scan_result_t scan_results[MAX_SCAN_RESULTS];
@@ -98,16 +144,20 @@ static int scan_result_count = 0;
 struct KnownDevice : oxi_known_device_t {
     uint8_t addr_type = 1;
     OxiBlePolicy::Holdoff holdoff;
-    bool charging = false;
+    OxiBlePolicy::Retry retry;
+    bool charging = false, engaged = false;
     uint32_t advertisements = 0;
     uint32_t first_advertisement_ms = 0;
+
+    bool available(uint32_t now) const {
+        return autoconnect && !holdoff.active && !engaged && retry.ready(now);
+    }
 };
 static KnownDevice known_devices[MAX_KNOWN_DEVICES];
 static int known_count = 0;
 static portMUX_TYPE known_mux = portMUX_INITIALIZER_UNLOCKED;
 static SemaphoreHandle_t known_store_mutex = nullptr;
 static std::atomic<bool> known_ready{false};
-static OxiBlePolicy::Retry auto_retry;
 static bool observing = false;
 static uint32_t observing_since = 0;
 static bool observed_pending = false;
@@ -129,18 +179,13 @@ static int known_index(const char *addr) {
     return -1;
 }
 
-static bool autoconnect_key(const char *addr, char key[15]) {
-    if (!addr || strlen(addr) != 17) return false;
+static bool autoconnect_key(const char *addr, char (&key)[15]) {
+    OxiId::Id id;
+    if (!addr || !OxiId::ble_source(addr, id)) return false;
+    // The existing NVS key uses the MAC from ble-<MAC> with an ac prefix.
     key[0] = 'a';
     key[1] = 'c';
-    for (int i = 0; i < 6; i++) {
-        int high = aircannect::hex_nibble(addr[i * 3]);
-        int low = aircannect::hex_nibble(addr[i * 3 + 1]);
-        if (high < 0 || low < 0 || (i < 5 && addr[i * 3 + 2] != ':')) return false;
-        key[2 + i * 2] = "0123456789abcdef"[high];
-        key[3 + i * 2] = "0123456789abcdef"[low];
-    }
-    key[14] = 0;
+    memcpy(key + 2, id + 4, sizeof(key) - 2);
     return true;
 }
 
@@ -203,12 +248,12 @@ static void known_load() {
 // Caller serializes NVS operations; callbacks only use the short snapshot lock.
 static bool known_save() {
     oxi_known_device_t devices[MAX_KNOWN_DEVICES];
-    int count = OxiBle::get_known_devices(devices, MAX_KNOWN_DEVICES);
+    const uint8_t count = OxiBle::get_known_devices(devices, MAX_KNOWN_DEVICES);
     Preferences p;
     if (!p.begin("oxi_known", false)) return false;
     bool ok = true;
     for (int i = 0; i < count; i++) {
-        char key[4];
+        char key[5];
         snprintf(key, sizeof(key), "a%d", i);
         ok = p.putString(key, devices[i].addr) > 0 && ok;
     }
@@ -412,7 +457,6 @@ static void hold_autoconnect(const char *addr, bool charging, bool until_absent)
               until_absent ? "absent or deadline" : "deadline");
 }
 
-
 static bool has_oxyii_manufacturer(const NimBLEAdvertisedDevice *dev) {
     for (uint8_t i = 0; i < dev->getManufacturerDataCount(); i++) {
         std::string data = dev->getManufacturerData(i);
@@ -440,10 +484,8 @@ class OxiScanCB : public NimBLEScanCallbacks {
     void onResult(const NimBLEAdvertisedDevice *dev) override {
         std::string name = dev->getName();
         const auto &address = dev->getAddress();
-        const uint8_t *bytes = address.getVal();
         char addr[18];
-        snprintf(addr, sizeof(addr), "%02x:%02x:%02x:%02x:%02x:%02x",
-                 bytes[5], bytes[4], bytes[3], bytes[2], bytes[1], bytes[0]);
+        OxiId::address(address.getVal(), addr);
 
         portENTER_CRITICAL(&known_mux);
         bool background = observing;
@@ -454,8 +496,7 @@ class OxiScanCB : public NimBLEScanCallbacks {
             if (!device.advertisements++) device.first_advertisement_ms = now;
             device.holdoff.update(now, true, observing_since);
             device.holdoff.last_seen = now;
-            if (device.autoconnect && !device.holdoff.active &&
-                auto_retry.ready(now) && !observed_pending) {
+            if (device.available(now) && !observed_pending) {
                 strlcpy(observed_device.addr, addr, sizeof(observed_device.addr));
                 strlcpy(observed_device.name, name.c_str(), sizeof(observed_device.name));
                 observed_device.addr_type = address.getType();
@@ -494,51 +535,203 @@ class OxiScanCB : public NimBLEScanCallbacks {
 
     void onScanEnd(const NimBLEScanResults &results, int reason) override {
         scan_end_reason = reason;
-        scan_complete = true;
     }
 };
 
 static OxiScanCB scanCB;
 
 struct BleLink final : NimBLEClientCallbacks {
+    enum class Phase { Free, Waiting, Connecting, Setup, Streaming, Closing };
+    enum class AfterClose { Release, Retry, Resume };
+    enum class Setup { Done, Encrypting, Subscribing };
+
+    Phase phase = Phase::Free;
+    AfterClose after = AfterClose::Release;
+    connect_mode_t mode = CONN_NONE;
+    char address[18]{}, name[32]{};
+    uint8_t address_type = 1, attempts = 0;
+    uint32_t started = 0, retry_at = 0;
+    bool bond_retried = false;
+
     NimBLEClient *client = nullptr;
     OxiBle::Subscription subscription;
-    char address[18]{}, name[32]{};
+    std::atomic<bool> connected{false};
     std::atomic<int> closed{-1};
 
-    bool init() {
-        client = NimBLEDevice::createClient();
-        if (!client) return false;
-        client->setClientCallbacks(this, false);
-        client->setConnectionParams(12, 12, 0, 400);
-        return true;
+    // The setup task owns the subscription until it publishes Done.
+    std::atomic<Setup> setup{Setup::Done};
+    OxiCapabilities channels;
+    const char *failure = nullptr;
+
+    bool busy() const {
+        return phase == Phase::Connecting || phase == Phase::Setup || phase == Phase::Closing;
     }
 
-    void reset() {
-        subscription.reset();
-        if (address[0]) {
-            OxiArbiter::release_source(OXI_SRC_BLE);
-            address[0] = 0;
+    bool due(uint32_t now) const {
+        return phase == Phase::Waiting && int32_t(now - retry_at) >= 0;
+    }
+
+    void prepare(const ConnectRequest &request, const ObservedDevice &observed) {
+        mode = request.mode;
+        memcpy(address, request.addr, sizeof(address));
+        name[0] = 0;
+        address_type = 1;
+        portENTER_CRITICAL(&known_mux);
+        const int known = known_index(address);
+        if (known >= 0) {
+            auto &device = known_devices[known];
+            device.engaged = true;
+            address_type = device.addr_type;
+            strlcpy(name, device.name, sizeof(name));
+        }
+        portEXIT_CRITICAL(&known_mux);
+        if (mode == CONN_AUTO) {
+            address_type = observed.addr_type;
+            if (*observed.name) strlcpy(name, observed.name, sizeof(name));
+        } else if (scan_mutex && xSemaphoreTake(scan_mutex, 0) == pdTRUE) {
+            for (int i = 0; i < scan_result_count; ++i) {
+                const auto &result = scan_results[i];
+                if (strcasecmp(result.addr, address)) continue;
+                address_type = result.addr_type;
+                if (result.name.length()) strlcpy(name, result.name.c_str(), sizeof(name));
+                break;
+            }
+            xSemaphoreGive(scan_mutex);
+        }
+        attempts = 0;
+        bond_retried = false;
+        retry_at = millis();
+        phase = Phase::Waiting;
+    }
+
+    void update_known(bool engaged, bool failed = false) {
+        portENTER_CRITICAL(&known_mux);
+        const int index = known_index(address);
+        if (index >= 0) {
+            auto &device = known_devices[index];
+            device.engaged = engaged;
+            if (engaged || failed) device.retry.result(!failed, millis());
+        }
+        portEXIT_CRITICAL(&known_mux);
+    }
+
+    void start() {
+        ++attempts;
+        started = millis();
+        phase = Phase::Connecting;
+        connected = false;
+        closed = -1;
+        failure = "connect";
+        client = NimBLEDevice::createClient();
+        if (!client) {
+            failure = "client";
+            closed = BLE_HS_ENOMEM;
+            return;
+        }
+        client->setClientCallbacks(this, false);
+        client->setConnectionParams(12, 12, 0, 400);
+        client->setConnectRetries(0); // Keep retry and cancellation in the owner.
+        Log::logf(CAT_OXI, LOG_DEBUG, "Connecting addr=%s type=%u mode=%s attempt=%u\n",
+                  address, address_type, mode == CONN_USER ? "user" : "auto", attempts);
+        NimBLEAddress peer(std::string(address), address_type);
+        if (!client->connect(peer, true, true)) {
+            const auto error = client->getLastError();
+            if (error == BLE_HS_EDONE && !bond_retried && NimBLEDevice::isBonded(peer)) {
+                NimBLEDevice::deleteBond(peer);
+                bond_retried = true;
+                --attempts;
+            }
+            closed = error;
         }
     }
 
-    void drop() {
-        reset();
-        if (client->isConnected()) client->disconnect();
+    static void configure(void *argument) {
+        auto &link = *static_cast<BleLink *>(argument);
+        auto *client = link.client;
+        if (link.setup == Setup::Encrypting && !client->secureConnection(false)) {
+            link.failure = "encryption";
+        } else if (client->isConnected()) {
+            link.setup = Setup::Subscribing;
+            link.failure = "subscription";
+            link.channels = link.subscription.subscribe(client, link.name);
+        }
+        link.setup = Setup::Done;
+        vTaskDelete(nullptr);
     }
 
-    bool disconnected() {
-        const auto reason = closed.exchange(-1);
-        if (reason < 0) return false;
-        Log::logf(CAT_OXI, address[0] && !subscription.probing() ? LOG_INFO : LOG_DEBUG,
-                  "BLE disconnected addr=%s reason=0x%X\n",
-                  client->getPeerAddress().toString().c_str(), reason);
-        reset();
-        return true;
+    void discover() {
+        phase = Phase::Setup;
+        started = millis();
+        channels = {};
+        const bool secure = !strncasecmp(name, "Nonin", 5) || NimBLEDevice::isBonded(client->getPeerAddress());
+        setup = secure ? Setup::Encrypting : Setup::Subscribing;
+        if (xTaskCreatePinnedToCore(configure, "ble_setup", OXI_TASK_STACK, this,
+                                    OXI_TASK_PRIO - 1, nullptr, 0) != pdPASS) {
+            failure = "setup task";
+            setup = Setup::Done;
+        }
+    }
+
+    void close(AfterClose disposition) {
+        if (phase == Phase::Streaming) {
+            OxiArbiter::release_source(OXI_SRC_BLE, address);
+            subscription.reset();
+        }
+        phase = Phase::Closing;
+        after = disposition;
+    }
+
+    void finish(size_t index) {
+        // cancelConnect is controller-wide. There is only one outstanding
+        // GAP procedure and its slot stays busy until the callback arrives.
+        if (client && closed < 0) {
+            if (client->isConnected()) client->disconnect();
+            else if (!connected) client->cancelConnect();
+            return;
+        }
+        if (setup != Setup::Done) return;
+        subscription.reset();
+        if (client) {
+            NimBLEDevice::deleteClient(client);
+            client = nullptr;
+        }
+        if (after == AfterClose::Release) {
+            update_known(false);
+            release_connection(index);
+            phase = Phase::Free;
+            address[0] = 0;
+        } else {
+            if (after == AfterClose::Resume) attempts = 0;
+            retry_at = millis() + (after == AfterClose::Retry ? USER_RETRY_DELAY_MS : 0);
+            phase = Phase::Waiting;
+        }
+    }
+
+    void failed(int error) {
+        const bool retry = attempts < (mode == CONN_USER ? USER_CONNECT_RETRIES : 1);
+        Log::logf(CAT_OXI, retry ? LOG_DEBUG : mode == CONN_USER ? LOG_ERROR : LOG_WARN,
+                  "Sensor connect failed addr=%s stage=%s error=%d\n", address, failure, error);
+        if (!retry) update_known(false, true);
+        close(retry ? AfterClose::Retry : AfterClose::Release);
+    }
+
+    void subscribed() {
+        if (!OxiArbiter::set_source(OXI_SRC_BLE, address, name, channels)) {
+            failure = "live source";
+            failed(BLE_HS_ENOMEM);
+            return;
+        }
+        phase = Phase::Streaming;
+        const bool probe = subscription.probing();
+        Log::logf(CAT_OXI, probe ? LOG_DEBUG : LOG_INFO,
+                  "%s addr=%s name=\"%s\"\n", probe ? "Sensor probe subscribed" : "Sensor subscribed",
+                  address, name);
+        if (!known_add(address, address_type, false, name, channels))
+            Log::logf(CAT_OXI, LOG_WARN, "Sensor connected but not saved: known list full or NVS write failed\n");
+        update_known(true);
     }
 
     void poll() {
-        if (!address[0] || !client->isConnected()) return;
         bool download = false;
 #if AB_STORAGE_HAS_SDCARD
         portENTER_CRITICAL(&known_mux);
@@ -548,16 +741,65 @@ struct BleLink final : NimBLEClientCallbacks {
 #endif
         const bool probe = subscription.probing();
         if (!subscription.poll(download)) {
-            drop();
-        } else if (probe && !subscription.probing()) {
+            close(AfterClose::Release);
+            return;
+        }
+        if (probe && !subscription.probing()) {
             const bool resumed = known_set_charging(address, false);
             Log::logf(CAT_OXI, LOG_INFO, "Sensor subscribed addr=%s name=\"%s\"%s\n",
                       address, name, resumed ? "; charging ended" : "");
         }
+        bool charging = false;
+        using OxiBlePolicy::Disconnect;
+        const auto problem = subscription.check(millis(), charging);
+        if (!charging && problem == Disconnect::None) return;
+        if (charging) {
+            const bool changed = known_set_charging(address, true);
+            Log::logf(CAT_OXI, changed ? LOG_INFO : LOG_DEBUG,
+                      "Sensor charging addr=%s; retry in %lus\n", address,
+                      (unsigned long)(OxiBlePolicy::CHARGING_HOLDOFF_MS / 1000));
+        } else {
+            const bool silent = problem == Disconnect::Silent;
+            Log::logf(CAT_OXI, silent ? LOG_WARN : LOG_INFO,
+                      "Sensor disconnect addr=%s: %s\n", address, silent ? "no samples for 10s" : "invalid samples for 30s");
+        }
+        hold_autoconnect(address, charging, false);
+        close(AfterClose::Release);
     }
 
-    void onDisconnect(NimBLEClient *, int reason) override { closed.store(reason); }
-    void onConnectFail(NimBLEClient *, int reason) override { closed.store(reason); }
+    void step(size_t index, const ConnectRequest &request, bool suspended, bool disable) {
+        if (phase == Phase::Free) return;
+        if (request.drop || disable) {
+            if (request.drop && phase != Phase::Closing) hold_autoconnect(address, false, true);
+            close(AfterClose::Release);
+        } else if (suspended && phase != Phase::Waiting && phase != Phase::Closing) {
+            close(AfterClose::Resume);
+        }
+
+        if (phase == Phase::Connecting) {
+            if (closed >= 0) failed(closed);
+            else if (connected) discover();
+        } else if (phase == Phase::Setup) {
+            if (setup == Setup::Done) {
+                if (closed >= 0 || !channels || !client->isConnected())
+                    failed(closed >= 0 ? closed.load() : client->getLastError());
+                else subscribed();
+            } else if (millis() - started >= SetupTimeoutMs && client->isConnected()) {
+                client->disconnect();
+            }
+        } else if (phase == Phase::Streaming) {
+            if (closed >= 0) {
+                Log::logf(CAT_OXI, subscription.probing() ? LOG_DEBUG : LOG_INFO,
+                          "BLE disconnected addr=%s reason=0x%X\n", address, closed.load());
+                close(AfterClose::Release);
+            } else poll();
+        }
+        if (phase == Phase::Closing) finish(index);
+    }
+
+    void onConnect(NimBLEClient *) override { connected = true; }
+    void onDisconnect(NimBLEClient *, int reason) override { closed = reason; }
+    void onConnectFail(NimBLEClient *, int reason) override { closed = reason; }
 
     bool onConnParamsUpdateRequest(NimBLEClient *client, const ble_gap_upd_params *params) override {
         return true;
@@ -577,10 +819,113 @@ struct BleLink final : NimBLEClientCallbacks {
     }
 };
 
-static BleLink link_slot;
-
 static bool do_remove_known(const char *addr);
 static void do_clear_all_known();
+
+struct Discovery {
+    bool manual_scan = false;
+    uint32_t retry_at = 0;
+
+    void stop() {
+        auto *scanner = NimBLEDevice::getScan();
+        if (scanner->isScanning()) scanner->stop();
+        if (observing) update_observer(false);
+        if (manual_scan) {
+            manual_scan = false;
+            status_revision.fetch_add(1);
+            Log::logf(CAT_OXI, LOG_INFO, "Manual scan ended candidates=%d reason=%d\n",
+                      scan_result_count, scan_end_reason.load());
+        }
+    }
+
+    void start(bool active) {
+        auto *scanner = NimBLEDevice::getScan();
+        if (active && scan_mutex) {
+            xSemaphoreTake(scan_mutex, portMAX_DELAY);
+            for (auto &result : scan_results) result = {};
+            scan_result_count = 0;
+            xSemaphoreGive(scan_mutex);
+        }
+        scan_end_reason = 0;
+        scanner->clearResults();
+        scanner->setScanCallbacks(&scanCB, !active);
+        scanner->setDuplicateFilter(active);
+        scanner->setMaxResults(0);
+        scanner->setActiveScan(active);
+        scanner->setInterval(active ? 100 : OBSERVE_INTERVAL_MS);
+        scanner->setWindow(active ? 99 : OBSERVE_WINDOW_MS);
+        update_observer(!active);
+        if (scanner->start(active ? SCAN_DURATION_MS : 0)) {
+            manual_scan = active;
+            retry_at = 0;
+            Log::logf(CAT_OXI, LOG_DEBUG, "%s scan started at=%lu\n",
+                      active ? "Manual" : "Background", (unsigned long)millis());
+        } else {
+            update_observer(false);
+            if (active) status_revision.fetch_add(1);
+            retry_at = millis() + 1000;
+        }
+    }
+
+    void observe(bool allowed) {
+        portENTER_CRITICAL(&known_mux);
+        bool has_auto = false;
+        for (int i = 0; i < known_count; ++i)
+            has_auto |= known_devices[i].autoconnect && !known_devices[i].engaged;
+        portEXIT_CRITICAL(&known_mux);
+        if (observing) {
+            if (!allowed || !has_auto) stop();
+            else update_observer(true);
+        } else if (allowed && has_auto && !manual_scan &&
+                   (!retry_at || int32_t(millis() - retry_at) >= 0)) {
+            start(false);
+        }
+    }
+
+    void candidate(ObservedDevice &out) {
+        portENTER_CRITICAL(&known_mux);
+        if (observed_pending && observing) {
+            const int index = known_index(observed_device.addr);
+            if (index >= 0 && known_devices[index].available(millis())) out = observed_device;
+        }
+        observed_pending = false;
+        portEXIT_CRITICAL(&known_mux);
+        if (*out.addr && request_connect(CONN_AUTO, out.addr))
+            Log::logf(CAT_OXI, LOG_DEBUG,
+                      "Auto-connect advertisement addr=%s at=%lu observing=%lu first=%lu count=%lu rssi=%d handoff=%lums\n",
+                      out.addr, (unsigned long)out.received_ms, (unsigned long)out.observing_ms,
+                      (unsigned long)out.first_advertisement_ms, (unsigned long)out.advertisements,
+                      out.rssi, (unsigned long)(millis() - out.received_ms));
+    }
+};
+
+static BleLink links[OxiId::BleLinks];
+static Discovery discovery;
+
+static bool links_idle() {
+    for (size_t i = 0; i < OxiId::BleLinks; ++i)
+        if (connection_request(i).mode != CONN_NONE) return false;
+    return true;
+}
+
+static void remove_disconnected() {
+    portENTER_CRITICAL(&connect_mux);
+    bool ready = removing;
+    if (ready) {
+        for (const auto &request : connections)
+            if (request.mode != CONN_NONE && (!*remove_addr || !strcasecmp(request.addr, remove_addr)))
+                ready = false;
+    }
+    portEXIT_CRITICAL(&connect_mux);
+    if (!ready) return;
+    if (*remove_addr) {
+        do_remove_known(remove_addr);
+        status_revision.fetch_add(1);
+    } else do_clear_all_known();
+    portENTER_CRITICAL(&connect_mux);
+    removing = false;
+    portEXIT_CRITICAL(&connect_mux);
+}
 
 static bool init_stack() {
     if (!NimBLEDevice::init(Config::get().hostname.c_str())) return false;
@@ -596,19 +941,17 @@ static bool handle_memory_pause() {
     MemoryPause phase = memory_pause.load();
     if (phase == MemoryPause::Requested &&
         memory_pause.compare_exchange_strong(phase, MemoryPause::Releasing)) {
-        bool idle = !link_slot.client->isConnected() && !OxiArbiter::is_feeding();
+        bool idle = links_idle() && !OxiArbiter::is_feeding();
         if (idle) {
             if (Log::get_cat_level(CAT_OXI) >= LOG_DEBUG)
                 Log::logf(CAT_OXI, LOG_DEBUG,
                       "Before OTA pause: internal=%u largest=%u\n",
                       (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
                       (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT));
-            NimBLEDevice::getScan()->stop();
-            update_observer(false);
+            discovery.stop();
             xSemaphoreTake(lifecycle_mutex, portMAX_DELAY);
             released = NimBLEDevice::deinit(false);
             xSemaphoreGive(lifecycle_mutex);
-            scan_complete = false;
             if (state != OXI_DISABLED) set_state(OXI_DISCONNECTED);
             if (!released || Log::get_cat_level(CAT_OXI) >= LOG_DEBUG)
                 Log::logf(CAT_OXI, released ? LOG_DEBUG : LOG_ERROR,
@@ -641,485 +984,108 @@ static bool handle_memory_pause() {
     return memory_pause.load() != MemoryPause::Ready;
 }
 
+// One owner, one scanner and at most one connection procedure. Both live
+// subscriptions are serviced even while another peer is pairing or retrying.
+static void service_ble(bool enabled, bool disable) {
+    const bool suspended = suspend_enter_requested.exchange(false) || ble_suspended;
+    auto *scanner = NimBLEDevice::getScan();
+    if (disable || suspended || stop_scan_requested.exchange(false)) {
+        scan_requested = false;
+        discovery.stop();
+    } else if ((observing || discovery.manual_scan) && !scanner->isScanning()) {
+        discovery.stop();
+    }
+
+    const bool auto_allowed = enabled && !disable && !suspended && OxiArbiter::allow_ble_autoconnect();
+    ObservedDevice automatic;
+    if (auto_allowed && !scan_requested) discovery.candidate(automatic);
+
+    bool busy = false, streaming = false, room = false;
+    BleLink *next = nullptr;
+    for (size_t i = 0; i < OxiId::BleLinks; ++i) {
+        auto &link = links[i];
+        const auto request = connection_request(i);
+        if (link.phase == BleLink::Phase::Free && request.mode != CONN_NONE)
+            link.prepare(request, automatic);
+
+        link.step(i, request, suspended, disable);
+        busy |= link.busy();
+        streaming |= link.phase == BleLink::Phase::Streaming;
+        room |= link.phase == BleLink::Phase::Free;
+        if (!next && link.due(millis())) next = &link;
+    }
+    remove_disconnected();
+    if (suspended || disable) {
+        set_state(enabled ? OXI_DISCONNECTED : OXI_DISABLED);
+        return;
+    }
+
+    if (!busy && next) {
+        discovery.stop();
+        if (!scanner->isScanning()) next->start();
+        busy = true;
+    }
+    if (!busy && scan_requested.exchange(false)) {
+        discovery.stop();
+        discovery.start(true);
+    }
+    discovery.observe(!busy && room && auto_allowed);
+    auto current = enabled ? OXI_DISCONNECTED : OXI_DISABLED;
+    if (observing) current = OXI_OBSERVING;
+    if (streaming) current = OXI_STREAMING;
+    if (discovery.manual_scan) current = OXI_SCANNING;
+    for (auto &link : links) {
+        if (link.phase == BleLink::Phase::Setup || link.phase == BleLink::Phase::Connecting ||
+            link.phase == BleLink::Phase::Waiting)
+            current = link.setup == BleLink::Setup::Encrypting ? OXI_BONDING : OXI_CONNECTING;
+    }
+    set_state(current);
+}
+
 void OxiBle::task(void *param) {
     scan_mutex = xSemaphoreCreateMutex();
     known_load();
     xSemaphoreTake(lifecycle_mutex, portMAX_DELAY);
-    init_stack();
-
-    // Import legacy bonded-only sensors without removing any NimBLE bond.
-    for (int i = 0; i < NimBLEDevice::getNumBonds(); i++) {
-        auto address = NimBLEDevice::getBondedAddress(i);
-        known_add(address.toString().c_str(), address.getType(), true);
+    const bool ready = init_stack();
+    if (ready) {
+        // Import legacy bonded-only sensors without removing any NimBLE bond.
+        for (int i = 0; i < NimBLEDevice::getNumBonds(); ++i) {
+            const auto address = NimBLEDevice::getBondedAddress(i);
+            char addr[18];
+            OxiId::address(address.getVal(), addr);
+            known_add(addr, address.getType(), true);
+        }
+        known_ready = true;
     }
-    known_ready = true;
-
-    const bool ready = link_slot.init();
     xSemaphoreGive(lifecycle_mutex);
     if (!ready) {
-        Log::logf(CAT_OXI, LOG_ERROR, "BLE client unavailable\n");
+        Log::logf(CAT_OXI, LOG_ERROR, "BLE stack unavailable\n");
+        oxi_task_handle = nullptr;
         vTaskDelete(nullptr);
         return;
     }
-    auto *pClient = link_slot.client;
 
-    auto &cfg = Config::get();
-    if (cfg.oxi_enabled) {
-        set_state(OXI_DISCONNECTED);
-    }
-
+    const auto &cfg = Config::get();
     bool enabled = cfg.oxi_enabled;
     bool config_enabled = enabled;
-    uint32_t scan_retry_at = 0;
-    bool manual_scan = false;
-    char failed_addr[18] = {};
-    const char *last_failure = nullptr;
-    int last_connect_error = 0;
-
-    while (true) {
+    for (;;) {
 #if AB_STORAGE_HAS_SDCARD
         O2Ring::start_archive();
 #endif
-        if (handle_memory_pause()) {
-            vTaskDelay(pdMS_TO_TICKS(50));
-            continue;
-        }
-
-        if (config_enabled != cfg.oxi_enabled) {
-            config_enabled = cfg.oxi_enabled;
-            if (config_enabled) enable_requested.store(true);
-            else disable_requested = true;
-        }
-        if (enable_requested.exchange(false)) {
-            enabled = true;
-            if (state == OXI_DISABLED) set_state(OXI_DISCONNECTED);
-        }
-
-        if (stop_scan_requested.exchange(false)) {
-            manual_scan = true;
-            active_scan_requested = false;
-            scan_requested = false;
-            update_observer(false);
-            NimBLEDevice::getScan()->stop();
-        }
-
-        if (disable_requested) {
-            disable_requested = false;
-            enabled = false;
-            disconnect_requested = false;
-            request_connect(CONN_NONE, nullptr);
-            Log::logf(CAT_OXI, LOG_DEBUG, "Disable requested\n");
-            update_observer(false);
-            NimBLEDevice::getScan()->stop();
-            active_scan_requested = false;
-            scan_requested = false;
-            link_slot.drop();
-            set_state(OXI_DISABLED);
-        }
-
-        if (link_slot.disconnected() && (state == OXI_STREAMING || state == OXI_BONDING))
-            set_state(OXI_DISCONNECTED);
-        bool charging = false;
-        auto data_problem = link_slot.subscription.check(millis(), charging);
-        if (disconnect_requested || charging || data_problem != OxiBlePolicy::Disconnect::None) {
-            disconnect_requested = false;
-            request_connect(CONN_NONE, nullptr);
-            const auto addr = pClient->getPeerAddress().toString();
-            if (charging) {
-                bool changed = known_set_charging(addr.c_str(), true);
-                Log::logf(CAT_OXI, changed ? LOG_INFO : LOG_DEBUG,
-                          "Sensor charging addr=%s; retry in %lus\n", addr.c_str(),
-                          (unsigned long)(OxiBlePolicy::CHARGING_HOLDOFF_MS / 1000));
-                // The expected disconnect of a charging probe is not a link failure.
-                set_state(OXI_DISCONNECTED);
-            } else {
-                const char *reason = data_problem == OxiBlePolicy::Disconnect::Silent ? "no samples for 10s" :
-                    data_problem == OxiBlePolicy::Disconnect::Invalid ? "invalid samples for 30s" : "requested";
-                Log::logf(CAT_OXI, data_problem == OxiBlePolicy::Disconnect::Silent ? LOG_WARN : LOG_INFO,
-                          "Sensor disconnect: %s\n", reason);
+        if (!handle_memory_pause()) {
+            if (config_enabled != cfg.oxi_enabled) {
+                config_enabled = cfg.oxi_enabled;
+                if (config_enabled) enable_requested = true;
+                else disable_requested = true;
             }
-            if (charging || pClient->isConnected()) {
-                // Sparse passive observation cannot prove an idle sensor powered off.
-                bool until_absent = !charging && data_problem == OxiBlePolicy::Disconnect::None;
-                hold_autoconnect(addr.c_str(), charging, until_absent);
-            }
-            update_observer(false);
-            NimBLEDevice::getScan()->stop();
-            link_slot.drop();
-            set_state(OXI_DISCONNECTED);
+            if (enable_requested.exchange(false)) enabled = true;
+            const bool disable = disable_requested.exchange(false);
+            if (disable) enabled = false;
+            service_ble(enabled, disable);
         }
-
-        if (suspend_enter_requested) {
-            suspend_enter_requested = false;
-            Log::logf(CAT_OXI, LOG_DEBUG, "Suspend: stopping scan and dropping connection\n");
-            NimBLEDevice::getScan()->stop();
-            update_observer(false);
-            link_slot.drop();
-            scan_requested = false;
-            request_connect(CONN_NONE, nullptr);
-            if (state != OXI_DISABLED) set_state(OXI_DISCONNECTED);
-        }
-
-        if (del_one_requested) {
-            del_one_requested = false;
-            char addr[18];
-            strncpy(addr, del_one_addr, sizeof(addr));
-            Log::logf(CAT_OXI, LOG_DEBUG, "Remove-known requested: %s\n", addr);
-            NimBLEDevice::getScan()->stop();
-            update_observer(false);
-            link_slot.drop();
-            vTaskDelay(pdMS_TO_TICKS(200));
-            bool ok = do_remove_known(addr);
-            status_revision.fetch_add(1);
-            Log::logf(CAT_OXI, LOG_DEBUG, "Remove-known %s: %s\n",
-                      addr, ok ? "done" : "not found");
-        }
-
-        if (del_all_requested) {
-            del_all_requested = false;
-            Log::logf(CAT_OXI, LOG_DEBUG, "Clear-all-known requested\n");
-            NimBLEDevice::getScan()->stop();
-            update_observer(false);
-            link_slot.drop();
-            vTaskDelay(pdMS_TO_TICKS(200));
-            do_clear_all_known();
-        }
-
-        if (scan_complete) {
-            scan_complete = false;
-            if (state == OXI_SCANNING) {
-                status_revision.fetch_add(1);
-                Log::logf(CAT_OXI, manual_scan ? LOG_INFO : LOG_DEBUG,
-                          "%s scan ended candidates=%d reason=%d\n",
-                          manual_scan ? "Manual" : "Background",
-                          scan_result_count, scan_end_reason);
-                set_state(enabled ? OXI_DISCONNECTED : OXI_DISABLED);
-            } else if (state == OXI_OBSERVING) {
-                update_observer(false);
-                set_state(enabled ? OXI_DISCONNECTED : OXI_DISABLED);
-            }
-        }
-
-        if (scan_requested && !ble_suspended) {
-            scan_requested = false;
-            NimBLEScan *pScan = NimBLEDevice::getScan();
-            update_observer(false);
-            if (pScan->isScanning()) {
-                if (active_scan_requested) {
-                    pScan->stop();
-                    scan_requested = true;
-                } else {
-                    Log::logf(CAT_OXI, LOG_DEBUG, "scan_requested ignored, scan already in progress\n");
-                }
-            } else {
-                link_slot.drop();
-                if (scan_mutex) xSemaphoreTake(scan_mutex, portMAX_DELAY);
-                for (auto &result : scan_results) {
-                    result.~oxi_scan_result_t();
-                    new (&result) oxi_scan_result_t{};
-                }
-                scan_result_count = 0;
-                if (scan_mutex) xSemaphoreGive(scan_mutex);
-                scan_complete = false;
-                pScan->clearResults();   // defeat NimBLE dedup across scans
-                set_state(OXI_SCANNING);
-                Log::logf(CAT_OXI, LOG_DEBUG, "Starting scan (%dms)\n", SCAN_DURATION_MS);
-                pScan->setScanCallbacks(&scanCB);
-                pScan->setDuplicateFilter(true);
-                pScan->setMaxResults(0);  // callbacks own the bounded oximeter list
-                bool active = active_scan_requested;
-                active_scan_requested = false;
-                manual_scan = active;
-                // Manual discovery is separate from passive observation.
-                pScan->setActiveScan(active);
-                pScan->setInterval(active ? 100 : 1000);
-                pScan->setWindow(active ? 99 : 20);
-                if (!pScan->start(SCAN_DURATION_MS)) {
-                    set_state(enabled ? OXI_DISCONNECTED : OXI_DISABLED);
-                }
-            }
-        }
-
-        bool auto_allowed = enabled && !ble_suspended &&
-                            OxiArbiter::allow_ble_autoconnect();
-        ObservedDevice automatic;
-        bool have_automatic = false;
-        portENTER_CRITICAL(&known_mux);
-        if (observed_pending && auto_allowed && observing) {
-            int index = known_index(observed_device.addr);
-            if (index >= 0 && known_devices[index].autoconnect &&
-                !known_devices[index].holdoff.active && auto_retry.ready(millis())) {
-                automatic = observed_device;
-                have_automatic = true;
-            }
-        }
-        observed_pending = false;
-        portEXIT_CRITICAL(&known_mux);
-        if (have_automatic) {
-            Log::logf(CAT_OXI, LOG_DEBUG,
-                      "Auto-connect advertisement addr=%s at=%lu observing=%lu first=%lu count=%lu rssi=%d handoff=%lums\n",
-                      automatic.addr, (unsigned long)automatic.received_ms,
-                      (unsigned long)automatic.observing_ms,
-                      (unsigned long)automatic.first_advertisement_ms,
-                      (unsigned long)automatic.advertisements, automatic.rssi,
-                      (unsigned long)(millis() - automatic.received_ms));
-            request_connect(CONN_AUTO, automatic.addr);
-        }
-
-        ConnectRequest connection;
-        if (!ble_suspended && take_connect_request(connection)) {
-            uint32_t sequence_started_ms = millis();
-            connect_mode_t mode = connection.mode;
-            update_observer(false);
-            NimBLEDevice::getScan()->stop();
-            // Wait for scan to actually stop before connecting
-            for (int i = 0; i < 20 && NimBLEDevice::getScan()->isScanning(); i++)
-                vTaskDelay(pdMS_TO_TICKS(50));
-            scan_complete = false;  // discard any pending scan-complete trigger
-
-            String addr = connection.addr;
-            if (addr.length() == 0 && scan_result_count > 0)
-                addr = scan_results[0].addr;
-
-            int max_attempts = (mode == CONN_USER) ? USER_CONNECT_RETRIES : 1;
-
-            if (addr.length() > 0) {
-                set_state(OXI_CONNECTING);
-
-                uint8_t atype = 1;
-                String dev_name = "";
-                // Empty advertisements fall back to the name learned earlier.
-                char saved_name[sizeof(known_devices[0].name)] = {};
-                portENTER_CRITICAL(&known_mux);
-                int known = known_index(addr.c_str());
-                if (known >= 0) {
-                    atype = known_devices[known].addr_type;
-                    strlcpy(saved_name, known_devices[known].name, sizeof(saved_name));
-                }
-                portEXIT_CRITICAL(&known_mux);
-                for (int i = 0; i < scan_result_count; i++) {
-                    if (strcasecmp(scan_results[i].addr, addr.c_str()) == 0) {
-                        atype = scan_results[i].addr_type;
-                        dev_name = scan_results[i].name;
-                        break;
-                    }
-                }
-                if (mode == CONN_AUTO && have_automatic) {
-                    atype = automatic.addr_type;
-                    dev_name = automatic.name;
-                }
-
-                NimBLEAddress bleAddr(std::string(addr.c_str()), atype);
-                // Bonded Nonin may omit its name from passive advertisements.
-                const bool device_needs_encryption = strncasecmp(dev_name.c_str(), "Nonin", 5) == 0 ||
-                                          NimBLEDevice::isBonded(bleAddr);
-                bool connected = false;
-                const char *failure = "connect";
-                int connect_error = 0;
-
-                for (int attempt = 1; attempt <= max_attempts; attempt++) {
-                    if (disconnect_requested || disable_requested) break;
-
-                    if (attempt > 1) {
-                        Log::logf(CAT_OXI, LOG_DEBUG, "Retry %d/%d after %dms\n",
-                                  attempt, max_attempts, USER_RETRY_DELAY_MS);
-                        vTaskDelay(pdMS_TO_TICKS(USER_RETRY_DELAY_MS));
-                    }
-
-                    // cancel any pending connection and clean up stale state
-                    if (pClient->isConnected()) {
-                        Log::logf(CAT_OXI, LOG_DEBUG, "Disconnecting stale connection\n");
-                        pClient->disconnect();
-                        vTaskDelay(pdMS_TO_TICKS(1000));
-                    }
-                    pClient->cancelConnect();
-                    vTaskDelay(pdMS_TO_TICKS(500));
-                    if (disconnect_requested || disable_requested || ble_suspended) break;
-
-                    failure = "connect";
-                    connect_error = 0;
-                    // connect
-                    set_state(OXI_CONNECTING);
-                    Log::logf(CAT_OXI, LOG_DEBUG, "Connecting to %s (type=%d, %s, attempt %d/%d)...\n",
-                              addr.c_str(), atype, mode == CONN_USER ? "user" : "auto",
-                              attempt, max_attempts);
-
-                    uint32_t connect_started_ms = millis();
-                    link_slot.reset();
-                    link_slot.closed = -1;
-                    bool ok = pClient->connect(bleAddr);
-                    Log::logf(CAT_OXI, LOG_DEBUG,
-                              "BLE connect addr=%s at=%lu elapsed=%lums ok=%d\n",
-                              addr.c_str(), (unsigned long)connect_started_ms,
-                              (unsigned long)(millis() - connect_started_ms), ok);
-
-                    if (!ok) {
-                        int err = pClient->getLastError();
-                        connect_error = err;
-                        Log::logf(CAT_OXI, LOG_DEBUG, "connect() failed (err=%d)\n", err);
-
-                        // EALREADY: previous connect still in flight
-                        if (err == 2) {
-                            Log::logf(CAT_OXI, LOG_DEBUG, "Waiting for pending connect...\n");
-                            for (int i = 0; i < 50 && !pClient->isConnected(); i++)
-                                vTaskDelay(pdMS_TO_TICKS(200));
-                            ok = pClient->isConnected();
-                            Log::logf(CAT_OXI, LOG_DEBUG, "Pending connect %s\n", ok ? "succeeded" : "failed");
-                            if (ok) vTaskDelay(pdMS_TO_TICKS(500));
-                        }
-
-                        // EDONE: stale bond - delete and retry within this attempt
-                        if (!ok && err == 13) {
-                            Log::logf(CAT_OXI, LOG_INFO, "Removing stale bond and retrying\n");
-                            NimBLEDevice::deleteBond(bleAddr);
-                            vTaskDelay(pdMS_TO_TICKS(500));
-                            ok = pClient->connect(bleAddr);
-                            if (!ok) {
-                                connect_error = pClient->getLastError();
-                                Log::logf(CAT_OXI, LOG_DEBUG, "Post-bond-delete retry failed (err=%d)\n",
-                                          connect_error);
-                            }
-                        }
-                    }
-
-                    if (!ok) continue;
-
-                    // encrypt for devices that require it 
-                    if (device_needs_encryption) {
-                        failure = "encryption";
-                        set_state(OXI_BONDING);
-                        Log::logf(CAT_OXI, LOG_DEBUG, "Initiating encryption\n");
-
-                        bool secured = pClient->secureConnection(false);
-                        connect_error = secured ? 0 : pClient->getLastError();
-                        Log::logf(CAT_OXI, LOG_DEBUG, "Encryption: secure=%d connected=%d err=%d\n",
-                                  secured, pClient->isConnected(), pClient->getLastError());
-
-                        if (!pClient->isConnected()) {
-                            Log::logf(CAT_OXI, LOG_DEBUG, "Lost connection during encryption\n");
-                            continue;
-                        }
-
-                        if (!secured) {
-                            Log::logf(CAT_OXI, LOG_DEBUG, "Encryption failed, disconnecting to retry\n");
-                            pClient->disconnect();
-                            vTaskDelay(pdMS_TO_TICKS(500));
-                            continue;
-                        }
-                    } else {
-                        Log::logf(CAT_OXI, LOG_DEBUG, "Skipping encryption (not required)\n");
-                    }
-
-                    failure = "subscription";
-                    connect_error = 0;
-                    const char *name = dev_name.length() ? dev_name.c_str() : saved_name;
-                    const auto channels = link_slot.subscription.subscribe(pClient, name);
-                    if (!channels) {
-                        Log::logf(CAT_OXI, LOG_DEBUG, "No suitable services, disconnecting\n");
-                        pClient->disconnect();
-                        continue;
-                    }
-
-                    // Final check - onDisconnect may have fired during subscribe
-                    if (!pClient->isConnected()) {
-                        Log::logf(CAT_OXI, LOG_DEBUG, "Connection lost after subscribe\n");
-                        continue;
-                    }
-
-                    strlcpy(link_slot.address, addr.c_str(), sizeof(link_slot.address));
-                    strlcpy(link_slot.name, name, sizeof(link_slot.name));
-                    OxiArbiter::set_source(OXI_SRC_BLE, link_slot.address, link_slot.name, channels);
-                    set_state(OXI_STREAMING);
-                    Log::logf(CAT_OXI, LOG_DEBUG,
-                              "BLE setup addr=%s at=%lu elapsed=%lums\n",
-                              addr.c_str(), (unsigned long)millis(),
-                              (unsigned long)(millis() - sequence_started_ms));
-                    const bool probe = link_slot.subscription.probing();
-                    Log::logf(CAT_OXI, probe ? LOG_DEBUG : LOG_INFO,
-                              "%s addr=%s name=\"%s\"\n",
-                              probe ? "Sensor probe subscribed" : "Sensor subscribed",
-                              addr.c_str(), name);
-
-                    if ((mode == CONN_USER || known_contains(addr.c_str())) &&
-                        !known_add(addr.c_str(), atype, false, dev_name.c_str(), channels)) {
-                        Log::logf(CAT_OXI, LOG_WARN, "Sensor connected but not saved: known list full or NVS write failed\n");
-                    }
-                    failed_addr[0] = 0;
-                    last_failure = nullptr;
-                    connected = true;
-                    break;
-                }
-
-                if (!connected) {
-                    bool cancelled = disconnect_requested || disable_requested || ble_suspended;
-                    bool repeated = strcmp(failed_addr, addr.c_str()) == 0 &&
-                                    last_failure && strcmp(last_failure, failure) == 0 &&
-                                    last_connect_error == connect_error;
-                    Log::logf(CAT_OXI, cancelled ? LOG_DEBUG :
-                              mode == CONN_USER ? LOG_ERROR : repeated ? LOG_DEBUG : LOG_WARN,
-                              "Sensor connect %s addr=%s stage=%s error=%d\n",
-                              cancelled ? "cancelled" : "failed", addr.c_str(), failure, connect_error);
-                    if (!cancelled) {
-                        strlcpy(failed_addr, addr.c_str(), sizeof(failed_addr));
-                        last_failure = failure;
-                        last_connect_error = connect_error;
-                    }
-                    link_slot.drop();
-                    set_state(OXI_DISCONNECTED);
-                }
-                if (mode == CONN_AUTO && !disconnect_requested && !disable_requested && !ble_suspended) {
-                    portENTER_CRITICAL(&known_mux);
-                    auto_retry.result(connected, millis());
-                    uint32_t wait_ms = connected ? 0 : auto_retry.deadline - millis();
-                    portEXIT_CRITICAL(&known_mux);
-                    if (!connected) Log::logf(CAT_OXI, LOG_DEBUG, "Auto-connect retry in %lums\n", (unsigned long)wait_ms);
-                }
-            }
-        }
-
-        NimBLEScan *scanner = NimBLEDevice::getScan();
-        bool has_auto = false;
-        portENTER_CRITICAL(&known_mux);
-        for (int i = 0; i < known_count; i++) has_auto |= known_devices[i].autoconnect;
-        portEXIT_CRITICAL(&known_mux);
-        auto_allowed = enabled && !ble_suspended && has_auto &&
-                       OxiArbiter::allow_ble_autoconnect();
-        if (state == OXI_OBSERVING && !auto_allowed) {
-            update_observer(false);
-            scanner->stop();
-            set_state(enabled ? OXI_DISCONNECTED : OXI_DISABLED);
-        }
-        if (state == OXI_DISCONNECTED && auto_allowed && !scan_requested &&
-            (!scan_retry_at || static_cast<int32_t>(millis() - scan_retry_at) >= 0) &&
-            !scanner->isScanning()) {
-            scan_complete = false;
-            scanner->clearResults();
-            scanner->setScanCallbacks(&scanCB, true);
-            scanner->setDuplicateFilter(false);
-            scanner->setMaxResults(0);
-            scanner->setActiveScan(false);
-            scanner->setInterval(OBSERVE_INTERVAL_MS);
-            scanner->setWindow(OBSERVE_WINDOW_MS);
-            update_observer(true);
-            if (scanner->start(0)) {
-                scan_retry_at = 0;
-                set_state(OXI_OBSERVING);
-                Log::logf(CAT_OXI, LOG_DEBUG,
-                          "Known sensor observation started at=%lu interval=%ums window=%ums\n",
-                          (unsigned long)observing_since, OBSERVE_INTERVAL_MS,
-                          OBSERVE_WINDOW_MS);
-            } else {
-                update_observer(false);
-                scan_retry_at = millis() + 1000;
-            }
-        }
-        update_observer(state == OXI_OBSERVING && scanner->isScanning());
-
-        if (state == OXI_STREAMING) link_slot.poll();
         vTaskDelay(pdMS_TO_TICKS(50));
     }
 }
-
 
 void OxiBle::init() {
     lifecycle_mutex = xSemaphoreCreateMutex();
@@ -1129,30 +1095,27 @@ void OxiBle::init() {
                             nullptr, OXI_TASK_PRIO, &oxi_task_handle, 0);
 }
 
-void OxiBle::start_scan()  { active_scan_requested = true; scan_requested = true; }
-void OxiBle::stop_scan()   { stop_scan_requested.store(true); }
+void OxiBle::start_scan() { scan_requested = true; }
+void OxiBle::stop_scan()  { stop_scan_requested = true; }
 
-void OxiBle::connect(const char *addr) {
-    request_connect(CONN_USER, addr);
+bool OxiBle::connect(const char *addr) {
+    if (addr && *addr) return request_connect(CONN_USER, addr);
+    if (!scan_mutex || xSemaphoreTake(scan_mutex, 0) != pdTRUE) return false;
+    const bool ok = scan_result_count && request_connect(CONN_USER, scan_results[0].addr);
+    xSemaphoreGive(scan_mutex);
+    return ok;
 }
 
-void OxiBle::disconnect()  { disconnect_requested = true; }
-void OxiBle::disable()     { disable_requested = true; }
-void OxiBle::enable() {
-    enable_requested.store(true);
-}
+bool OxiBle::disconnect(const char *addr) { return request_disconnect(addr); }
+void OxiBle::disable() { disable_requested = true; }
+void OxiBle::enable() { enable_requested = true; }
+
 void OxiBle::suspend() {
-    if (!ble_suspended) {
-        ble_suspended = true;
-        suspend_enter_requested = true;
-    }
+    if (!ble_suspended.exchange(true)) suspend_enter_requested = true;
 }
+
 void OxiBle::resume() {
-    if (ble_suspended) {
-        ble_suspended = false;
-        Log::logf(CAT_OXI, LOG_DEBUG, "Resumed\n");
-        // Task's auto-reconnect will pick up from OXI_DISCONNECTED.
-    }
+    ble_suspended = false;
 }
 
 bool OxiBle::release_memory(uint32_t timeout_ms) {
@@ -1211,8 +1174,8 @@ bool OxiBle::recordings_enabled(const char *id) {
     bool enabled = false;
     portENTER_CRITICAL(&known_mux);
     for (int i = 0; i < known_count; ++i) {
-        char peer[17];
-        if (known_devices[i].recordings && OximetryCsv::ble_source(known_devices[i].addr, peer) &&
+        OxiId::Id peer;
+        if (known_devices[i].recordings && OxiId::ble_source(known_devices[i].addr, peer) &&
             !strcmp(peer, id)) { enabled = true; break; }
     }
     portEXIT_CRITICAL(&known_mux);
@@ -1285,13 +1248,10 @@ static void do_clear_all_known() {
     known_clear();
 }
 
-void OxiBle::request_remove_known(const char *addr) {
-    if (!addr) return;
-    strncpy(del_one_addr, addr, sizeof(del_one_addr) - 1);
-    del_one_addr[sizeof(del_one_addr) - 1] = '\0';
-    del_one_requested = true;
+bool OxiBle::request_remove_known(const char *addr) {
+    return addr && request_remove(addr);
 }
 
-void OxiBle::request_clear_all_known() {
-    del_all_requested = true;
+bool OxiBle::request_clear_all_known() {
+    return request_remove(nullptr);
 }

@@ -63,7 +63,9 @@ bool advertises_sensor(const NimBLEAdvertisedDevice *device) {
 class Sensor {
 public:
     explicit Sensor(NimBLEClient *client, NimBLERemoteCharacteristic *output = nullptr)
-        : pClient(client), write(output) {}
+        : pClient(client), write(output) {
+        OxiId::address(client->getPeerAddress().getVal(), address);
+    }
     virtual ~Sensor() { aircannect::Memory::free(bytes); }
 
     void *operator new(size_t size, const std::nothrow_t &) noexcept {
@@ -89,6 +91,7 @@ protected:
 
     NimBLEClient *pClient;
     NimBLERemoteCharacteristic *write;
+    char address[18];
 
     // PLX, HR, DF19 and Viatom use at most the first 20 bytes per notification.
     // Stream protocols keep all fragments, including split headers.
@@ -155,9 +158,9 @@ void Sensor::drain(portMUX_TYPE &mux) {
 void Sensor::feed_ble_sample(const OxiMeasurement &sample, bool record, uint16_t poll_ms) {
     samples.received(sample.has_oxygen() || sample.has_pulse(), millis());
 #if AB_STORAGE_HAS_SDCARD
-    if (record) OxiLive::observe_ble(pClient->getPeerAddress().getVal(), sample, poll_ms);
+    if (record) OxiLive::observe_ble(address, sample, poll_ms);
 #endif
-    OxiArbiter::feed(OXI_SRC_BLE, sample);
+    OxiArbiter::feed(OXI_SRC_BLE, sample, address);
 }
 
 class Standard final : public Sensor {
@@ -899,7 +902,7 @@ bool Subscription::listen(NimBLERemoteCharacteristic *input, Sensor *decoder, Re
 #if AB_STORAGE_HAS_SDCARD
     if (sensor && protocol != Recording::None) {
         sensor->history.reset(new (std::nothrow)
-            O2Ring::History(sensor->pClient->getPeerAddress().toString().c_str(), protocol == Recording::Oxyii));
+            O2Ring::History(sensor->address, protocol == Recording::Oxyii));
         if (!sensor->history) {
             reset();
             return false;

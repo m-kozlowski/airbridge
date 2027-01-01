@@ -2072,6 +2072,7 @@ static void appendBleDevices(String &json, const DeviceStatus::Oximeters &device
     const auto &r = status.reading;
     appendOxiReadings(json, r.valid ? r.spo2 : -1, r.valid ? r.pulse_bpm : -1, r.pi_percent, r.motion);
     jsonAddString(json, "auto_start", devices.auto_start ? "yes" : "no");
+    jsonAddUInt32(json, "ble_limit", OxiId::BleLinks);
     json += ",\"devices\":[";
     for (int i = 0; i < devices.scan_count; i++) {
         const auto &dev = devices.scans[i];
@@ -2141,13 +2142,8 @@ static void handleBleAction(AsyncWebServerRequest *request) {
         result = "scan stopped";
         ok = true;
     } else if (action == "connect") {
-        if (addr.length() > 0) {
-            OxiBle::connect(addr.c_str());
-        } else {
-            OxiBle::connect(nullptr);
-        }
-        result = "connecting";
-        ok = true;
+        ok = OxiBle::connect(addr.c_str());
+        result = ok ? "connecting" : "ble_unavailable";
     } else if (action == "autoconnect" || action == "recordings") {
         if (enabled != "true" && enabled != "false") {
             request->send(400, "application/json", "{\"error\":\"enabled must be true or false\"}");
@@ -2158,9 +2154,8 @@ static void handleBleAction(AsyncWebServerRequest *request) {
         result = ok ? (action == "recordings" ? "history setting saved" : "autoconnect saved")
                     : "unknown sensor or settings write failed";
     } else if (action == "disconnect") {
-        OxiBle::disconnect();
-        result = "disconnected";
-        ok = true;
+        ok = OxiBle::disconnect(addr.c_str());
+        result = ok ? "disconnecting" : "ble_select_peer";
     } else if (action == "enable") {
         OxiBle::enable();
         result = "oximetry enabled";
@@ -2178,18 +2173,11 @@ static void handleBleAction(AsyncWebServerRequest *request) {
         result = "feeding stopped";
         ok = true;
     } else if (action == "delete_bond") {
-        if (addr.length() > 0) {
-            OxiBle::request_remove_known(addr.c_str());
-            result = "queued";
-            ok = true;
-        } else {
-            result = "no address specified";
-            ok = true;
-        }
+        ok = OxiBle::request_remove_known(addr.c_str());
+        result = ok ? "queued" : "ble_unavailable";
     } else if (action == "delete_all_bonds") {
-        OxiBle::request_clear_all_known();
-        result = "queued";
-        ok = true;
+        ok = OxiBle::request_clear_all_known();
+        result = ok ? "queued" : "ble_unavailable";
     }
 
     String json = "{";
