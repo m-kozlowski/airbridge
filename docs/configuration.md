@@ -4,7 +4,7 @@ Settings are stored in NVS (non-volatile storage) and persist across reboots.
 
 ## How to configure
 
-**Web UI:** Config tab -> choose a category -> edit fields -> Save & Persist
+**Web UI:** Config tab -> choose a category -> edit fields -> Save
 
 **CLI:** `$CONFIG key value` then `$CONFIG SAVE`
 

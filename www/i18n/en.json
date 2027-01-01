@@ -487,7 +487,7 @@
   "config.option.wifi_roam.1": "Enabled",
   "config.partialSave": "Only {count} settings saved; reload Config before retrying",
   "config.preset": "preset...",
-  "config.save": "Save & Persist",
+  "config.save": "Save",
   "config.saved": "Config saved",
   "config.section.access": "Web access",
   "config.section.logging": "Logging",
