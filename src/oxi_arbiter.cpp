@@ -41,11 +41,15 @@ static oxi_reading_t reading = { -1, -1, false, 0 };
 // Eight updates cover four 2 s measurements plus interleaved invalidations.
 // Faster sources can evict history; consumers must leave unavailable slots empty.
 constexpr uint8_t READING_HISTORY_SIZE = 8;
-static oxi_reading_t reading_history[READING_HISTORY_SIZE];
+struct HistoryEntry {
+    uint32_t received_ms;
+    oxi_reading_t reading;
+};
+static HistoryEntry reading_history[READING_HISTORY_SIZE];
 static uint8_t history_count = 0, history_next = 0;
 static bool feeding = false;
 static oxi_source_t src_active = OXI_SRC_NONE;
-static uint32_t src_last_time = 0;
+static uint32_t oxygen_time = 0, pulse_time = 0, pi_time = 0;
 static oxi_source_t source_owner = OXI_SRC_NONE;
 static char source_id[32] = "";
 static char source_name[32] = "";
@@ -130,7 +134,7 @@ void OxiArbiter::init() {
     history_count = history_next = 0;
     feeding = false;
     src_active = OXI_SRC_NONE;
-    src_last_time = 0;
+    oxygen_time = pulse_time = pi_time = 0;
     source_owner = OXI_SRC_NONE;
     source_id[0] = '\0';
     source_name[0] = '\0';
@@ -140,49 +144,72 @@ void OxiArbiter::init() {
     last_inject = 0;
 }
 
-void OxiArbiter::feed(oxi_source_t src, int8_t spo2, int16_t pulse_bpm, bool valid, float pi_percent) {
+static void publish_source(oxi_source_t source, const char *id, const char *name) {
+    source_owner = source;
+    strlcpy(source_id, id ? id : "", sizeof(source_id));
+    strlcpy(source_name, name ? name : "", sizeof(source_name));
+}
+
+static void remember(uint32_t now) {
+    reading_history[history_next] = {now, reading};
+    history_next = (history_next + 1) % READING_HISTORY_SIZE;
+    if (history_count < READING_HISTORY_SIZE) history_count++;
+}
+
+void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id) {
+    using M = OxiMeasurement;
+    if (src == OXI_SRC_NONE || (src == OXI_SRC_UDP && (!udp_id || !*udp_id))) return;
+    if (!(sample.updated & (M::Vitals | M::Pi))) return;
+
     bool source_claimed = false;
     bool feed_started = false;
     const bool auto_start = Config::get().oxi_auto_start;
     portENTER_CRITICAL(&reading_mux);
-    if (src == OXI_SRC_NONE) {
-        portEXIT_CRITICAL(&reading_mux);
-        return;
-    }
-    if (src_active != OXI_SRC_NONE && src_active != src) {
+    if (src_active != OXI_SRC_NONE &&
+        (src_active != src || (src == OXI_SRC_UDP && strcmp(source_id, udp_id)))) {
         portEXIT_CRITICAL(&reading_mux);
         return;
     }
 
-    // Only claim source on valid data
-    if (src_active == OXI_SRC_NONE && valid) {
+    const uint32_t now = millis();
+    if (src_active == OXI_SRC_NONE) {
+        if (!sample.pair()) {
+            // A connected BLE sensor can measure PI while acquiring the pair.
+            if (src == OXI_SRC_BLE) {
+                reading.pi_percent = sample.pi;
+                pi_time = now;
+            }
+            portEXIT_CRITICAL(&reading_mux);
+            return;
+        }
+        if (src == OXI_SRC_UDP) publish_source(src, udp_id, "");
+        src_active = src;
         source_claimed = true;
         if (auto_start && !feeding) {
             feeding = true;
             feed_started = true;
         }
     }
-    if (!valid && src_active == OXI_SRC_NONE) {
-        // A connected BLE sensor can measure PI while acquiring SpO2/pulse.
-        // Leave the AirSense feed and its source claim to the first valid pair.
-        if (src == OXI_SRC_BLE) {
-            reading.pi_percent = pi_percent;
-            reading.timestamp_ms = millis();
-        }
-        portEXIT_CRITICAL(&reading_mux);
-        return;
-    }
 
-    src_active = src;
-    src_last_time = millis();
-    reading.spo2 = spo2;
-    reading.pulse_bpm = pulse_bpm;
-    reading.valid = valid;
-    reading.pi_percent = pi_percent;
-    reading.timestamp_ms = src_last_time;
-    reading_history[history_next] = reading;
-    history_next = (history_next + 1) % READING_HISTORY_SIZE;
-    if (history_count < READING_HISTORY_SIZE) history_count++;
+    if (source_claimed || (sample.updated & M::Pi)) {
+        reading.pi_percent = sample.pi;
+        pi_time = now;
+    }
+    if (sample.updated & M::Oxygen) {
+        reading.spo2 = sample.oxygen;
+        oxygen_time = now;
+    }
+    if (sample.updated & M::Pulse) {
+        reading.pulse_bpm = sample.pulse;
+        pulse_time = now;
+    }
+    if (sample.updated & M::Vitals) {
+        // The older channel limits the pair's age. A newer partial update
+        // must never appear in an earlier SAD slot.
+        reading.timestamp_ms = (now - oxygen_time > now - pulse_time) ? oxygen_time : pulse_time;
+        reading.valid = reading.spo2 >= 0 && reading.pulse_bpm >= 0;
+        remember(now);
+    }
     portEXIT_CRITICAL(&reading_mux);
 
     if (source_claimed) {
@@ -232,8 +259,8 @@ bool OxiArbiter::snapshot_at(uint32_t time_ms, oxi_reading_t &out) {
     for (uint8_t i = 0; i < history_count; i++) {
         const auto &sample = reading_history[
             (history_next + READING_HISTORY_SIZE - 1 - i) % READING_HISTORY_SIZE];
-        if (int32_t(time_ms - sample.timestamp_ms) < 0) continue;
-        out = sample;
+        if (int32_t(time_ms - sample.received_ms) < 0) continue;
+        out = sample.reading;
         found = true;
         break;
     }
@@ -255,9 +282,7 @@ void OxiArbiter::set_source(oxi_source_t source, const char *id, const char *nam
         portEXIT_CRITICAL(&reading_mux);
         return;
     }
-    source_owner = source;
-    strlcpy(source_id, id ? id : "", sizeof(source_id));
-    strlcpy(source_name, name ? name : "", sizeof(source_name));
+    publish_source(source, id, name);
     portEXIT_CRITICAL(&reading_mux);
 }
 
@@ -274,9 +299,7 @@ void OxiArbiter::release_source(oxi_source_t source) {
         src_active = OXI_SRC_NONE;
         reading = {-1, -1, false, millis()};
         // Preserve earlier EDF samples, but never hold one past disconnect.
-        reading_history[history_next] = reading;
-        history_next = (history_next + 1) % READING_HISTORY_SIZE;
-        if (history_count < READING_HISTORY_SIZE) history_count++;
+        remember(reading.timestamp_ms);
         feed_stopped = feeding;
         feeding = false;
     }
@@ -297,11 +320,11 @@ void OxiArbiter::poll() {
     bool feed_stopped = false;
     portENTER_CRITICAL(&reading_mux);
     const uint32_t now = millis();
-    if (now - reading.timestamp_ms >= PI_FRESH_MS) reading.pi_percent = -1;
-    if (src_active != OXI_SRC_NONE && now - src_last_time > SOURCE_TIMEOUT_MS) {
+    if (now - pi_time >= PI_FRESH_MS) reading.pi_percent = -1;
+    if (src_active != OXI_SRC_NONE && now - reading.timestamp_ms > SOURCE_TIMEOUT_MS) {
         timed_out_source = src_active;
         src_active = OXI_SRC_NONE;
-        reading.valid = false;
+        reading = {-1, -1, false, now};
         source_owner = OXI_SRC_NONE;
         source_id[0] = '\0';
         source_name[0] = '\0';

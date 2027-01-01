@@ -1,6 +1,7 @@
 #pragma once
 
 #include "air10_clock.h"
+#include "oxi_udp.h"
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
@@ -69,8 +70,8 @@ inline uint16_t period_field(std::string_view header, size_t value) {
 }
 
 inline bool live_source(std::string_view s) {
-    return s == "udp" || (s.size() == 16 && s.substr(0, 4) == "ble-" &&
-                          s.substr(4).find_first_not_of("0123456789abcdef") == s.npos);
+    return OxiUdp::is_source(s) || (s.size() == 16 && s.substr(0, 4) == "ble-" &&
+                                   s.substr(4).find_first_not_of("0123456789abcdef") == s.npos);
 }
 
 inline bool ble_source(std::string_view address, char (&id)[17]) {

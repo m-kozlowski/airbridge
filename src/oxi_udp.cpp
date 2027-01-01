@@ -6,19 +6,122 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "oxi_live.h"
 #endif
+#include <cstring>
 #include <lwip/sockets.h>
 #include <lwip/inet.h>
 
 #define UDP_TASK_STACK  3072
 #define UDP_TASK_PRIO   3
 
-// Protocol: [0x55] [0xAB] [flags] [spo2_lo] [spo2_hi] [hr_lo] [hr_hi]
-#define UDP_MAGIC_0     0x55
-#define UDP_MAGIC_1     0xAB
-#define UDP_PACKET_SIZE 7
+namespace {
+using namespace OxiUdp;
 
+struct __attribute__((packed)) V1 {
+    uint8_t magic[2], flags;
+    uint16_t oxygen, pulse;
+};
 
-static void udp_task(void *param) {
+struct __attribute__((packed)) V2 {
+    uint8_t magic[2], version, supported, updated, valid;
+    char id[IdBytes];
+    uint8_t oxygen, motion;
+    uint16_t pulse;
+    uint32_t pi;
+};
+static_assert(sizeof(V1) == 7 && sizeof(V2) == 26 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
+
+bool decode(const V2 &packet, OxiUdp::Source &source, OxiMeasurement &sample) {
+    using M = OxiMeasurement;
+    if (packet.magic[0] != 0x55 || packet.magic[1] != 0xac || packet.version != 2 ||
+        !packet.supported || (packet.supported & ~M::All) ||
+        (packet.updated & ~packet.supported) || (packet.valid & ~packet.updated))
+        return false;
+
+    std::string_view id(packet.id, sizeof(packet.id));
+    while (!id.empty() && !id.back()) id.remove_suffix(1);
+    if (!valid_id(id)) return false;
+
+    const auto valid = packet.valid;
+    if ((valid & M::Oxygen) ? !packet.oxygen || packet.oxygen > 100 : packet.oxygen != 0) return false;
+    if ((valid & M::Pulse) ? !packet.pulse || packet.pulse > 300 || packet.pulse == 255 : packet.pulse != 0)
+        return false;
+    if ((valid & M::Pi) ? packet.pi > 100000 : packet.pi != 0) return false;
+    if (!(valid & M::Motion) && packet.motion) return false;
+
+    memcpy(source, Prefix.data(), Prefix.size());
+    memcpy(source + Prefix.size(), id.data(), id.size());
+    source[Prefix.size() + id.size()] = 0;
+    sample = {};
+    sample.updated = packet.updated;
+    if (valid & M::Oxygen) sample.oxygen = packet.oxygen;
+    if (valid & M::Pulse) sample.pulse = packet.pulse;
+    if (valid & M::Pi) sample.pi = packet.pi / 1000.0f;
+    if (valid & M::Motion) sample.motion = packet.motion;
+    return true;
+}
+
+void receive(const uint8_t *buf, size_t len, const in_addr &remote) {
+    OxiMeasurement sample;
+    if (len == sizeof(V1)) {
+        V1 packet;
+        memcpy(&packet, buf, sizeof(packet));
+        if (packet.magic[0] != 0x55 || packet.magic[1] != 0xab) {
+            Log::logf(CAT_OXI, LOG_DEBUG, "UDP bad magic %02X %02X\n", packet.magic[0], packet.magic[1]);
+            return;
+        }
+        if (packet.flags & 0xe0) {
+            Log::logf(CAT_OXI, LOG_DEBUG, "UDP bad flags %02X\n", packet.flags);
+            return;
+        }
+
+        const auto oxygen = parse_sfloat(packet.oxygen);
+        const auto pulse = parse_sfloat(packet.pulse);
+        if (oxygen >= 0 && oxygen <= 100) sample.oxygen = oxygen;
+        if (pulse >= 0 && pulse <= 500) sample.pulse = pulse;
+        const bool invalid = oxygen < 0 || pulse < 0;
+#if AB_STORAGE_HAS_SDCARD
+        if (sample.oxygen >= 0 || sample.pulse >= 0 || invalid)
+            OxiLive::observe_udp(Legacy, sample);
+#endif
+        if (invalid) {
+            Log::logf(CAT_OXI, LOG_DEBUG, "UDP invalid (raw=%04X,%04X)\n", packet.oxygen, packet.pulse);
+            sample = {};
+        } else if (!sample.pair()) {
+            Log::logf(CAT_OXI, LOG_WARN, "UDP out of range (spo2=%d hr=%d)\n", oxygen, pulse);
+            return;
+        } else {
+            Log::logf(CAT_OXI, LOG_DEBUG, "UDP SpO2=%d HR=%d\n", oxygen, pulse);
+        }
+
+        char address[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &remote, address, sizeof(address)))
+            OxiArbiter::feed(OXI_SRC_UDP, sample, address);
+        return;
+    }
+
+    if (len != sizeof(V2)) {
+        Log::logf(CAT_OXI, LOG_DEBUG, "UDP bad length %u\n", unsigned(len));
+        return;
+    }
+    V2 packet;
+    memcpy(&packet, buf, sizeof(packet));
+    OxiUdp::Source source;
+    if (!decode(packet, source, sample)) {
+        Log::logf(CAT_OXI, LOG_DEBUG, "UDP invalid v2 packet\n");
+        return;
+    }
+
+    Log::logf(CAT_OXI, LOG_DEBUG, "UDP %s supported=%02X updated=%02X valid=%02X\n",
+              source, packet.supported, packet.updated, packet.valid);
+    if (!sample.updated) return;
+
+#if AB_STORAGE_HAS_SDCARD
+    OxiLive::observe_udp(source, sample);
+#endif
+    OxiArbiter::feed(OXI_SRC_UDP, sample, source);
+}
+
+void udp_task(void *) {
     auto &cfg = Config::get();
     uint16_t port = cfg.udp_oxi_port;
     if (port == 0) {
@@ -42,7 +145,7 @@ static void udp_task(void *param) {
 
     while (true) {
         // One extra byte distinguishes oversized datagrams without retaining them.
-        uint8_t buf[UDP_PACKET_SIZE + 1];
+        uint8_t buf[sizeof(V2) + 1];
         sockaddr_in remote = {};
         socklen_t remote_size = sizeof(remote);
         int len = recvfrom(fd, buf, sizeof(buf), MSG_DONTWAIT,
@@ -53,49 +156,9 @@ static void udp_task(void *param) {
         }
         vTaskDelay(1);  // yield after each packet
 
-        if (len != UDP_PACKET_SIZE) {
-            Log::logf(CAT_OXI, LOG_DEBUG, "UDP bad length %d (expected %d)\n",
-                      len, UDP_PACKET_SIZE);
-            continue;
-        }
-
-        if (buf[0] != UDP_MAGIC_0 || buf[1] != UDP_MAGIC_1) {
-            Log::logf(CAT_OXI, LOG_DEBUG, "UDP bad magic %02X %02X\n",
-                      buf[0], buf[1]);
-            continue;
-        }
-
-        if (buf[2] & 0xE0) {
-            Log::logf(CAT_OXI, LOG_DEBUG, "UDP bad flags %02X\n", buf[2]);
-            continue;
-        }
-
-        uint16_t spo2_raw = buf[3] | (buf[4] << 8);
-        uint16_t hr_raw = buf[5] | (buf[6] << 8);
-        int16_t spo2 = parse_sfloat(spo2_raw);
-        int16_t hr = parse_sfloat(hr_raw);
-
-        const bool has_oxygen = spo2 >= 0 && spo2 <= 100;
-        const bool has_pulse = hr >= 0 && hr <= 500;
-#if AB_STORAGE_HAS_SDCARD
-        if (has_oxygen || has_pulse || spo2 < 0 || hr < 0)
-            OxiLive::observe(nullptr, has_oxygen ? spo2 : 255, has_pulse ? hr : 255);
-#endif
-        if (has_oxygen && has_pulse) {
-            if (OxiArbiter::active_source() == OXI_SRC_NONE) {
-                char address[INET_ADDRSTRLEN];
-                if (inet_ntop(AF_INET, &remote.sin_addr, address, sizeof(address)))
-                    OxiArbiter::set_source(OXI_SRC_UDP, address, "");
-            }
-            Log::logf(CAT_OXI, LOG_DEBUG, "UDP SpO2=%d HR=%d\n", spo2, hr);
-            OxiArbiter::feed(OXI_SRC_UDP, spo2, hr, true);
-        } else if (spo2 < 0 || hr < 0) {
-            Log::logf(CAT_OXI, LOG_DEBUG, "UDP invalid (raw=%04X,%04X)\n", spo2_raw, hr_raw);
-            OxiArbiter::feed(OXI_SRC_UDP, -1, -1, false);
-        } else {
-            Log::logf(CAT_OXI, LOG_WARN, "UDP out of range (spo2=%d hr=%d)\n", spo2, hr);
-        }
+        receive(buf, len, remote.sin_addr);
     }
+}
 }
 
 void OxiUdp::init() {

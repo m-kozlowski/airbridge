@@ -2,6 +2,7 @@
 #if AB_STORAGE_HAS_SDCARD
 #include "sleephq_oximetry.h"
 #include "oxi_sources.h"
+#include "oxi_udp.h"
 
 namespace SleepHqOximetry {
 namespace {
@@ -37,7 +38,7 @@ struct Imports final : OxiExport::Plan::Imports {
 
 uint16_t ring_number(const Selection &file) {
     const auto &r = file.recording;
-    if (!strcmp(r.device, "udp")) return 0;
+    if (OxiUdp::is_source(r.device)) return 0;
     const auto number = ReportOximetry::recorded_ring_number(r.source, file.identity_key);
     return number ? number : OxiSources::advertised_number(r.device);
 }

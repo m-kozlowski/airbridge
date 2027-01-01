@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include "oxi_ble.h"  // oxi_state_t, oxi_reading_t
+#include "oxi_measurement.h"
 
 typedef enum {
     OXI_SRC_NONE,
@@ -15,8 +16,9 @@ int16_t parse_sfloat(uint16_t raw);
 namespace OxiArbiter {
     void init();
 
-    void feed(oxi_source_t src, int8_t spo2, int16_t pulse_bpm, bool valid, float pi_percent = -1);
-    // The claiming transport publishes its address and display name together.
+    // UDP claims its identity and first pair together.
+    void feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id = nullptr);
+    // BLE publishes the connected peer's address and display name together.
     void set_source(oxi_source_t source, const char *id, const char *name);
     void release_source(oxi_source_t source);
     void get_source(char *id, size_t id_size, char *name, size_t name_size);

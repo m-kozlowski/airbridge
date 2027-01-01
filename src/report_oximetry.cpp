@@ -7,6 +7,7 @@
 #include "debug_log.h"
 #include "edf_catalog.h"
 #include "oxi_sources.h"
+#include "oxi_udp.h"
 #include "oximetry_csv.h"
 #include "ring_bin_layout.h"
 #include "crc.h"
@@ -355,7 +356,7 @@ bool samples(const SdStorage::Session &sd, const Part &part, bool raw, aircannec
 
 uint16_t live_period(std::string_view source, std::string_view header, std::string_view rows) {
     constexpr uint16_t nominal = 1000, slow = 2000;
-    if (source == "udp") return nominal;
+    if (OxiUdp::is_source(source)) return nominal;
     const auto tag = header.find(" PollMs=");
     if (tag != header.npos) {
         const auto period = OximetryCsv::period_field(header, tag + 8);

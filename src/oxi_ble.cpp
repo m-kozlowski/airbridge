@@ -166,7 +166,8 @@ static void feed_ble_sample(int8_t spo2, int16_t pulse, bool valid, float pi = -
     portENTER_CRITICAL(&sample_mux);
     ble_samples.received(valid, millis());
     portEXIT_CRITICAL(&sample_mux);
-    OxiArbiter::feed(OXI_SRC_BLE, spo2, pulse, valid, pi);
+    if (!valid) spo2 = pulse = -1;
+    OxiArbiter::feed(OXI_SRC_BLE, {spo2, pulse, pi});
 }
 
 static int known_index(const char *addr) {
@@ -469,11 +470,13 @@ static void hr_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t 
     } else {
         hr = data[1];
     }
-    // HR-only service - feed with current SpO2 from arbiter reading
-    oxi_reading_t r;
-    OxiArbiter::snapshot(r);
     if (hr > 0 && hr < 500) {
-        feed_ble_sample(r.spo2, (int16_t)hr, r.valid);
+        // A UDP claim can expire between the snapshot and submission.
+        // Only a BLE reading supplies SpO2 for this heart rate service.
+        oxi_reading_t r;
+        oxi_source_t source;
+        OxiArbiter::snapshot(r, &source);
+        feed_ble_sample(r.spo2, (int16_t)hr, source == OXI_SRC_BLE && r.valid);
     }
 }
 
