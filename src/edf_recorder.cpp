@@ -3024,6 +3024,7 @@ static void sample_pld() {
     portEXIT_CRITICAL(&status_mux);
     sample_clock.observe(probe);
     const int32_t delay = sample_clock.delay_ms();
+    OxiArbiter::adjust_sad(delay);
     const uint32_t elapsed = elapsed_ms - delay;
     const uint32_t absolute_slot = (elapsed + lead_ms) / 2000;
     // A positive correction can move the start of this window one tick ahead.
@@ -3286,15 +3287,18 @@ static void sample_oximetry() {
     const uint32_t last_slot = min(elapsed / 1000, (segment_duration_ms - 1) / 1000);
     uint32_t first_slot = last_oxi_slot == UINT32_MAX ? 0 : last_oxi_slot + 1;
     // Bounded catch-up after worker stalls; never rewrite a closed minute.
+    constexpr auto previous = OxiArbiter::SadWindow - 1;
     first_slot = max(first_slot, max(sad.current_record * 60,
-                                     last_slot > 2 ? last_slot - 2 : 0));
+                                     last_slot > previous ? last_slot - previous : 0));
     for (uint32_t absolute_slot = first_slot; absolute_slot <= last_slot; absolute_slot++) {
-        last_oxi_slot = absolute_slot;
-        const uint32_t target_ms = session_clock.captured_ms + absolute_slot * 1000 + delay;
+        uint32_t target_ms = session_clock.captured_ms + absolute_slot * 1000 + delay;
         oxi_reading_t reading;
-        if (!OxiArbiter::snapshot_at(target_ms, reading) || !reading.valid ||
+        const bool found = OxiArbiter::sad_sample(absolute_slot, target_ms, reading);
+        if (int32_t(target_ms - now) > 0) break;  // A concurrent correction moved the boundary.
+        last_oxi_slot = absolute_slot;
+        if (!found || !reading.valid ||
             int32_t(reading.timestamp_ms - session_clock.captured_ms) < 0 ||
-            target_ms - reading.timestamp_ms > 2000) continue;
+            target_ms - reading.timestamp_ms > OxiArbiter::FreshMs) continue;
         // State at the boundary, not a future reading rounded down into this slot.
         const uint32_t record = absolute_slot / 60;
         const uint16_t slot = absolute_slot % 60;
@@ -3362,6 +3366,7 @@ static void pld_task(void *) {
 static void start_pld() {
     pld_origin = session_clock.captured_ms;
     sample_clock.start(pld_origin);
+    OxiArbiter::start_sad(pld_origin);
     pld_duration = Air10Clock::milliseconds_to_noon(session_clock.native_start);
     last_pld_slot = UINT32_MAX;
     pbt_sample_count = pbt_next_sample = 0;
@@ -3379,6 +3384,7 @@ static void start_pld() {
 }
 
 static void stop_pld() {
+    OxiArbiter::stop_sad();
     __atomic_store_n(&pld_running, false, __ATOMIC_RELEASE);
     __atomic_store_n(&pld_has_pbt, false, __ATOMIC_RELEASE);
     if (!pld_task_handle) return;

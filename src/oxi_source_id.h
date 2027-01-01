@@ -1,0 +1,30 @@
+#pragma once
+
+#include "oxi_udp.h"
+#include <cctype>
+#include <cstring>
+
+namespace OxiId {
+using Id = char[17];  // ble- plus six hex octets, or udp- plus a v2 id.
+static_assert(sizeof(Id) == sizeof(OxiUdp::Source));
+
+inline bool live_source(std::string_view s) {
+    return OxiUdp::is_source(s) || (s.size() == 16 && s.substr(0, 4) == "ble-" &&
+                                   s.substr(4).find_first_not_of("0123456789abcdef") == s.npos);
+}
+
+inline bool ble_source(std::string_view address, Id &id) {
+    if (address.size() != 17) return false;
+    memcpy(id, "ble-", 4);
+    size_t n = 4;
+    for (size_t i = 0; i < address.size(); ++i) {
+        const unsigned char c = address[i];
+        if (i % 3 == 2) {
+            if (c != ':') return false;
+        } else if (isxdigit(c)) id[n++] = tolower(c);
+        else return false;
+    }
+    id[n] = 0;
+    return true;
+}
+}

@@ -2,7 +2,7 @@
 #include <Arduino.h>
 #include "oxi_ble.h"  // oxi_state_t, oxi_reading_t
 #include "oxi_measurement.h"
-#include "oxi_udp.h"
+#include "oxi_source_id.h"
 
 typedef enum {
     OXI_SRC_NONE,
@@ -15,9 +15,11 @@ typedef enum {
 int16_t parse_sfloat(uint16_t raw);
 
 namespace OxiArbiter {
+    constexpr uint32_t FreshMs = 2000;
     struct Input {
-        OxiUdp::Source id{};
+        OxiId::Id id{};
         OxiCapabilities channels;
+        OxiMeasurement sample{-1, -1, -1, -1, 0};
     };
 
     void init();
@@ -27,7 +29,8 @@ namespace OxiArbiter {
     void feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id = nullptr,
               OxiCapabilities channels = {});
     // BLE publishes the connected peer's address and display name together.
-    void set_source(oxi_source_t source, const char *id, const char *name);
+    void set_source(oxi_source_t source, const char *id, const char *name,
+                    OxiCapabilities channels = {});
     void release_source(oxi_source_t source);
     void get_source(char *id, size_t id_size, char *name, size_t name_size);
 
@@ -37,9 +40,15 @@ namespace OxiArbiter {
     bool is_feeding();
 
     void snapshot(oxi_reading_t &reading, oxi_source_t *source = nullptr);
-    // Latest accepted reading no later than time_ms, including invalid updates.
-    // False when that point has no predecessor in the bounded history.
-    bool snapshot_at(uint32_t time_ms, oxi_reading_t &reading);
+#if AB_STORAGE_HAS_SDCARD
+    constexpr uint32_t SadWindow = 3;
+    // EDF supplies the segment origin and PLD clock corrections. A closed
+    // slot keeps its original sampling time through subsequent corrections.
+    void start_sad(uint32_t origin);
+    void adjust_sad(int32_t delay_ms);
+    void stop_sad();
+    bool sad_sample(uint32_t slot, uint32_t &target_ms, oxi_reading_t &reading);
+#endif
     oxi_source_t active_source();
 
     void poll();

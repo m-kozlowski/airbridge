@@ -1925,7 +1925,7 @@ void OxiBle::task(void *param) {
                     set_nonin_datetime(pClient);
                     // Probe Viatom first: charging devices must not be kept awake
                     // by configuration writes before their charging state is known.
-                    OxiArbiter::set_source(OXI_SRC_BLE, pClient->getPeerAddress().toString().c_str(), name);
+                    OxiArbiter::set_source(OXI_SRC_BLE, addr.c_str(), name, channels);
                     portENTER_CRITICAL(&sample_mux);
                     ble_samples.subscribed(millis());
                     portEXIT_CRITICAL(&sample_mux);
