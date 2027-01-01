@@ -71,6 +71,7 @@ def configure(env, projenv):
 
 if "Import" in globals():
     from SCons.Script import COMMAND_LINE_TARGETS
-    Import("env", "projenv")
+
     if "nobuild" not in COMMAND_LINE_TARGETS:
+        Import("env", "projenv")
         configure(env, projenv)
