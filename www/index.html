@@ -139,7 +139,7 @@ input::file-selector-button{font:inherit}
 .setting-group .setting-group{margin-left:12px}
 .setting-group h4{font-size:13px;color:var(--text);margin-bottom:4px}
 .row label{flex:1;font-size:14px}
-.row select,.report-trend-action select,.row input[type=number],.row input[type=date]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;min-width:140px;font-size:14px}
+.row select,.report-trend-action select,#oxiEditor select,.row input[type=number],.row input[type=date]{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 10px;min-width:140px;font-size:14px}
 #p-clinical{max-width:980px}
 #p-clinical h3{position:relative;padding-inline-end:24px}
 #clinicalSpinner{position:absolute;inset-inline-end:0;top:0;width:16px;height:16px;border-width:2px}
@@ -399,6 +399,31 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 .oxi-values:has([data-oxi-pi]:not([hidden])) .oxi-metric{padding-inline:6px}
 .oxi-values:has([data-oxi-pi]:not([hidden])) .big{font-size:clamp(18px,4vw,25px)}
 .oxi-metric .unit{font-size:12px;font-weight:400;color:var(--text-dim);margin-left:2px}
+.oxi-metric small{display:block;color:var(--text-dim);font-size:11px;overflow-wrap:anywhere;margin-top:4px}
+.oxi-values:has([data-oxi-motion]:not([hidden])){grid-auto-flow:row;grid-template-columns:repeat(2,minmax(0,1fr))}
+#oxiEditor{border:0;padding:0;margin:0;min-width:0}
+#oxiEditor .card-header{gap:10px;flex-wrap:wrap}
+#oxiEditor h3{margin:0}
+#oxiEditor #oxiMode{width:auto;min-width:120px;min-height:34px}
+#oxiEditor .btn-group{justify-content:flex-end}
+.oxi-guide,#oxiHeader{color:var(--text-dim);font-size:12px}
+.oxi-guide{margin-bottom:10px}
+.oxi-sensor{display:grid;grid-template-columns:minmax(0,2fr) repeat(4,minmax(74px,1fr));gap:6px;align-items:center;text-align:center;padding:10px 0;border-bottom:1px solid var(--border)}
+.oxi-sensor>:first-child{text-align:left}
+.oxi-device{font-size:14px;overflow-wrap:anywhere}
+.oxi-device small{margin-top:4px;display:block;font-size:11px;color:var(--text-dim)}
+.oxi-cell{display:grid;justify-items:center;gap:6px;font-size:14px;font-variant-numeric:tabular-nums}
+.oxi-cell .selected{color:var(--green);font-weight:600}
+.oxi-cell .selected::before{content:'✓ ';font-size:11px}
+#oxiEditor .oxi-cell select{padding:5px;width:62px;min-width:0;min-height:34px;max-width:100%;text-align:center}
+#oxiEditor select.assigned{border-color:var(--accent);background:var(--accent-dim)}
+@media(max-width:640px){
+  .oxi-sensor{grid-template-columns:repeat(4,minmax(0,1fr));gap:8px 4px}
+  .oxi-sensor>:first-child{grid-column:1/-1}
+  #oxiHeader>:first-child{display:none}
+  .oxi-device small{display:inline;margin-left:8px}
+  .oxi-cell{font-size:12px;min-width:0}
+}
 .ble-device{display:flex;align-items:center;justify-content:space-between;gap:12px 20px;padding:12px 0;border-bottom:1px solid var(--border)}
 .ble-device:last-child{border-bottom:none}
 .ble-device-info{flex:1;min-width:0}
@@ -707,18 +732,26 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
             <div class="oxi-values">
               <div class="oxi-metric">
                 <div><span class="big" style="color:var(--green)" id="dashSpo2">--</span><span class="unit">%</span></div>
-                <div class="label">SpO2</div>
+                <div class="label">SpO₂</div>
+                <small data-origin="spo2_source"></small>
               </div>
               <div class="oxi-metric" data-oxi-pi hidden>
                 <div><span class="big" data-field="pi_percent"></span><span class="unit">%</span></div>
                 <div class="label">PI</div>
+                <small data-origin="pi_source"></small>
               </div>
               <div class="oxi-metric">
                 <div><span class="big" style="color:var(--cyan)" id="dashPulse">--</span><span class="unit">bpm</span></div>
-                <div class="label">Pulse Rate</div>
+                <div class="label" data-i18n="ble.field.pulse"></div>
+                <small data-origin="pulse_source"></small>
+              </div>
+              <div class="oxi-metric" data-oxi-motion hidden>
+                <span class="big" id="dashMotion"></span>
+                <div class="label" data-i18n="ble.field.motion"></div>
+                <small data-origin="motion_source"></small>
               </div>
             </div>
-            <div class="time-row oxi-source-row">
+            <div class="time-row oxi-source-row" id="dashOxiSource">
               <span class="label"><span data-i18n="common.source"></span></span>
               <div class="oxi-source-value">
                 <span class="oxi-source-name" id="dashOxiName">--</span>
@@ -922,6 +955,31 @@ a.btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
           <div id="bleBonds"></div>
           <div class="btn-row" id="bleForgetAll" hidden><button class="btn btn-danger" onclick="if(confirm(t('ble.forgetAllConfirm'))) bleAction('delete_all_bonds', undefined, {}, 'bleKnownMsg')"><span data-i18n="ble.forgetAll"></span></button></div>
           <div class="msg" id="bleKnownMsg"></div>
+        </div>
+        <div class="card" id="oxiPriorities" data-config-form="oximetry">
+          <fieldset id="oxiEditor">
+            <div class="card-header">
+              <h3 id="oxiHeading" data-i18n="oxi.sources"></h3>
+              <select id="oxiMode" aria-labelledby="oxiHeading" onchange="updateOxiRanks()" disabled>
+                <option value="auto" data-i18n="oxi.auto"></option>
+                <option value="custom" data-i18n="oxi.custom"></option>
+              </select>
+            </div>
+            <input id="oxiProfile" type="hidden" data-key="oxi_priorities">
+            <div class="oxi-guide" id="oxiHint" hidden data-i18n="oxi.hint"></div>
+            <div class="oxi-sensor" id="oxiHeader" hidden>
+              <span data-i18n="common.source"></span><span>SpO₂ %</span>
+              <span data-i18n="ble.field.pulse"></span><span>PI %</span>
+              <span data-i18n="ble.field.motion"></span>
+            </div>
+            <div id="oxiRows"></div>
+            <div class="ble-empty" id="oxiEmpty" hidden data-i18n="oxi.empty"></div>
+            <div class="btn-group">
+              <button class="btn" id="oxiCancel" hidden onclick="renderOxiSources(oxiDraft.saved,true)" data-i18n="common.cancel"></button>
+              <button class="btn btn-accent" id="oxiSave" onclick="saveOxiPriorities()" disabled data-i18n="common.save"></button>
+            </div>
+          </fieldset>
+          <div class="msg" id="oxiMessage"></div>
         </div>
       </div>
 
@@ -1590,6 +1648,21 @@ function updateBleFromPush(d) {
     label.title = name || address || '';
     document.getElementById('dashOxiAddr').textContent = name ? address || '' : '';
   }
+  if (dashboard && d.motion !== undefined) {
+    const tile = document.querySelector('[data-oxi-motion]');
+    tile.hidden = d.motion < 0;
+    document.getElementById('dashMotion').textContent = tile.hidden ? '' : d.motion;
+  }
+  if (dashboard && d.spo2_source !== undefined) {
+    const labels = document.querySelectorAll('[data-origin]');
+    const origins = new Set(Array.from(labels, el => d[el.dataset.origin]).filter(Boolean));
+    const separate = origins.size > 1 || (!d.oxi_addr && origins.size);
+    document.getElementById('dashOxiSource').hidden = !!separate;
+    for (const label of labels) {
+      label.textContent = separate ? d[label.dataset.origin] || '' : '';
+      label.hidden = !label.textContent;
+    }
+  }
   if (d.feeding !== undefined && dashboard) {
     var fb = document.getElementById('dashFeedBadge');
     if (fb) {
@@ -1612,6 +1685,7 @@ function updateBleFromPush(d) {
   var g = document.getElementById('bleStatusGrid');
   if (!g || !g.children.length) { loadBle(); return; }
   if (bleRevision !== bleLoadedRevision) loadBle();
+  else if (d.oxi_revision !== undefined && d.oxi_revision !== oxiLoadedRevision) loadBle(true);
   var fields = {
     state: st, feeding: d.feeding,
     spo2: d.spo2 === undefined ? undefined : d.spo2 >= 0 ? d.spo2 + '%' : '--',
@@ -1631,7 +1705,7 @@ function updateBleFromPush(d) {
     feed.onclick = () => bleAction(lastStatus.feeding === 'yes' ? 'stop_feed' : 'start_feed');
   }
   if (st) uiText(document.getElementById('btnOxiToggle'), uiMessage(st === 'DISABLED' ? 'common.enable' : 'common.disable'));
-  if (st || d.oxi_addr !== undefined) updateBleConnections();
+  if (st || d.ble_links !== undefined) updateBleConnections();
 }
 
 function appendLiveSamples(d, reset = false) {
@@ -6784,12 +6858,21 @@ function renderConfigFields(root, d, oxiSources = []) {
       label.appendChild(help);
     }
     row.appendChild(label);
-    var control = document.createElement(opts ? 'select' : 'input');
+    const priorities = k === 'oxi_priorities';
+    var control = document.createElement(priorities ? 'button' : opts ? 'select' : 'input');
     control.id = root.id + '-' + k;
     label.htmlFor = control.id;
     control.dataset.key = k;
     control.dataset.orig = isPass ? '' : v;
-    if (opts) {
+    if (priorities) {
+      control.type = 'button';
+      control.className = 'btn';
+      uiText(control, uiMessage('nav.oximetry'));
+      control.onclick = () => {
+        showTab('bluetooth');
+        document.getElementById('oxiPriorities').scrollIntoView({block:'nearest'});
+      };
+    } else if (opts) {
       // Preserve an older/newer saved value until the user chooses a replacement.
       if (!opts.some(option => option[0] === String(v))) opts = [...opts, [String(v), null]];
       opts.forEach(function(o) {
@@ -7756,14 +7839,153 @@ function showMsg(el, text, type, timeout) {
   }
 }
 
+const oxiChannels = ['spo2','pulse','pi_percent','motion'];
+const oxiDraft = {lists:[], rows:[], shape:'', saved:null};
+
+function oxiProfile(mode, lists) {
+  if (mode === 'auto' && lists.every(list => !list.length)) return 'auto';
+  return [mode, ...lists.map(list => list.join(','))].join('|');
+}
+
+function editOxiRank(id, index, rank) {
+  const list = oxiDraft.lists[index];
+  const old = list.indexOf(id);
+  if (old >= 0) list.splice(old, 1);
+  if (rank) list.splice(rank - 1, 0, id);
+  updateOxiRanks();
+}
+
+function updateOxiRanks() {
+  const mode = document.getElementById('oxiMode').value;
+  const field = document.getElementById('oxiProfile');
+  field.value = oxiProfile(mode, oxiDraft.lists);
+  const unchanged = field.value === field.dataset.orig;
+  document.getElementById('oxiSave').disabled = unchanged;
+  document.getElementById('oxiCancel').hidden = unchanged;
+  document.getElementById('oxiHint').hidden = mode !== 'custom';
+  for (const select of document.querySelectorAll('#oxiRows select')) {
+    const list = oxiDraft.lists[Number(select.dataset.channel)];
+    const current = list.indexOf(select.dataset.sensor) + 1;
+    const available = !select.dataset.unsupported;
+    select.hidden = mode !== 'custom' || (!available && !current);
+    if (select.hidden) continue;
+    select.replaceChildren(new Option('', '0'));
+    const limit = list.length + (current ? 0 : 1);
+    for (let rank = 1; rank <= limit; ++rank) {
+      if (available || rank === current) select.add(new Option(String(rank), String(rank)));
+    }
+    select.value = String(current);
+    select.classList.toggle('assigned', !!current);
+  }
+}
+
+function oxiSourceRow(source) {
+  const row = document.createElement('div');
+  row.className = 'oxi-sensor';
+  row.dataset.id = source.id;
+  const info = document.createElement('div');
+  const label = source.name || source.id;
+  info.className = 'oxi-device';
+  info.append(document.createTextNode(label));
+  const detail = document.createElement('small');
+  detail.textContent = source.name ? source.id : source.id.startsWith('ble-') ? 'BLE' : 'UDP';
+  info.appendChild(detail);
+  const offline = document.createElement('small');
+  offline.className = 'oxi-offline';
+  uiText(offline, uiMessage('oxi.offline'));
+  info.appendChild(offline);
+  row.appendChild(info);
+  oxiChannels.forEach((key, index) => {
+    const cell = document.createElement('div');
+    cell.className = 'oxi-cell';
+    const value = document.createElement('span');
+    const select = document.createElement('select');
+    select.dataset.sensor = source.id;
+    select.dataset.channel = index;
+    const bit = 1 << index;
+    if (source.known & bit && !(source.supported & bit)) select.dataset.unsupported = '1';
+    const channel = key === 'pi_percent' ? 'PI' : uiMessage('ble.field.' + key);
+    uiText(select, uiMessage('oxi.priority', {sensor:label, channel}), 'aria-label');
+    select.onchange = () => editOxiRank(source.id, index, Number(select.value));
+    cell.append(value, select);
+    row.appendChild(cell);
+  });
+  return row;
+}
+
+function renderOxiSources(data, reset = false) {
+  const root = document.getElementById('oxiPriorities');
+  if (root.dataset.saving || document.getElementById('oxiEditor').disabled) return;
+  const field = document.getElementById('oxiProfile');
+  const mode = document.getElementById('oxiMode');
+  oxiDraft.saved = data;
+  const lists = oxiChannels.map((key, i) => data.sources.filter(s => s.rank[i])
+    .sort((a,b) => a.rank[i] - b.rank[i]).map(s => s.id));
+  const saved = oxiProfile(data.custom ? 'custom' : 'auto', lists);
+  const dirty = !reset && field.dataset.orig && field.value !== field.dataset.orig;
+  const reload = !dirty && (reset || field.dataset.orig !== saved);
+  if (reload) {
+    mode.value = data.custom ? 'custom' : 'auto';
+    oxiDraft.lists = lists;
+    field.dataset.orig = saved;
+    mode.disabled = false;
+  }
+  const rows = [...data.sources];
+  if (dirty) {
+    for (const old of oxiDraft.rows) {
+      if (oxiDraft.lists.some(list => list.includes(old.id)) && !rows.some(row => row.id === old.id))
+        rows.push({...old, online:false, selected:0});
+    }
+  }
+  rows.sort((a,b) => a.id.localeCompare(b.id));
+  oxiDraft.rows = rows;
+  const body = document.getElementById('oxiRows');
+  const shape = JSON.stringify(rows.map(s => [s.id, s.name, s.known, s.supported]));
+  if (shape !== oxiDraft.shape) {
+    body.replaceChildren(...rows.map(oxiSourceRow));
+    document.getElementById('oxiEmpty').hidden = !!rows.length;
+    document.getElementById('oxiHeader').hidden = !rows.length;
+  }
+  if (reload || shape !== oxiDraft.shape) updateOxiRanks();
+  oxiDraft.shape = shape;
+  rows.forEach((source, i) => {
+    const row = body.children[i];
+    row.querySelector('.oxi-offline').hidden = source.online;
+    oxiChannels.forEach((key, j) => {
+      const value = row.children[j+1].firstChild;
+      const bit = 1 << j;
+      const valid = source.online && Number.isFinite(source[key]) && source[key] >= 0;
+      const selected = valid && !!(source.selected & bit);
+      value.textContent = valid ? uiNumber(source[key], 3) : !(source.known & bit) ? '?' :
+        source.supported & bit ? '--' : '—';
+      value.classList.toggle('selected', selected);
+      uiText(value, selected ? uiMessage('oxi.selected') : !(source.known & bit) ?
+        uiMessage('oxi.unknown') : !(source.supported & bit) ? uiMessage('oxi.unsupported') : '', 'title');
+    });
+  });
+}
+
+async function saveOxiPriorities() {
+  const editor = document.getElementById('oxiEditor');
+  editor.disabled = true;
+  try {
+    if (await saveConfig('oxiPriorities', 'oxiMessage')) {
+      updateOxiRanks();
+      if (bleRead) await bleRead;
+      loadBle();
+    }
+  } finally { editor.disabled = false; }
+}
+
 // BLE
 let bleRead = null, bleRevision = null, bleLoadedRevision = null;
+let oxiLoadedRevision = null, bleReadingOnly = false, bleFullRequested = false;
 
 function updateBleConnections() {
   const state = lastStatus.oxi;
-  const address = (lastStatus.oxi_addr || '').toLowerCase();
+  const links = (lastStatus.ble_links || []).map(addr => addr.toLowerCase());
   document.querySelectorAll('#bleDevices [data-addr], #bleBonds [data-addr]').forEach(row => {
-    const active = state === 'STREAMING' && row.dataset.addr === address;
+    const active = links.includes(row.dataset.addr);
     const button = row.querySelector('.ble-connect');
     uiText(button, uiMessage(active ? 'common.connected' : 'common.connect'));
     button.disabled = active || ['DISABLED', 'CONNECTING', 'BONDING'].includes(state);
@@ -7831,16 +8053,27 @@ function toggleOxi() {
   bleAction(lastStatus.oxi === 'DISABLED' ? 'enable' : 'disable');
 }
 
-function loadBle() {
-  if (bleRead) return bleRead;
+function loadBle(readingsOnly = false) {
+  if (bleRead) {
+    if (!readingsOnly && bleReadingOnly) bleFullRequested = true;
+    return bleRead;
+  }
+  bleReadingOnly = readingsOnly;
+  bleFullRequested = false;
+  const samples = lastStatus.oxi_revision;
   const revision = bleRevision;
   const configRevision = lastStatus.config_revision;
   bleRead = (async () => {
   try {
-    const r = await api('/api/ble', undefined, 5000); if (!r) return null;
+    const r = await api('/api/ble' + (readingsOnly ? '?live=1' : ''), undefined, 5000); if (!r) return null;
     if (!r.ok) throw new Error('oxi_status_failed');
     const d = await r.json();
     if (revision !== bleRevision || configRevision !== lastStatus.config_revision) return;
+    if (Array.isArray(d.sources)) {
+      renderOxiSources(d);
+      oxiLoadedRevision = d.oxi_revision;
+    }
+    if (readingsOnly) return d;
     Object.assign(d, {state:lastStatus.oxi, feeding:lastStatus.feeding,
       spo2:lastStatus.spo2, pulse:lastStatus.pulse});
     const g = document.getElementById('bleStatusGrid'); g.innerHTML = '';
@@ -7873,8 +8106,9 @@ function loadBle() {
   } catch(e) { console.error(e); }
   })().finally(() => {
     bleRead = null;
-    if ((revision !== bleRevision || configRevision !== lastStatus.config_revision) &&
-        document.getElementById('p-bluetooth').classList.contains('active')) loadBle();
+    if (!document.getElementById('p-bluetooth').classList.contains('active')) return;
+    if (bleFullRequested || revision !== bleRevision || configRevision !== lastStatus.config_revision) loadBle();
+    else if (samples !== lastStatus.oxi_revision && oxiLoadedRevision !== lastStatus.oxi_revision) loadBle(true);
   });
   return bleRead;
 }

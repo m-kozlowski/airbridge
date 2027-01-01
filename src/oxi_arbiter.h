@@ -35,6 +35,7 @@ namespace OxiArbiter {
     struct Input : Sensor {
         char name[32]{};
         uint8_t selected = 0;
+        uint8_t rank[OxiMeasurement::Count]{};
     };
 
     struct Output {

@@ -564,12 +564,12 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Storage &status,
 }
 
 template<class Output>
-static void appendOxiReadings(Output &json, const oxi_reading_t &r) {
-    jsonAddInt(json, "spo2", r.valid ? r.spo2 : -1);
-    jsonAddInt(json, "pulse", r.valid ? r.pulse_bpm : -1);
-    jsonAddInt(json, "motion", r.motion);
+static void appendOxiReadings(Output &json, int spo2, int pulse, float pi, int motion) {
+    jsonAddInt(json, "spo2", spo2);
+    jsonAddInt(json, "pulse", pulse);
+    jsonAddInt(json, "motion", motion);
     char field[40];
-    snprintf(field, sizeof(field), ",\"pi_percent\":%.6g", double(r.pi_percent));
+    snprintf(field, sizeof(field), ",\"pi_percent\":%.6g", double(pi));
     jsonAppend(json, field);
 }
 
@@ -594,7 +594,7 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Oximetry &status
     }
     jsonAppend(json, "]");
     jsonAddString(json, "feeding", status.feeding ? "yes" : "no");
-    appendOxiReadings(json, r);
+    appendOxiReadings(json, r.valid ? r.spo2 : -1, r.valid ? r.pulse_bpm : -1, r.pi_percent, r.motion);
 }
 
 template<class Output>
@@ -2038,47 +2038,79 @@ static void handleLive(AsyncWebServerRequest *request) {
 }
 
 
+static void appendOxiInputs(String &json, const DeviceStatus::Oximeters &devices) {
+    jsonAddUInt32(json, "oxi_revision", devices.status.inputs_revision, false);
+    jsonAddBool(json, "custom", devices.custom);
+    json += ",\"sources\":[";
+    for (size_t i = 0; i < devices.count; ++i) {
+        const auto &row = devices.inputs[i];
+        if (i) json += ',';
+        json += '{';
+        jsonAddString(json, "id", row.id, false);
+        jsonAddString(json, "name", row.name);
+        jsonAddBool(json, "online", row.online);
+        jsonAddInt(json, "known", row.channels.known);
+        jsonAddInt(json, "supported", row.channels.supported);
+        jsonAddInt(json, "selected", row.selected);
+        json += ",\"rank\":[";
+        for (unsigned j = 0; j < OxiMeasurement::Count; ++j) {
+            if (j) json += ',';
+            json += unsigned(row.rank[j]);
+        }
+        json += ']';
+        const auto &m = row.sample;
+        appendOxiReadings(json, m.oxygen, m.pulse, m.pi, m.motion);
+        json += '}';
+    }
+    json += ']';
+}
+
+static void appendBleDevices(String &json, const DeviceStatus::Oximeters &devices) {
+    const auto &status = devices.status;
+    jsonAddString(json, "state", oxi_state_name(status.oxi));
+    jsonAddString(json, "feeding", status.feeding ? "yes" : "no");
+    const auto &r = status.reading;
+    appendOxiReadings(json, r.valid ? r.spo2 : -1, r.valid ? r.pulse_bpm : -1, r.pi_percent, r.motion);
+    jsonAddString(json, "auto_start", devices.auto_start ? "yes" : "no");
+    json += ",\"devices\":[";
+    for (int i = 0; i < devices.scan_count; i++) {
+        const auto &dev = devices.scans[i];
+        if (i > 0) json += ',';
+        json += '{';
+        jsonAddString(json, "addr", dev.addr, false);
+        jsonAddString(json, "name", dev.name.c_str());
+        jsonAddInt(json, "rssi", dev.rssi);
+        json += '}';
+    }
+    json += "],\"known\":[";
+    for (int i = 0; i < devices.known_count; i++) {
+        const auto &known = devices.known[i];
+        if (i > 0) json += ',';
+        json += '{';
+        jsonAddString(json, "addr", known.addr, false);
+        jsonAddString(json, "name", known.name);
+        jsonAddBool(json, "autoconnect", known.autoconnect);
+        if (known.supports_recordings) jsonAddBool(json, "recordings", known.recordings);
+        json += '}';
+    }
+    json += ']';
+}
+
 static void handleBleStatus(AsyncWebServerRequest *request) {
     if (!checkAuth(request)) return;
 
-    DeviceStatus::Oximetry status;
-    DeviceStatus::read(status);
-    auto &cfg = Config::get();
-
+    const bool readings = request->hasArg("live");
+    DeviceStatus::Oximeters devices;
+    if (!DeviceStatus::read(devices, readings)) {
+        request->send(503, "application/json", "{\"error\":\"oxi_status_failed\"}");
+        return;
+    }
     String json = "{";
-    jsonAddString(json, "state", oxi_state_name(status.oxi), false);
-    jsonAddString(json, "feeding", status.feeding ? "yes" : "no");
-    appendOxiReadings(json, status.reading);
-    jsonAddString(json, "auto_start", cfg.oxi_auto_start ? "yes" : "no");
-
-
-    oxi_scan_result_t devs[MAX_SCAN_RESULTS];
-    int scan_count = OxiBle::get_scan_results(devs, MAX_SCAN_RESULTS);
-    json += ",\"devices\":[";
-    for (int i = 0; i < scan_count; i++) {
-        if (i > 0) json += ',';
-        json += "{";
-        jsonAddString(json, "addr", devs[i].addr, false);
-        jsonAddString(json, "name", devs[i].name.c_str());
-        jsonAddInt(json, "rssi", devs[i].rssi);
-        json += "}";
-    }
-    json += "],\"known\":[";
-    oxi_known_device_t known[MAX_KNOWN_DEVICES];
-    int nk = OxiBle::get_known_devices(known, MAX_KNOWN_DEVICES);
-    for (int i = 0; i < nk; i++) {
-        if (i > 0) json += ',';
-        json += '{';
-        jsonAddString(json, "addr", known[i].addr, false);
-        jsonAddString(json, "name", known[i].name);
-        jsonAddBool(json, "autoconnect", known[i].autoconnect);
-        if (known[i].supports_recordings) jsonAddBool(json, "recordings", known[i].recordings);
-        json += '}';
-    }
-    json += "]}";
+    appendOxiInputs(json, devices);
+    if (!readings) appendBleDevices(json, devices);
+    json += '}';
     request->send(200, "application/json", json);
 }
-
 
 static void handleBleAction(AsyncWebServerRequest *request) {
     if (!checkAuth(request)) return;

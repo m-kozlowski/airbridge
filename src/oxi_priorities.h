@@ -23,7 +23,7 @@ struct OxiPriorities {
         return nullptr;
     }
 
-    static bool parse(std::string_view text, OxiPriorities *out = nullptr) {
+    static bool parse(std::string_view text, OxiPriorities *out = nullptr, bool include_inactive = false) {
         if (text == "auto") {
             if (out) *out = {};
             return true;
@@ -64,7 +64,7 @@ struct OxiPriorities {
         if (!out) return true;
         OxiPriorities next;
         next.custom = mode == "custom";
-        if (next.custom && used) {
+        if ((next.custom || include_inactive) && used) {
             next.rules.reset(new (std::nothrow) Rule[used]);
             if (!next.rules) return false;
             next.count = used;
