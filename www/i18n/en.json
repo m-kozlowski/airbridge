@@ -402,6 +402,7 @@
   "config.help.oxi_feed_therapy_only": "Only inject during active therapy",
   "config.help.oxi_interval_ms": "Injection interval (ms)",
   "config.help.oxi_lframe_continuous": "Send L-frames even without valid reading",
+  "config.help.oxi_priorities": "Live source priorities for SpO₂, pulse, PI and motion",
   "config.help.resmed_time": "Automatically synchronize the ResMed clock from NTP",
   "config.help.nfs_auto_after_therapy": "Sync the closed session after therapy and the last 90 days when idle",
   "config.help.nfs_daily_verify": "In automatic mode, restore missing files and replace files of a different size daily",

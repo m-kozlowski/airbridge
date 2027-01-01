@@ -404,6 +404,7 @@
   "config.help.oxi_feed_therapy_only": "Przekazuj odczyty tylko podczas aktywnej terapii",
   "config.help.oxi_interval_ms": "Odstęp między przekazywanymi odczytami (ms)",
   "config.help.oxi_lframe_continuous": "Wysyłaj ramki L również bez poprawnego odczytu",
+  "config.help.oxi_priorities": "Priorytety źródeł SpO₂, pulsu, PI i ruchu na żywo",
   "config.help.resmed_time": "Automatycznie synchronizuj zegar ResMed z NTP",
   "config.help.nfs_auto_after_therapy": "Po terapii wyślij sesję, w czuwaniu uzupełnij ostatnie 90 dni",
   "config.help.nfs_daily_verify": "W trybie automatycznym codziennie przywracaj brakujące pliki i zastępuj pliki o innym rozmiarze",

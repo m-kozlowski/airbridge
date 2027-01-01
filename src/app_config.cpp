@@ -5,6 +5,7 @@
 #include "ui_themes_generated.h"
 #include "auth_utils.h"
 #include "o2ring_import.h"
+#include "oxi_priorities.h"
 #include "network_hints.h"
 #include "debug_log.h"
 #include "sd_storage.h"
@@ -100,6 +101,7 @@ static const KVEntry kv_table[] = {
     KV_BOOL("oxi_feed_therapy_only", "oxi_thronly", oxi_feed_therapy_only, false, Oximetry),
     KV_U16("oxi_interval_ms", "oxi_interval", oxi_interval_ms, 500, Oximetry),
     KV_BOOL("oxi_lframe_continuous", "oxi_lframe_cont", oxi_lframe_continuous, true, Oximetry),
+    KV_STR("oxi_priorities", "oxi_priorities", oxi_priorities, "auto", Oximetry),
     KV_U16("uart_cmd_timeout_ms", "uart_timeout", uart_cmd_timeout_ms, 500, Uart),
     KV_BOOL("allow_transparent_during_therapy", "allow_transp", allow_transparent_during_therapy, false, Uart),
     KV_U16("debug_port", "debug_port", debug_port, 8023, Logging),
@@ -172,6 +174,24 @@ Config::Guard::Guard() {
 
 Config::Guard::~Guard() {
     if (config_mutex) xSemaphoreGiveRecursive(config_mutex);
+}
+
+static OxiPriorities next_priorities;
+static bool priorities_ready, priorities_edited;
+
+static void publish_priorities(OxiPriorities &&priorities) {
+    next_priorities = std::move(priorities);
+    priorities_edited = false;
+    __atomic_store_n(&priorities_ready, true, __ATOMIC_RELEASE);
+}
+
+bool Config::take_oxi_priorities(OxiPriorities &out) {
+    if (!__atomic_load_n(&priorities_ready, __ATOMIC_ACQUIRE)) return false;
+    if (config_mutex && xSemaphoreTakeRecursive(config_mutex, 0) != pdTRUE) return false;
+    out = std::move(next_priorities);
+    __atomic_store_n(&priorities_ready, false, __ATOMIC_RELEASE);
+    if (config_mutex) xSemaphoreGiveRecursive(config_mutex);
+    return true;
 }
 
 #if AB_WIREGUARD_ENABLED
@@ -340,7 +360,9 @@ static bool load_values() {
         switch (entry.type) {
             case KVEntry::STR: {
                 auto &value = *(String *)ptr;
-                value = prefs.getString(entry.nvs_key, value);
+                if (ptr == &cfg.oxi_priorities)
+                    value = prefs.getString(entry.nvs_key, "");
+                else value = prefs.getString(entry.nvs_key, value);
                 break;
             }
             case KVEntry::U8: {
@@ -378,6 +400,14 @@ static bool load_values() {
 void Config::load() {
     Guard guard;
     bool legacy = load_values();
+    OxiPriorities priorities;
+    if (!OxiPriorities::parse(cfg.oxi_priorities.c_str(), &priorities)) {
+        // A damaged Custom profile must not admit unselected sensors.
+        Log::logf(CAT_CONFIG, LOG_ERROR, "Invalid oximetry priorities, disabling all channels\n");
+        priorities.custom = true;
+        cfg.oxi_priorities = "custom||||";
+    }
+    publish_priorities(std::move(priorities));
 #if AB_WIREGUARD_ENABLED
     saved_wireguard = cfg.wireguard;
     aircannect::normalize_wireguard_config(cfg.wireguard);
@@ -453,6 +483,16 @@ bool Config::save(const char **reason) {
         return false;
     }
 #endif
+    OxiPriorities priorities;
+    String previous;
+    if (priorities_edited) {
+        if (!OxiPriorities::parse(cfg.oxi_priorities.c_str(), &priorities)) {
+            if (reason) *reason = "invalid_oxi_priorities";
+            return false;
+        }
+        previous = prefs.getString("oxi_priorities", "auto");
+        if (!previous.length()) previous = "custom||||";
+    }
     if (!store_onboarding_marker()) {
         Log::logf(CAT_CONFIG, LOG_ERROR, "Save failed: onboarding marker\n");
         load_values();
@@ -466,17 +506,22 @@ bool Config::save(const char **reason) {
         return false;
     }
     const char *stage = "commit";
+    bool priorities_written = false;
 #if AB_WIREGUARD_ENABLED
     bool wireguard_written = false;
 #endif
     for (const KVEntry &entry : kv_table) {
         error = store_value(handle, entry);
         if (error != ESP_OK) { stage = entry.nvs_key; break; }
+        priorities_written |= priorities_edited && entry.field(cfg) == &cfg.oxi_priorities;
 #if AB_WIREGUARD_ENABLED
         wireguard_written |= entry.section == Section::Vpn;
 #endif
     }
     if (error == ESP_OK) error = nvs_commit(handle);
+    if (error != ESP_OK && priorities_written &&
+        (nvs_set_str(handle, "oxi_priorities", previous.c_str()) != ESP_OK || nvs_commit(handle) != ESP_OK))
+        Log::logf(CAT_CONFIG, LOG_ERROR, "Cannot restore saved oximetry priorities\n");
 #if AB_WIREGUARD_ENABLED
     if (error != ESP_OK && wireguard_written) {
         cfg.wireguard = saved_wireguard;
@@ -495,7 +540,7 @@ bool Config::save(const char **reason) {
     if (error != ESP_OK) {
         Log::logf(CAT_CONFIG, LOG_ERROR, "Save failed: %s: %s\n", stage, esp_err_to_name(error));
         load_values();
-    }
+    } else if (priorities_edited) publish_priorities(std::move(priorities));
     apply_syslog();
 #if AB_WIREGUARD_ENABLED
     if (error == ESP_OK) {
@@ -544,6 +589,7 @@ void Config::reset_defaults() {
     onboarding_done = false;
     onboarding_stored = false;
     apply_defaults();
+    priorities_edited = true;
 #if AB_WIREGUARD_ENABLED
     saved_wireguard = cfg.wireguard;
     publish_wireguard();
@@ -660,6 +706,16 @@ static bool assign_value(AirBridgeConfig &target, Config::Section section,
             bool changed = false;
             switch (entry.type) {
             case KVEntry::STR: {
+                if (ptr == &target.oxi_priorities) {
+                    if (!OxiPriorities::parse(value)) return false;
+                    changed = target.oxi_priorities != value;
+                    if (changed) {
+                        String replacement(value);
+                        if (replacement != value) return false;
+                        target.oxi_priorities = std::move(replacement);
+                    }
+                    break;
+                }
                 char path[std::max(aircannect::AC_STORAGE_NFS_EXPORT_MAX, ImportKeyMax) + 1];
                 if (entry.role == KVEntry::ImportKey) {
                     const char *last = value + strlen(value);
@@ -741,6 +797,7 @@ bool Config::set_value(const char *key, const char *value) {
     const KVEntry *entry = nullptr;
     if (!assign_value(cfg, Section::All, key, value, &entry)) return false;
     if (entry) {
+        if (entry->field(cfg) == &cfg.oxi_priorities) priorities_edited = true;
         // Changing the selected recordings preserves the connection and CPAP receipts.
         auto &revisions = entry->role == KVEntry::OximetrySelection ? selection_revisions : section_revisions;
         __atomic_add_fetch(&revisions[static_cast<size_t>(entry->section)], 1, __ATOMIC_RELEASE);
@@ -776,19 +833,33 @@ const char *Config::section_label(Section section) {
 }
 
 Config::Update::Update() {
+    priorities_were_edited_ = priorities_edited;
 #if AB_WIREGUARD_ENABLED
     before_ = cfg.wireguard;
 #endif
 }
 
 Config::Update::~Update() {
+    if (!saved_ && previous_priorities_.length()) {
+        cfg.oxi_priorities = std::move(previous_priorities_);
+        priorities_edited = priorities_were_edited_;
+    }
 #if AB_WIREGUARD_ENABLED
     if (!saved_) cfg.wireguard = before_;
 #endif
 }
 
 bool Config::Update::set_value(const char *key, const char *value) {
+    const bool priorities = !strcasecmp(key, "oxi_priorities");
+    if (priorities && !previous_priorities_.length() && cfg.oxi_priorities != value) {
+        previous_priorities_ = cfg.oxi_priorities;
+        if (previous_priorities_ != cfg.oxi_priorities) {
+            error_ = "no_memory";
+            return false;
+        }
+    }
     const bool accepted = Config::set_value(key, value);
+    if (!accepted && priorities) error_ = "invalid_oxi_priorities";
     if (!accepted && !strncasecmp(key, "wg_", 3)) error_ = "invalid_wireguard_value";
     has_values_ |= accepted;
     return accepted;

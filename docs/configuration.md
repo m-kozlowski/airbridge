@@ -155,11 +155,19 @@ Exporting recordings requires SD support and a mounted card.
 | Key | Default | Description |
 |-----|---------|-------------|
 | `oxi_enabled` | true | Enable BLE oximeter support |
-| `oxi_auto_start` | true | Start feeding data automatically on connect |
+| `oxi_auto_start` | true | Start feeding data automatically on the first valid SpO₂ and pulse pair |
 | `oxi_feed_therapy_only` | false | Only inject readings during active therapy |
 | `oxi_interval_ms` | 500 | Injection interval in milliseconds |
 | `oxi_lframe_continuous` | true | Send L-frames even when no valid reading (keeps link alive) |
+| `oxi_priorities` | `auto` | `auto` uses the first sensor with a valid pair. `custom` uses the first available source in each channel’s priority list. |
 | `udp_oxi_port` | 8025 | UDP oximetry listener port, 0 = disabled |
+
+Append four lists in the order SpO₂, pulse, PI and motion, for example
+`custom|udp-ring|udp-strap,udp-ring|udp-ring|`. This uses the strap for
+pulse with the ring as backup and leaves motion off. Only listed sources
+can supply a channel. Use `udp` for v1, `udp-<id>` for v2 and `ble-` followed
+by the 12 lowercase address digits for BLE. Switching to `auto` can retain
+these lists for later use.
 
 BLE oximeters are managed from the **Oximetry** tab. For UDP oximetry, see [udp_oximetry.md](udp_oximetry.md).
 

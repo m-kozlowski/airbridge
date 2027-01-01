@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include "board.h"
 #include "oxi_measurement.h"
+#include "oxi_source_id.h"
 
 typedef enum {
     OXI_DISABLED,
@@ -26,12 +27,12 @@ typedef struct {
     bool        valid;
     uint32_t    timestamp_ms;
     float       pi_percent = -1;
+    int16_t     motion = -1;
 } oxi_reading_t;
 
 #define MAX_SCAN_RESULTS 8
 
-// Four new devices; retain the legacy union of three bonds and three knowns.
-constexpr int MAX_KNOWN_DEVICES = 6;
+constexpr int MAX_KNOWN_DEVICES = OxiId::KnownBle;
 constexpr int KNOWN_DEVICE_LIMIT = 4;
 
 struct oxi_known_device_t {

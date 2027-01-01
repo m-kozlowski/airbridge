@@ -38,6 +38,7 @@ struct AirBridgeConfig {
     bool        oxi_feed_therapy_only;
     uint16_t    oxi_interval_ms;
     bool        oxi_lframe_continuous; // send L-frames even when no valid reading
+    String      oxi_priorities;
 
     uint16_t    uart_cmd_timeout_ms;
 
@@ -101,6 +102,8 @@ struct AirBridgeConfig {
     bool        breathingroom_prefer_bin;
 };
 
+struct OxiPriorities;
+
 namespace Config {
     constexpr size_t ImportKeyMax = 192;
     enum class Section : uint8_t {
@@ -161,7 +164,7 @@ namespace Config {
         Guard &operator=(const Guard &) = delete;
     };
 
-    // Keep a multi-field VPN edit private until the complete profile is saved.
+    // Keep edits private until the complete profile is saved.
     class Update {
     public:
         Update();
@@ -173,10 +176,15 @@ namespace Config {
         const char *error_ = nullptr;
         bool saved_ = false;
         bool has_values_ = false;
+        bool priorities_were_edited_;
+        String previous_priorities_;
 #if AB_WIREGUARD_ENABLED
         aircannect::WireguardConfig before_;
 #endif
     };
+
+    // Single consumer in OxiArbiter. Never wait for an in-progress NVS write.
+    bool take_oxi_priorities(OxiPriorities &out);
 
 #if AB_WIREGUARD_ENABLED
     // Nonblocking main-loop copy; only saved/loaded complete profiles are published.

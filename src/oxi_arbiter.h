@@ -8,6 +8,7 @@ typedef enum {
     OXI_SRC_NONE,
     OXI_SRC_BLE,
     OXI_SRC_UDP,
+    OXI_SRC_MIXED,
 } oxi_source_t;
 
 // IEEE 11073 SFLOAT to integer - SpO2/HR are always int
@@ -38,6 +39,7 @@ namespace OxiArbiter {
     // Transport cleanup stops only its own source; NONE is an explicit stop.
     void stop_feed(oxi_source_t source = OXI_SRC_NONE);
     bool is_feeding();
+    bool custom();
 
     void snapshot(oxi_reading_t &reading, oxi_source_t *source = nullptr);
 #if AB_STORAGE_HAS_SDCARD

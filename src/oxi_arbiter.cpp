@@ -1,5 +1,6 @@
 #include "oxi_arbiter.h"
 #include "oxi_sources.h"
+#include "oxi_priorities.h"
 #include "uart_arbiter.h"
 #include "qframe.h"
 #include "app_config.h"
@@ -40,7 +41,10 @@ int16_t parse_sfloat(uint16_t raw) {
 }
 
 static oxi_reading_t reading = { -1, -1, false, 0 };
-static bool feeding = false;
+static bool feeding = false, manual_stop = false, connection_notice = false;
+static OxiPriorities priorities;
+static uint32_t last_activity, motion_time;
+static char legacy_ip[16]{};
 static oxi_source_t src_active = OXI_SRC_NONE;
 static uint32_t oxygen_time = 0, pulse_time = 0, pi_time = 0;
 static oxi_source_t source_owner = OXI_SRC_NONE;
@@ -54,6 +58,8 @@ constexpr uint32_t PI_FRESH_MS = 1200;
 using M = OxiMeasurement;
 struct LiveInput {
     OxiArbiter::Input info;
+    oxi_source_t transport = OXI_SRC_UDP;
+    const OxiPriorities::Rule *rule = nullptr;
     uint32_t updated_ms[M::Count]{};
     uint32_t last_seen = 0;
     std::unique_ptr<LiveInput> next;
@@ -103,12 +109,13 @@ static LiveInput *udp_input_locked(const char *sender) {
         if (!strcmp(p->info.id, id)) return p;
         if (!strcmp(p->info.id, OxiUdp::Legacy)) continue;
         ++named;
-        if (strcmp(p->info.id, source_id) &&
+        if (!p->rule && strcmp(p->info.id, source_id) &&
             (!oldest || now - p->last_seen > now - oldest->last_seen)) oldest = p;
     }
     if (!legacy && named >= OxiSources::Limit) {
-        if (!oldest || now - oldest->last_seen <= SOURCE_TIMEOUT_MS) return nullptr;
+        if (!oldest || (now - oldest->last_seen <= SOURCE_TIMEOUT_MS && !priorities.find(id))) return nullptr;
         oldest->info = {};
+        oldest->rule = priorities.find(id);
         strlcpy(oldest->info.id, id, sizeof(oldest->info.id));
         return oldest;
     }
@@ -117,6 +124,7 @@ static LiveInput *udp_input_locked(const char *sender) {
     portENTER_CRITICAL(&reading_mux);
     if (!entry) return nullptr;
     strlcpy(entry->info.id, id, sizeof(entry->info.id));
+    entry->rule = priorities.find(id);
     entry->next = std::move(udp_inputs);
     udp_inputs = std::move(entry);
     return udp_inputs.get();
@@ -134,6 +142,53 @@ size_t OxiArbiter::inputs(Input *out, size_t capacity) {
     });
     portEXIT_CRITICAL(&reading_mux);
     return count;
+}
+
+struct Selection {
+    const LiveInput *channel[M::Count]{};
+
+    oxi_source_t source() const {
+        const auto *oxygen = channel[M::OxygenIndex];
+        const auto *pulse = channel[M::PulseIndex];
+        if (!oxygen || !pulse) return OXI_SRC_NONE;
+        if (oxygen != pulse) return OXI_SRC_MIXED;
+        return oxygen->transport;
+    }
+
+    oxi_reading_t result(uint32_t now) const {
+        oxi_reading_t out = {-1, -1, false, 0};
+        const auto *oxygen = channel[M::OxygenIndex];
+        const auto *pulse = channel[M::PulseIndex];
+        if (oxygen && pulse) {
+            out.spo2 = oxygen->info.sample.oxygen;
+            out.pulse_bpm = pulse->info.sample.pulse;
+            out.valid = true;
+            const auto o = oxygen->updated_ms[M::OxygenIndex];
+            const auto p = pulse->updated_ms[M::PulseIndex];
+            out.timestamp_ms = now - o > now - p ? o : p;
+        }
+        if (const auto *pi = channel[M::PiIndex]) out.pi_percent = pi->info.sample.pi;
+        if (const auto *motion = channel[M::MotionIndex]) out.motion = motion->info.sample.motion;
+        return out;
+    }
+};
+
+static Selection choose(uint32_t now) {
+    Selection selected;
+    each_input([&](const LiveInput &input) {
+        if (!input.rule) return;
+        for (unsigned i = 0; i < M::Count; ++i) {
+            const auto rank = input.rule->rank[i];
+            auto &winner = selected.channel[i];
+            if (rank && (!winner || rank < winner->rule->rank[i]) && input.fresh(i, now))
+                winner = &input;
+        }
+    });
+    return selected;
+}
+
+static oxi_reading_t pair_at(uint32_t now) {
+    return priorities.custom ? choose(now).result(now) : reading;
 }
 
 #if AB_STORAGE_HAS_SDCARD
@@ -164,10 +219,6 @@ static void remember(uint32_t time, const oxi_reading_t &value) {
 
 static const HistoryEntry &prior(unsigned back) {
     return reading_history[(history_next + HistorySize - back) % HistorySize];
-}
-
-static oxi_reading_t pair_at(uint32_t) {
-    return reading;
 }
 
 // Close only strictly earlier boundaries. All arrivals timestamped exactly
@@ -262,6 +313,7 @@ static const char *src_name(oxi_source_t s) {
     switch (s) {
         case OXI_SRC_BLE: return "BLE";
         case OXI_SRC_UDP: return "UDP";
+        case OXI_SRC_MIXED: return "mixed";
         default: return "NONE";
     }
 }
@@ -332,9 +384,12 @@ void OxiArbiter::init() {
     history_count = history_next = 0;
     sad_grid = {};
 #endif
-    feeding = false;
+    manual_stop = feeding = connection_notice = false;
+    legacy_ip[0] = 0;
+    priorities = {};
+    Config::take_oxi_priorities(priorities);
     src_active = OXI_SRC_NONE;
-    oxygen_time = pulse_time = pi_time = 0;
+    last_activity = motion_time = oxygen_time = pulse_time = pi_time = 0;
     source_owner = OXI_SRC_NONE;
     source_id[0] = '\0';
     source_name[0] = '\0';
@@ -350,46 +405,65 @@ static void publish_source(oxi_source_t source, const char *id, const char *name
     strlcpy(source_name, name ? name : "", sizeof(source_name));
 }
 
-void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id,
-                      OxiCapabilities channels) {
-    if (src == OXI_SRC_NONE || (src == OXI_SRC_UDP && (!udp_id || !*udp_id))) return;
-
-    bool source_claimed = false;
-    bool feed_started = false;
-    const bool auto_start = Config::get().oxi_auto_start;
-    portENTER_CRITICAL(&reading_mux);
-    auto *input = src == OXI_SRC_UDP ? udp_input_locked(udp_id) : ble_inputs.get();
-    const uint32_t now = millis();
-    capture_sad(now);
-    if (input) input->observe(sample, channels, now);
-    if (!(sample.updated & (M::Vitals | M::Pi)) || (src_active != OXI_SRC_NONE &&
-        (src_active != src || (src == OXI_SRC_UDP && strcmp(source_id, udp_id))))) {
-        portEXIT_CRITICAL(&reading_mux);
-        return;
-    }
-
+static void activate(oxi_source_t source, bool auto_start) {
     if (src_active == OXI_SRC_NONE) {
+        connection_notice = true;
+        if (auto_start && !manual_stop) feeding = true;
+    }
+    src_active = source;
+}
+
+static void clear_pair(uint32_t now) {
+    src_active = OXI_SRC_NONE;
+    reading = {-1, -1, false, now};
+    connection_notice = false;
+    publish_source(OXI_SRC_NONE, "", "");
+    pair_changed(now);
+}
+
+static void select_custom(uint32_t now, bool auto_start) {
+    const auto selected = choose(now);
+    const auto next = selected.result(now);
+    const bool changed = reading.valid != next.valid || (next.valid &&
+        (reading.timestamp_ms != next.timestamp_ms || reading.spo2 != next.spo2 ||
+         reading.pulse_bpm != next.pulse_bpm));
+    reading = next;
+    if (changed) pair_changed(now);
+
+    if (next.valid) {
+        if (src_active == OXI_SRC_NONE) last_activity = now;
+        activate(selected.source(), auto_start);
+    } else if (src_active != OXI_SRC_NONE) {
+        // Keep the no-finger path available during a brief dropout.
+        src_active = OXI_SRC_MIXED;
+    }
+}
+
+static void select_auto(oxi_source_t src, const OxiMeasurement &sample, const char *id,
+                        uint32_t now, bool auto_start) {
+    if (src_active != OXI_SRC_NONE &&
+        (src_active != src || (src == OXI_SRC_UDP && strcmp(source_id, id)))) return;
+
+    const bool claim = src_active == OXI_SRC_NONE;
+    if (claim) {
         if (!sample.pair()) {
-            // A connected BLE sensor can measure PI while acquiring the pair.
             if (src == OXI_SRC_BLE && (sample.updated & M::Pi)) {
                 reading.pi_percent = sample.pi;
                 pi_time = now;
             }
-            portEXIT_CRITICAL(&reading_mux);
             return;
         }
-        if (src == OXI_SRC_UDP) publish_source(src, udp_id, "");
-        src_active = src;
-        source_claimed = true;
-        if (auto_start && !feeding) {
-            feeding = true;
-            feed_started = true;
-        }
+        if (src == OXI_SRC_UDP) publish_source(src, id, "");
+        activate(src, auto_start);
     }
 
-    if (source_claimed || (sample.updated & M::Pi)) {
-        reading.pi_percent = sample.pi;
+    if (claim || (sample.updated & M::Pi)) {
+        reading.pi_percent = sample.updated & M::Pi ? sample.pi : -1;
         pi_time = now;
+    }
+    if (claim || (sample.updated & M::Motion)) {
+        reading.motion = sample.updated & M::Motion ? sample.motion : -1;
+        motion_time = now;
     }
     if (sample.updated & M::Oxygen) {
         reading.spo2 = sample.oxygen;
@@ -400,24 +474,46 @@ void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char
         pulse_time = now;
     }
     if (sample.updated & M::Vitals) {
-        // The older channel limits the pair's age. A newer partial update
-        // must never appear in an earlier SAD slot.
         reading.timestamp_ms = (now - oxygen_time > now - pulse_time) ? oxygen_time : pulse_time;
         reading.valid = reading.spo2 >= 0 && reading.pulse_bpm >= 0;
         pair_changed(now);
     }
-    portEXIT_CRITICAL(&reading_mux);
+}
 
-    if (source_claimed) {
-        Log::logf(CAT_OXI, LOG_INFO, "Source active: %s%s\n", src_name(src),
-                  feed_started ? "; feeding started" : "");
-        Arbiter::lcd_message("Oximeter Connected", 15000);
+static bool accept_legacy(const LiveInput &input, const char *ip, const OxiMeasurement &sample, uint32_t now) {
+    if (strcmp(input.info.id, OxiUdp::Legacy)) return true;
+    if (*legacy_ip && (priorities.custom || src_active != OXI_SRC_NONE) &&
+        now - input.last_seen <= SOURCE_TIMEOUT_MS)
+        return !strcmp(ip, legacy_ip);
+    if (!sample.pair()) return false;
+    strlcpy(legacy_ip, ip, sizeof(legacy_ip));
+    return true;
+}
+
+void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id,
+                      OxiCapabilities channels) {
+    if (src == OXI_SRC_NONE || (src == OXI_SRC_UDP && (!udp_id || !*udp_id))) return;
+
+    const bool auto_start = Config::get().oxi_auto_start;
+    portENTER_CRITICAL(&reading_mux);
+    auto *input = src == OXI_SRC_UDP ? udp_input_locked(udp_id) : ble_inputs.get();
+    const uint32_t now = millis();
+    capture_sad(now);
+    if (input && (src != OXI_SRC_UDP || accept_legacy(*input, udp_id, sample, now))) {
+        input->observe(sample, channels, now);
+        if (input->rule && ((input->rule->rank[M::OxygenIndex] && (sample.updated & M::Oxygen)) ||
+                            (input->rule->rank[M::PulseIndex] && (sample.updated & M::Pulse))))
+            last_activity = now;
     }
+    if (priorities.custom) select_custom(now, auto_start);
+    else if (sample.updated) select_auto(src, sample, udp_id, now, auto_start);
+    portEXIT_CRITICAL(&reading_mux);
 }
 
 void OxiArbiter::start_feed() {
     portENTER_CRITICAL(&reading_mux);
     bool changed = !feeding;
+    manual_stop = false;
     feeding = true;
     portEXIT_CRITICAL(&reading_mux);
     if (changed) Log::logf(CAT_OXI, LOG_INFO, "Feeding started\n");
@@ -430,6 +526,7 @@ void OxiArbiter::stop_feed(oxi_source_t source) {
         return;
     }
     bool changed = feeding;
+    if (source == OXI_SRC_NONE) manual_stop = true;
     feeding = false;
     portEXIT_CRITICAL(&reading_mux);
     if (changed) Log::logf(CAT_OXI, LOG_INFO, "Feeding stopped\n");
@@ -442,9 +539,16 @@ bool OxiArbiter::is_feeding() {
     return active;
 }
 
+bool OxiArbiter::custom() {
+    portENTER_CRITICAL(&reading_mux);
+    const bool enabled = priorities.custom;
+    portEXIT_CRITICAL(&reading_mux);
+    return enabled;
+}
+
 void OxiArbiter::snapshot(oxi_reading_t &out, oxi_source_t *source) {
     portENTER_CRITICAL(&reading_mux);
-    out = reading;
+    out = pair_at(millis());
     if (source) *source = src_active;
     portEXIT_CRITICAL(&reading_mux);
 }
@@ -466,8 +570,13 @@ void OxiArbiter::set_source(oxi_source_t source, const char *id, const char *nam
         if (peer) peer->info.channels = channels;
     }
     portENTER_CRITICAL(&reading_mux);
-    if (peer) peer.swap(ble_inputs);
-    if (source == OXI_SRC_NONE || (src_active != OXI_SRC_NONE && src_active != source)) {
+    if (peer) {
+        capture_sad(millis());
+        peer->transport = OXI_SRC_BLE;
+        peer->rule = priorities.find(peer->info.id);
+        peer.swap(ble_inputs);
+    }
+    if (priorities.custom || source == OXI_SRC_NONE || (src_active != OXI_SRC_NONE && src_active != source)) {
         portEXIT_CRITICAL(&reading_mux);
         return;
     }
@@ -478,22 +587,28 @@ void OxiArbiter::set_source(oxi_source_t source, const char *id, const char *nam
 void OxiArbiter::release_source(oxi_source_t source) {
     if (source == OXI_SRC_NONE) return;
     bool feed_stopped = false;
+    const bool auto_start = Config::get().oxi_auto_start;
     std::unique_ptr<LiveInput> retired;
     portENTER_CRITICAL(&reading_mux);
     const auto now = millis();
     capture_sad(now);
     if (source == OXI_SRC_BLE) retired.swap(ble_inputs);
-    if (source == OXI_SRC_UDP) retired.swap(udp_inputs);
+    if (source == OXI_SRC_UDP) {
+        legacy_ip[0] = 0;
+        retired.swap(udp_inputs);
+    }
+    if (priorities.custom) {
+        select_custom(now, auto_start);
+        portEXIT_CRITICAL(&reading_mux);
+        return;
+    }
     if (source_owner == source) {
         source_owner = OXI_SRC_NONE;
         source_id[0] = source_name[0] = '\0';
     }
     if (src_active == OXI_SRC_NONE && source == OXI_SRC_BLE) reading.pi_percent = -1;
     if (src_active == source) {
-        src_active = OXI_SRC_NONE;
-        reading = {-1, -1, false, now};
-        // Preserve earlier EDF samples, but never hold one past disconnect.
-        pair_changed(reading.timestamp_ms);
+        clear_pair(now);
         feed_stopped = feeding;
         feeding = false;
     }
@@ -509,32 +624,53 @@ void OxiArbiter::get_source(char *id, size_t id_size, char *name, size_t name_si
 }
 
 void OxiArbiter::poll() {
-    // release source after timeout
-    oxi_source_t timed_out_source = OXI_SRC_NONE;
-    bool feed_stopped = false;
+    OxiPriorities next;
+    const bool changed = Config::take_oxi_priorities(next);
+    const auto &cfg = Config::get();
+    const bool auto_start = cfg.oxi_auto_start;
+    oxi_source_t timed_out_source = OXI_SRC_NONE, connected = OXI_SRC_NONE;
+    bool feed_stopped = false, auto_feeding = false;
     portENTER_CRITICAL(&reading_mux);
     const uint32_t now = millis();
     capture_sad(now);
-    each_input([&](LiveInput &input) { input.expire(input.info.sample, now); });
-    if (now - pi_time >= PI_FRESH_MS) reading.pi_percent = -1;
-    if (src_active != OXI_SRC_NONE && now - reading.timestamp_ms > SOURCE_TIMEOUT_MS) {
+    if (changed) {
+        if (next.custom != priorities.custom) clear_pair(now);
+        // Keep the old rules alive until all inputs have been rebound.
+        std::swap(priorities, next);
+    }
+    each_input([&](LiveInput &input) {
+        if (changed) input.rule = priorities.find(input.info.id);
+        input.expire(input.info.sample, now);
+    });
+    if (priorities.custom) select_custom(now, auto_start);
+    else {
+        if (now - pi_time >= PI_FRESH_MS) reading.pi_percent = -1;
+        if (now - motion_time > FreshMs) reading.motion = -1;
+    }
+    const auto activity = priorities.custom ? last_activity : reading.timestamp_ms;
+    if (src_active != OXI_SRC_NONE && now - activity > SOURCE_TIMEOUT_MS) {
         timed_out_source = src_active;
-        src_active = OXI_SRC_NONE;
-        reading = {-1, -1, false, now};
-        source_owner = OXI_SRC_NONE;
-        source_id[0] = '\0';
-        source_name[0] = '\0';
+        clear_pair(now);
         feed_stopped = feeding;
         feeding = false;
     }
+    if (connection_notice) {
+        connected = src_active;
+        auto_feeding = feeding;
+        connection_notice = false;
+    }
     portEXIT_CRITICAL(&reading_mux);
+    if (connected != OXI_SRC_NONE) {
+        Log::logf(CAT_OXI, LOG_INFO, "Source active: %s%s\n", src_name(connected),
+                  auto_feeding ? "; feeding started" : "");
+        Arbiter::lcd_message("Oximeter Connected", 15000);
+    }
     if (timed_out_source != OXI_SRC_NONE) {
         Log::logf(CAT_OXI, LOG_WARN, "Source %s timed out%s\n",
                   src_name(timed_out_source), feed_stopped ? "; feeding stopped" : "");
     }
 
     // inject at configured interval
-    auto &cfg = Config::get();
     if (is_feeding() && active_source() != OXI_SRC_NONE &&
         millis() - last_inject >= cfg.oxi_interval_ms) {
         if (inject_lframe()) last_inject = millis();

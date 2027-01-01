@@ -1,13 +1,13 @@
 #pragma once
 #include "board.h"
-#include <stddef.h>
+#include "oxi_source_id.h"
 #if AB_STORAGE_HAS_SDCARD
 #include <stdint.h>
 #include <string_view>
 #endif
 
 namespace OxiSources {
-constexpr size_t Limit = 16;
+constexpr size_t Limit = OxiId::NamedUdp;
 
 #if AB_STORAGE_HAS_SDCARD
 struct Choice { char id[39], name[39]; };

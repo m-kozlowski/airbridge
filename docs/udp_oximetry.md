@@ -4,7 +4,7 @@ UDP lets you connect oximeters that AirBridge doesn't support directly.
 Use v2 for new integrations. AirBridge still accepts v1 from existing senders.
 
 Send all available channels in one datagram per sensor every second.
-AirBridge can select a UDP source
+In [Auto mode](configuration.md#oximetry), AirBridge can select a UDP source
 only when it receives valid SpO2 and pulse readings in the same datagram.
 
 AirBridge listens on `udp_oxi_port` (default 8025, 0 disables reception)
