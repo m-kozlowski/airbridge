@@ -236,7 +236,7 @@ void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char
     if (src_active == OXI_SRC_NONE) {
         if (!sample.pair()) {
             // A connected BLE sensor can measure PI while acquiring the pair.
-            if (src == OXI_SRC_BLE) {
+            if (src == OXI_SRC_BLE && (sample.updated & M::Pi)) {
                 reading.pi_percent = sample.pi;
                 pi_time = now;
             }

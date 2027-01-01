@@ -165,7 +165,7 @@ static OxiBlePolicy::Samples ble_samples;
 
 static void feed_ble_sample(const OxiMeasurement &sample, bool record = true, uint16_t poll_ms = 0) {
     portENTER_CRITICAL(&sample_mux);
-    ble_samples.received(sample.pair(), millis());
+    ble_samples.received(sample.has_oxygen() || sample.has_pulse(), millis());
     portEXIT_CRITICAL(&sample_mux);
 #if AB_STORAGE_HAS_SDCARD
     if (record) OxiLive::observe_ble(pClient->getPeerAddress().getVal(), sample, poll_ms);
@@ -471,28 +471,8 @@ static void plx_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t
 }
 
 static void hr_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
-    if (len < 2) return;
-    uint8_t flags = data[0];
-    uint16_t hr;
-    if (flags & 0x01) {
-        if (len < 3) return;
-        hr = data[1] | (data[2] << 8);
-    } else {
-        hr = data[1];
-    }
-    if (hr > 0 && hr < 500) {
-        // A UDP claim can expire between the snapshot and submission.
-        // Only a BLE reading supplies SpO2 for this heart rate service.
-        oxi_reading_t r;
-        oxi_source_t source;
-        OxiArbiter::snapshot(r, &source);
-        OxiMeasurement sample;
-        if (source == OXI_SRC_BLE && r.valid) {
-            sample.oxygen = r.spo2;
-            sample.pulse = hr;
-        }
-        feed_ble_sample(sample, false);
-    }
+    OxiMeasurement sample;
+    if (OxiBleMeasurement::heart_rate(data, len, sample)) feed_ble_sample(sample);
 }
 
 static void nonin_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
@@ -569,7 +549,7 @@ static void ws20a_process_frame(const uint8_t *frame, size_t frame_len) {
 
     auto sample = OxiBleMeasurement::vitals(spo2 >= 50 ? spo2 : -1, pulse >= 25 ? pulse : -1,
                                            250, pi == UINT16_MAX ? -1.0f : pi / 1000.0f);
-    feed_ble_sample(sample, false);
+    feed_ble_sample(sample);
 }
 
 static void ws20a_process_rx() {

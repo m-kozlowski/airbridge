@@ -90,4 +90,17 @@ inline bool df19(const uint8_t *p, size_t n, OxiMeasurement &s) {
     s = vitals(p[7], uint16_t(p[8]) << 8 | p[9], 321, (uint16_t(p[3]) << 8 | p[4]) / 100.0f);
     return true;
 }
+
+inline bool heart_rate(const uint8_t *p, size_t n, OxiMeasurement &s) {
+    if (!p || n < 2) return false;
+    const bool wide = p[0] & 1;
+    if (wide && n < 3) return false;
+    const unsigned bpm = wide ? p[1] | uint16_t(p[2]) << 8 : p[1];
+    // HRS 3.1.1.1.2: contact has meaning only if the sensor supports it.
+    const bool off_body = (p[0] & 6) == 4;
+    s = {};
+    s.updated = OxiMeasurement::Pulse;
+    if (!off_body && bpm && bpm < 500) s.pulse = bpm;
+    return true;
+}
 }
