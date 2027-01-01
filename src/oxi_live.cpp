@@ -418,9 +418,17 @@ static bool enqueue_udp(const char *source, const Sample &s) {
     return xQueueSend(named[empty]->queue, &s, 0);
 }
 
-static void submit(Sample &s, const char *source = nullptr) {
-    auto q = fixed[s.ble].queue;
-    if (!q || !mounted() || !local_access_allowed()) return;
+static void submit(const OxiMeasurement &sample, const uint8_t *peer, uint16_t poll_ms, const char *source) {
+    auto q = fixed[peer != nullptr].queue;
+    if (!q || !sample.updated || !mounted() || !local_access_allowed()) return;
+    Sample s{};
+    s.oxygen = sample.has_oxygen() ? sample.oxygen : 255;
+    s.pulse = sample.has_pulse() ? sample.pulse : 255;
+    s.pi = (sample.updated & OxiMeasurement::Pi) ? sample.pi : -1;
+    s.motion = (sample.updated & OxiMeasurement::Motion) ? sample.motion : -1;
+    s.poll_ms = poll_ms;
+    s.ble = peer != nullptr;
+    if (peer) memcpy(s.peer, peer, sizeof(s.peer));
     s.tick = millis();
     const auto wall = WiFiSetup::wall_time_at(s.tick);
     s.utc = wall.seconds;
@@ -431,26 +439,12 @@ static void submit(Sample &s, const char *source = nullptr) {
     else if (worker) xTaskNotifyGive(worker);
 }
 
-void observe(const uint8_t *peer, uint8_t oxygen, uint16_t pulse, float pi, int16_t motion,
-             uint16_t poll_ms) {
-    Sample s{};
-    s.oxygen = oxygen;
-    s.pulse = pulse;
-    s.pi = pi;
-    s.motion = motion;
-    s.poll_ms = poll_ms;
-    s.ble = peer != nullptr;
-    if (peer) memcpy(s.peer, peer, sizeof(s.peer));
-    submit(s);
+void observe_ble(const uint8_t *peer, const OxiMeasurement &sample, uint16_t poll_ms) {
+    submit(sample, peer, poll_ms, nullptr);
 }
 
 void observe_udp(const char *source, const OxiMeasurement &sample) {
-    Sample s{};
-    s.oxygen = sample.oxygen < 0 ? 255 : sample.oxygen;
-    s.pulse = sample.pulse < 0 ? 255 : sample.pulse;
-    s.pi = sample.pi;
-    s.motion = sample.motion;
-    submit(s, strcmp(source, OxiUdp::Legacy) ? source : nullptr);
+    submit(sample, nullptr, 0, strcmp(source, OxiUdp::Legacy) ? source : nullptr);
 }
 }
 #endif

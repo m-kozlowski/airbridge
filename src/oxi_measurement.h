@@ -16,7 +16,7 @@ struct OxiMeasurement {
     int16_t motion = -1;
     uint8_t updated = Vitals | Pi;
 
-    bool pair() const {
-        return (updated & Vitals) == Vitals && oxygen >= 0 && pulse >= 0;
-    }
+    bool has_oxygen() const { return (updated & Oxygen) && oxygen >= 0; }
+    bool has_pulse() const { return (updated & Pulse) && pulse >= 0; }
+    bool pair() const { return has_oxygen() && has_pulse(); }
 };

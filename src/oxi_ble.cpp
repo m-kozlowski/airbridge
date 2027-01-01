@@ -162,12 +162,14 @@ static ObservedDevice observed_device;
 static portMUX_TYPE sample_mux = portMUX_INITIALIZER_UNLOCKED;
 static OxiBlePolicy::Samples ble_samples;
 
-static void feed_ble_sample(int8_t spo2, int16_t pulse, bool valid, float pi = -1) {
+static void feed_ble_sample(const OxiMeasurement &sample, bool record = true, uint16_t poll_ms = 0) {
     portENTER_CRITICAL(&sample_mux);
-    ble_samples.received(valid, millis());
+    ble_samples.received(sample.pair(), millis());
     portEXIT_CRITICAL(&sample_mux);
-    if (!valid) spo2 = pulse = -1;
-    OxiArbiter::feed(OXI_SRC_BLE, {spo2, pulse, pi});
+#if AB_STORAGE_HAS_SDCARD
+    if (record) OxiLive::observe_ble(pClient->getPeerAddress().getVal(), sample, poll_ms);
+#endif
+    OxiArbiter::feed(OXI_SRC_BLE, sample);
 }
 
 static int known_index(const char *addr) {
@@ -446,18 +448,9 @@ static void hold_autoconnect(const char *addr, bool charging, bool until_absent)
 
 static void plx_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
     if (len < 5) return;
-    uint16_t spo2_raw = data[1] | (data[2] << 8);
-    uint16_t pr_raw = data[3] | (data[4] << 8);
-    int16_t spo2 = parse_sfloat(spo2_raw);
-    int16_t pr = parse_sfloat(pr_raw);
-    const bool has_oxygen = spo2 > 0 && spo2 <= 100;
-    const bool has_pulse = pr > 0 && pr < 500;
-    const bool valid = has_oxygen && has_pulse;
-    const float pi = OxiBleMeasurement::plx_pi(data, len, chr->getUUID() == PLX_SPOT_UUID);
-#if AB_STORAGE_HAS_SDCARD
-    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), has_oxygen ? spo2 : 255, has_pulse ? pr : 255, pi);
-#endif
-    feed_ble_sample(valid ? spo2 : -1, valid ? pr : -1, valid, pi);
+    const auto pi = OxiBleMeasurement::plx_pi(data, len, chr->getUUID() == PLX_SPOT_UUID);
+    feed_ble_sample(OxiBleMeasurement::vitals(parse_sfloat(data[1] | data[2] << 8),
+                                            parse_sfloat(data[3] | data[4] << 8), 499, pi));
 }
 
 static void hr_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
@@ -476,19 +469,18 @@ static void hr_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t 
         oxi_reading_t r;
         oxi_source_t source;
         OxiArbiter::snapshot(r, &source);
-        feed_ble_sample(r.spo2, (int16_t)hr, source == OXI_SRC_BLE && r.valid);
+        OxiMeasurement sample;
+        if (source == OXI_SRC_BLE && r.valid) {
+            sample.oxygen = r.spo2;
+            sample.pulse = hr;
+        }
+        feed_ble_sample(sample, false);
     }
 }
 
 static void nonin_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
-    OxiBleMeasurement::Nonin s;
-    if (!OxiBleMeasurement::df19(data, len, s)) return;
-#if AB_STORAGE_HAS_SDCARD
-    OxiLive::observe(chr->getClient()->getPeerAddress().getVal(), s.has_oxygen() ? s.oxygen : 255,
-                     s.has_pulse() ? s.pulse : 255, s.pi);
-#endif
-    const bool valid = s.has_oxygen() && s.has_pulse() && s.oxygen > 0 && s.pulse > 0;
-    feed_ble_sample(valid ? s.oxygen : -1, valid ? s.pulse : -1, valid, s.pi);
+    OxiMeasurement sample;
+    if (OxiBleMeasurement::df19(data, len, sample)) feed_ble_sample(sample);
 }
 
 
@@ -558,11 +550,9 @@ static void ws20a_process_frame(const uint8_t *frame, size_t frame_len) {
               "WS20A: SpO2=%d HR=%d PI=%d battery=%d seq=%d\n",
               spo2, pulse, pi, battery, seq);
 
-    if (spo2 >= 50 && spo2 <= 100 && pulse >= 25 && pulse <= 250) {
-        feed_ble_sample((int8_t)spo2, (int16_t)pulse, true, pi == UINT16_MAX ? -1.0f : pi / 1000.0f);
-    } else {
-        feed_ble_sample(-1, -1, false);
-    }
+    auto sample = OxiBleMeasurement::vitals(spo2 >= 50 ? spo2 : -1, pulse >= 25 ? pulse : -1,
+                                           250, pi == UINT16_MAX ? -1.0f : pi / 1000.0f);
+    feed_ble_sample(sample, false);
 }
 
 static void ws20a_process_rx() {
@@ -649,12 +639,7 @@ static void history_notify_cb(NimBLERemoteCharacteristic *, uint8_t *p, size_t n
 
 static OxiBleMeasurement::ViatomLive viatom_live;
 static void feed_viatom_live(const OxiBleMeasurement::ViatomReading &r) {
-#if AB_STORAGE_HAS_SDCARD
-    if (r.worn)
-        OxiLive::observe(pClient->getPeerAddress().getVal(), r.oxygen, r.pulse, r.pi, r.motion,
-                         OxiBleMeasurement::LivePoll::PollMs);
-#endif
-    feed_ble_sample(r.valid() ? r.oxygen : -1, r.valid() ? r.pulse : -1, r.valid(), r.worn ? r.pi : -1);
+    feed_ble_sample(r.sample, r.worn, OxiBleMeasurement::LivePoll::PollMs);
 }
 
 static void viatom_notify_cb(NimBLERemoteCharacteristic *chr, uint8_t *data, size_t len, bool isNotify) {
@@ -862,30 +847,25 @@ static void oxyii_process_frame(uint8_t *frame, size_t frame_len) {
     uint8_t spo2 = payload[6];
     uint16_t pulse = payload[8];
     if (payload_len >= 10) pulse |= uint16_t(payload[9]) << 8;
-    const bool have_oxygen = spo2 > 0 && spo2 <= 100;
-    const bool have_pulse = pulse > 0 && pulse < 250;
-    const bool valid = have_oxygen && have_pulse;
     const bool charging = payload_len >= 13 && (payload[12] == 1 || payload[12] == 2);
     bool contact = payload[5] != 0;
 #if AB_STORAGE_HAS_SDCARD
     if (payload[5] == 3 && history_link && O2Ring::Oxyii::off_finger_file_open()) contact = false;
 #endif
     const auto received = millis();
-    const bool worn = oxyii_wear.observe(have_oxygen || have_pulse || contact, charging, received);
-    const float pi = worn ? OxiBleMeasurement::viatom_pi(payload[7]) : -1.0f;
+    const auto reading = OxiBleMeasurement::ring(oxyii_wear, received, contact, charging, spo2, pulse,
+                                                payload[7], payload_len >= 12 ? payload[11] : -1);
+    bool record = !charging && payload_len >= 10;
 #if AB_STORAGE_HAS_SDCARD
     if (history_link) {
-        O2Ring::Oxyii::contact(worn, charging, received);
+        O2Ring::Oxyii::contact(reading.worn, charging, received);
         if (charging) charging_requested.store(true);
+        record = record && reading.worn;
     }
-    if (!charging && payload_len >= 10 && (!history_link || worn))
-        OxiLive::observe(pClient->getPeerAddress().getVal(), have_oxygen ? spo2 : 255, have_pulse ? pulse : 255,
-                         pi,
-                         worn && payload_len >= 12 ? payload[11] : -1, OxiBleMeasurement::LivePoll::PollMs);
 #endif
     Log::logf(CAT_OXI, LOG_DEBUG, "OxyII: SpO2=%d HR=%d valid=%d\n",
-              spo2, pulse, valid);
-    feed_ble_sample(valid ? spo2 : -1, valid ? pulse : -1, valid, pi);
+              spo2, pulse, reading.sample.pair());
+    feed_ble_sample(reading.sample, record, OxiBleMeasurement::LivePoll::PollMs);
 }
 
 static void drain_sensor_input() {
@@ -907,13 +887,7 @@ static void drain_sensor_input() {
         budget -= size;
         if (pc60fw_active) {
             pc60fw_frames.append(chunk, size, [](uint8_t oxygen, uint16_t pulse, float pi) {
-                const bool has_oxygen = oxygen && oxygen <= 100;
-                const bool has_pulse = pulse && pulse <= 511;
-                const bool valid = has_oxygen && has_pulse;
-#if AB_STORAGE_HAS_SDCARD
-                OxiLive::observe(pClient->getPeerAddress().getVal(), has_oxygen ? oxygen : 255, has_pulse ? pulse : 255, pi);
-#endif
-                feed_ble_sample(valid ? oxygen : -1, valid ? pulse : -1, valid, pi);
+                feed_ble_sample(OxiBleMeasurement::vitals(oxygen, pulse, 511, pi));
             });
         } else {
             for (size_t i = 0; i < size; ++i) {

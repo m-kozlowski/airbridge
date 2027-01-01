@@ -1,14 +1,21 @@
 #pragma once
 
+#include "oxi_measurement.h"
 #include <cstddef>
 #include <cstdint>
 
 namespace OxiBleMeasurement {
+inline OxiMeasurement vitals(int oxygen, int pulse, int max_pulse, float pi) {
+    OxiMeasurement sample;
+    if (oxygen > 0 && oxygen <= 100) sample.oxygen = oxygen;
+    if (pulse > 0 && pulse <= max_pulse) sample.pulse = pulse;
+    sample.pi = pi;
+    return sample;
+}
+
 struct ViatomReading {
-    uint8_t oxygen, pulse, motion;
-    float pi;
+    OxiMeasurement sample;
     bool worn, charging;
-    bool valid() const { return oxygen != 255 && pulse != 255 && !charging; }
 };
 
 struct Wear {
@@ -39,8 +46,16 @@ struct LivePoll {
     bool room_for_history(uint32_t now) const { return int32_t(deadline - now) > PollMs / 2; }
 };
 
-constexpr float viatom_pi(uint8_t raw) {
-    return raw == 0xff ? -1.0f : raw / 10.0f;
+inline ViatomReading ring(Wear &wear, uint32_t now, bool contact, bool charging,
+                          int oxygen, int pulse, uint8_t pi, int motion) {
+    auto sample = vitals(oxygen, pulse, 249, pi == 0xff ? -1.0f : pi / 10.0f);
+    const bool worn = wear.observe(contact || sample.has_oxygen() || sample.has_pulse(), charging, now);
+    if (!worn) sample = {};
+    if (motion >= 0) {
+        sample.updated |= OxiMeasurement::Motion;
+        if (worn) sample.motion = motion;
+    }
+    return {sample, worn, charging};
 }
 
 struct ViatomLive {
@@ -48,13 +63,8 @@ struct ViatomLive {
     LivePoll poll;
 
     ViatomReading read(const uint8_t *p, uint32_t now) {
-        const unsigned pulse = p[1] | uint16_t(p[2]) << 8;
-        const uint8_t oxygen = p[0] > 0 && p[0] <= 100 ? p[0] : 255;
-        const uint8_t hr = pulse > 0 && pulse < 250 ? pulse : 255;
-        const bool charging = p[8] == 1 || p[8] == 2;
-        const bool contact = (p[11] & 1) || oxygen != 255 || hr != 255;
-        const bool worn = wear.observe(contact, charging, now);
-        return {oxygen, hr, p[9], viatom_pi(p[10]), worn, charging};
+        return ring(wear, now, p[11] & 1, p[8] == 1 || p[8] == 2,
+                    p[0], p[1] | uint16_t(p[2]) << 8, p[10], p[9]);
     }
 };
 
@@ -75,18 +85,9 @@ inline float plx_pi(const uint8_t *p, size_t n, bool spot) {
     return value;
 }
 
-struct Nonin {
-    uint8_t oxygen;
-    uint16_t pulse;
-    float pi;
-    bool has_oxygen() const { return oxygen <= 100; }
-    bool has_pulse() const { return pulse <= 321; }
-};
-inline bool df19(const uint8_t *p, size_t n, Nonin &s) {
+inline bool df19(const uint8_t *p, size_t n, OxiMeasurement &s) {
     if (!p || n < 10) return false;
-    s.oxygen = p[7];
-    s.pulse = uint16_t(p[8]) << 8 | p[9];
-    s.pi = (uint16_t(p[3]) << 8 | p[4]) / 100.0f;
+    s = vitals(p[7], uint16_t(p[8]) << 8 | p[9], 321, (uint16_t(p[3]) << 8 | p[4]) / 100.0f);
     return true;
 }
 }

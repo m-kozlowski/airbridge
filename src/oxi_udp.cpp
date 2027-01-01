@@ -74,6 +74,7 @@ void receive(const uint8_t *buf, size_t len, const in_addr &remote) {
             return;
         }
 
+        sample.updated = OxiMeasurement::Vitals;
         const auto oxygen = parse_sfloat(packet.oxygen);
         const auto pulse = parse_sfloat(packet.pulse);
         if (oxygen >= 0 && oxygen <= 100) sample.oxygen = oxygen;
@@ -85,7 +86,6 @@ void receive(const uint8_t *buf, size_t len, const in_addr &remote) {
 #endif
         if (invalid) {
             Log::logf(CAT_OXI, LOG_DEBUG, "UDP invalid (raw=%04X,%04X)\n", packet.oxygen, packet.pulse);
-            sample = {};
         } else if (!sample.pair()) {
             Log::logf(CAT_OXI, LOG_WARN, "UDP out of range (spo2=%d hr=%d)\n", oxygen, pulse);
             return;
