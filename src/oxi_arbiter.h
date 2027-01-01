@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include "oxi_ble.h"  // oxi_state_t, oxi_reading_t
 #include "oxi_measurement.h"
+#include "oxi_udp.h"
 
 typedef enum {
     OXI_SRC_NONE,
@@ -14,10 +15,17 @@ typedef enum {
 int16_t parse_sfloat(uint16_t raw);
 
 namespace OxiArbiter {
+    struct Input {
+        OxiUdp::Source id{};
+        OxiCapabilities channels;
+    };
+
     void init();
+    size_t inputs(Input *out, size_t capacity);
 
     // UDP claims its identity and first pair together.
-    void feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id = nullptr);
+    void feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id = nullptr,
+              OxiCapabilities channels = {});
     // BLE publishes the connected peer's address and display name together.
     void set_source(oxi_source_t source, const char *id, const char *name);
     void release_source(oxi_source_t source);

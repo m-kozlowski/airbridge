@@ -1,9 +1,11 @@
 #include "oxi_arbiter.h"
+#include "oxi_sources.h"
 #include "uart_arbiter.h"
 #include "qframe.h"
 #include "app_config.h"
 #include "debug_log.h"
 #include <stdint.h>
+#include <memory>
 
 // integer pow10 for exponent magnitudes 0-7
 static const int32_t pow10_int[] = {1, 10, 100, 1000, 10000, 100000, 1000000, 10000000};
@@ -57,6 +59,62 @@ static portMUX_TYPE reading_mux = portMUX_INITIALIZER_UNLOCKED;
 
 constexpr uint32_t PI_FRESH_MS = 1200;
 #define SOURCE_TIMEOUT_MS 10000
+
+struct LiveInput {
+    OxiArbiter::Input info;
+    uint32_t last_seen = 0;
+    std::unique_ptr<LiveInput> next;
+};
+static std::unique_ptr<LiveInput> udp_inputs;
+
+// Only the UDP task inserts senders. Release the reader lock for allocation.
+static void announce_udp(const char *sender, OxiCapabilities channels) {
+    const bool legacy = !OxiUdp::is_source(sender);
+    const char *id = legacy ? OxiUdp::Legacy : sender;
+    portENTER_CRITICAL(&reading_mux);
+    const uint32_t now = millis();
+    size_t named = 0;
+    LiveInput *slot = nullptr, *oldest = nullptr;
+    for (auto *p = udp_inputs.get(); p; p = p->next.get()) {
+        if (!strcmp(p->info.id, id)) {
+            slot = p;
+            break;
+        }
+        if (!strcmp(p->info.id, OxiUdp::Legacy)) continue;
+        ++named;
+        if (strcmp(p->info.id, source_id) &&
+            (!oldest || now - p->last_seen > now - oldest->last_seen)) oldest = p;
+    }
+    if (!slot && !legacy && named >= OxiSources::Limit) {
+        if (!oldest || now - oldest->last_seen <= SOURCE_TIMEOUT_MS) {
+            portEXIT_CRITICAL(&reading_mux);
+            return;
+        }
+        slot = oldest;
+    }
+    if (!slot) {
+        portEXIT_CRITICAL(&reading_mux);
+        std::unique_ptr<LiveInput> entry(new (std::nothrow) LiveInput);
+        if (!entry) return;
+        portENTER_CRITICAL(&reading_mux);
+        entry->next = std::move(udp_inputs);
+        udp_inputs = std::move(entry);
+        slot = udp_inputs.get();
+    }
+    strlcpy(slot->info.id, id, sizeof(slot->info.id));
+    slot->info.channels = channels;
+    slot->last_seen = now;
+    portEXIT_CRITICAL(&reading_mux);
+}
+
+size_t OxiArbiter::inputs(Input *out, size_t capacity) {
+    size_t count = 0;
+    portENTER_CRITICAL(&reading_mux);
+    for (auto *p = udp_inputs.get(); p && count < capacity; p = p->next.get())
+        out[count++] = p->info;
+    portEXIT_CRITICAL(&reading_mux);
+    return count;
+}
 
 static uint8_t oxh_seq = 0;
 static uint8_t oxh_toggle = 0;
@@ -130,6 +188,7 @@ static bool inject_lframe() {
 }
 
 void OxiArbiter::init() {
+    udp_inputs.reset();
     reading = { -1, -1, false, 0 };
     history_count = history_next = 0;
     feeding = false;
@@ -156,9 +215,11 @@ static void remember(uint32_t now) {
     if (history_count < READING_HISTORY_SIZE) history_count++;
 }
 
-void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id) {
+void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char *udp_id,
+                      OxiCapabilities channels) {
     using M = OxiMeasurement;
     if (src == OXI_SRC_NONE || (src == OXI_SRC_UDP && (!udp_id || !*udp_id))) return;
+    if (src == OXI_SRC_UDP && channels) announce_udp(udp_id, channels);
     if (!(sample.updated & (M::Vitals | M::Pi))) return;
 
     bool source_claimed = false;

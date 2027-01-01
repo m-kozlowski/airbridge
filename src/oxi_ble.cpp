@@ -37,6 +37,7 @@ static constexpr uint16_t OBSERVE_WINDOW_MS = 50;
 static const NimBLEUUID PLX_SERVICE_UUID((uint16_t)0x1822);
 static const NimBLEUUID PLX_CONTINUOUS_UUID((uint16_t)0x2A5F);
 static const NimBLEUUID PLX_SPOT_UUID((uint16_t)0x2A5E);
+static const NimBLEUUID PLX_FEATURES_UUID((uint16_t)0x2A60);
 static const NimBLEUUID HR_SERVICE_UUID((uint16_t)0x180D);
 static const NimBLEUUID HR_MEASUREMENT_UUID((uint16_t)0x2A37);
 
@@ -225,6 +226,8 @@ static void known_load() {
         device.autoconnect = p.getBool(auto_key, true);
         auto_key[0] = 't';
         device.addr_type = p.getUChar(auto_key, 1);
+        auto_key[0] = 'c';
+        device.channels = OxiCapabilities::unpack(p.getUShort(auto_key, 0));
         auto_key[0] = 'n';
         if (p.isKey(auto_key))
             strlcpy(device.name, p.getString(auto_key, "").c_str(), sizeof(device.name));
@@ -287,7 +290,7 @@ static bool known_set_charging(const char *addr, bool charging) {
 }
 
 static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
-                      const char *name = nullptr) {
+                      const char *name = nullptr, OxiCapabilities channels = OxiCapabilities()) {
     if (!known_store_mutex) return false;
     xSemaphoreTake(known_store_mutex, portMAX_DELAY);
     portENTER_CRITICAL(&known_mux);
@@ -304,6 +307,15 @@ static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
         type_key[0] = 't';
         if (type_prefs.getUChar(type_key, 0xFF) != addr_type)
             metadata_saved = type_prefs.putUChar(type_key, addr_type) > 0;
+        if (channels) {
+            type_key[0] = 'c';
+            const auto prior = OxiCapabilities::unpack(type_prefs.getUShort(type_key, 0));
+            // A missing PLX Features reply must not erase a previous PI result.
+            channels.supported |= prior.supported & ~channels.known;
+            channels.known |= prior.known;
+            if (prior.packed() != channels.packed() && !type_prefs.putUShort(type_key, channels.packed()))
+                metadata_saved = false;
+        }
         // Empty passive advertisements must not erase a previously learned name.
         if (learned_name[0]) {
             type_key[0] = 'n';
@@ -320,13 +332,15 @@ static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
         portENTER_CRITICAL(&known_mux);
         auto &device = known_devices[known_index(addr)];
         device.addr_type = addr_type;
+        bool changed = channels && device.channels.packed() != channels.packed();
+        if (changed) device.channels = channels;
         bool renamed = name_saved && strcmp(device.name, learned_name) != 0;
         if (renamed) strlcpy(device.name, learned_name, sizeof(device.name));
 #if AB_STORAGE_HAS_SDCARD
         device.supports_recordings = O2Ring::supports_recordings(device.name);
 #endif
         portEXIT_CRITICAL(&known_mux);
-        if (renamed) status_revision.fetch_add(1);
+        if (renamed || changed) status_revision.fetch_add(1);
 #if AB_STORAGE_HAS_SDCARD
         if (renamed) OxiSources::set_known(addr, learned_name);
 #endif
@@ -346,6 +360,7 @@ static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
     portENTER_CRITICAL(&known_mux);
     auto &device = known_devices[known_count++];
     strlcpy(device.addr, addr, sizeof(device.addr));
+    device.channels = channels;
     if (name_saved) strlcpy(device.name, learned_name, sizeof(device.name));
 #if AB_STORAGE_HAS_SDCARD
     device.supports_recordings = O2Ring::supports_recordings(device.name);
@@ -386,6 +401,8 @@ static bool known_remove(const char *addr) {
             p.remove(key);
             key[0] = 't';
             p.remove(key);
+            key[0] = 'c';
+            if (p.isKey(key)) p.remove(key);
             key[0] = 'n';
             if (p.isKey(key)) p.remove(key);
             key[0] = 'r';
@@ -1221,108 +1238,116 @@ class OxiClientCB : public NimBLEClientCallbacks {
 static OxiClientCB clientCB;
 
 
-static bool subscribe_services(NimBLEClient *cl, const char *name) {
+static OxiCapabilities plx_channels(NimBLERemoteService *service) {
+    using M = OxiMeasurement;
+    auto *features = service->getCharacteristic(PLX_FEATURES_UUID);
+    if (features && features->canRead()) {
+        const auto value = features->readValue();
+        // PLXS 3.3.1.1: bit 6 of the little-endian Supported Features field.
+        if (value.size() >= 2) return (value.data()[0] & 0x40) ? M::Vitals | M::Pi : M::Vitals;
+    }
+    return {M::Vitals, M::All & ~M::Pi};
+}
+
+static OxiCapabilities subscribe_services(NimBLEClient *cl, const char *name) {
     pc60fw_active = false;
     reset_sensor_input();
-    bool got_spo2 = false;
-    bool got_hr = false;
+    using M = OxiMeasurement;
 
     NimBLERemoteService *plxSvc = cl->getService(PLX_SERVICE_UUID);
     if (plxSvc) {
         NimBLERemoteCharacteristic *plxCont = plxSvc->getCharacteristic(PLX_CONTINUOUS_UUID);
         if (plxCont && plxCont->canNotify() && plxCont->subscribe(true, plx_notify_cb)) {
             Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed PLX Continuous\n");
-            got_spo2 = got_hr = true;
+            return plx_channels(plxSvc);
         }
-        if (!got_spo2) {
-            NimBLERemoteCharacteristic *plxSpot = plxSvc->getCharacteristic(PLX_SPOT_UUID);
-            if (plxSpot && (plxSpot->canNotify() || plxSpot->canIndicate()) &&
-                plxSpot->subscribe(plxSpot->canNotify(), plx_notify_cb)) {
-                Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed PLX Spot\n");
-                got_spo2 = got_hr = true;
-            }
+        NimBLERemoteCharacteristic *plxSpot = plxSvc->getCharacteristic(PLX_SPOT_UUID);
+        if (plxSpot && (plxSpot->canNotify() || plxSpot->canIndicate()) &&
+            plxSpot->subscribe(plxSpot->canNotify(), plx_notify_cb)) {
+            Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed PLX Spot\n");
+            return plx_channels(plxSvc);
         }
     }
 
-    if (!got_spo2) {
-        NimBLERemoteService *noninSvc = cl->getService(NONIN_OXI_SERVICE_UUID);
-        if (noninSvc) {
-            NimBLERemoteCharacteristic *noninCont = noninSvc->getCharacteristic(NONIN_CONTINUOUS_UUID);
-            if (noninCont && noninCont->canNotify() && noninCont->subscribe(true, nonin_notify_cb)) {
-                Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed Nonin Continuous\n");
-                got_spo2 = got_hr = true;
-            }
+    NimBLERemoteService *noninSvc = cl->getService(NONIN_OXI_SERVICE_UUID);
+    if (noninSvc) {
+        NimBLERemoteCharacteristic *noninCont = noninSvc->getCharacteristic(NONIN_CONTINUOUS_UUID);
+        if (noninCont && noninCont->canNotify() && noninCont->subscribe(true, nonin_notify_cb)) {
+            Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed Nonin Continuous\n");
+            return M::Vitals | M::Pi;
         }
     }
 
     // Some O2Ring-S expose Viatom too, but supply live samples over OxyII.
-    if (!got_spo2) {
-        NimBLERemoteService *oxyiiSvc = cl->getService(OXYII_SERVICE_UUID);
-        if (oxyiiSvc) {
-            NimBLERemoteCharacteristic *oxyiiNotify = oxyiiSvc->getCharacteristic(OXYII_NOTIFY_UUID);
-            NimBLERemoteCharacteristic *oxyiiWrite = oxyiiSvc->getCharacteristic(OXYII_WRITE_UUID);
-            if (oxyiiNotify && oxyiiNotify->canNotify() && oxyiiWrite) {
-                oxyii_reset();
-                oxyii_write_chr = oxyiiWrite;
-                oxyii_need_auth = true;
-                auto notify = sensor_notify_cb;
+    NimBLERemoteService *oxyiiSvc = cl->getService(OXYII_SERVICE_UUID);
+    if (oxyiiSvc) {
+        NimBLERemoteCharacteristic *oxyiiNotify = oxyiiSvc->getCharacteristic(OXYII_NOTIFY_UUID);
+        NimBLERemoteCharacteristic *oxyiiWrite = oxyiiSvc->getCharacteristic(OXYII_WRITE_UUID);
+        if (oxyiiNotify && oxyiiNotify->canNotify() && oxyiiWrite) {
+            oxyii_reset();
+            oxyii_write_chr = oxyiiWrite;
+            oxyii_need_auth = true;
+            auto notify = sensor_notify_cb;
 #if AB_STORAGE_HAS_SDCARD
-                history_link = O2Ring::oxyii_model(name);
-                if (history_link) {
-                    O2Ring::begin(cl->getPeerAddress().toString().c_str(), true);
-                    notify = history_notify_cb;
-                }
-#endif
-                if (oxyiiNotify->subscribe(true, notify)) {
-                    Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed OxyII notify\n");
-                    got_spo2 = got_hr = true;
-                } else {
-                    Log::logf(CAT_OXI, LOG_DEBUG, "OxyII notification subscribe failed\n");
-                    oxyii_reset();
-#if AB_STORAGE_HAS_SDCARD
-                    if (history_link) O2Ring::end();
-                    history_link = false;
-#endif
-                }
-            } else {
-                Log::logf(CAT_OXI, LOG_DEBUG,
-                          "OxyII characteristics unavailable: notify=%d write=%d\n",
-                          oxyiiNotify && oxyiiNotify->canNotify(), oxyiiWrite != nullptr);
-            }
-        }
-    }
-
-    if (!got_spo2) {
-        NimBLERemoteService *viatomSvc = cl->getService(VIATOM_SERVICE_UUID);
-        if (viatomSvc) {
-            NimBLERemoteCharacteristic *viatomRead = viatomSvc->getCharacteristic(VIATOM_READ_UUID);
-            auto notify = viatom_notify_cb;
-#if AB_STORAGE_HAS_SDCARD
-            history_link = O2Ring::model(name);
+            history_link = O2Ring::oxyii_model(name);
             if (history_link) {
-                O2Ring::begin(cl->getPeerAddress().toString().c_str());
+                O2Ring::begin(cl->getPeerAddress().toString().c_str(), true);
                 notify = history_notify_cb;
             }
 #endif
-            viatom_live = {};
-            if (viatomRead && viatomRead->canNotify() && viatomRead->subscribe(true, notify)) {
-                Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed Viatom read\n");
-                viatom_initial_probe.store(false);
-                viatom_time_pending.store(false);
-                viatom_write_chr = viatomSvc->getCharacteristic(VIATOM_WRITE_UUID);
-                if (viatom_write_chr) Log::logf(CAT_OXI, LOG_DEBUG, "Viatom write chr found\n");
-                got_spo2 = got_hr = true;
+            if (oxyiiNotify->subscribe(true, notify)) {
+                Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed OxyII notify\n");
+                return M::All;
             }
+            Log::logf(CAT_OXI, LOG_DEBUG, "OxyII notification subscribe failed\n");
+            oxyii_reset();
+#if AB_STORAGE_HAS_SDCARD
+            if (history_link) O2Ring::end();
+            history_link = false;
+#endif
+        } else {
+            Log::logf(CAT_OXI, LOG_DEBUG,
+                      "OxyII characteristics unavailable: notify=%d write=%d\n",
+                      oxyiiNotify && oxyiiNotify->canNotify(), oxyiiWrite != nullptr);
         }
     }
 
-    if (!got_spo2 && Pc60fw::model(name)) {
+    NimBLERemoteService *viatomSvc = cl->getService(VIATOM_SERVICE_UUID);
+    if (viatomSvc) {
+        NimBLERemoteCharacteristic *viatomRead = viatomSvc->getCharacteristic(VIATOM_READ_UUID);
+        auto notify = viatom_notify_cb;
+#if AB_STORAGE_HAS_SDCARD
+        history_link = O2Ring::model(name);
+        if (history_link) {
+            O2Ring::begin(cl->getPeerAddress().toString().c_str());
+            notify = history_notify_cb;
+        }
+#endif
+        viatom_live = {};
+        if (viatomRead && viatomRead->canNotify() && viatomRead->subscribe(true, notify)) {
+            Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed Viatom read\n");
+            viatom_initial_probe.store(false);
+            viatom_time_pending.store(false);
+            viatom_write_chr = viatomSvc->getCharacteristic(VIATOM_WRITE_UUID);
+            if (viatom_write_chr) Log::logf(CAT_OXI, LOG_DEBUG, "Viatom write chr found\n");
+            return M::All;
+        }
+#if AB_STORAGE_HAS_SDCARD
+        if (history_link) O2Ring::end();
+        history_link = false;
+#endif
+    }
+
+    if (Pc60fw::model(name)) {
         auto *uart = cl->getService(PC60FW_SERVICE_UUID);
         auto *tx = uart ? uart->getCharacteristic(PC60FW_NOTIFY_UUID) : nullptr;
-        if (tx && tx->canNotify() && tx->subscribe(true, sensor_notify_cb))
-            pc60fw_active = got_spo2 = got_hr = true;
+        if (tx && tx->canNotify() && tx->subscribe(true, sensor_notify_cb)) {
+            pc60fw_active = true;
+            return M::Vitals | M::Pi;
+        }
     }
-    if (!got_spo2) {
+
+    {
         NimBLERemoteService *wsNotifySvc = cl->getService(WS20A_NOTIFY_SERVICE_UUID);
         NimBLERemoteService *wsWriteSvc = cl->getService(WS20A_WRITE_SERVICE_UUID);
         NimBLERemoteCharacteristic *wsNotify = nullptr;
@@ -1343,10 +1368,9 @@ static bool subscribe_services(NimBLEClient *cl, const char *name) {
                 uint8_t start_payload = 0x00;
                 if (ws20a_send_command(0x12, &start_payload, 1)) {
                     Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed WS20A realtime data\n");
-                    got_spo2 = got_hr = true;
-                } else {
-                    ws20a_write_chr = nullptr;
+                    return M::Vitals | M::Pi;
                 }
+                ws20a_write_chr = nullptr;
             } else {
                 Log::logf(CAT_OXI, LOG_DEBUG, "WS20A notification subscribe failed\n");
             }
@@ -1357,18 +1381,16 @@ static bool subscribe_services(NimBLEClient *cl, const char *name) {
         }
     }
 
-    if (!got_hr) {
-        NimBLERemoteService *hrSvc = cl->getService(HR_SERVICE_UUID);
-        if (hrSvc) {
-            NimBLERemoteCharacteristic *hrMeas = hrSvc->getCharacteristic(HR_MEASUREMENT_UUID);
-            if (hrMeas && hrMeas->canNotify() && hrMeas->subscribe(true, hr_notify_cb)) {
-                Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed Heart Rate\n");
-                got_hr = true;
-            }
+    NimBLERemoteService *hrSvc = cl->getService(HR_SERVICE_UUID);
+    if (hrSvc) {
+        NimBLERemoteCharacteristic *hrMeas = hrSvc->getCharacteristic(HR_MEASUREMENT_UUID);
+        if (hrMeas && hrMeas->canNotify() && hrMeas->subscribe(true, hr_notify_cb)) {
+            Log::logf(CAT_OXI, LOG_DEBUG, "Subscribed Heart Rate\n");
+            return M::Pulse;
         }
     }
 
-    return got_spo2 || got_hr;
+    return {};
 }
 
 // Set date/time on Nonin devices so stored records have correct timestamps.
@@ -1906,7 +1928,9 @@ void OxiBle::task(void *param) {
                     portENTER_CRITICAL(&sample_mux);
                     ble_samples.start(millis());
                     portEXIT_CRITICAL(&sample_mux);
-                    if (!subscribe_services(pClient, dev_name.length() ? dev_name.c_str() : saved_name)) {
+                    const char *name = dev_name.length() ? dev_name.c_str() : saved_name;
+                    const auto channels = subscribe_services(pClient, name);
+                    if (!channels) {
                         Log::logf(CAT_OXI, LOG_DEBUG, "No suitable services, disconnecting\n");
                         pClient->disconnect();
                         continue;
@@ -1921,8 +1945,7 @@ void OxiBle::task(void *param) {
                     set_nonin_datetime(pClient);
                     // Probe Viatom first: charging devices must not be kept awake
                     // by configuration writes before their charging state is known.
-                    OxiArbiter::set_source(OXI_SRC_BLE, pClient->getPeerAddress().toString().c_str(),
-                                           dev_name.length() ? dev_name.c_str() : saved_name);
+                    OxiArbiter::set_source(OXI_SRC_BLE, pClient->getPeerAddress().toString().c_str(), name);
                     portENTER_CRITICAL(&sample_mux);
                     ble_samples.subscribed(millis());
                     portEXIT_CRITICAL(&sample_mux);
@@ -1939,7 +1962,7 @@ void OxiBle::task(void *param) {
                               oxyii_write_chr ? "; initializing OxyII" : "");
 
                     if ((mode == CONN_USER || known_contains(addr.c_str())) &&
-                        !known_add(addr.c_str(), atype, false, dev_name.c_str())) {
+                        !known_add(addr.c_str(), atype, false, dev_name.c_str(), channels)) {
                         Log::logf(CAT_OXI, LOG_WARN, "Sensor connected but not saved: known list full or NVS write failed\n");
                     }
                     failed_addr[0] = 0;

@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include "board.h"
+#include "oxi_measurement.h"
 
 typedef enum {
     OXI_DISABLED,
@@ -36,6 +37,7 @@ constexpr int KNOWN_DEVICE_LIMIT = 4;
 struct oxi_known_device_t {
     char addr[18] = {};
     char name[32] = {};
+    OxiCapabilities channels;
     bool autoconnect = true;
     bool supports_recordings = false, recordings = false;
 };

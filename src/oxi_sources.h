@@ -1,13 +1,15 @@
 #pragma once
 #include "board.h"
-#if AB_STORAGE_HAS_SDCARD
 #include <stddef.h>
+#if AB_STORAGE_HAS_SDCARD
 #include <stdint.h>
 #include <string_view>
+#endif
 
 namespace OxiSources {
 constexpr size_t Limit = 16;
 
+#if AB_STORAGE_HAS_SDCARD
 struct Choice { char id[39], name[39]; };
 struct Snapshot { Choice choices[Limit]; size_t count; };
 void snapshot(Snapshot &out);
@@ -29,5 +31,5 @@ public:
     ArchiveUpdate &operator=(const ArchiveUpdate &) = delete;
     void recording(const char *id, const char *serial, int64_t utc_ms);
 };
-}
 #endif
+}

@@ -20,3 +20,22 @@ struct OxiMeasurement {
     bool has_pulse() const { return (updated & Pulse) && pulse >= 0; }
     bool pair() const { return has_oxygen() && has_pulse(); }
 };
+
+// A failed feature read leaves optional channels unknown. No measurement,
+// including a temporary loss of contact, withdraws a capability.
+struct OxiCapabilities {
+    uint8_t supported = 0;
+    uint8_t known = 0;
+
+    constexpr OxiCapabilities() = default;
+    constexpr OxiCapabilities(uint8_t channels, uint8_t mask = OxiMeasurement::All)
+        : supported(channels), known(mask) {}
+    explicit operator bool() const { return supported != 0; }
+
+    uint16_t packed() const { return uint16_t(known) << 8 | supported; }
+    static OxiCapabilities unpack(uint16_t value) {
+        const uint8_t channels = value, mask = value >> 8;
+        if (!channels || (channels & ~mask) || (mask & ~OxiMeasurement::All)) return {};
+        return {channels, mask};
+    }
+};

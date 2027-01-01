@@ -95,7 +95,7 @@ void receive(const uint8_t *buf, size_t len, const in_addr &remote) {
 
         char address[INET_ADDRSTRLEN];
         if (inet_ntop(AF_INET, &remote, address, sizeof(address)))
-            OxiArbiter::feed(OXI_SRC_UDP, sample, address);
+            OxiArbiter::feed(OXI_SRC_UDP, sample, address, OxiMeasurement::Vitals);
         return;
     }
 
@@ -113,12 +113,10 @@ void receive(const uint8_t *buf, size_t len, const in_addr &remote) {
 
     Log::logf(CAT_OXI, LOG_DEBUG, "UDP %s supported=%02X updated=%02X valid=%02X\n",
               source, packet.supported, packet.updated, packet.valid);
-    if (!sample.updated) return;
-
 #if AB_STORAGE_HAS_SDCARD
-    OxiLive::observe_udp(source, sample);
+    if (sample.updated) OxiLive::observe_udp(source, sample);
 #endif
-    OxiArbiter::feed(OXI_SRC_UDP, sample, source);
+    OxiArbiter::feed(OXI_SRC_UDP, sample, source, packet.supported);
 }
 
 void udp_task(void *) {
