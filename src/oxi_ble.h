@@ -21,15 +21,6 @@ inline const char *oxi_state_name(oxi_state_t s) {
     return (s < sizeof(names)/sizeof(names[0])) ? names[s] : "?";
 }
 
-typedef struct {
-    int8_t      spo2;
-    int16_t     pulse_bpm;
-    bool        valid;
-    uint32_t    timestamp_ms;
-    float       pi_percent = -1;
-    int16_t     motion = -1;
-} oxi_reading_t;
-
 #define MAX_SCAN_RESULTS 8
 
 constexpr int MAX_KNOWN_DEVICES = OxiId::KnownBle;

@@ -567,6 +567,7 @@ template<class Output>
 static void appendOxiReadings(Output &json, const oxi_reading_t &r) {
     jsonAddInt(json, "spo2", r.valid ? r.spo2 : -1);
     jsonAddInt(json, "pulse", r.valid ? r.pulse_bpm : -1);
+    jsonAddInt(json, "motion", r.motion);
     char field[40];
     snprintf(field, sizeof(field), ",\"pi_percent\":%.6g", double(r.pi_percent));
     jsonAppend(json, field);
@@ -580,6 +581,18 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Oximetry &status
     jsonAddUInt32(json, "ble_revision", status.ble_revision);
     jsonAddString(json, "oxi_addr", status.oxi_source);
     jsonAddString(json, "oxi_name", status.oxi_name);
+    jsonAddUInt32(json, "oxi_revision", status.inputs_revision);
+    jsonAddString(json, "spo2_source", status.origin[OxiMeasurement::OxygenIndex]);
+    jsonAddString(json, "pulse_source", status.origin[OxiMeasurement::PulseIndex]);
+    jsonAddString(json, "pi_source", status.origin[OxiMeasurement::PiIndex]);
+    jsonAddString(json, "motion_source", status.origin[OxiMeasurement::MotionIndex]);
+    jsonAppend(json, ",\"ble_links\":[");
+    for (size_t i = 0; i < OxiId::BleLinks && *status.ble_links[i]; ++i) {
+        jsonAppend(json, i ? ",\"" : "\"");
+        jsonAppend(json, status.ble_links[i]);  // Validated hex address.
+        jsonAppend(json, "\"");
+    }
+    jsonAppend(json, "]");
     jsonAddString(json, "feeding", status.feeding ? "yes" : "no");
     appendOxiReadings(json, r);
 }
@@ -730,8 +743,8 @@ static size_t buildStatusJson(char *out, size_t cap) {
 
 static const uint32_t STATUS_CACHE_TTL_MS = 500;
 // Includes bounded owner strings at the WebUI escape worst case (two bytes)
-// and five export errors, uint32 owner revisions and SPI diagnostics.
-static const size_t STATUS_JSON_MAX = AB_STORAGE_HAS_SDCARD ? 6784 : 4096;
+// including four channel names, export errors, SPI diagnostics and VPN state.
+static const size_t STATUS_JSON_MAX = (AB_STORAGE_HAS_SDCARD ? 7296 : 4096) + (AB_WIREGUARD_ENABLED ? 256 : 0);
 static String status_cache;
 static uint32_t status_cache_built_at = 0;
 static uint32_t status_cache_config_revision = 0;
@@ -2028,15 +2041,14 @@ static void handleLive(AsyncWebServerRequest *request) {
 static void handleBleStatus(AsyncWebServerRequest *request) {
     if (!checkAuth(request)) return;
 
-    oxi_state_t st = OxiBle::get_state();
-    oxi_reading_t r;
-    OxiArbiter::snapshot(r);
+    DeviceStatus::Oximetry status;
+    DeviceStatus::read(status);
     auto &cfg = Config::get();
 
     String json = "{";
-    jsonAddString(json, "state", oxi_state_name(st), false);
-    jsonAddString(json, "feeding", OxiArbiter::is_feeding() ? "yes" : "no");
-    appendOxiReadings(json, r);
+    jsonAddString(json, "state", oxi_state_name(status.oxi), false);
+    jsonAddString(json, "feeding", status.feeding ? "yes" : "no");
+    appendOxiReadings(json, status.reading);
     jsonAddString(json, "auto_start", cfg.oxi_auto_start ? "yes" : "no");
 
 
@@ -3325,6 +3337,8 @@ static uint16_t statusChanges(const DeviceStatus::Oximetry &a,
                              const DeviceStatus::Oximetry &b) {
     if (a.ble_revision != b.ble_revision || a.oxi != b.oxi || a.feeding != b.feeding ||
         strcmp(a.oxi_source, b.oxi_source) || strcmp(a.oxi_name, b.oxi_name) ||
+        a.inputs_revision != b.inputs_revision || a.reading.motion != b.reading.motion ||
+        memcmp(a.origin, b.origin, sizeof(a.origin)) || memcmp(a.ble_links, b.ble_links, sizeof(a.ble_links)) ||
         a.reading.valid != b.reading.valid || a.reading.pi_percent != b.reading.pi_percent ||
         (a.reading.valid && (a.reading.spo2 != b.reading.spo2 ||
                             a.reading.pulse_bpm != b.reading.pulse_bpm))) return STATUS_OXI;

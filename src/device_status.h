@@ -44,12 +44,9 @@ struct Configuration {
     bool onboarding_complete = false;
 };
 
-struct Oximetry {
+struct Oximetry : OxiArbiter::Output {
     oxi_state_t oxi = OXI_DISABLED;
-    oxi_reading_t reading = {};
-    bool feeding = false;
-    char oxi_source[32] = {}, oxi_name[32] = {};
-    uint32_t ble_revision = 0, sample_ms = 0;
+    uint32_t ble_revision = 0;
 };
 
 struct Report {

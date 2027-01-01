@@ -276,11 +276,11 @@ static void __attribute__((noinline)) command_oxi(
         OxiArbiter::stop_feed();
         response = "OK: oximetry feed stopped\n";
     } else if (sub == "STATUS") {
-        oxi_state_t st = OxiBle::get_state();
-        oxi_reading_t r;
-        OxiArbiter::snapshot(r);
-        response = "state: " + String(oxi_state_name(st)) + "\n";
-        response += "feeding: " + String(OxiArbiter::is_feeding() ? "yes" : "no") + "\n";
+        DeviceStatus::Oximetry status;
+        DeviceStatus::read(status);
+        const auto &r = status.reading;
+        response = "state: " + String(oxi_state_name(status.oxi)) + "\n";
+        response += "feeding: " + String(status.feeding ? "yes" : "no") + "\n";
         if (r.valid) {
             response += "spo2: " + String(r.spo2) + "\n";
             response += "pulse: " + String(r.pulse_bpm) + "\n";

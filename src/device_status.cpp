@@ -67,11 +67,8 @@ void read(Configuration &out) {
 
 void read(Oximetry &out) {
     out.oxi = OxiBle::get_state();
-    OxiArbiter::snapshot(out.reading);
-    out.feeding = OxiArbiter::is_feeding();
-    OxiArbiter::get_source(out.oxi_source, sizeof(out.oxi_source), out.oxi_name, sizeof(out.oxi_name));
     out.ble_revision = OxiBle::revision();
-    out.sample_ms = millis();
+    OxiArbiter::snapshot(out);
 }
 
 void read(Report &out) {

@@ -1734,7 +1734,7 @@ void OxiBle::task(void *param) {
         }
 
         bool auto_allowed = enabled && !ble_suspended &&
-                            OxiArbiter::active_source() != OXI_SRC_UDP;
+                            OxiArbiter::allow_ble_autoconnect();
         ObservedDevice automatic;
         bool have_automatic = false;
         portENTER_CRITICAL(&known_mux);
@@ -1987,7 +1987,7 @@ void OxiBle::task(void *param) {
         for (int i = 0; i < known_count; i++) has_auto |= known_devices[i].autoconnect;
         portEXIT_CRITICAL(&known_mux);
         auto_allowed = enabled && !ble_suspended && has_auto &&
-                       OxiArbiter::active_source() != OXI_SRC_UDP;
+                       OxiArbiter::allow_ble_autoconnect();
         if (state == OXI_OBSERVING && !auto_allowed) {
             update_observer(false);
             scanner->stop();

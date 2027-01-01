@@ -7,6 +7,7 @@
 namespace OxiId {
 // Include the legacy union of three bonds and three known peers.
 constexpr size_t KnownBle = 6;
+constexpr size_t BleLinks = 1;
 constexpr size_t NamedUdp = 16;
 using Id = char[17];  // ble- plus six hex octets, or udp- plus a v2 id.
 static_assert(sizeof(Id) == sizeof(OxiUdp::Source));
