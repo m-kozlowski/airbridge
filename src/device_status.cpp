@@ -10,7 +10,6 @@
 #include "live_stream.h"
 #include "live_tce.h"
 #include "memory_manager.h"
-#include "oxi_priorities.h"
 #include <time.h>
 
 namespace DeviceStatus {
@@ -66,59 +65,31 @@ void read(Configuration &out) {
     out.onboarding_complete = Config::onboarding_complete();
 }
 
-static size_t read_oximetry(Oximetry &out, OxiArbiter::Input *inputs, size_t capacity) {
+static bool read_oximetry(Oximetry &out, Oximeters *devices = nullptr) {
     out.oxi = OxiBle::get_state();
     out.ble_revision = OxiBle::revision();
-    return OxiArbiter::snapshot(out, inputs, capacity);
+    if (devices) return OxiArbiter::snapshot(out, *devices, devices->known_count);
+    OxiArbiter::snapshot(out);
+    return true;
 }
 
 void read(Oximetry &out) {
-    read_oximetry(out, nullptr, 0);
+    read_oximetry(out);
 }
 
 bool read(Oximeters &out, bool readings_only) {
-    OxiPriorities profile;
-    {
-        Config::Guard guard;
-        const auto &cfg = Config::get();
-        out.auto_start = cfg.oxi_auto_start;
-        if (!OxiPriorities::parse(cfg.oxi_priorities.c_str(), &profile, true)) return false;
-        out.custom = profile.custom;
-    }
     out.known_count = OxiBle::get_known_devices(out.known, MAX_KNOWN_DEVICES);
     if (!readings_only) out.scan_count = OxiBle::get_scan_results(out.scans, MAX_SCAN_RESULTS);
-
-    // Every known or saved source can be offline, in addition to the live
-    // peers. The UDP v1 slot is independent of the named UDP v2 senders.
-    constexpr auto live = OxiId::BleLinks + OxiId::NamedUdp + 1;
-    const auto capacity = live + out.known_count + profile.count;
-    using Input = OxiArbiter::Input;
-    auto *memory = aircannect::Memory::alloc_large(capacity * sizeof(Input));
-    if (!memory) return false;
-    out.inputs.reset(new (memory) Input[capacity]{});
-    out.count = read_oximetry(out.status, out.inputs.get(), live);
-    auto include = [&](const char *id) -> Input & {
-        for (size_t i = 0; i < out.count; ++i)
-            if (!strcmp(out.inputs[i].id, id)) return out.inputs[i];
-        auto &row = out.inputs[out.count++];
-        strlcpy(row.id, id, sizeof(row.id));
-        if (!strcmp(id, OxiUdp::Legacy)) row.channels = OxiMeasurement::Vitals;
-        return row;
-    };
+    if (!read_oximetry(out.status, &out)) return false;
     for (int i = 0; i < out.known_count; ++i) {
         const auto &peer = out.known[i];
         OxiId::Id id;
         if (!OxiId::ble_source(peer.addr, id)) continue;
-        auto &row = include(id);
+        auto &row = out.include(id);
         if (!*row.name) strlcpy(row.name, peer.name, sizeof(row.name));
         const auto learned = peer.channels.known & ~row.channels.known;
         row.channels.known |= learned;
         row.channels.supported |= learned & peer.channels.supported;
-    }
-    for (size_t i = 0; i < profile.count; ++i) {
-        const auto &rule = profile.rules[i];
-        auto &row = include(rule.id);
-        memcpy(row.rank, rule.rank, sizeof(row.rank));
     }
     return true;
 }

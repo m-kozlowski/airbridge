@@ -45,6 +45,7 @@ int16_t parse_sfloat(uint16_t raw) {
 static oxi_reading_t reading = { -1, -1, false, 0 };
 static bool feeding = false, manual_stop = false, connection_notice = false;
 static OxiPriorities priorities;
+static OxiSettings runtime;
 static uint32_t last_activity, motion_time, inputs_revision;
 static char legacy_ip[16]{};
 static oxi_source_t src_active = OXI_SRC_NONE;
@@ -124,8 +125,6 @@ static void each_input(Visit visit) {
 // A later datagram cannot close a SAD second ahead of an earlier BLE
 // notification. Only allocate the short reorder buffer on actual overlap.
 // It stores values, never borrowed sender names or decoder pointers.
-// UDP usually publishes immediately. A BLE notification that has already
-// arrived must take its turn first, especially across a SAD boundary.
 struct DeferredUdp {
     static void *operator new(size_t size, const std::nothrow_t &) noexcept {
         return aircannect::Memory::alloc_large(size);
@@ -405,15 +404,15 @@ static bool inject_lframe() {
     if (st == SYS_TRANSPARENT || st == SYS_OTA_AIRSENSE || st == SYS_OTA_ESP) return false;
     if (Arbiter::oximetry_deferred()) return false;
 
-    auto &cfg = Config::get();
-    if (cfg.oxi_feed_therapy_only && st != SYS_THERAPY) return false;
     oxi_reading_t current;
     oxi_source_t current_source;
     portENTER_CRITICAL(&reading_mux);
-    current_source = feeding ? src_active : OXI_SRC_NONE;
+    const bool allowed = !runtime.therapy_only || st == SYS_THERAPY;
+    const bool continuous = runtime.continuous;
+    current_source = feeding && allowed ? src_active : OXI_SRC_NONE;
     current = pair_at(millis());
     portEXIT_CRITICAL(&reading_mux);
-    if (current_source == OXI_SRC_NONE || (!cfg.oxi_lframe_continuous && !current.valid)) return false;
+    if (current_source == OXI_SRC_NONE || (!continuous && !current.valid)) return false;
 
     if (current.valid != last_valid) {
         if (current.valid)
@@ -472,8 +471,14 @@ void OxiArbiter::init() {
 #endif
     manual_stop = feeding = connection_notice = false;
     legacy_ip[0] = 0;
-    priorities = {};
-    Config::take_oxi_priorities(priorities);
+    OxiUpdate initial;
+    {
+        // UDP binds once at startup. Only subsequent polls may defer a save.
+        Config::Guard guard;
+        Config::take_oximetry(initial);
+    }
+    runtime = initial.settings;
+    priorities = std::move(initial.priorities);
     src_active = OXI_SRC_NONE;
     inputs_revision = last_activity = motion_time = oxygen_time = pulse_time = pi_time = 0;
     source_owner = OXI_SRC_NONE;
@@ -485,16 +490,23 @@ void OxiArbiter::init() {
     last_inject = 0;
 }
 
+OxiSettings OxiArbiter::settings() {
+    portENTER_CRITICAL(&reading_mux);
+    const auto copy = runtime;
+    portEXIT_CRITICAL(&reading_mux);
+    return copy;
+}
+
 static void publish_source(oxi_source_t source, const char *id, const char *name) {
     source_owner = source;
     strlcpy(source_id, id ? id : "", sizeof(source_id));
     strlcpy(source_name, name ? name : "", sizeof(source_name));
 }
 
-static void activate(oxi_source_t source, bool auto_start) {
+static void activate(oxi_source_t source) {
     if (src_active == OXI_SRC_NONE) {
         connection_notice = true;
-        if (auto_start && !manual_stop) feeding = true;
+        if (runtime.auto_start && !manual_stop) feeding = true;
     }
     src_active = source;
 }
@@ -507,7 +519,7 @@ static void clear_pair(uint32_t now) {
     pair_changed(now);
 }
 
-static void select_custom(uint32_t now, bool auto_start) {
+static void select_custom(uint32_t now) {
     const auto selected = choose(now);
     const auto next = selected.result(now);
     const bool changed = reading.valid != next.valid || (next.valid &&
@@ -518,7 +530,7 @@ static void select_custom(uint32_t now, bool auto_start) {
 
     if (next.valid) {
         if (src_active == OXI_SRC_NONE) last_activity = now;
-        activate(selected.source(), auto_start);
+        activate(selected.source());
     } else if (src_active != OXI_SRC_NONE) {
         // Keep the no-finger path available during a brief dropout.
         src_active = OXI_SRC_MIXED;
@@ -526,7 +538,7 @@ static void select_custom(uint32_t now, bool auto_start) {
 }
 
 static void select_auto(oxi_source_t src, const OxiMeasurement &sample, const char *id,
-                        const LiveInput *input, uint32_t now, bool auto_start) {
+                        const LiveInput *input, uint32_t now) {
     if (src_active != OXI_SRC_NONE &&
         (src_active != src || (id && strcmp(source_id, id)))) return;
 
@@ -542,7 +554,7 @@ static void select_auto(oxi_source_t src, const OxiMeasurement &sample, const ch
         if (src == OXI_SRC_UDP) publish_source(src, id, "");
         else if (input) publish_source(src, input->address(), input->name());
         ++inputs_revision;
-        activate(src, auto_start);
+        activate(src);
     }
 
     if (claim || (sample.updated & M::Pi)) {
@@ -586,7 +598,7 @@ static std::unique_ptr<LiveInput> *ble_link(const char *id) {
 }
 
 static void apply_sample(oxi_source_t src, LiveInput *input, const M &sample, const char *id,
-                         OxiCapabilities channels, uint32_t tick, bool auto_start) {
+                         OxiCapabilities channels, uint32_t tick) {
     capture_sad(tick);
     if (input && (src != OXI_SRC_UDP || accept_legacy(*input, id, sample, tick))) {
         input->observe(sample, channels, tick);
@@ -594,18 +606,18 @@ static void apply_sample(oxi_source_t src, LiveInput *input, const M &sample, co
                             (input->rule->rank[M::PulseIndex] && (sample.updated & M::Pulse))))
             last_activity = tick;
     }
-    if (priorities.custom) select_custom(tick, auto_start);
-    else if (sample.updated) select_auto(src, sample, id, input, tick, auto_start);
+    if (priorities.custom) select_custom(tick);
+    else if (sample.updated) select_auto(src, sample, id, input, tick);
 }
 
 // The UDP receiver creates entries before deferring. Never drop the lock
 // for allocation when draining on the main or BLE task.
-static void drain_udp(uint32_t until, bool auto_start) {
+static void drain_udp(uint32_t until) {
     while (delayed && delayed->count) {
         const auto &packet = delayed->front();
         if (int32_t(packet.time - until) >= 0) break;
         if (auto *input = udp_input_locked(packet.id, false))
-            apply_sample(OXI_SRC_UDP, input, packet.sample, packet.id, packet.channels, packet.time, auto_start);
+            apply_sample(OXI_SRC_UDP, input, packet.sample, packet.id, packet.channels, packet.time);
         delayed->pop();
     }
 }
@@ -614,7 +626,6 @@ void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char
                       OxiCapabilities channels, std::optional<uint32_t> received) {
     if (src != OXI_SRC_BLE && (src != OXI_SRC_UDP || !id || !*id)) return;
 
-    const bool auto_start = Config::get().oxi_auto_start;
     std::unique_ptr<DeferredUdp> buffer;
     portENTER_CRITICAL(&reading_mux);
     LiveInput *input;
@@ -642,12 +653,12 @@ void OxiArbiter::feed(oxi_source_t src, const OxiMeasurement &sample, const char
     }
     // A pending BLE notification wins ties. Preserve UDP order within a millisecond.
     if (src == OXI_SRC_UDP && !wait) ++until;
-    drain_udp(until, auto_start);
+    drain_udp(until);
     const bool lost = wait && (!delayed || delayed->count == DeferredUdp::Capacity);
     if (wait) {
         if (!lost) delayed->push(id, sample, channels, tick);
     } else {
-        apply_sample(src, input, sample, id, channels, tick, auto_start);
+        apply_sample(src, input, sample, id, channels, tick);
     }
     portEXIT_CRITICAL(&reading_mux);
     if (lost) Log::logf(CAT_OXI, LOG_WARN, "UDP live sample lost while waiting for BLE\n");
@@ -747,14 +758,13 @@ bool OxiArbiter::set_source(oxi_source_t source, const char *id, const char *nam
 void OxiArbiter::release_source(oxi_source_t source, const char *id) {
     if (source == OXI_SRC_NONE) return;
     bool feed_stopped = false;
-    const bool auto_start = Config::get().oxi_auto_start;
     std::unique_ptr<LiveInput> retired;
     std::unique_ptr<DeferredUdp> discarded;
     portENTER_CRITICAL(&reading_mux);
     const auto now = millis();
     uint32_t until = now + 1;
     pending_ble(until);
-    drain_udp(until, auto_start);
+    drain_udp(until);
     capture_ready(now);
     if (source == OXI_SRC_BLE) {
         auto *link = ble_link(id);
@@ -776,7 +786,7 @@ void OxiArbiter::release_source(oxi_source_t source, const char *id) {
     }
     if (retired) ++inputs_revision;
     if (priorities.custom) {
-        select_custom(now, auto_start);
+        select_custom(now);
         portEXIT_CRITICAL(&reading_mux);
         return;
     }
@@ -798,10 +808,10 @@ void OxiArbiter::release_source(oxi_source_t source, const char *id) {
     if (feed_stopped) Log::logf(CAT_OXI, LOG_INFO, "Feeding stopped\n");
 }
 
-size_t OxiArbiter::snapshot(Output &out, Input *inputs, size_t capacity) {
+namespace OxiArbiter {
+static size_t snapshot_locked(Output &out, Input *inputs, size_t capacity) {
     out = {};
     size_t count = 0, links = 0;
-    portENTER_CRITICAL(&reading_mux);
     const auto now = millis();
     out.sample_ms = now;
     out.inputs_revision = inputs_revision;
@@ -842,41 +852,85 @@ size_t OxiArbiter::snapshot(Output &out, Input *inputs, size_t capacity) {
             input.expire(item.sample, now);
         }
     });
+    return count;
+}
+
+size_t snapshot(Output &out, Input *inputs, size_t capacity) {
+    portENTER_CRITICAL(&reading_mux);
+    const auto count = snapshot_locked(out, inputs, capacity);
     portEXIT_CRITICAL(&reading_mux);
     return count;
 }
 
+Input &Inputs::include(const char *id) {
+    for (size_t i = 0; i < count; ++i)
+        if (!strcmp(inputs[i].id, id)) return inputs[i];
+    auto &row = inputs[count++];
+    strlcpy(row.id, id, sizeof(row.id));
+    if (!strcmp(id, OxiUdp::Legacy)) row.channels = M::Vitals;
+    return row;
+}
+
+bool snapshot(Output &out, Inputs &list, size_t extra) {
+    constexpr size_t live = OxiId::BleLinks + OxiId::NamedUdp + 1;
+    size_t capacity = 0;
+    for (;;) {
+        portENTER_CRITICAL(&reading_mux);
+        if (capacity >= live + extra + priorities.count) break;
+        // A larger profile can be published while allocating. At most
+        // one retry, sized for the largest accepted profile.
+        capacity = live + extra + (capacity ? OxiPriorities::Limit : priorities.count);
+        portEXIT_CRITICAL(&reading_mux);
+        list.inputs.reset();
+        auto *memory = aircannect::Memory::alloc_large(capacity * sizeof(Input));
+        if (!memory) return false;
+        list.inputs.reset(new (memory) Input[capacity]{});
+    }
+    list.auto_start = runtime.auto_start;
+    list.custom = priorities.custom;
+    list.count = snapshot_locked(out, list.inputs.get(), live);
+    for (size_t i = 0; i < priorities.count; ++i) {
+        const auto &rule = priorities.rules[i];
+        auto &row = list.include(rule.id);
+        memcpy(row.rank, rule.rank, sizeof(row.rank));
+    }
+    portEXIT_CRITICAL(&reading_mux);
+    return true;
+}
+}
+
 void OxiArbiter::poll() {
-    OxiPriorities next;
-    const bool changed = Config::take_oxi_priorities(next);
-    const auto &cfg = Config::get();
-    const bool auto_start = cfg.oxi_auto_start;
+    OxiUpdate next;
+    const bool saved = Config::take_oximetry(next);
     oxi_source_t timed_out_source = OXI_SRC_NONE, connected = OXI_SRC_NONE;
     bool feed_stopped = false, auto_feeding = false;
     portENTER_CRITICAL(&reading_mux);
     const uint32_t now = millis();
     uint32_t until = now + 1;
     const bool pending = pending_ble(until);
-    drain_udp(until, auto_start);
+    drain_udp(until);
     capture_sad(pending ? until : now);
-    if (changed) {
-        if (next.custom != priorities.custom) {
+    if (saved) {
+        if (runtime.auto_start != next.settings.auto_start || next.rebind) ++inputs_revision;
+        runtime = next.settings;
+    }
+    if (next.rebind) {
+        if (next.priorities.custom != priorities.custom) {
             if (src_active != OXI_SRC_NONE) feeding = false;
             clear_pair(now);
         }
         // Keep the old rules alive until all inputs have been rebound.
-        std::swap(priorities, next);
-        ++inputs_revision;
+        std::swap(priorities, next.priorities);
     }
     each_input([&](LiveInput &input) {
-        if (changed) input.rule = priorities.find(input.info.id);
+        if (next.rebind) input.rule = priorities.find(input.info.id);
         const auto valid = input.info.sample.updated;
         if (!pending) input.expire(input.info.sample, now);
         const bool online = input.info.online && input.connected(now);
         if (valid != input.info.sample.updated || online != input.info.online) ++inputs_revision;
         input.info.online = online;
     });
-    if (priorities.custom) select_custom(now, auto_start);
+    if (priorities.custom) select_custom(now);
     else {
         if (now - pi_time >= PI_FRESH_MS) reading.pi_percent = -1;
         if (now - motion_time > FreshMs) reading.motion = -1;
@@ -890,7 +944,7 @@ void OxiArbiter::poll() {
         feeding = false;
     }
     const bool due = !pending && feeding && src_active != OXI_SRC_NONE &&
-                     now - last_inject >= cfg.oxi_interval_ms;
+                     now - last_inject >= runtime.interval_ms;
     if (connection_notice) {
         connected = src_active;
         auto_feeding = feeding;

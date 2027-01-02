@@ -1,6 +1,5 @@
 #include "oxi_udp.h"
 #include "oxi_arbiter.h"
-#include "app_config.h"
 #include "debug_log.h"
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
@@ -120,8 +119,7 @@ void receive(const uint8_t *buf, size_t len, const in_addr &remote) {
 }
 
 void udp_task(void *) {
-    auto &cfg = Config::get();
-    uint16_t port = cfg.udp_oxi_port;
+    const auto port = OxiArbiter::settings().udp_port;
     if (port == 0) {
         Log::logf(CAT_OXI, LOG_DEBUG, "UDP disabled (port=0)\n");
         vTaskDelete(NULL);

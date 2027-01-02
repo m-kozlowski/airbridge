@@ -176,20 +176,26 @@ Config::Guard::~Guard() {
     if (config_mutex) xSemaphoreGiveRecursive(config_mutex);
 }
 
-static OxiPriorities next_priorities;
-static bool priorities_ready, priorities_edited;
+static OxiUpdate next_oxi;
+static bool oxi_ready, priorities_edited;
 
-static void publish_priorities(OxiPriorities &&priorities) {
-    next_priorities = std::move(priorities);
-    priorities_edited = false;
-    __atomic_store_n(&priorities_ready, true, __ATOMIC_RELEASE);
+static void publish_oximetry(OxiPriorities *priorities) {
+    next_oxi.settings = {cfg.oxi_enabled, cfg.oxi_auto_start, cfg.oxi_feed_therapy_only,
+                         cfg.oxi_lframe_continuous, cfg.oxi_interval_ms, cfg.udp_oxi_port};
+    if (priorities) {
+        next_oxi.priorities = std::move(*priorities);
+        next_oxi.rebind = true;
+        priorities_edited = false;
+    }
+    __atomic_store_n(&oxi_ready, true, __ATOMIC_RELEASE);
 }
 
-bool Config::take_oxi_priorities(OxiPriorities &out) {
-    if (!__atomic_load_n(&priorities_ready, __ATOMIC_ACQUIRE)) return false;
+bool Config::take_oximetry(OxiUpdate &out) {
+    if (!__atomic_load_n(&oxi_ready, __ATOMIC_ACQUIRE)) return false;
     if (config_mutex && xSemaphoreTakeRecursive(config_mutex, 0) != pdTRUE) return false;
-    out = std::move(next_priorities);
-    __atomic_store_n(&priorities_ready, false, __ATOMIC_RELEASE);
+    out = std::move(next_oxi);
+    next_oxi = {};
+    __atomic_store_n(&oxi_ready, false, __ATOMIC_RELEASE);
     if (config_mutex) xSemaphoreGiveRecursive(config_mutex);
     return true;
 }
@@ -407,7 +413,7 @@ void Config::load() {
         priorities.custom = true;
         cfg.oxi_priorities = "custom||||";
     }
-    publish_priorities(std::move(priorities));
+    publish_oximetry(&priorities);
 #if AB_WIREGUARD_ENABLED
     saved_wireguard = cfg.wireguard;
     aircannect::normalize_wireguard_config(cfg.wireguard);
@@ -540,7 +546,7 @@ bool Config::save(const char **reason) {
     if (error != ESP_OK) {
         Log::logf(CAT_CONFIG, LOG_ERROR, "Save failed: %s: %s\n", stage, esp_err_to_name(error));
         load_values();
-    } else if (priorities_edited) publish_priorities(std::move(priorities));
+    } else publish_oximetry(priorities_edited ? &priorities : nullptr);
     apply_syslog();
 #if AB_WIREGUARD_ENABLED
     if (error == ESP_OK) {

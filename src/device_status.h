@@ -134,15 +134,11 @@ void read(Vpn &out);
 #endif
 
 // The device collection is only copied on demand, outside periodic status.
-struct Oximeters {
+struct Oximeters : OxiArbiter::Inputs {
     Oximetry status;
-    bool auto_start = false, custom = false;
     oxi_known_device_t known[MAX_KNOWN_DEVICES];
     oxi_scan_result_t scans[MAX_SCAN_RESULTS];
     int known_count = 0, scan_count = 0;
-    using Inputs = std::unique_ptr<OxiArbiter::Input[], decltype(&aircannect::Memory::free)>;
-    Inputs inputs{nullptr, aircannect::Memory::free};
-    size_t count = 0;
 };
 bool read(Oximeters &out, bool readings_only);
 

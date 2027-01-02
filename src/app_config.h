@@ -102,7 +102,7 @@ struct AirBridgeConfig {
     bool        breathingroom_prefer_bin;
 };
 
-struct OxiPriorities;
+struct OxiUpdate;
 
 namespace Config {
     constexpr size_t ImportKeyMax = 192;
@@ -184,7 +184,7 @@ namespace Config {
     };
 
     // Single consumer in OxiArbiter. Never wait for an in-progress NVS write.
-    bool take_oxi_priorities(OxiPriorities &out);
+    bool take_oximetry(OxiUpdate &out);
 
 #if AB_WIREGUARD_ENABLED
     // Nonblocking main-loop copy; only saved/loaded complete profiles are published.

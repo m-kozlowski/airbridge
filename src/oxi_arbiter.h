@@ -1,6 +1,7 @@
 #pragma once
 #include "board.h"
-#include "oxi_measurement.h"
+#include "memory_manager.h"
+#include "oxi_priorities.h"
 #include "oxi_source_id.h"
 #include <atomic>
 #include <optional>
@@ -54,6 +55,15 @@ namespace OxiArbiter {
         uint8_t rank[OxiMeasurement::Count]{};
     };
 
+    struct Inputs {
+        using Rows = std::unique_ptr<Input[], decltype(&aircannect::Memory::free)>;
+        Rows inputs{nullptr, aircannect::Memory::free};
+        size_t count = 0;
+        bool auto_start = false, custom = false;
+
+        Input &include(const char *id);
+    };
+
     struct Output {
         oxi_reading_t reading{};
         bool feeding = false;
@@ -64,6 +74,8 @@ namespace OxiArbiter {
     };
 
     void init();
+    OxiSettings settings();
+    bool snapshot(Output &out, Inputs &list, size_t extra);
     size_t snapshot(Output &out, Input *inputs = nullptr, size_t capacity = 0);
 
     // UDP claims its identity and first pair together.

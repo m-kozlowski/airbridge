@@ -18,12 +18,13 @@ struct OxiPriorities {
     std::unique_ptr<Rule[]> rules;
 
     const Rule *find(const char *id) const {
+        if (!custom) return nullptr;
         for (size_t i = 0; i < count; ++i)
             if (!strcmp(rules[i].id, id)) return &rules[i];
         return nullptr;
     }
 
-    static bool parse(std::string_view text, OxiPriorities *out = nullptr, bool include_inactive = false) {
+    static bool parse(std::string_view text, OxiPriorities *out = nullptr) {
         if (text == "auto") {
             if (out) *out = {};
             return true;
@@ -64,7 +65,7 @@ struct OxiPriorities {
         if (!out) return true;
         OxiPriorities next;
         next.custom = mode == "custom";
-        if ((next.custom || include_inactive) && used) {
+        if (used) {
             next.rules.reset(new (std::nothrow) Rule[used]);
             if (!next.rules) return false;
             next.count = used;
@@ -79,4 +80,17 @@ struct OxiPriorities {
         *out = std::move(next);
         return true;
     }
+};
+
+// Only OxiArbiter consumes a saved update. Multiple saves before its next
+// poll can change the switches without replacing a pending list of rules.
+struct OxiSettings {
+    bool enabled, auto_start, therapy_only, continuous;
+    uint16_t interval_ms, udp_port;
+};
+
+struct OxiUpdate {
+    OxiSettings settings{};
+    bool rebind = false;
+    OxiPriorities priorities;
 };

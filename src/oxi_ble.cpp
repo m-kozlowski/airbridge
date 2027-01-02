@@ -936,7 +936,8 @@ static void remove_disconnected() {
 }
 
 static bool init_stack() {
-    if (!NimBLEDevice::init(Config::get().hostname.c_str())) return false;
+    String hostname;
+    if (!Config::get_value("hostname", hostname) || !NimBLEDevice::init(hostname.c_str())) return false;
     NimBLEDevice::setSecurityAuth(true, false, false);
     NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
     return true;
@@ -1082,16 +1083,16 @@ void OxiBle::task(void *param) {
         return;
     }
 
-    const auto &cfg = Config::get();
-    bool enabled = cfg.oxi_enabled;
+    bool enabled = OxiArbiter::settings().enabled;
     bool config_enabled = enabled;
     for (;;) {
 #if AB_STORAGE_HAS_SDCARD
         O2Ring::start_archive();
 #endif
         if (!handle_memory_pause()) {
-            if (config_enabled != cfg.oxi_enabled) {
-                config_enabled = cfg.oxi_enabled;
+            const bool saved = OxiArbiter::settings().enabled;
+            if (config_enabled != saved) {
+                config_enabled = saved;
                 if (config_enabled) enable_requested = true;
                 else disable_requested = true;
             }
