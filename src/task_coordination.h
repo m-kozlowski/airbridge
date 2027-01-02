@@ -23,8 +23,11 @@ inline void subscribe(Worker worker, Wake notify) {
     subscribers[unsigned(worker)].store(notify);
 }
 
-inline void wake(Worker worker) {
-    if (auto notify = subscribers[unsigned(worker)].load()) notify();
+inline bool wake(Worker worker) {
+    const auto notify = subscribers[unsigned(worker)].load();
+    if (!notify) return false;
+    notify();
+    return true;
 }
 
 inline void changed(Change reason = Change::Export) {

@@ -4,6 +4,7 @@
 #include "oxi_ble_measurement.h"
 #include "wifi_setup.h"
 #include <freertos/FreeRTOS.h>
+#include <atomic>
 #include <functional>
 
 namespace O2Ring {
@@ -27,6 +28,12 @@ public:
     History(const History &) = delete;
     History &operator=(const History &) = delete;
 
+    // The live CSV worker runs one posted SD operation. Closing a link
+    // must keep its buffers until the worker has returned them.
+    static void service_storage();
+    bool storing() const;
+    void cancel_storage();
+
     void downloads(bool enabled);
     bool keep_connected(uint32_t now) const;
     bool off_finger_timeout(uint32_t now) const;
@@ -49,7 +56,19 @@ public:
 private:
     enum class Clock { Probe, NeedInfo, Saving, Done };
     enum class SStep { Idle, CloseForList, List, Footer, Release };
-    enum class Result { Busy, Failed, Done };
+    enum class Result { Idle, Submitted, Busy, Failed, Done };
+
+    struct Storage {
+        Result run();
+        std::atomic<Result> result{Result::Idle};
+        Step step = Step::Idle;
+        std::string observation, clock_path, final_path, part_path;
+        uint32_t input_revision = 0, offset = 0, size = 0;
+        bool exists = false, has_partial = false;
+        uint64_t partial = 0;
+        const uint8_t *block = nullptr;
+        size_t block_bytes = 0;
+    };
     // Envelope plus a padded 255-entry OxyII list.
     static constexpr size_t Capacity = 8 + 16 * (UINT8_MAX + 1);
 
@@ -62,14 +81,15 @@ private:
     void identify(std::string_view sn);
     bool observe_clock(std::string_view ids, int64_t rtc, WiFiSetup::WallTime wall, uint32_t rtt);
     bool info(const uint8_t *p, size_t n, bool before_set, uint32_t now);
+    bool storage_ready();
     Result storage(uint32_t now);
     void stage_block(const uint8_t *p, size_t n);
 
     Import history;
-    std::string peer, serial, source, observation, clock_path, final_path, part_path;
-    uint32_t input_revision = 0;
-    bool remote_open = false, has_partial = false, waiting_turn = false;
-    size_t block_bytes = 0;
+    std::string peer, serial, source;
+    bool remote_open = false, waiting_turn = false;
+    static std::atomic<Storage *> posted;
+    Storage io;
 
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
     uint8_t live_rx[64];

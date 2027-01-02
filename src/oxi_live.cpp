@@ -1,6 +1,7 @@
 #include "board.h"
 #if AB_STORAGE_HAS_SDCARD
 #include "oxi_live.h"
+#include "o2ring_history.h"
 #include "oxi_sources.h"
 #include "oxi_udp.h"
 #include "oximetry_csv.h"
@@ -331,6 +332,7 @@ Result step(uint32_t now) {
 void task(void *) {
     uint32_t last_warning = 0;
     for (;;) {
+        O2Ring::History::service_storage();
         auto now = millis();
         auto result = step(now);
         if ((result == Result::Error || lost.load()) && (!last_warning || now - last_warning >= 60000)) {

@@ -20,6 +20,7 @@ public:
 
     OxiCapabilities subscribe(NimBLEClient *client, const char *name);
     void detach();
+    bool busy() const;
     void reset();
     // Decode the bounded batch in callback order before servicing any
     // protocol deadlines. Only the owner calls these once setup has exited.

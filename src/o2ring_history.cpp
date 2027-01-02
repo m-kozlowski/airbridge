@@ -7,6 +7,7 @@
 #include "json_util.h"
 #include "oximetry_csv.h"
 #include "sd_storage.h"
+#include "task_coordination.h"
 #include "ring_bin_layout.h"
 #include "wifi_setup.h"
 #include <FS.h>
@@ -66,12 +67,12 @@ bool History::observe_clock(std::string_view ids, int64_t rtc, WiFiSetup::WallTi
     if (!serial.empty()) obs["serial"] = serial;
     obs["local_offset"] = zone;
     obs["rtt_ms"] = rtt;
-    observation.clear();
-    if (obs.overflowed() || serializeJson(obs, observation) != measureJson(obs)) {
-        observation.clear();
+    io.observation.clear();
+    if (obs.overflowed() || serializeJson(obs, io.observation) != measureJson(obs)) {
+        io.observation.clear();
         return false;
     }
-    clock_path =
+    io.clock_path =
         std::string(OximetryCsv::Root) + "/" + source + "/clock/" + month + "/" + std::to_string(utc) + ".json";
     return true;
 }
@@ -95,7 +96,68 @@ bool History::info(const uint8_t *p, size_t n, bool before_set, uint32_t now) {
     return true;
 }
 
+std::atomic<History::Storage *> History::posted{nullptr};
+
+void History::service_storage() {
+    if (auto *work = posted.exchange(nullptr)) {
+        const auto result = work->run();
+        work->result = result;
+    }
+}
+
+bool History::storing() const {
+    return io.result == Result::Submitted;
+}
+
+void History::cancel_storage() {
+    auto *work = &io;
+    if (posted.compare_exchange_strong(work, nullptr)) io.result = Result::Failed;
+}
+
+bool History::storage_ready() {
+    if (storing()) return false;
+    // A live reply or disabling downloads may have abandoned this file.
+    if (io.step != Step::Idle && history.step != io.step) io.result = Result::Idle;
+    return true;
+}
+
 History::Result History::storage(uint32_t now) {
+    if (io.result == Result::Idle) {
+        io.step = io.observation.empty() ? history.step : Step::Idle;
+        if (io.step == Step::Stat) {
+            io.final_path = OximetryCsv::source_day(source, std::string_view(history.id, 8)) + "/" +
+                            history.id + ".bin";
+            io.part_path = io.final_path + "." + std::to_string(history.size) + ".part";
+            io.size = history.size;
+        } else if (io.step == Step::Write) {
+            io.offset = history.offset;
+            io.block = rx + Capacity;
+        }
+
+        Storage *empty = nullptr;
+        io.result = Result::Submitted;
+        if (!posted.compare_exchange_strong(empty, &io)) {
+            io.result = Result::Idle;
+            return Result::Busy;
+        }
+        if (!TaskCoordination::wake(TaskCoordination::Worker::LiveCsv)) cancel_storage();
+    }
+
+    if (storing()) return Result::Busy;
+    const auto result = io.result.exchange(Result::Idle);
+    if (result == Result::Busy) return result;
+    if (!io.observation.empty()) {
+        std::string().swap(io.observation);
+        std::string().swap(io.clock_path);
+    } else if (result == Result::Done) {
+        if (io.step == Step::Stat) history.resume(io.exists, io.partial, io.has_partial);
+        else if (io.step == Step::Write) history.written(now, io.block_bytes);
+        else if (io.step == Step::Publish) history.step = Step::Select;
+    }
+    return result;
+}
+
+History::Result History::Storage::run() {
     SdStorage::Session sd;
     if (!sd.begin(SdStorage::Access::Exclusive)) {
         sd.end();
@@ -111,46 +173,37 @@ History::Result History::storage(uint32_t now) {
                            std::min(SdStorage::WRITE_CHUNK_BYTES, observation.size() - off));
         ok = ok && out.finish(observation.size()) &&
              !sd.publish_file(tmp.c_str(), clock_path.c_str(), false, nullptr);
-        std::string().swap(observation);
-    } else if (history.step == Step::Stat) {
-        final_path = OximetryCsv::source_day(source, std::string_view(history.id, 8)) + "/" +
-                     history.id + ".bin";
-        part_path = final_path + "." + std::to_string(history.size) + ".part";
+    } else if (step == Step::Stat) {
         bool conflict = false;
         ok = sd.ensure_parent(final_path.c_str()) && sd.run([&](fs::FS &fs) {
             if (fs.exists(final_path.c_str())) {
                 auto final = fs.open(final_path.c_str());
                 if (!final) return false;
-                conflict = final.isDirectory() || final.size() != history.size;
-                history.resume(true, 0, false);
+                conflict = final.isDirectory() || final.size() != size;
+                exists = true;
                 return true;
             }
             const bool has = fs.exists(part_path.c_str());
             auto part = has ? fs.open(part_path.c_str()) : fs::File{};
             if (has && (!part || part.isDirectory())) return false;
             has_partial = has;
-            history.resume(false, has ? part.size() : 0, has);
+            exists = false;
+            partial = has ? part.size() : 0;
             return true;
         });
-        if (conflict) Log::logf(CAT_OXI, LOG_WARN, "Keeping conflicting SD recording %s\n", history.id);
+        if (conflict) Log::logf(CAT_OXI, LOG_WARN, "Keeping conflicting SD recording %s\n", final_path.c_str());
         input_revision = SdStorage::files_revision(SdStorage::FileScope::RingSamples);
     } else if (input_revision != SdStorage::files_revision(SdStorage::FileScope::RingSamples)) {
         // A new connection must reopen the ring file against the current card.
         ok = false;
-    } else if (history.step == Step::Write) {
+    } else if (step == Step::Write) {
         SdStorage::Writer out;
-        ok = out.open(sd, part_path.c_str(), history.offset, has_partial) &&
-             out.write(rx + Capacity, block_bytes) && out.finish(history.offset + block_bytes);
-        if (ok) {
-            has_partial = true;
-            history.written(now, block_bytes);
-        }
-    } else if (history.step == Step::Publish) {
+        ok = out.open(sd, part_path.c_str(), offset, has_partial) &&
+             out.write(block, block_bytes) && out.finish(offset + block_bytes);
+        if (ok) has_partial = true;
+    } else if (step == Step::Publish) {
         ok = !sd.publish_file(part_path.c_str(), final_path.c_str(), false, nullptr);
-        if (ok) {
-            history.step = Step::Select;
-            Log::logf(CAT_OXI, LOG_INFO, "Saved %s\n", final_path.c_str());
-        }
+        if (ok) Log::logf(CAT_OXI, LOG_INFO, "Saved %s\n", final_path.c_str());
     }
     sd.end();
     return ok ? Result::Done : Result::Failed;
@@ -158,7 +211,7 @@ History::Result History::storage(uint32_t now) {
 
 void History::stage_block(const uint8_t *p, size_t n) {
     memcpy(rx + Capacity, p, n);
-    block_bytes = n;
+    io.block_bytes = n;
     history.step = Step::Write;
 }
 
@@ -312,7 +365,8 @@ bool History::next(uint32_t now, Oxyii::Request &r) {
         r.cmd = Oxyii::Identity;
         return true;
     }
-    if (!observation.empty()) {
+    if (!storage_ready()) return true;
+    if (!io.observation.empty()) {
         const auto result = storage(now);
         if (result == Result::Done && modern.removed && WiFiSetup::time_synced()) r.cmd = Oxyii::SetTime;
         if (result == Result::Failed)
@@ -482,8 +536,8 @@ bool History::advance(uint32_t now, const Send &send) {
     if (viatom.poll.take(now)) return send_command(send, Live, now);
     if (!probed || !viatom.poll.room_for_history(now)) return true;
     if (clock_step == Clock::NeedInfo) return send_command(send, Info, now);
-    if (!download_turn(now)) return true;
-    if (!observation.empty() || history.step == Step::Stat || history.step == Step::Write ||
+    if (!storage_ready() || !download_turn(now)) return true;
+    if (!io.observation.empty() || history.step == Step::Stat || history.step == Step::Write ||
         history.step == Step::Publish) {
         const bool saving = clock_step == Clock::Saving;
         auto result = storage(now);

@@ -79,6 +79,7 @@ public:
     void operator delete(void *p) noexcept { aircannect::Memory::free(p); }
 
     virtual bool start() { return true; }
+    virtual bool writing() const { return false; }
     virtual bool poll(uint32_t now) { return true; }
     virtual bool receive_reply() { return true; }
 
@@ -469,7 +470,12 @@ public:
 
 private:
     bool send(uint8_t cmd, uint16_t index, const uint8_t *payload, size_t size);
+    bool send_chunk();
     void set_datetime();
+
+    uint8_t packet[64];
+    size_t sent = 0, length = 0;
+    uint32_t next_chunk = 0;
 
     OxiBleMeasurement::ViatomLive live;
     bool time_pending = false;
@@ -497,37 +503,32 @@ void Viatom::decode(uint8_t *data, size_t len) {
     }
 }
 
-#define VIATOM_WRITE_CHUNK_LEN 20
-#define VIATOM_WRITE_CHUNK_DELAY_MS 50
-
 bool Viatom::send(uint8_t cmd, uint16_t index, const uint8_t *payload, size_t size) {
-    uint8_t pkt[64];
-    if (size > sizeof(pkt)-8) return false;
-    int pkt_len = 8 + size;
-    pkt[0] = 0xAA;
-    pkt[1] = cmd;
-    pkt[2] = ~cmd;
-    pkt[3] = uint8_t(index);
-    pkt[4] = uint8_t(index >> 8);
-    pkt[5] = size;
-    pkt[6] = 0;
-    if (size) memcpy(pkt + 7, payload, size);
-    pkt[7 + size] = crc8_ccitt(pkt, 7 + size);
+    if (size > sizeof(packet) - 8 || sent < length) return false;
+    packet[0] = 0xAA;
+    packet[1] = cmd;
+    packet[2] = ~cmd;
+    packet[3] = uint8_t(index);
+    packet[4] = uint8_t(index >> 8);
+    packet[5] = size;
+    packet[6] = 0;
+    if (size) memcpy(packet + 7, payload, size);
+    packet[7 + size] = crc8_ccitt(packet, 7 + size);
+    length = size + 8;
+    sent = 0;
+    return send_chunk();
+}
 
-    bool ok = true;
-    for (int off = 0; off < pkt_len; off += VIATOM_WRITE_CHUNK_LEN) {
-        int chunk_len = pkt_len - off;
-        if (chunk_len > VIATOM_WRITE_CHUNK_LEN) chunk_len = VIATOM_WRITE_CHUNK_LEN;
-        if (!write || !write->writeValue(pkt + off, chunk_len, false)) {
-            ok = false;
-            break;
-        }
-        if (off + chunk_len < pkt_len) {
-            vTaskDelay(pdMS_TO_TICKS(VIATOM_WRITE_CHUNK_DELAY_MS));
-        }
+bool Viatom::send_chunk() {
+    constexpr size_t Chunk = 20;
+    const auto n = std::min(Chunk, length - sent);
+    if (!write || !write->writeValue(packet + sent, n, false)) {
+        sent = length = 0;
+        return false;
     }
-
-    return ok;
+    sent += n;
+    if (sent < length) next_chunk = millis() + 50;
+    return true;
 }
 
 void Viatom::set_datetime() {
@@ -535,7 +536,7 @@ void Viatom::set_datetime() {
     char json[48];
     const auto n = OxiBleMeasurement::ViatomLive::set_time(json);
     if (n && send(0x16, 0, reinterpret_cast<uint8_t *>(json), n)) {
-        Log::logf(CAT_OXI, LOG_INFO, "Viatom datetime set: %s\n", json);
+        Log::logf(CAT_OXI, LOG_INFO, "Viatom datetime queued: %s\n", json);
     } else {
         Log::logf(CAT_OXI, LOG_WARN, "Viatom datetime write failed\n");
     }
@@ -555,6 +556,7 @@ bool Viatom::receive_reply() {
 
 bool Viatom::poll(uint32_t now) {
     if (!write) return true;
+    if (sent < length) return int32_t(now - next_chunk) < 0 || send_chunk();
 #if AB_STORAGE_HAS_SDCARD
     if (history) {
         return history->advance(now, [this](O2Ring::Command cmd, uint16_t block, const uint8_t *p, size_t n) {
@@ -588,6 +590,7 @@ public:
     Oxyii(NimBLEClient *client, NimBLERemoteCharacteristic *output) : Sensor(client, output) {
         stream_capacity = OXYII_RX_BUF_LEN;
     }
+    bool writing() const override { return transfer == InFlight; }
     ~Oxyii() override { aircannect::Memory::free(rx_buf); }
     bool start() override;
     void decode(uint8_t *data, size_t len) override;
@@ -611,7 +614,9 @@ private:
     OxiBleMeasurement::LivePoll live_poll;
     uint8_t sequence = 0;
     uint8_t pending_cmd = OXYII_NO_PENDING_CMD;
-    uint32_t pending_ms = 0;
+    uint32_t pending_ms = 0, reply_start = 0;
+    enum Transfer { Idle, InFlight, Complete, Failed };
+    std::atomic<Transfer> transfer{Idle};
     bool need_auth = false, need_setup = false;
     bool need_time_sync = false, waiting_clock = false;
     bool problem = false, stream_started = false, failed = false;
@@ -793,7 +798,22 @@ bool Oxyii::write_frame(uint8_t cmd, const uint8_t *payload, size_t payload_len)
         if (!cipher.crypt(frame + 7, wire_len, true)) return false;
     }
     frame[frame_len - 1] = crc8_ccitt(frame, frame_len - 1);
-    return write->writeValue(frame, frame_len, false);
+    // Even a write without response waits inside NimBLE-Arduino if the
+    // value exceeds the ATT payload. Submit the same long write directly.
+    if (frame_len + 3 <= pClient->getMTU()) return write->writeValue(frame, frame_len, false);
+    auto *data = ble_hs_mbuf_from_flat(frame, frame_len);
+    if (!data) return false;
+    const auto done = [](uint16_t, const ble_gatt_error *error, ble_gatt_attr *, void *arg) {
+        const auto status = error->status;
+        static_cast<Oxyii *>(arg)->transfer = !status || status == BLE_HS_EDONE ? Complete : Failed;
+        return 0;
+    };
+    transfer = InFlight;
+    if (ble_gattc_write_long(pClient->getConnHandle(), write->getHandle(), 0, data, done, this)) {
+        transfer = Idle;
+        return false;
+    }
+    return true;
 }
 
 bool Oxyii::send_command(uint8_t cmd, const uint8_t *payload, size_t payload_len,
@@ -805,7 +825,7 @@ bool Oxyii::send_command(uint8_t cmd, const uint8_t *payload, size_t payload_len
 
     ++sequence;
     pending_cmd = cmd;
-    pending_ms = now_ms;
+    pending_ms = reply_start = now_ms;
     Log::logf(CAT_OXI, LOG_DEBUG, "OxyII TX cmd=%s payload_len=%u\n",
               command_name(cmd), (unsigned)payload_len);
     return true;
@@ -869,6 +889,17 @@ bool Oxyii::receive_reply() {
 bool Oxyii::poll(uint32_t now_ms) {
     if (failed || !pClient->isConnected()) return false;
 
+    const auto progress = transfer.load();
+    if (progress == InFlight) return true;
+    if (progress == Failed) {
+        log_problem(pending_cmd, "long write failed");
+        return false;
+    }
+    if (progress == Complete) {
+        transfer = Idle;
+        reply_start = now_ms;
+    }
+
     uint32_t timeout = pending_cmd == OXYII_CMD_AUTH ? 1000 : OXYII_RESPONSE_TIMEOUT_MS;
 #if AB_STORAGE_HAS_SDCARD
     if (history) {
@@ -876,7 +907,7 @@ bool Oxyii::poll(uint32_t now_ms) {
     }
 #endif
     if (pending_cmd != OXYII_NO_PENDING_CMD &&
-        now_ms - pending_ms >= timeout) {
+        now_ms - reply_start >= timeout) {
         if (pending_cmd != OXYII_CMD_AUTH) log_problem(pending_cmd, "response timeout");
 #if AB_STORAGE_HAS_SDCARD
         if (history && O2Ring::Oxyii::file_command(pending_cmd) &&
@@ -1007,6 +1038,16 @@ void Subscription::detach() {
     portENTER_CRITICAL(&rx_mux);
     channel = nullptr;
     portEXIT_CRITICAL(&rx_mux);
+#if AB_STORAGE_HAS_SDCARD
+    if (sensor && sensor->history) sensor->history->cancel_storage();
+#endif
+}
+
+bool Subscription::busy() const {
+#if AB_STORAGE_HAS_SDCARD
+    if (sensor && sensor->history && sensor->history->storing()) return true;
+#endif
+    return sensor && sensor->writing();
 }
 
 void Subscription::reset() {
@@ -1060,26 +1101,25 @@ bool Subscription::listen(NimBLERemoteCharacteristic *input, Sensor *decoder, Re
 
 OxiCapabilities Subscription::subscribe(NimBLEClient *client, const char *name) {
     reset();
+    set_nonin_datetime(client);
     const auto channels = select_service(client, name);
-    if (channels) {
-        set_nonin_datetime(client);
-        sensor->samples.start(millis());
-    }
+    if (channels) sensor->samples.start(millis());
     return channels;
 }
 
 OxiCapabilities Subscription::select_service(NimBLEClient *client, const char *name) {
     using M = OxiMeasurement;
     if (auto *service = client->getService(PLX_SERVICE_UUID)) {
+        const auto channels = plx_channels(service);
         auto *input = service->getCharacteristic(PLX_CONTINUOUS_UUID);
         if (input && input->canNotify() &&
             listen(input, new (std::nothrow) Standard(client, Standard::Continuous)))
-            return plx_channels(service);
+            return channels;
 
         input = service->getCharacteristic(PLX_SPOT_UUID);
         if (input && (input->canNotify() || input->canIndicate()) &&
             listen(input, new (std::nothrow) Standard(client, Standard::Spot)))
-            return plx_channels(service);
+            return channels;
     }
     if (auto *service = client->getService(NONIN_OXI_SERVICE_UUID)) {
         auto *input = service->getCharacteristic(NONIN_CONTINUOUS_UUID);

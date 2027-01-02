@@ -678,7 +678,7 @@ struct BleLink final : NimBLEClientCallbacks {
             auto *last = &subscription;
             OxiBle::Subscription::drain(&last, 1);
             OxiArbiter::release_source(OXI_SRC_BLE, address);
-            subscription.reset();
+            if (!subscription.busy()) subscription.reset();
         }
         phase = Phase::Closing;
         after = disposition;
@@ -692,7 +692,8 @@ struct BleLink final : NimBLEClientCallbacks {
             else if (!connected) client->cancelConnect();
             return;
         }
-        if (setup != Setup::Done) return;
+        // The ATT callback and the SD worker still own their in-flight buffers.
+        if (setup != Setup::Done || subscription.busy()) return;
         subscription.reset();
         if (client) {
             NimBLEDevice::deleteClient(client);
