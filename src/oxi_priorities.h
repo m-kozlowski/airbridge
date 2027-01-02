@@ -24,14 +24,16 @@ struct OxiPriorities {
         return nullptr;
     }
 
-    static bool parse(std::string_view text, OxiPriorities *out = nullptr) {
+    enum class Result { Valid, Invalid, NoMemory };
+
+    static Result parse(std::string_view text, OxiPriorities *out = nullptr) {
         if (text == "auto") {
             if (out) *out = {};
-            return true;
+            return Result::Valid;
         }
         const auto sep = text.find('|');
         const auto mode = text.substr(0, sep);
-        if (sep == text.npos || (mode != "auto" && mode != "custom")) return false;
+        if (sep == text.npos || (mode != "auto" && mode != "custom")) return Result::Invalid;
         text.remove_prefix(sep + 1);
 
         struct Source {
@@ -41,33 +43,33 @@ struct OxiPriorities {
         size_t used = 0;
         for (unsigned channel = 0; channel < OxiMeasurement::Count; ++channel) {
             const auto bar = text.find('|');
-            if ((bar == text.npos) != (channel + 1 == OxiMeasurement::Count)) return false;
+            if ((bar == text.npos) != (channel + 1 == OxiMeasurement::Count)) return Result::Invalid;
             auto list = text.substr(0, bar);
             if (bar != text.npos) text.remove_prefix(bar + 1);
             uint8_t rank = 0;
             while (!list.empty()) {
                 const auto comma = list.find(',');
                 const auto id = list.substr(0, comma);
-                if (!OxiId::live_source(id)) return false;
+                if (!OxiId::live_source(id)) return Result::Invalid;
                 size_t i = 0;
                 while (i < used && sources[i].id != id) ++i;
                 if (i == used) {
-                    if (used == Limit) return false;
+                    if (used == Limit) return Result::Invalid;
                     sources[used++].id = id;
                 }
-                if (sources[i].rank[channel]) return false;
+                if (sources[i].rank[channel]) return Result::Invalid;
                 sources[i].rank[channel] = ++rank;
                 if (comma == list.npos) break;
                 list.remove_prefix(comma + 1);
-                if (list.empty()) return false;
+                if (list.empty()) return Result::Invalid;
             }
         }
-        if (!out) return true;
+        if (!out) return Result::Valid;
         OxiPriorities next;
         next.custom = mode == "custom";
         if (used) {
             next.rules.reset(new (std::nothrow) Rule[used]);
-            if (!next.rules) return false;
+            if (!next.rules) return Result::NoMemory;
             next.count = used;
             for (size_t i = 0; i < used; ++i) {
                 auto &rule = next.rules[i];
@@ -78,7 +80,7 @@ struct OxiPriorities {
             }
         }
         *out = std::move(next);
-        return true;
+        return Result::Valid;
     }
 };
 
