@@ -30,7 +30,7 @@ public:
     const OxiArbiter::Pending *pending() const { return &arrivals; }
     bool probing() const;
     bool poll(bool downloads);
-    OxiBlePolicy::Disconnect check(uint32_t now, bool &charging);
+    OxiBlePolicy::Disconnect check(uint32_t now, OxiBlePolicy::Power &power);
 
 private:
     enum class Recording { None, Viatom, Oxyii };

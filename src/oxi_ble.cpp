@@ -5,6 +5,7 @@
 #include "oxi_arbiter.h"
 #include "debug_log.h"
 #include "app_config.h"
+#include "airsense_state.h"
 
 #include <NimBLEDevice.h>
 #include <Preferences.h>
@@ -146,7 +147,7 @@ struct KnownDevice : oxi_known_device_t {
     uint8_t addr_type = 1;
     OxiBlePolicy::Holdoff holdoff;
     OxiBlePolicy::Retry retry;
-    bool charging = false, engaged = false;
+    bool engaged = false;
     uint32_t advertisements = 0;
     uint32_t first_advertisement_ms = 0;
 
@@ -272,17 +273,12 @@ static bool known_contains(const char *addr) {
     return found;
 }
 
-static bool known_set_charging(const char *addr, bool charging) {
-    // Unsaved manual connections have no previous charging state.
-    bool changed = charging;
+static bool known_on_battery(const char *addr) {
     portENTER_CRITICAL(&known_mux);
-    int index = known_index(addr);
-    if (index >= 0) {
-        changed = known_devices[index].charging != charging;
-        known_devices[index].charging = charging;
-    }
+    const int index = known_index(addr);
+    const bool resumed = index >= 0 && known_devices[index].holdoff.reset_charging();
     portEXIT_CRITICAL(&known_mux);
-    return changed;
+    return resumed;
 }
 
 static bool known_add(const char *addr, uint8_t addr_type, bool legacy = false,
@@ -440,22 +436,29 @@ static void update_observer(bool active) {
     }
     observing = active;
     if (!active) observed_pending = false;
-    for (int i = 0; i < known_count; i++)
-        known_devices[i].holdoff.update(now, observing, observing_since);
+    for (int i = 0; i < known_count; ++i) {
+        auto &device = known_devices[i];
+        if (!device.engaged) device.holdoff.update(now, observing, observing_since);
+    }
     portEXIT_CRITICAL(&known_mux);
 }
 
-static void hold_autoconnect(const char *addr, bool charging, bool until_absent) {
-    uint32_t now = millis();
+static void hold_autoconnect(const char *addr, OxiBlePolicy::Hold reason) {
+    using OxiBlePolicy::Hold;
+    const uint32_t now = millis();
     portENTER_CRITICAL(&known_mux);
-    int index = known_index(addr);
-    if (index >= 0) known_devices[index].holdoff.start(now, charging, until_absent);
+    const int index = known_index(addr);
+    const uint32_t delay = index >= 0 ? known_devices[index].holdoff.start(now, reason) : 0;
     portEXIT_CRITICAL(&known_mux);
-    Log::logf(CAT_OXI, LOG_DEBUG, "Auto-connect holdoff addr=%s at=%lu duration=%lus clear=%s\n",
-              addr, (unsigned long)now,
-              (unsigned long)((charging ? OxiBlePolicy::CHARGING_HOLDOFF_MS :
-                                       OxiBlePolicy::RECONNECT_HOLDOFF_MS) / 1000),
-              until_absent ? "absent or deadline" : "deadline");
+    if (!delay) return;
+    if (reason == Hold::Charging) {
+        Log::logf(CAT_OXI, delay == OxiBlePolicy::CHARGING_FIRST_S * 1000u ? LOG_INFO : LOG_DEBUG,
+                  "Sensor charging addr=%s; retry in %lus\n", addr, (unsigned long)(delay / 1000));
+    } else {
+        Log::logf(CAT_OXI, LOG_DEBUG, "Auto-connect holdoff addr=%s at=%lu duration=%lus clear=%s\n",
+                  addr, (unsigned long)now, (unsigned long)(delay / 1000),
+                  reason == Hold::Manual ? "absent or deadline" : "deadline");
+    }
 }
 
 static bool has_oxyii_manufacturer(const NimBLEAdvertisedDevice *dev) {
@@ -495,7 +498,7 @@ class OxiScanCB : public NimBLEScanCallbacks {
             uint32_t now = millis();
             auto &device = known_devices[index];
             if (!device.advertisements++) device.first_advertisement_ms = now;
-            device.holdoff.update(now, true, observing_since);
+            device.holdoff.update(now, !device.engaged, observing_since);
             device.holdoff.last_seen = now;
             if (device.available(now) && !observed_pending) {
                 strlcpy(observed_device.addr, addr, sizeof(observed_device.addr));
@@ -585,6 +588,7 @@ struct BleLink final : NimBLEClientCallbacks {
         if (known >= 0) {
             auto &device = known_devices[known];
             device.engaged = true;
+            if (mode == CONN_USER) device.holdoff.reset_charging();
             address_type = device.addr_type;
             strlcpy(name, device.name, sizeof(name));
         }
@@ -605,6 +609,7 @@ struct BleLink final : NimBLEClientCallbacks {
         if (index >= 0) {
             auto &device = known_devices[index];
             device.engaged = engaged;
+            if (!engaged) device.holdoff.last_seen = millis();
             if (engaged || failed) device.retry.result(!failed, millis());
         }
         portEXIT_CRITICAL(&known_mux);
@@ -761,34 +766,33 @@ struct BleLink final : NimBLEClientCallbacks {
             close(AfterClose::Release);
             return;
         }
+        using namespace OxiBlePolicy;
+        Power power;
+        const auto problem = subscription.check(millis(), power);
+        const bool resumed = power == Power::Battery && known_on_battery(address);
         if (probe && !subscription.probing()) {
             probe = false;
-            const bool resumed = known_set_charging(address, false);
             Log::logf(CAT_OXI, LOG_INFO, "Sensor subscribed addr=%s name=\"%s\"%s\n",
                       address, name, resumed ? "; charging ended" : "");
+        } else if (resumed) {
+            Log::logf(CAT_OXI, LOG_INFO, "Sensor charging ended addr=%s\n", address);
         }
-        bool charging = false;
-        using OxiBlePolicy::Disconnect;
-        const auto problem = subscription.check(millis(), charging);
-        if (!charging && problem == Disconnect::None) return;
-        if (charging) {
-            const bool changed = known_set_charging(address, true);
-            Log::logf(CAT_OXI, changed ? LOG_INFO : LOG_DEBUG,
-                      "Sensor charging addr=%s; retry in %lus\n", address,
-                      (unsigned long)(OxiBlePolicy::CHARGING_HOLDOFF_MS / 1000));
-        } else {
+
+        if (power == Power::Charging) {
+            hold_autoconnect(address, Hold::Charging);
+        } else if (problem != Disconnect::None) {
             const bool silent = problem == Disconnect::Silent;
             Log::logf(CAT_OXI, silent ? LOG_WARN : LOG_INFO,
                       "Sensor disconnect addr=%s: %s\n", address, silent ? "no samples for 10s" : "invalid samples for 30s");
-        }
-        hold_autoconnect(address, charging, false);
+            hold_autoconnect(address, Hold::NoData);
+        } else return;
         close(AfterClose::Release);
     }
 
     void step(size_t index, const ConnectRequest &request, bool suspended, bool disable) {
         if (phase == Phase::Free) return;
         if (request.drop || disable) {
-            if (request.drop && phase != Phase::Closing) hold_autoconnect(address, false, true);
+            if (request.drop && phase != Phase::Closing) hold_autoconnect(address, OxiBlePolicy::Hold::Manual);
             close(AfterClose::Release);
         } else if (suspended && phase != Phase::Waiting && phase != Phase::Closing) {
             close(AfterClose::Resume);
@@ -841,8 +845,19 @@ static bool do_remove_known(const char *addr);
 static void do_clear_all_known();
 
 struct Discovery {
-    bool manual_scan = false;
+    bool manual_scan = false, therapy = false;
     uint32_t retry_at = 0;
+
+    void update_therapy() {
+        const int rop = AirSenseState::rop();
+        if (rop < 0 || therapy == (rop == 1)) return;
+        therapy = rop == 1;
+        if (!therapy) return;
+
+        portENTER_CRITICAL(&known_mux);
+        for (int i = 0; i < known_count; ++i) known_devices[i].holdoff.reset_charging();
+        portEXIT_CRITICAL(&known_mux);
+    }
 
     void stop() {
         auto *scanner = NimBLEDevice::getScan();
@@ -1015,6 +1030,7 @@ static void service_ble(bool enabled, bool disable) {
         discovery.stop();
     }
 
+    discovery.update_therapy();
     const bool auto_allowed = enabled && !disable && !suspended && OxiArbiter::allow_ble_autoconnect();
     ObservedDevice automatic;
     if (auto_allowed && !scan_requested) discovery.candidate(automatic);

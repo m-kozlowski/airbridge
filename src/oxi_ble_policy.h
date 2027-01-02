@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <stdint.h>
 
 namespace OxiBlePolicy {
@@ -8,26 +9,46 @@ constexpr uint32_t ABSENCE_MS = 30000;
 constexpr uint32_t NOTIFY_TIMEOUT_MS = 10000;
 constexpr uint32_t INVALID_TIMEOUT_MS = 30000;
 constexpr uint32_t RECONNECT_HOLDOFF_MS = 180000;
-constexpr uint32_t CHARGING_HOLDOFF_MS = 15000;
+constexpr uint16_t CHARGING_FIRST_S = 15;
+constexpr uint16_t CHARGING_MAX_S = 30 * 60;
+
+enum class Power : uint8_t { Unknown, Battery, Charging };
+enum class Hold : uint8_t { NoData, Manual, Charging };
 
 struct Holdoff {
     uint32_t deadline = 0;
     uint32_t last_seen = 0;
+    uint16_t charging_s = 0;
+    Hold reason = Hold::NoData;
     bool active = false;
-    bool clear_when_absent = false;
 
-    void start(uint32_t now, bool charging, bool until_absent) {
-        deadline = now + (charging ? CHARGING_HOLDOFF_MS : RECONNECT_HOLDOFF_MS);
+    uint32_t start(uint32_t now, Hold why) {
+        reason = why;
+        uint32_t delay = RECONNECT_HOLDOFF_MS;
+        if (why == Hold::Charging) {
+            charging_s = charging_s ? std::min<uint16_t>(charging_s * 2, CHARGING_MAX_S)
+                                    : CHARGING_FIRST_S;
+            delay = charging_s * 1000u;
+        }
+        deadline = now + delay;
         last_seen = now;
-        clear_when_absent = until_absent;
         active = true;
+        return delay;
+    }
+
+    bool reset_charging() {
+        if (!charging_s) return false;
+        charging_s = 0;
+        if (reason == Hold::Charging) active = false;
+        return true;
     }
 
     void update(uint32_t now, bool observing, uint32_t observing_since) {
-        if (!active) return;
-        bool absent = clear_when_absent && observing && now - last_seen >= ABSENCE_MS &&
-                      now - observing_since >= ABSENCE_MS;
-        if (absent || static_cast<int32_t>(now - deadline) >= 0) active = false;
+        if (observing && now - last_seen >= ABSENCE_MS && now - observing_since >= ABSENCE_MS) {
+            reset_charging();
+            if (reason == Hold::Manual) active = false;
+        }
+        if (active && static_cast<int32_t>(now - deadline) >= 0) active = false;
     }
 };
 

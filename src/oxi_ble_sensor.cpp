@@ -21,6 +21,8 @@
 
 namespace OxiBle {
 
+using OxiBlePolicy::Power;
+
 static const NimBLEUUID PLX_SERVICE_UUID((uint16_t)0x1822);
 static const NimBLEUUID PLX_CONTINUOUS_UUID((uint16_t)0x2A5F);
 static const NimBLEUUID PLX_SPOT_UUID((uint16_t)0x2A5E);
@@ -84,7 +86,8 @@ public:
     virtual bool receive_reply() { return true; }
 
     OxiBlePolicy::Samples samples;
-    bool probing = false, charging_requested = false;
+    bool probing = false;
+    Power power = Power::Unknown;
 #if AB_STORAGE_HAS_SDCARD
     std::unique_ptr<O2Ring::History> history;
 #endif
@@ -494,10 +497,8 @@ void Viatom::decode(uint8_t *data, size_t len) {
     if (len >= 19 && data[0] == 0x55 && data[1] == 0 && data[2] == 0xFF &&
         (data[5] | ((uint16_t)data[6] << 8)) >= 12) {
         const auto reading = live.read(data + 7, received());
-        if (reading.charging) {
-            charging_requested = true;
-            return;
-        }
+        power = reading.charging ? Power::Charging : Power::Battery;
+        if (reading.charging) return;
         if (probing) time_pending = true;
         feed_reading(reading);
     }
@@ -545,8 +546,8 @@ void Viatom::set_datetime() {
 bool Viatom::receive_reply() {
 #if AB_STORAGE_HAS_SDCARD
     return history->receive(received(), [this](const OxiBleMeasurement::ViatomReading &reading) {
-        if (reading.charging) charging_requested = true;
-        else probing = false;
+        power = reading.charging ? Power::Charging : Power::Battery;
+        if (!reading.charging) probing = false;
         feed_reading(reading);
     });
 #else
@@ -564,7 +565,7 @@ bool Viatom::poll(uint32_t now) {
         });
     }
 #endif
-    if (time_pending && !charging_requested) {
+    if (time_pending && power != Power::Charging) {
         time_pending = false;
         probing = false;
         set_datetime();
@@ -757,6 +758,7 @@ void Oxyii::process_frame(uint8_t *frame, size_t frame_len) {
     uint16_t pulse = payload[8];
     if (payload_len >= 10) pulse |= uint16_t(payload[9]) << 8;
     const bool charging = payload_len >= 13 && (payload[12] == 1 || payload[12] == 2);
+    if (payload_len >= 13) power = charging ? Power::Charging : Power::Battery;
     bool contact = payload[5] != 0;
 #if AB_STORAGE_HAS_SDCARD
     if (payload[5] == 3 && history && history->off_finger_file_open()) contact = false;
@@ -768,7 +770,6 @@ void Oxyii::process_frame(uint8_t *frame, size_t frame_len) {
 #if AB_STORAGE_HAS_SDCARD
     if (history) {
         history->contact(reading.worn, charging, tick);
-        if (charging) charging_requested = true;
         record = record && reading.worn;
     }
 #endif
@@ -1191,20 +1192,22 @@ bool Subscription::poll(bool enabled) {
     return advance();
 }
 
-OxiBlePolicy::Disconnect Subscription::check(uint32_t now, bool &charging) {
+OxiBlePolicy::Disconnect Subscription::check(uint32_t now, Power &power) {
     using OxiBlePolicy::Disconnect;
-    charging = sensor && std::exchange(sensor->charging_requested, false);
+    power = Power::Unknown;
     if (!sensor) return Disconnect::None;
     auto problem = sensor->samples.check(now);
 #if AB_STORAGE_HAS_SDCARD
     if (sensor->history && sensor->history->keep_connected(now)) {
-        charging = false;
         if (problem == Disconnect::Invalid) problem = Disconnect::None;
+        // A later battery reading can still supersede this indication.
+        if (sensor->power == Power::Charging) return problem;
     } else if (sensor->history && sensor->history->off_finger_timeout(now) &&
                problem == Disconnect::None) {
         problem = Disconnect::Invalid;
     }
 #endif
+    power = std::exchange(sensor->power, Power::Unknown);
     return problem;
 }
 
