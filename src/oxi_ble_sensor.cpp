@@ -69,7 +69,7 @@ static uint32_t arrival_order = 0;
 
 class Sensor {
 public:
-    enum Transfer { Idle, InFlight, Complete, Failed };
+    enum Transfer { Idle, InFlight, Complete, Disconnected, Failed };
 
     explicit Sensor(NimBLEClient *client, NimBLERemoteCharacteristic *output = nullptr)
         : pClient(client), write(output) {
@@ -805,8 +805,11 @@ bool Oxyii::write_frame(uint8_t cmd, const uint8_t *payload, size_t payload_len)
     auto *data = ble_hs_mbuf_from_flat(frame, frame_len);
     if (!data) return false;
     const auto done = [](uint16_t, const ble_gatt_error *error, ble_gatt_attr *, void *arg) {
+        // NimBLE cancels outstanding writes before reporting the disconnect.
         const auto status = error->status;
-        static_cast<Oxyii *>(arg)->transfer = !status || status == BLE_HS_EDONE ? Complete : Failed;
+        auto &result = static_cast<Oxyii *>(arg)->transfer;
+        if (!status || status == BLE_HS_EDONE) result = Complete;
+        else result = status == BLE_HS_ENOTCONN ? Disconnected : Failed;
         return 0;
     };
     transfer = InFlight;
@@ -892,6 +895,7 @@ bool Oxyii::poll(uint32_t now_ms) {
 
     const auto progress = transfer.load();
     if (progress == InFlight) return true;
+    if (progress == Disconnected) return false;
     if (progress == Failed) {
         log_problem(pending_cmd, "long write failed");
         return false;
