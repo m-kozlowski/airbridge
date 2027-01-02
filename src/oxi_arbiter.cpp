@@ -1,5 +1,4 @@
 #include "oxi_arbiter.h"
-#include "oxi_sources.h"
 #include "oxi_priorities.h"
 #include "uart_arbiter.h"
 #include "qframe.h"
@@ -141,6 +140,12 @@ struct DeferredUdp {
     Update entries[Capacity];
     size_t head = 0, count = 0;
 
+    bool contains(const char *id) const {
+        for (size_t i = 0; i < count; ++i)
+            if (!strcmp(entries[(head + i) % Capacity].id, id)) return true;
+        return false;
+    }
+
     const Update &front() const { return entries[head]; }
     void pop() {
         head = (head + 1) % Capacity;
@@ -181,21 +186,28 @@ static bool pending_input(uint32_t &until) {
 static LiveInput *udp_input_locked(const char *sender, bool create = true) {
     const bool legacy = !OxiUdp::is_source(sender);
     const char *id = legacy ? OxiUdp::Legacy : sender;
-    const uint32_t now = millis();
     size_t named = 0;
-    LiveInput *oldest = nullptr;
     for (auto *p = udp_inputs.get(); p; p = p->next.get()) {
         if (!strcmp(p->info.id, id)) return p;
-        if (!strcmp(p->info.id, OxiUdp::Legacy)) continue;
-        ++named;
-        if (!p->rule && strcmp(p->info.id, source_id) &&
-            (!oldest || now - p->last_seen > now - oldest->last_seen)) oldest = p;
+        if (strcmp(p->info.id, OxiUdp::Legacy)) ++named;
     }
     if (!create) return nullptr;
-    if (!legacy && named >= OxiSources::Limit) {
-        if (!oldest || (now - oldest->last_seen <= SOURCE_TIMEOUT_MS && !priorities.find(id))) return nullptr;
+    if (!legacy && named >= OxiId::NamedUdp) {
+        // Ranks belong to the profile. They protect a live sender from
+        // eviction, but an offline one need not occupy a receiver slot.
+        const auto *rule = priorities.find(id);
+        const auto now = millis();
+        LiveInput *oldest = nullptr;
+        for (auto *p = udp_inputs.get(); p; p = p->next.get()) {
+            if (!strcmp(p->info.id, OxiUdp::Legacy) || !strcmp(p->info.id, source_id)) continue;
+            if (p->connected(now) && (p->rule || !rule)) continue;
+            if (oldest && now - p->last_seen <= now - oldest->last_seen) continue;
+            if (delayed && delayed->contains(p->info.id)) continue;
+            oldest = p;
+        }
+        if (!oldest) return nullptr;
         oldest->info = {};
-        oldest->rule = priorities.find(id);
+        oldest->rule = rule;
         strlcpy(oldest->info.id, id, sizeof(oldest->info.id));
         return oldest;
     }
