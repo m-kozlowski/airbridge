@@ -582,6 +582,7 @@ static void appendStatusGroup(Output &json, const DeviceStatus::Oximetry &status
     jsonAddString(json, "oxi_addr", status.oxi_source);
     jsonAddString(json, "oxi_name", status.oxi_name);
     jsonAddUInt32(json, "oxi_revision", status.inputs_revision);
+    jsonAddBool(json, "oxi_per_channel", status.per_channel_sources);
     jsonAddString(json, "spo2_source", status.origin[OxiMeasurement::OxygenIndex]);
     jsonAddString(json, "pulse_source", status.origin[OxiMeasurement::PulseIndex]);
     jsonAddString(json, "pi_source", status.origin[OxiMeasurement::PiIndex]);
@@ -3356,6 +3357,7 @@ static uint16_t statusChanges(const DeviceStatus::Storage &a,
 static uint16_t statusChanges(const DeviceStatus::Oximetry &a,
                              const DeviceStatus::Oximetry &b) {
     if (a.ble_revision != b.ble_revision || a.oxi != b.oxi || a.feeding != b.feeding ||
+        a.per_channel_sources != b.per_channel_sources ||
         strcmp(a.oxi_source, b.oxi_source) || strcmp(a.oxi_name, b.oxi_name) ||
         a.inputs_revision != b.inputs_revision || a.reading.motion != b.reading.motion ||
         memcmp(a.origin, b.origin, sizeof(a.origin)) || memcmp(a.ble_links, b.ble_links, sizeof(a.ble_links)) ||

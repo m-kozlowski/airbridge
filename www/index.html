@@ -1654,13 +1654,10 @@ function updateBleFromPush(d) {
     tile.hidden = d.motion < 0;
     document.getElementById('dashMotion').textContent = tile.hidden ? '' : d.motion;
   }
-  if (dashboard && d.spo2_source !== undefined) {
-    const labels = document.querySelectorAll('[data-origin]');
-    const origins = new Set(Array.from(labels, el => d[el.dataset.origin]).filter(Boolean));
-    const separate = origins.size > 1 || (!d.oxi_addr && origins.size);
-    document.getElementById('dashOxiSource').hidden = !!separate;
-    for (const label of labels) {
-      label.textContent = separate ? d[label.dataset.origin] || '' : '';
+  if (dashboard && d.oxi_per_channel !== undefined) {
+    document.getElementById('dashOxiSource').hidden = d.oxi_per_channel;
+    for (const label of document.querySelectorAll('[data-origin]')) {
+      label.textContent = d.oxi_per_channel ? d[label.dataset.origin] || '' : '';
       label.hidden = !label.textContent;
     }
   }

@@ -67,6 +67,7 @@ namespace OxiArbiter {
     struct Output {
         oxi_reading_t reading{};
         bool feeding = false;
+        bool per_channel_sources = false;
         uint32_t sample_ms = 0, inputs_revision = 0;
         char oxi_source[32]{}, oxi_name[32]{};
         char origin[OxiMeasurement::Count][32]{};

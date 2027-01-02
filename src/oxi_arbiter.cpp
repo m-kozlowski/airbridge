@@ -225,6 +225,17 @@ static LiveInput *udp_input_locked(const char *sender, bool create = true) {
 struct Selection {
     const LiveInput *channel[M::Count]{};
 
+    bool labels_collide() const {
+        for (unsigned i = 1; i < M::Count; ++i) {
+            if (!channel[i]) continue;
+            for (unsigned j = 0; j < i; ++j) {
+                if (!channel[j] || channel[j] == channel[i]) continue;
+                if (!strcmp(channel[i]->label(), channel[j]->label())) return true;
+            }
+        }
+        return false;
+    }
+
     oxi_source_t source() const {
         const auto *oxygen = channel[M::OxygenIndex];
         const auto *pulse = channel[M::PulseIndex];
@@ -833,11 +844,13 @@ static size_t snapshot_locked(Output &out, Input *inputs, size_t capacity) {
     out.feeding = feeding;
     const auto selected = priorities.custom ? choose(now) : Selection{};
     out.reading = priorities.custom ? selected.result(now) : reading;
-    const auto *pair = selected.channel[M::OxygenIndex];
+    const auto *pair = selected.channel[M::OxygenIndex] == selected.channel[M::PulseIndex]
+        ? selected.channel[M::OxygenIndex] : nullptr;
+    const bool use_ids = selected.labels_collide();
     if (!priorities.custom) {
         strlcpy(out.oxi_source, source_id, sizeof(out.oxi_source));
         strlcpy(out.oxi_name, source_name, sizeof(out.oxi_name));
-    } else if (pair && pair == selected.channel[M::PulseIndex]) {
+    } else if (pair) {
         strlcpy(out.oxi_source, pair->address(), sizeof(out.oxi_source));
         strlcpy(out.oxi_name, pair->name(), sizeof(out.oxi_name));
     }
@@ -856,7 +869,8 @@ static size_t snapshot_locked(Output &out, Input *inputs, size_t capacity) {
         for (unsigned i = 0; i < M::Count; ++i) {
             if (!(mask & (1u << i))) continue;
             if (!out.reading.valid && ((1u << i) & M::Vitals)) continue;
-            strlcpy(out.origin[i], input.label(), sizeof(out.origin[i]));
+            if (priorities.custom && &input != pair) out.per_channel_sources = true;
+            strlcpy(out.origin[i], use_ids ? input.info.id : input.label(), sizeof(out.origin[i]));
         }
         if (count < capacity) {
             auto &item = inputs[count++];
