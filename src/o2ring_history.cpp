@@ -5,6 +5,7 @@
 #include "crc.h"
 #include "debug_log.h"
 #include "json_util.h"
+#include "oxi_oxyii_session.h"
 #include "oximetry_csv.h"
 #include "sd_storage.h"
 #include "task_coordination.h"
@@ -15,6 +16,36 @@
 #include <ctime>
 
 namespace O2Ring {
+
+bool History::use_large_buffer(bool large) {
+    auto *next = live_rx;
+    if (large) {
+        if (rx != live_rx) return true;
+        // A live reply can arrive while the SD worker still owns the block.
+        next = static_cast<uint8_t *>(aircannect::Memory::alloc_large(Capacity + Import::Block, false));
+        if (!next) {
+            // Continue live polling without retrying the allocation every turn.
+            live_only = true;
+            downloads(false);
+            release_download();
+            return false;
+        }
+    } else {
+        if (rx == live_rx) return true;
+        io.block = nullptr;
+    }
+
+    // Replace the target between requests. A timed-out OxyII identity
+    // request can still be listening for a late notification.
+    portENTER_CRITICAL(&mux);
+    listening = false;
+    used = want = 0;
+    auto *previous = rx;
+    rx = next;
+    portEXIT_CRITICAL(&mux);
+    if (previous != live_rx) aircannect::Memory::free(previous);
+    return true;
+}
 
 void History::listen(uint8_t cmd, uint8_t seq) {
     portENTER_CRITICAL(&mux);
@@ -28,6 +59,10 @@ void History::listen(uint8_t cmd, uint8_t seq) {
 
 bool History::send_command(const Send &send, Command cmd, uint32_t now,
                            const uint8_t *data, size_t n) {
+    if (cmd == Info && !use_large_buffer(true)) {
+        clock_step = Clock::Done;
+        return true;
+    }
     listen();
     pending = cmd;
     sent = now;
@@ -118,6 +153,9 @@ bool History::storage_ready() {
     if (storing()) return false;
     // A live reply or disabling downloads may have abandoned this file.
     if (io.step != Step::Idle && history.step != io.step) io.result = Result::Idle;
+    if (!remote_open && modern.step == SStep::Idle &&
+        (history.step == Step::Idle || history.step == Step::Settle || history.step == Step::Recheck))
+        use_large_buffer(false);
     return true;
 }
 
@@ -246,7 +284,7 @@ bool History::reply(Command cmd, uint32_t now, const Sample &sample) {
         sample(reading);
         if (!probed) {
             probed = true;
-            clock_step = charging || rx == live_rx ? Clock::Done : Clock::NeedInfo;
+            clock_step = charging ? Clock::Done : Clock::NeedInfo;
         }
         break;
     }
@@ -276,17 +314,18 @@ bool History::reply(Command cmd, uint32_t now, const Sample &sample) {
     return true;
 }
 
-History::History(const char *address, bool byte_addressed) : peer(address), source(address) {
+History::History(const char *address, bool oxyii)
+    : peer(address), source(address),
+      live_rx(oxyii ? static_cast<uint8_t *>(aircannect::Memory::alloc_large(OxyiiSession::LiveFrameBytes))
+                    : viatom_rx) {
     source.erase(std::remove(source.begin(), source.end(), ':'), source.end());
-    // Keep an uncommitted SD block separate from incoming live replies.
-    rx = static_cast<uint8_t *>(aircannect::Memory::alloc_large(Capacity + Import::Block, false));
-    if (!rx) rx = live_rx;
-    history.byte_addressed = byte_addressed;
+    history.byte_addressed = oxyii;
 }
 
 History::~History() {
     release_download();
     if (rx != live_rx) aircannect::Memory::free(rx);
+    if (live_rx != viatom_rx) aircannect::Memory::free(live_rx);
 }
 
 // Only the BLE owner starts transfers. A failed subscription may also
@@ -316,7 +355,7 @@ bool History::download_turn(uint32_t now) {
 }
 
 void History::downloads(bool enabled) {
-    enabled &= rx != live_rx;
+    enabled &= !live_only;
     if (history.enabled == enabled) return;
     history.enabled = enabled;
     history.stop();
@@ -359,13 +398,12 @@ void History::contact(bool worn, bool on_charger, uint32_t now) {
 
 bool History::next(uint32_t now, Oxyii::Request &r) {
     r = {};
-    if (rx == live_rx) return true;
+    if (live_only || !storage_ready()) return true;
     if (modern.need_identity) {
         modern.need_identity = false;
-        r.cmd = Oxyii::Identity;
+        if (use_large_buffer(true)) r.cmd = Oxyii::Identity;
         return true;
     }
-    if (!storage_ready()) return true;
     if (!io.observation.empty()) {
         const auto result = storage(now);
         if (result == Result::Done && modern.removed && WiFiSetup::time_synced()) r.cmd = Oxyii::SetTime;
@@ -395,6 +433,7 @@ bool History::next(uint32_t now, Oxyii::Request &r) {
     } else {
         const auto work = history.next(now);
         if (work == O2Ring::Info || (modern.need_clock && !history.enabled)) {
+            if (!use_large_buffer(true)) return true;
             modern.step = SStep::CloseForList;
             r.cmd = modern.need_clock ? Oxyii::Identity : Oxyii::Close;
             modern.need_clock = false;
@@ -490,7 +529,8 @@ bool History::notify(const uint8_t *data, size_t n) {
     portENTER_CRITICAL(&mux);
     const bool accepting = listening;
     if (listening) {
-        const size_t cap = rx == live_rx ? sizeof(live_rx) : Capacity;
+        const auto live_bytes = live_rx == viatom_rx ? sizeof(viatom_rx) : OxyiiSession::LiveFrameBytes;
+        const size_t cap = rx == live_rx ? live_bytes : Capacity;
         if (n > cap - used)
             bad_frame = true;
         else {

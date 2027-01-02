@@ -1,8 +1,12 @@
 #pragma once
 #include <mbedtls/aes.h>
+#include <cstddef>
 #include <cstdint>
 
 namespace OxyiiSession {
+// A live reply can include the PPG waveform after the vital signs.
+inline constexpr size_t LiveFrameBytes = 640;
+
 inline constexpr uint8_t Mask[16] = {
     0xC2, 0xA7, 0xCF, 0x50, 0xDA, 0xFE, 0xD8, 0x85,
     0xA8, 0xF8, 0xF7, 0xEA, 0xC4, 0x43, 0x35, 0xF3,

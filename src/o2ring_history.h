@@ -23,10 +23,11 @@ public:
     using Send = std::function<bool(Command, uint16_t, const uint8_t *, size_t)>;
     using Sample = std::function<void(const OxiBleMeasurement::ViatomReading &)>;
 
-    explicit History(const char *address, bool byte_addressed = false);
+    explicit History(const char *address, bool oxyii = false);
     ~History();
     History(const History &) = delete;
     History &operator=(const History &) = delete;
+    bool has_live_buffer() const { return live_rx != nullptr; }
 
     // The live CSV worker runs one posted SD operation. Closing a link
     // must keep its buffers until the worker has returned them.
@@ -72,6 +73,7 @@ private:
     // Envelope plus a padded 255-entry OxyII list.
     static constexpr size_t Capacity = 8 + 16 * (UINT8_MAX + 1);
 
+    bool use_large_buffer(bool large);
     void listen(uint8_t cmd = 0, uint8_t seq = 0);
     bool download_turn(uint32_t now);
     void release_download();
@@ -87,13 +89,14 @@ private:
 
     Import history;
     std::string peer, serial, source;
-    bool remote_open = false, waiting_turn = false;
+    bool remote_open = false, waiting_turn = false, live_only = false;
     static std::atomic<Storage *> posted;
     Storage io;
 
     portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-    uint8_t live_rx[64];
-    uint8_t *rx;
+    uint8_t viatom_rx[64];
+    uint8_t *const live_rx;
+    uint8_t *rx = live_rx;
     size_t used = 0, want = 0;
     bool listening = false, bad_frame = false;
     uint8_t expected_opcode = 0, expected_seq = 0;

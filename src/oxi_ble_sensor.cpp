@@ -132,7 +132,7 @@ private:
 
 bool Sensor::allocate_input() {
 #if AB_STORAGE_HAS_SDCARD
-    if (history) return true;
+    if (history) return history->has_live_buffer();
 #endif
     // Include a header for each full notification at the default MTU.
     const auto payload = stream_capacity ? stream_capacity : 8 * PacketBytes;
@@ -585,13 +585,12 @@ bool Viatom::poll(uint32_t now) {
 #define OXYII_NO_PENDING_CMD         0xFE
 #define OXYII_RESPONSE_TIMEOUT_MS    1500
 #define OXYII_FILE_TIMEOUT_MS        6000
-#define OXYII_RX_BUF_LEN             640
 #define OXYII_TX_BUF_LEN             40
 
 class Oxyii final : public Sensor {
 public:
     Oxyii(NimBLEClient *client, NimBLERemoteCharacteristic *output) : Sensor(client, output) {
-        stream_capacity = OXYII_RX_BUF_LEN;
+        stream_capacity = OxyiiSession::LiveFrameBytes;
     }
     Transfer write_state() const override { return transfer; }
     ~Oxyii() override { aircannect::Memory::free(rx_buf); }
@@ -632,7 +631,7 @@ bool Oxyii::start() {
 #if AB_STORAGE_HAS_SDCARD
     if (history) return true;
 #endif
-    rx_buf = static_cast<uint8_t *>(aircannect::Memory::alloc_large(OXYII_RX_BUF_LEN));
+    rx_buf = static_cast<uint8_t *>(aircannect::Memory::alloc_large(OxyiiSession::LiveFrameBytes));
     return rx_buf != nullptr;
 }
 
@@ -642,7 +641,7 @@ void Oxyii::decode(uint8_t *data, size_t len) {
         rx_buf[rx_len++] = data[i];
         if (rx_len == 7) {
             rx_want = 8U + rx_buf[5] + (size_t(rx_buf[6]) << 8);
-            if (rx_want > OXYII_RX_BUF_LEN) reset_rx();
+            if (rx_want > OxyiiSession::LiveFrameBytes) reset_rx();
         }
         if (rx_len && rx_len == rx_want) {
             process_frame(rx_buf, rx_want);
