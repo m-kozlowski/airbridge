@@ -46,7 +46,7 @@ static oxi_reading_t reading = { -1, -1, false, 0 };
 static bool feeding = false, manual_stop = false, connection_notice = false;
 static OxiPriorities priorities;
 static OxiSettings runtime;
-static uint32_t last_activity, motion_time, inputs_revision;
+static uint32_t last_pair_ms, motion_time, inputs_revision;
 static char legacy_ip[16]{};
 static oxi_source_t src_active = OXI_SRC_NONE;
 static uint32_t oxygen_time = 0, pulse_time = 0, pi_time = 0;
@@ -89,7 +89,7 @@ struct LiveInput {
         last_seen = now;
         if (channels) info.channels = channels;
         auto &value = info.sample;
-        const auto withdrawn = info.channels.known & ~info.channels.supported;
+        const auto withdrawn = info.channels.unsupported();
         for (unsigned i = 0; i < M::Count; ++i) {
             const unsigned bit = 1u << i;
             if (withdrawn & bit) value.clear(i);
@@ -480,7 +480,7 @@ void OxiArbiter::init() {
     runtime = initial.settings;
     priorities = std::move(initial.priorities);
     src_active = OXI_SRC_NONE;
-    inputs_revision = last_activity = motion_time = oxygen_time = pulse_time = pi_time = 0;
+    inputs_revision = last_pair_ms = motion_time = oxygen_time = pulse_time = pi_time = 0;
     source_owner = OXI_SRC_NONE;
     source_id[0] = '\0';
     source_name[0] = '\0';
@@ -529,7 +529,7 @@ static void select_custom(uint32_t now) {
     if (changed) pair_changed(now);
 
     if (next.valid) {
-        if (src_active == OXI_SRC_NONE) last_activity = now;
+        last_pair_ms = next.timestamp_ms;
         activate(selected.source());
     } else if (src_active != OXI_SRC_NONE) {
         // Keep the no-finger path available during a brief dropout.
@@ -538,7 +538,7 @@ static void select_custom(uint32_t now) {
 }
 
 static void select_auto(oxi_source_t src, const OxiMeasurement &sample, const char *id,
-                        const LiveInput *input, uint32_t now) {
+                        const LiveInput *input, OxiCapabilities channels, uint32_t now) {
     if (src_active != OXI_SRC_NONE &&
         (src_active != src || (id && strcmp(source_id, id)))) return;
 
@@ -573,7 +573,14 @@ static void select_auto(oxi_source_t src, const OxiMeasurement &sample, const ch
         reading.pulse_bpm = sample.pulse;
         pulse_time = now;
     }
-    if (sample.updated & M::Vitals) {
+    // Capability-only announcements can withdraw a cached value but
+    // cannot move either timestamp or revive a withdrawn measurement.
+    const auto withdrawn = channels.unsupported();
+    if (withdrawn & M::Oxygen) reading.spo2 = -1;
+    if (withdrawn & M::Pulse) reading.pulse_bpm = -1;
+    if (withdrawn & M::Pi) reading.pi_percent = -1;
+    if (withdrawn & M::Motion) reading.motion = -1;
+    if ((sample.updated & M::Vitals) || (reading.valid && (withdrawn & M::Vitals))) {
         reading.timestamp_ms = (now - oxygen_time > now - pulse_time) ? oxygen_time : pulse_time;
         reading.valid = reading.spo2 >= 0 && reading.pulse_bpm >= 0;
         pair_changed(now);
@@ -600,14 +607,10 @@ static std::unique_ptr<LiveInput> *ble_link(const char *id) {
 static void apply_sample(oxi_source_t src, LiveInput *input, const M &sample, const char *id,
                          OxiCapabilities channels, uint32_t tick) {
     capture_sad(tick);
-    if (input && (src != OXI_SRC_UDP || accept_legacy(*input, id, sample, tick))) {
+    if (input && (src != OXI_SRC_UDP || accept_legacy(*input, id, sample, tick)))
         input->observe(sample, channels, tick);
-        if (input->rule && ((input->rule->rank[M::OxygenIndex] && (sample.updated & M::Oxygen)) ||
-                            (input->rule->rank[M::PulseIndex] && (sample.updated & M::Pulse))))
-            last_activity = tick;
-    }
     if (priorities.custom) select_custom(tick);
-    else if (sample.updated) select_auto(src, sample, id, input, tick);
+    else select_auto(src, sample, id, input, channels, tick);
 }
 
 // The UDP receiver creates entries before deferring. Never drop the lock
@@ -935,7 +938,7 @@ void OxiArbiter::poll() {
         if (now - pi_time >= PI_FRESH_MS) reading.pi_percent = -1;
         if (now - motion_time > FreshMs) reading.motion = -1;
     }
-    const auto activity = priorities.custom ? last_activity : reading.timestamp_ms;
+    const auto activity = priorities.custom ? last_pair_ms : reading.timestamp_ms;
     if (src_active != OXI_SRC_NONE && now - activity > SOURCE_TIMEOUT_MS) {
         timed_out_source = src_active;
         ++inputs_revision;

@@ -48,6 +48,7 @@ struct OxiCapabilities {
     constexpr OxiCapabilities(uint8_t channels, uint8_t mask = OxiMeasurement::All)
         : supported(channels), known(mask) {}
     explicit operator bool() const { return supported != 0; }
+    constexpr uint8_t unsupported() const { return known & ~supported; }
 
     uint16_t packed() const { return uint16_t(known) << 8 | supported; }
     static OxiCapabilities unpack(uint16_t value) {
