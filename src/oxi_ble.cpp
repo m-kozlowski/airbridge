@@ -132,6 +132,7 @@ static SemaphoreHandle_t lifecycle_mutex = nullptr;
 
 #define USER_CONNECT_RETRIES  3
 #define USER_RETRY_DELAY_MS   2000
+static constexpr uint32_t AutoConnectTimeoutMs = 5000;
 static constexpr uint32_t SetupTimeoutMs = 30000;
 static std::atomic<int> scan_end_reason{0};
 
@@ -563,8 +564,11 @@ struct BleLink final : NimBLEClientCallbacks {
     OxiCapabilities channels;
     const char *failure = nullptr;
 
-    bool busy() const {
-        return phase == Phase::Connecting || phase == Phase::Setup || phase == Phase::Closing;
+    bool owns_gap() const {
+        // Only initiation and its cancellation exclude scans or another
+        // initiation. GATT setup and teardown belong to individual clients.
+        return phase == Phase::Connecting ||
+               (phase == Phase::Closing && client && !connected && closed < 0);
     }
 
     bool due(uint32_t now) const {
@@ -588,15 +592,6 @@ struct BleLink final : NimBLEClientCallbacks {
         if (mode == CONN_AUTO) {
             address_type = observed.addr_type;
             if (*observed.name) strlcpy(name, observed.name, sizeof(name));
-        } else if (scan_mutex && xSemaphoreTake(scan_mutex, 0) == pdTRUE) {
-            for (int i = 0; i < scan_result_count; ++i) {
-                const auto &result = scan_results[i];
-                if (strcasecmp(result.addr, address)) continue;
-                address_type = result.addr_type;
-                if (result.name.length()) strlcpy(name, result.name.c_str(), sizeof(name));
-                break;
-            }
-            xSemaphoreGive(scan_mutex);
         }
         attempts = 0;
         bond_retried = false;
@@ -616,6 +611,20 @@ struct BleLink final : NimBLEClientCallbacks {
     }
 
     void start() {
+        // A reader may still be copying the scan. Retry next turn without
+        // spending an attempt on a guessed address type or service name.
+        if (mode == CONN_USER && !attempts && scan_mutex) {
+            if (xSemaphoreTake(scan_mutex, 0) != pdTRUE) return;
+            for (int i = 0; i < scan_result_count; ++i) {
+                const auto &result = scan_results[i];
+                if (strcasecmp(result.addr, address)) continue;
+                address_type = result.addr_type;
+                if (result.name.length()) strlcpy(name, result.name.c_str(), sizeof(name));
+                break;
+            }
+            xSemaphoreGive(scan_mutex);
+        }
+
         ++attempts;
         started = millis();
         phase = Phase::Connecting;
@@ -631,6 +640,7 @@ struct BleLink final : NimBLEClientCallbacks {
         client->setClientCallbacks(this, false);
         client->setConnectionParams(12, 12, 0, 400);
         client->setConnectRetries(0); // Keep retry and cancellation in the owner.
+        if (mode == CONN_AUTO) client->setConnectTimeout(AutoConnectTimeoutMs);
         Log::logf(CAT_OXI, LOG_DEBUG, "Connecting addr=%s type=%u mode=%s attempt=%u\n",
                   address, address_type, mode == CONN_USER ? "user" : "auto", attempts);
         NimBLEAddress peer(std::string(address), address_type);
@@ -1018,7 +1028,7 @@ static void service_ble(bool enabled, bool disable) {
     }
     if (count) OxiBle::Subscription::drain(active, count);
 
-    bool busy = false, streaming = false, room = false;
+    bool gap_busy = false, streaming = false, room = false;
     BleLink *next = nullptr;
     for (size_t i = 0; i < OxiId::BleLinks; ++i) {
         auto &link = links[i];
@@ -1027,10 +1037,11 @@ static void service_ble(bool enabled, bool disable) {
             link.prepare(request, automatic);
 
         link.step(i, request, suspended, disable);
-        busy |= link.busy();
+        gap_busy |= link.owns_gap();
         streaming |= link.phase == BleLink::Phase::Streaming;
         room |= link.phase == BleLink::Phase::Free;
-        if (!next && link.due(millis())) next = &link;
+        if (link.due(millis()) && (!next || int32_t(link.retry_at - next->retry_at) < 0))
+            next = &link;
     }
     remove_disconnected();
     if (suspended || disable) {
@@ -1038,16 +1049,16 @@ static void service_ble(bool enabled, bool disable) {
         return;
     }
 
-    if (!busy && next) {
+    if (!gap_busy && next) {
         discovery.stop();
         if (!scanner->isScanning()) next->start();
-        busy = true;
+        gap_busy = true;
     }
-    if (!busy && scan_requested.exchange(false)) {
+    if (!gap_busy && scan_requested.exchange(false)) {
         discovery.stop();
         discovery.start(true);
     }
-    discovery.observe(!busy && room && auto_allowed);
+    discovery.observe(!gap_busy && room && auto_allowed);
     auto current = enabled ? OXI_DISCONNECTED : OXI_DISABLED;
     if (observing) current = OXI_OBSERVING;
     if (streaming) current = OXI_STREAMING;
