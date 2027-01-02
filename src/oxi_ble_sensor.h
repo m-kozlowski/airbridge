@@ -1,7 +1,7 @@
 #pragma once
 
 #include "oxi_ble_policy.h"
-#include "oxi_measurement.h"
+#include "oxi_arbiter.h"
 #include <NimBLEDevice.h>
 #include <memory>
 
@@ -19,7 +19,14 @@ public:
     ~Subscription();
 
     OxiCapabilities subscribe(NimBLEClient *client, const char *name);
+    void detach();
     void reset();
+    // Decode the bounded batch in callback order before servicing any
+    // protocol deadlines. Only the owner calls these once setup has exited.
+    static void drain(Subscription **active, size_t count);
+    void downloads(bool enabled);
+    bool advance();
+    const OxiArbiter::Pending *pending() const { return &arrivals; }
     bool probing() const;
     bool poll(bool downloads);
     OxiBlePolicy::Disconnect check(uint32_t now, bool &charging);
@@ -31,7 +38,8 @@ private:
     bool listen(NimBLERemoteCharacteristic *input, Sensor *decoder, Recording protocol = Recording::None);
     void notify(NimBLERemoteCharacteristic *input, const uint8_t *data, size_t size);
 
-    portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+    OxiArbiter::Pending arrivals;
+    bool failed = false;
     NimBLERemoteCharacteristic *channel = nullptr;
     std::unique_ptr<Sensor> sensor;
 };

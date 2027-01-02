@@ -60,6 +60,11 @@ bool advertises_sensor(const NimBLEAdvertisedDevice *device) {
            device->isAdvertisingService(OXYII_SERVICE_UUID);
 }
 
+// One NimBLE host delivers both subscriptions. Use the same short lock
+// for handoff, including two notifications received in the same millis().
+static portMUX_TYPE rx_mux = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t arrival_order = 0;
+
 class Sensor {
 public:
     explicit Sensor(NimBLEClient *client, NimBLERemoteCharacteristic *output = nullptr)
@@ -75,8 +80,7 @@ public:
 
     virtual bool start() { return true; }
     virtual bool poll(uint32_t now) { return true; }
-    void receive(const uint8_t *data, size_t size);
-    void drain(portMUX_TYPE &mux);
+    virtual bool receive_reply() { return true; }
 
     OxiBlePolicy::Samples samples;
     bool probing = false, charging_requested = false;
@@ -87,6 +91,7 @@ public:
 protected:
     virtual void decode(uint8_t *data, size_t size) = 0;
     virtual void gap() {}
+    uint32_t received() const { return arrival ? *arrival : millis(); }
     void feed_ble_sample(const OxiMeasurement &sample, bool record = true, uint16_t poll_ms = 0);
 
     NimBLEClient *pClient;
@@ -101,66 +106,164 @@ protected:
 private:
     friend class Subscription;
     bool allocate_input();
+    struct Header {
+        uint32_t time, order;
+        uint16_t size;
+    };
+    void receive(const uint8_t *data, size_t size, uint32_t time);
+    void consume(uint8_t *out, size_t size);
+    void load(void *out, size_t offset, size_t size) const;
+    void store(size_t offset, const void *in, size_t size);
+    void discard(size_t size);
+    Header front() const;
+
+    std::optional<uint32_t> arrival;
     uint8_t *bytes = nullptr;
-    size_t capacity = 0, used = 0;
-    bool overflow = false;
+    size_t capacity = 0, head = 0, used = 0;
+    uint32_t lost = 0;
+    Header reply{};
 };
 
 bool Sensor::allocate_input() {
 #if AB_STORAGE_HAS_SDCARD
     if (history) return true;
 #endif
-    capacity = stream_capacity ? stream_capacity : 4 * (PacketBytes + 1);
+    // Include a header for each full notification at the default MTU.
+    const auto payload = stream_capacity ? stream_capacity : 8 * PacketBytes;
+    capacity = payload + (payload + PacketBytes - 1) / PacketBytes * sizeof(Header);
     bytes = static_cast<uint8_t *>(aircannect::Memory::alloc_large(capacity));
     return bytes != nullptr;
 }
 
-void Sensor::receive(const uint8_t *data, size_t size) {
+void Sensor::load(void *out, size_t offset, size_t size) const {
+    const auto at = (head + offset) % capacity;
+    const auto first = std::min(capacity - at, size);
+    memcpy(out, bytes + at, first);
+    if (size > first) memcpy(static_cast<uint8_t *>(out) + first, bytes, size - first);
+}
+
+void Sensor::store(size_t offset, const void *in, size_t size) {
+    const auto at = (head + offset) % capacity;
+    const auto first = std::min(capacity - at, size);
+    memcpy(bytes + at, in, first);
+    if (size > first) memcpy(bytes, static_cast<const uint8_t *>(in) + first, size - first);
+}
+
+void Sensor::discard(size_t size) {
+    head = (head + size) % capacity;
+    used -= size;
+}
+
+Sensor::Header Sensor::front() const {
+    if (!bytes) return reply;
+    Header header;
+    load(&header, 0, sizeof(header));
+    return header;
+}
+
+void Sensor::consume(uint8_t *out, size_t size) {
+    if (!bytes) {
+        used = 0; // History owns the completed frame.
+        return;
+    }
+    auto header = front();
+    if (size) load(out, sizeof(header), size);
+    if (size < header.size) {
+        // Keep the remaining fragment at the head with its original time.
+        discard(size);
+        header.size -= size;
+        store(0, &header, sizeof(header));
+    } else discard(sizeof(header) + size);
+}
+
+void Sensor::receive(const uint8_t *data, size_t size, uint32_t time) {
     if (!size) return;
 #if AB_STORAGE_HAS_SDCARD
     if (history) {
-        history->notify(data, size);
+        if (history->notify(data, size)) {
+            reply = {time, ++arrival_order, 0};
+            used = sizeof(Header);
+        }
         return;
     }
 #endif
-    const bool packet = !stream_capacity;
-    if (packet) size = std::min(size, PacketBytes);
-    if (size + packet > capacity - used) {
+    if (!stream_capacity) size = std::min(size, PacketBytes);
+    // A stream needs a fresh frame after a gap. Preserve a marker even
+    // when an entire oversized notification had to be discarded.
+    if (size > capacity - sizeof(Header)) {
         used = 0;
-        overflow = true;
+        ++lost;
+        size = 0;
     }
-    if (size > capacity) return;
-    if (packet) bytes[used++] = size;
-    memcpy(bytes + used, data, size);
+    const Header header{time, ++arrival_order, uint16_t(size)};
+    if (stream_capacity && sizeof(header) + size > capacity - used) {
+        ++lost;
+        used = 0;
+    }
+    while (sizeof(header) + size > capacity - used) {
+        discard(sizeof(header) + front().size);
+        ++lost;
+    }
+    store(used, &header, sizeof(header));
+    used += sizeof(header);
+    if (size) store(used, data, size);
     used += size;
 }
 
-void Sensor::drain(portMUX_TYPE &mux) {
-    uint8_t chunk[128];
-    for (size_t budget = capacity; budget;) {
-        portENTER_CRITICAL(&mux);
-        const bool lost = std::exchange(overflow, false);
-        const size_t header = used && !stream_capacity;
-        const size_t count = header ? bytes[0] : std::min(used, sizeof(chunk));
-        if (count) {
-            memcpy(chunk, bytes + header, count);
-            used -= header + count;
-            if (used) memmove(bytes, bytes + header + count, used);
+void Subscription::drain(Subscription **active, size_t count) {
+    portENTER_CRITICAL(&rx_mux);
+    const auto cutoff = arrival_order;
+    portEXIT_CRITICAL(&rx_mux);
+
+    for (;;) {
+        Subscription *next = nullptr;
+        Sensor::Header first{};
+        uint8_t chunk[128];
+        portENTER_CRITICAL(&rx_mux);
+        for (size_t i = 0; i < count; ++i) {
+            auto *sub = active[i];
+            if (!sub->sensor || !sub->sensor->used) continue;
+            const auto candidate = sub->sensor->front();
+            if (int32_t(candidate.order - cutoff) > 0) continue;
+            if (!next || int32_t(candidate.order - first.order) < 0) {
+                next = sub;
+                first = candidate;
+            }
         }
-        portEXIT_CRITICAL(&mux);
-        if (lost) gap();
-        if (!count) return;
-        decode(chunk, count);
-        budget -= std::min(budget, header + count);
+        if (!next) {
+            portEXIT_CRITICAL(&rx_mux);
+            return;
+        }
+        auto &decoder = *next->sensor;
+        const auto size = std::min<size_t>(first.size, sizeof(chunk));
+        const auto lost = std::exchange(decoder.lost, 0u);
+        decoder.consume(chunk, size);
+        portEXIT_CRITICAL(&rx_mux);
+
+        if (lost) {
+            decoder.gap();
+            Log::logf(CAT_OXI, LOG_WARN, "BLE receive overflow addr=%s count=%lu\n",
+                      decoder.address, (unsigned long)lost);
+        }
+        decoder.arrival = first.time;
+        if (size) decoder.decode(chunk, size);
+        else if (!decoder.bytes && !decoder.receive_reply()) next->failed = true;
+        decoder.arrival.reset();
+
+        portENTER_CRITICAL(&rx_mux);
+        if (decoder.used) next->arrivals.mark(decoder.front().time);
+        else next->arrivals.clear();
+        portEXIT_CRITICAL(&rx_mux);
     }
 }
 
 void Sensor::feed_ble_sample(const OxiMeasurement &sample, bool record, uint16_t poll_ms) {
-    samples.received(sample.has_oxygen() || sample.has_pulse(), millis());
+    const auto tick = received();
+    samples.received(sample.has_oxygen() || sample.has_pulse(), tick);
+    OxiArbiter::feed(OXI_SRC_BLE, sample, address, {}, tick);
 #if AB_STORAGE_HAS_SDCARD
-    if (record) OxiLive::observe_ble(address, sample, poll_ms);
+    if (record) OxiLive::observe_ble(address, sample, poll_ms, tick);
 #endif
-    OxiArbiter::feed(OXI_SRC_BLE, sample, address);
 }
 
 class Standard final : public Sensor {
@@ -361,6 +464,7 @@ public:
     }
     void decode(uint8_t *data, size_t len) override;
     bool poll(uint32_t now) override;
+    bool receive_reply() override;
     void feed_reading(const OxiBleMeasurement::ViatomReading &r);
 
 private:
@@ -383,7 +487,7 @@ void Viatom::decode(uint8_t *data, size_t len) {
     // Read replies contain at least 12 payload bytes. A SetTIME ACK does not.
     if (len >= 19 && data[0] == 0x55 && data[1] == 0 && data[2] == 0xFF &&
         (data[5] | ((uint16_t)data[6] << 8)) >= 12) {
-        const auto reading = live.read(data + 7, millis());
+        const auto reading = live.read(data + 7, received());
         if (reading.charging) {
             charging_requested = true;
             return;
@@ -437,16 +541,24 @@ void Viatom::set_datetime() {
     }
 }
 
+bool Viatom::receive_reply() {
+#if AB_STORAGE_HAS_SDCARD
+    return history->receive(received(), [this](const OxiBleMeasurement::ViatomReading &reading) {
+        if (reading.charging) charging_requested = true;
+        else probing = false;
+        feed_reading(reading);
+    });
+#else
+    return true;
+#endif
+}
+
 bool Viatom::poll(uint32_t now) {
     if (!write) return true;
 #if AB_STORAGE_HAS_SDCARD
     if (history) {
-        return history->poll(now, [this](O2Ring::Command cmd, uint16_t block, const uint8_t *p, size_t n) {
+        return history->advance(now, [this](O2Ring::Command cmd, uint16_t block, const uint8_t *p, size_t n) {
             return send(cmd, block, p, n);
-        }, [this](const OxiBleMeasurement::ViatomReading &reading) {
-            if (reading.charging) charging_requested = true;
-            else probing = false;
-            feed_reading(reading);
         });
     }
 #endif
@@ -480,6 +592,7 @@ public:
     bool start() override;
     void decode(uint8_t *data, size_t len) override;
     bool poll(uint32_t now) override;
+    bool receive_reply() override;
     void gap() override { reset_rx(); }
 
     void process_frame(uint8_t *frame, size_t frame_len);
@@ -605,7 +718,7 @@ void Oxyii::process_frame(uint8_t *frame, size_t frame_len) {
     if (history && O2Ring::Oxyii::file_command(cmd)) {
         const uint32_t sent = pending_ms;
         clear_pending();
-        if (!history->reply(cmd, frame + 7, payload_len, sent, millis())) {
+        if (!history->reply(cmd, frame + 7, payload_len, sent, received())) {
             log_problem(cmd, "invalid file reply");
             failed = true;
         }
@@ -643,13 +756,13 @@ void Oxyii::process_frame(uint8_t *frame, size_t frame_len) {
 #if AB_STORAGE_HAS_SDCARD
     if (payload[5] == 3 && history && history->off_finger_file_open()) contact = false;
 #endif
-    const auto received = millis();
-    const auto reading = OxiBleMeasurement::ring(wear, received, contact, charging, spo2, pulse,
+    const auto tick = received();
+    const auto reading = OxiBleMeasurement::ring(wear, tick, contact, charging, spo2, pulse,
                                            payload[7], payload_len >= 12 ? payload[11] : -1);
     bool record = !charging && payload_len >= 10;
 #if AB_STORAGE_HAS_SDCARD
     if (history) {
-        history->contact(reading.worn, charging, received);
+        history->contact(reading.worn, charging, tick);
         if (charging) charging_requested = true;
         record = record && reading.worn;
     }
@@ -740,19 +853,25 @@ bool Oxyii::sync_datetime(uint32_t now_ms) {
     return send_command(OXYII_CMD_SET_TIME, payload, sizeof(payload), now_ms);
 }
 
+bool Oxyii::receive_reply() {
+#if AB_STORAGE_HAS_SDCARD
+    size_t length;
+    if (auto *frame = history->take_frame(length)) {
+        process_frame(frame, length);
+        if (failed) return false;
+        if (pending_cmd != OXYII_NO_PENDING_CMD)
+            history->expect(pending_cmd, uint8_t(sequence - 1));
+    }
+#endif
+    return true;
+}
+
 bool Oxyii::poll(uint32_t now_ms) {
     if (failed || !pClient->isConnected()) return false;
 
     uint32_t timeout = pending_cmd == OXYII_CMD_AUTH ? 1000 : OXYII_RESPONSE_TIMEOUT_MS;
 #if AB_STORAGE_HAS_SDCARD
     if (history) {
-        size_t length;
-        if (auto *frame = history->take_frame(length)) {
-            process_frame(frame, length);
-            if (failed || !pClient->isConnected()) return false;
-            if (pending_cmd != OXYII_NO_PENDING_CMD)
-                history->expect(pending_cmd, uint8_t(sequence - 1));
-        }
         if (O2Ring::Oxyii::file_command(pending_cmd)) timeout = OXYII_FILE_TIMEOUT_MS;
     }
 #endif
@@ -882,19 +1001,31 @@ static void set_nonin_datetime(NimBLEClient *cl) {
 Subscription::Subscription() = default;
 Subscription::~Subscription() = default;
 
-void Subscription::reset() {
+void Subscription::detach() {
     // A failed CCCD write may still leave a callback on a characteristic.
     // Detach under the same lock as delivery and destroy outside the lock.
-    portENTER_CRITICAL(&mux);
+    portENTER_CRITICAL(&rx_mux);
     channel = nullptr;
-    portEXIT_CRITICAL(&mux);
+    portEXIT_CRITICAL(&rx_mux);
+}
+
+void Subscription::reset() {
+    detach();
+    arrivals.clear();
+    failed = false;
     sensor.reset();
 }
 
 void Subscription::notify(NimBLERemoteCharacteristic *input, const uint8_t *data, size_t size) {
-    portENTER_CRITICAL(&mux);
-    if (channel && channel == input) sensor->receive(data, size);
-    portEXIT_CRITICAL(&mux);
+    portENTER_CRITICAL(&rx_mux);
+    if (channel && channel == input) {
+        const auto time = millis();
+        const bool first = !arrivals.waiting;
+        if (first) arrivals.mark(time);
+        sensor->receive(data, size, time);
+        if (first && !sensor->used) arrivals.clear();
+    }
+    portEXIT_CRITICAL(&rx_mux);
 }
 
 bool Subscription::listen(NimBLERemoteCharacteristic *input, Sensor *decoder, Recording protocol) {
@@ -913,9 +1044,9 @@ bool Subscription::listen(NimBLERemoteCharacteristic *input, Sensor *decoder, Re
         reset();
         return false;
     }
-    portENTER_CRITICAL(&mux);
+    portENTER_CRITICAL(&rx_mux);
     channel = input;
-    portEXIT_CRITICAL(&mux);
+    portEXIT_CRITICAL(&rx_mux);
 
     auto notification = [this](NimBLERemoteCharacteristic *from, uint8_t *data, size_t n, bool) {
         notify(from, data, n);
@@ -1003,13 +1134,21 @@ bool Subscription::probing() const {
     return sensor && sensor->probing;
 }
 
-bool Subscription::poll(bool downloads) {
-    if (!sensor) return false;
+void Subscription::downloads(bool enabled) {
 #if AB_STORAGE_HAS_SDCARD
-    if (sensor->history) sensor->history->downloads(downloads);
+    if (sensor && sensor->history) sensor->history->downloads(enabled);
 #endif
-    sensor->drain(mux);
-    return sensor->poll(millis());
+}
+
+bool Subscription::advance() {
+    return sensor && !failed && (arrivals.waiting || sensor->poll(millis()));
+}
+
+bool Subscription::poll(bool enabled) {
+    downloads(enabled);
+    auto *self = this;
+    drain(&self, 1);
+    return advance();
 }
 
 OxiBlePolicy::Disconnect Subscription::check(uint32_t now, bool &charging) {

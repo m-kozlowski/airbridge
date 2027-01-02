@@ -2,6 +2,8 @@
 #include "board.h"
 #include "oxi_measurement.h"
 #include "oxi_source_id.h"
+#include <atomic>
+#include <optional>
 
 typedef enum {
     OXI_SRC_NONE,
@@ -25,6 +27,20 @@ int16_t parse_sfloat(uint16_t raw);
 
 namespace OxiArbiter {
     constexpr uint32_t FreshMs = 2000;
+
+    // The BLE owner keeps this alive through release_source. A notification
+    // stays pending until the worker has published or rejected its sample.
+    struct Pending {
+        std::atomic<uint32_t> first{0};
+        std::atomic<bool> waiting{false};
+
+        void mark(uint32_t tick) {
+            first = tick;
+            waiting = true;
+        }
+        void clear() { waiting = false; }
+    };
+
     struct Sensor {
         OxiId::Id id{};
         OxiCapabilities channels;
@@ -52,10 +68,10 @@ namespace OxiArbiter {
 
     // UDP claims its identity and first pair together.
     void feed(oxi_source_t src, const OxiMeasurement &sample, const char *id = nullptr,
-              OxiCapabilities channels = {});
+              OxiCapabilities channels = {}, std::optional<uint32_t> received = {});
     // BLE publishes the connected peer's address and display name together.
     bool set_source(oxi_source_t source, const char *id, const char *name,
-                    OxiCapabilities channels = {});
+                    OxiCapabilities channels = {}, const Pending *pending = nullptr);
     void release_source(oxi_source_t source, const char *id = nullptr);
 
     void start_feed();
@@ -72,7 +88,7 @@ namespace OxiArbiter {
     void start_sad(uint32_t origin);
     void adjust_sad(int32_t delay_ms);
     void stop_sad();
-    bool sad_sample(uint32_t slot, uint32_t &target_ms, oxi_reading_t &reading);
+    bool sad_sample(uint32_t slot, uint32_t &target_ms, oxi_reading_t &reading, bool *pending = nullptr);
 #endif
     oxi_source_t active_source();
 

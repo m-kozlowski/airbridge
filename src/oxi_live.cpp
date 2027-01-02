@@ -416,7 +416,8 @@ static bool enqueue(Streams<N> &slots, const char *source, const char *address, 
     return xQueueSend(slots[empty]->queue, &s, 0);
 }
 
-static void submit(const OxiMeasurement &sample, const char *address, uint16_t poll_ms, const char *source) {
+static void submit(const OxiMeasurement &sample, const char *address, uint16_t poll_ms, const char *source,
+                   std::optional<uint32_t> received) {
     if (!legacy_udp.queue || !sample.updated || !mounted() || !local_access_allowed()) return;
     Sample s{};
     s.oxygen = sample.has_oxygen() ? sample.oxygen : 255;
@@ -424,7 +425,7 @@ static void submit(const OxiMeasurement &sample, const char *address, uint16_t p
     s.pi = (sample.updated & OxiMeasurement::Pi) ? sample.pi : -1;
     s.motion = (sample.updated & OxiMeasurement::Motion) ? sample.motion : -1;
     s.poll_ms = poll_ms;
-    s.tick = millis();
+    s.tick = received ? *received : millis();
     const auto wall = WiFiSetup::wall_time_at(s.tick);
     s.utc = wall.seconds;
     s.ms = wall.milliseconds;
@@ -437,13 +438,13 @@ static void submit(const OxiMeasurement &sample, const char *address, uint16_t p
     else if (worker) xTaskNotifyGive(worker);
 }
 
-void observe_ble(const char *peer, const OxiMeasurement &sample, uint16_t poll_ms) {
+void observe_ble(const char *peer, const OxiMeasurement &sample, uint16_t poll_ms, std::optional<uint32_t> received) {
     OxiId::Id source;
-    if (OxiId::ble_source(peer, source)) submit(sample, peer, poll_ms, source);
+    if (OxiId::ble_source(peer, source)) submit(sample, peer, poll_ms, source, received);
 }
 
-void observe_udp(const char *source, const OxiMeasurement &sample) {
-    submit(sample, nullptr, 0, strcmp(source, OxiUdp::Legacy) ? source : nullptr);
+void observe_udp(const char *source, const OxiMeasurement &sample, std::optional<uint32_t> received) {
+    submit(sample, nullptr, 0, strcmp(source, OxiUdp::Legacy) ? source : nullptr, received);
 }
 }
 #endif

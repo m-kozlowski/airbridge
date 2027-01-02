@@ -32,8 +32,12 @@ public:
     bool off_finger_timeout(uint32_t now) const;
 
     // Notifications stage one reply. Only the BLE owner advances the protocol.
-    void notify(const uint8_t *data, size_t length);
-    bool poll(uint32_t now, const Send &send, const Sample &sample);
+    bool notify(const uint8_t *data, size_t length);
+    bool receive(uint32_t received, const Sample &sample);
+    bool advance(uint32_t now, const Send &send);
+    bool poll(uint32_t now, const Send &send, const Sample &sample) {
+        return receive(now, sample) && advance(now, send);
+    }
 
     void expect(uint8_t cmd, uint8_t sequence);
     uint8_t *take_frame(size_t &length);

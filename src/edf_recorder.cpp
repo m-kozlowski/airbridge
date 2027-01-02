@@ -3293,7 +3293,9 @@ static void sample_oximetry() {
     for (uint32_t absolute_slot = first_slot; absolute_slot <= last_slot; absolute_slot++) {
         uint32_t target_ms = session_clock.captured_ms + absolute_slot * 1000 + delay;
         oxi_reading_t reading;
-        const bool found = OxiArbiter::sad_sample(absolute_slot, target_ms, reading);
+        bool pending = false;
+        const bool found = OxiArbiter::sad_sample(absolute_slot, target_ms, reading, &pending);
+        if (pending) return;  // Retry this boundary before advancing the minute.
         if (int32_t(target_ms - now) > 0) break;  // A concurrent correction moved the boundary.
         last_oxi_slot = absolute_slot;
         if (!found || !reading.valid ||

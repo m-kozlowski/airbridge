@@ -551,7 +551,7 @@ struct BleLink final : NimBLEClientCallbacks {
     char address[18]{}, name[32]{};
     uint8_t address_type = 1, attempts = 0;
     uint32_t started = 0, retry_at = 0;
-    bool bond_retried = false;
+    bool bond_retried = false, probe = false;
 
     NimBLEClient *client = nullptr;
     OxiBle::Subscription subscription;
@@ -674,6 +674,9 @@ struct BleLink final : NimBLEClientCallbacks {
 
     void close(AfterClose disposition) {
         if (phase == Phase::Streaming) {
+            subscription.detach();
+            auto *last = &subscription;
+            OxiBle::Subscription::drain(&last, 1);
             OxiArbiter::release_source(OXI_SRC_BLE, address);
             subscription.reset();
         }
@@ -716,13 +719,13 @@ struct BleLink final : NimBLEClientCallbacks {
     }
 
     void subscribed() {
-        if (!OxiArbiter::set_source(OXI_SRC_BLE, address, name, channels)) {
+        if (!OxiArbiter::set_source(OXI_SRC_BLE, address, name, channels, subscription.pending())) {
             failure = "live source";
             failed(BLE_HS_ENOMEM);
             return;
         }
         phase = Phase::Streaming;
-        const bool probe = subscription.probing();
+        probe = subscription.probing();
         Log::logf(CAT_OXI, probe ? LOG_DEBUG : LOG_INFO,
                   "%s addr=%s name=\"%s\"\n", probe ? "Sensor probe subscribed" : "Sensor subscribed",
                   address, name);
@@ -731,7 +734,7 @@ struct BleLink final : NimBLEClientCallbacks {
         update_known(true);
     }
 
-    void poll() {
+    void update_downloads() {
         bool download = false;
 #if AB_STORAGE_HAS_SDCARD
         portENTER_CRITICAL(&known_mux);
@@ -739,12 +742,16 @@ struct BleLink final : NimBLEClientCallbacks {
         download = index >= 0 && known_devices[index].recordings;
         portEXIT_CRITICAL(&known_mux);
 #endif
-        const bool probe = subscription.probing();
-        if (!subscription.poll(download)) {
+        subscription.downloads(download);
+    }
+
+    void poll() {
+        if (!subscription.advance()) {
             close(AfterClose::Release);
             return;
         }
         if (probe && !subscription.probing()) {
+            probe = false;
             const bool resumed = known_set_charging(address, false);
             Log::logf(CAT_OXI, LOG_INFO, "Sensor subscribed addr=%s name=\"%s\"%s\n",
                       address, name, resumed ? "; charging ended" : "");
@@ -999,6 +1006,15 @@ static void service_ble(bool enabled, bool disable) {
     const bool auto_allowed = enabled && !disable && !suspended && OxiArbiter::allow_ble_autoconnect();
     ObservedDevice automatic;
     if (auto_allowed && !scan_requested) discovery.candidate(automatic);
+
+    OxiBle::Subscription *active[OxiId::BleLinks];
+    size_t count = 0;
+    for (auto &link : links) {
+        if (link.phase != BleLink::Phase::Streaming) continue;
+        link.update_downloads();
+        active[count++] = &link.subscription;
+    }
+    if (count) OxiBle::Subscription::drain(active, count);
 
     bool busy = false, streaming = false, room = false;
     BleLink *next = nullptr;

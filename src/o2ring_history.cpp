@@ -432,8 +432,9 @@ bool History::reply(uint8_t cmd, uint8_t *p, size_t n, uint32_t sent_ms, uint32_
     return true;
 }
 
-void History::notify(const uint8_t *data, size_t n) {
+bool History::notify(const uint8_t *data, size_t n) {
     portENTER_CRITICAL(&mux);
+    const bool accepting = listening;
     if (listening) {
         const size_t cap = rx == live_rx ? sizeof(live_rx) : Capacity;
         if (n > cap - used)
@@ -457,20 +458,26 @@ void History::notify(const uint8_t *data, size_t n) {
             } else listening = false;
         }
     }
+    const bool ready = accepting && !listening;
     portEXIT_CRITICAL(&mux);
+    return ready;
 }
 
-bool History::poll(uint32_t now, const Send &send, const Sample &sample) {
-    if (!rx) return false;
+bool History::receive(uint32_t received, const Sample &sample) {
     if (pending != None) {
         portENTER_CRITICAL(&mux);
         const bool waiting = listening, bad = bad_frame;
         portEXIT_CRITICAL(&mux);
-        if (waiting) return now - sent < 1500;
+        if (waiting) return true;
         Command cmd = pending;
         pending = None;
-        if (bad || !reply(cmd, now, sample)) return false;
+        if (bad || !reply(cmd, received, sample)) return false;
     }
+    return true;
+}
+
+bool History::advance(uint32_t now, const Send &send) {
+    if (pending != None) return now - sent < 1500;
 
     if (viatom.poll.take(now)) return send_command(send, Live, now);
     if (!probed || !viatom.poll.room_for_history(now)) return true;

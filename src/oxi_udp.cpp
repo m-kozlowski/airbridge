@@ -61,6 +61,7 @@ bool decode(const V2 &packet, OxiUdp::Source &source, OxiMeasurement &sample) {
 }
 
 void receive(const uint8_t *buf, size_t len, const in_addr &remote) {
+    const uint32_t received = millis();
     OxiMeasurement sample;
     if (len == sizeof(V1)) {
         V1 packet;
@@ -80,22 +81,21 @@ void receive(const uint8_t *buf, size_t len, const in_addr &remote) {
         if (oxygen >= 0 && oxygen <= 100) sample.oxygen = oxygen;
         if (pulse >= 0 && pulse <= 500) sample.pulse = pulse;
         const bool invalid = oxygen < 0 || pulse < 0;
-#if AB_STORAGE_HAS_SDCARD
-        if (sample.oxygen >= 0 || sample.pulse >= 0 || invalid)
-            OxiLive::observe_udp(Legacy, sample);
-#endif
         if (invalid) {
             Log::logf(CAT_OXI, LOG_DEBUG, "UDP invalid (raw=%04X,%04X)\n", packet.oxygen, packet.pulse);
         } else if (!sample.pair()) {
             Log::logf(CAT_OXI, LOG_WARN, "UDP out of range (spo2=%d hr=%d)\n", oxygen, pulse);
-            return;
         } else {
             Log::logf(CAT_OXI, LOG_DEBUG, "UDP SpO2=%d HR=%d\n", oxygen, pulse);
         }
 
         char address[INET_ADDRSTRLEN];
-        if (inet_ntop(AF_INET, &remote, address, sizeof(address)))
-            OxiArbiter::feed(OXI_SRC_UDP, sample, address, OxiMeasurement::Vitals);
+        if ((invalid || sample.pair()) && inet_ntop(AF_INET, &remote, address, sizeof(address)))
+            OxiArbiter::feed(OXI_SRC_UDP, sample, address, OxiMeasurement::Vitals, received);
+#if AB_STORAGE_HAS_SDCARD
+        if (sample.oxygen >= 0 || sample.pulse >= 0 || invalid)
+            OxiLive::observe_udp(Legacy, sample, received);
+#endif
         return;
     }
 
@@ -113,10 +113,10 @@ void receive(const uint8_t *buf, size_t len, const in_addr &remote) {
 
     Log::logf(CAT_OXI, LOG_DEBUG, "UDP %s supported=%02X updated=%02X valid=%02X\n",
               source, packet.supported, packet.updated, packet.valid);
+    OxiArbiter::feed(OXI_SRC_UDP, sample, source, packet.supported, received);
 #if AB_STORAGE_HAS_SDCARD
-    if (sample.updated) OxiLive::observe_udp(source, sample);
+    if (sample.updated) OxiLive::observe_udp(source, sample, received);
 #endif
-    OxiArbiter::feed(OXI_SRC_UDP, sample, source, packet.supported);
 }
 
 void udp_task(void *) {
@@ -152,9 +152,8 @@ void udp_task(void *) {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        vTaskDelay(1);  // yield after each packet
-
         receive(buf, len, remote.sin_addr);
+        vTaskDelay(1);  // yield after each packet
     }
 }
 }
