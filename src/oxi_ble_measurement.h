@@ -9,7 +9,8 @@ namespace OxiBleMeasurement {
 inline OxiMeasurement vitals(int oxygen, int pulse, int max_pulse, float pi) {
     OxiMeasurement sample;
     if (oxygen > 0 && oxygen <= 100) sample.oxygen = oxygen;
-    if (pulse > 0 && pulse <= max_pulse) sample.pulse = pulse;
+    // CSV reserves 255 for missing pulse even on sensors with a wider range.
+    if (pulse > 0 && pulse != 255 && pulse <= max_pulse) sample.pulse = pulse;
     sample.pi = pi;
     return sample;
 }
@@ -107,9 +108,8 @@ inline bool heart_rate(const uint8_t *p, size_t n, OxiMeasurement &s) {
     const unsigned bpm = wide ? p[1] | uint16_t(p[2]) << 8 : p[1];
     // HRS 3.1.1.1.2: contact has meaning only if the sensor supports it.
     const bool off_body = (p[0] & 6) == 4;
-    s = {};
+    s = vitals(-1, off_body ? 0 : bpm, 499, -1);
     s.updated = OxiMeasurement::Pulse;
-    if (!off_body && bpm && bpm < 500) s.pulse = bpm;
     return true;
 }
 }
