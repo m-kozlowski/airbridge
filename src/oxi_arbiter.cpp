@@ -636,14 +636,14 @@ static void apply_sample(oxi_source_t src, LiveInput *input, const M &sample, co
     else select_auto(src, sample, id, input, channels, tick);
 }
 
-// The UDP receiver creates entries before deferring. Never drop the lock
-// for allocation when draining on the main or BLE task.
+// Only the receiver can allocate entries. Auto can still use the packet
+// when the input table is full, just as on immediate delivery.
 static void drain_udp(uint32_t until) {
     while (delayed && delayed->count) {
         const auto &packet = delayed->front();
         if (int32_t(packet.time - until) >= 0) break;
-        if (auto *input = udp_input_locked(packet.id, false))
-            apply_sample(OXI_SRC_UDP, input, packet.sample, packet.id, packet.channels, packet.time);
+        auto *input = udp_input_locked(packet.id, false);
+        apply_sample(OXI_SRC_UDP, input, packet.sample, packet.id, packet.channels, packet.time);
         delayed->pop();
     }
 }
@@ -935,10 +935,12 @@ void OxiArbiter::poll() {
     bool feed_stopped = false, auto_feeding = false;
     portENTER_CRITICAL(&reading_mux);
     const uint32_t now = millis();
-    uint32_t until = now + 1;
-    const bool pending = pending_ble(until);
-    drain_udp(until);
-    capture_sad(pending ? until : now);
+    // A queued update may have renewed the pair before its deadline.
+    // Advance SAD and the source timeout only up to the first pending sample.
+    uint32_t ready = now;
+    const bool pending = pending_ble(ready);
+    drain_udp(pending ? ready : now + 1);
+    capture_sad(ready);
     if (saved) {
         if (runtime.auto_start != next.settings.auto_start || next.rebind) ++inputs_revision;
         runtime = next.settings;
@@ -965,7 +967,7 @@ void OxiArbiter::poll() {
         if (now - motion_time > FreshMs) reading.motion = -1;
     }
     const auto activity = priorities.custom ? last_pair_ms : reading.timestamp_ms;
-    if (src_active != OXI_SRC_NONE && now - activity > SOURCE_TIMEOUT_MS) {
+    if (src_active != OXI_SRC_NONE && int32_t(ready - activity) > SOURCE_TIMEOUT_MS) {
         timed_out_source = src_active;
         ++inputs_revision;
         clear_pair(now);
