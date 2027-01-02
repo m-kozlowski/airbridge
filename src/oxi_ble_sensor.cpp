@@ -69,6 +69,8 @@ static uint32_t arrival_order = 0;
 
 class Sensor {
 public:
+    enum Transfer { Idle, InFlight, Complete, Failed };
+
     explicit Sensor(NimBLEClient *client, NimBLERemoteCharacteristic *output = nullptr)
         : pClient(client), write(output) {
         OxiId::address(client->getPeerAddress().getVal(), address);
@@ -81,7 +83,7 @@ public:
     void operator delete(void *p) noexcept { aircannect::Memory::free(p); }
 
     virtual bool start() { return true; }
-    virtual bool writing() const { return false; }
+    virtual Transfer write_state() const { return Idle; }
     virtual bool poll(uint32_t now) { return true; }
     virtual bool receive_reply() { return true; }
 
@@ -591,7 +593,7 @@ public:
     Oxyii(NimBLEClient *client, NimBLERemoteCharacteristic *output) : Sensor(client, output) {
         stream_capacity = OXYII_RX_BUF_LEN;
     }
-    bool writing() const override { return transfer == InFlight; }
+    Transfer write_state() const override { return transfer; }
     ~Oxyii() override { aircannect::Memory::free(rx_buf); }
     bool start() override;
     void decode(uint8_t *data, size_t len) override;
@@ -616,7 +618,6 @@ private:
     uint8_t sequence = 0;
     uint8_t pending_cmd = OXYII_NO_PENDING_CMD;
     uint32_t pending_ms = 0, reply_start = 0;
-    enum Transfer { Idle, InFlight, Complete, Failed };
     std::atomic<Transfer> transfer{Idle};
     bool need_auth = false, need_setup = false;
     bool need_time_sync = false, waiting_clock = false;
@@ -1048,7 +1049,11 @@ bool Subscription::busy() const {
 #if AB_STORAGE_HAS_SDCARD
     if (sensor && sensor->history && sensor->history->storing()) return true;
 #endif
-    return sensor && sensor->writing();
+    return sensor && sensor->write_state() == Sensor::InFlight;
+}
+
+bool Subscription::write_failed() const {
+    return sensor && sensor->write_state() == Sensor::Failed;
 }
 
 void Subscription::reset() {
@@ -1192,6 +1197,10 @@ bool Subscription::poll(bool enabled) {
     return advance();
 }
 
+Power Subscription::take_power() {
+    return sensor ? std::exchange(sensor->power, Power::Unknown) : Power::Unknown;
+}
+
 OxiBlePolicy::Disconnect Subscription::check(uint32_t now, Power &power) {
     using OxiBlePolicy::Disconnect;
     power = Power::Unknown;
@@ -1207,7 +1216,7 @@ OxiBlePolicy::Disconnect Subscription::check(uint32_t now, Power &power) {
         problem = Disconnect::Invalid;
     }
 #endif
-    power = std::exchange(sensor->power, Power::Unknown);
+    power = take_power();
     return problem;
 }
 

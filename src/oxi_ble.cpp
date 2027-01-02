@@ -546,7 +546,7 @@ static OxiScanCB scanCB;
 
 struct BleLink final : NimBLEClientCallbacks {
     enum class Phase { Free, Waiting, Connecting, Setup, Streaming, Closing };
-    enum class AfterClose { Release, Retry, Resume };
+    enum class AfterClose { Release, Interrupted, Failed, Retry, Resume };
     enum class Setup { Done, Encrypting, Subscribing };
 
     Phase phase = Phase::Free;
@@ -603,14 +603,18 @@ struct BleLink final : NimBLEClientCallbacks {
         phase = Phase::Waiting;
     }
 
-    void update_known(bool engaged, bool failed = false) {
+    void update_known(bool engaged) {
         portENTER_CRITICAL(&known_mux);
         const int index = known_index(address);
         if (index >= 0) {
             auto &device = known_devices[index];
             device.engaged = engaged;
-            if (!engaged) device.holdoff.last_seen = millis();
-            if (engaged || failed) device.retry.result(!failed, millis());
+            if (!engaged) {
+                // A subscription alone does not confirm the first ATT write.
+                const auto now = millis();
+                device.holdoff.last_seen = now;
+                device.retry.result(after != AfterClose::Failed, now);
+            }
         }
         portEXIT_CRITICAL(&known_mux);
     }
@@ -687,13 +691,19 @@ struct BleLink final : NimBLEClientCallbacks {
         }
     }
 
+    bool update_power(OxiBlePolicy::Power power) {
+        using namespace OxiBlePolicy;
+        if (power == Power::Charging) hold_autoconnect(address, Hold::Charging);
+        return power == Power::Battery && known_on_battery(address);
+    }
+
     void close(AfterClose disposition) {
         if (phase == Phase::Streaming) {
             subscription.detach();
             auto *last = &subscription;
             OxiBle::Subscription::drain(&last, 1);
             OxiArbiter::release_source(OXI_SRC_BLE, address);
-            if (!subscription.busy()) subscription.reset();
+            if (disposition != AfterClose::Interrupted && !subscription.busy()) subscription.reset();
         }
         phase = Phase::Closing;
         after = disposition;
@@ -709,12 +719,20 @@ struct BleLink final : NimBLEClientCallbacks {
         }
         // The ATT callback and the SD worker still own their in-flight buffers.
         if (setup != Setup::Done || subscription.busy()) return;
+        if (after == AfterClose::Interrupted) {
+            // The final power report can precede disconnect by one callback,
+            // and the ATT result can follow it. Charge has its own delay.
+            const auto power = subscription.take_power();
+            update_power(power);
+            const bool failed = power != OxiBlePolicy::Power::Charging && subscription.write_failed();
+            after = failed ? AfterClose::Failed : AfterClose::Release;
+        }
         subscription.reset();
         if (client) {
             NimBLEDevice::deleteClient(client);
             client = nullptr;
         }
-        if (after == AfterClose::Release) {
+        if (after == AfterClose::Release || after == AfterClose::Failed) {
             update_known(false);
             release_connection(index);
             phase = Phase::Free;
@@ -730,8 +748,7 @@ struct BleLink final : NimBLEClientCallbacks {
         const bool retry = attempts < (mode == CONN_USER ? USER_CONNECT_RETRIES : 1);
         Log::logf(CAT_OXI, retry ? LOG_DEBUG : mode == CONN_USER ? LOG_ERROR : LOG_WARN,
                   "Sensor connect failed addr=%s stage=%s error=%d\n", address, failure, error);
-        if (!retry) update_known(false, true);
-        close(retry ? AfterClose::Retry : AfterClose::Release);
+        close(retry ? AfterClose::Retry : AfterClose::Failed);
     }
 
     void subscribed() {
@@ -763,13 +780,13 @@ struct BleLink final : NimBLEClientCallbacks {
 
     void poll() {
         if (!subscription.advance()) {
-            close(AfterClose::Release);
+            close(AfterClose::Interrupted);
             return;
         }
         using namespace OxiBlePolicy;
         Power power;
         const auto problem = subscription.check(millis(), power);
-        const bool resumed = power == Power::Battery && known_on_battery(address);
+        const bool resumed = update_power(power);
         if (probe && !subscription.probing()) {
             probe = false;
             Log::logf(CAT_OXI, LOG_INFO, "Sensor subscribed addr=%s name=\"%s\"%s\n",
@@ -778,14 +795,13 @@ struct BleLink final : NimBLEClientCallbacks {
             Log::logf(CAT_OXI, LOG_INFO, "Sensor charging ended addr=%s\n", address);
         }
 
-        if (power == Power::Charging) {
-            hold_autoconnect(address, Hold::Charging);
-        } else if (problem != Disconnect::None) {
+        if (power != Power::Charging) {
+            if (problem == Disconnect::None) return;
             const bool silent = problem == Disconnect::Silent;
             Log::logf(CAT_OXI, silent ? LOG_WARN : LOG_INFO,
                       "Sensor disconnect addr=%s: %s\n", address, silent ? "no samples for 10s" : "invalid samples for 30s");
             hold_autoconnect(address, Hold::NoData);
-        } else return;
+        }
         close(AfterClose::Release);
     }
 
@@ -813,7 +829,7 @@ struct BleLink final : NimBLEClientCallbacks {
             if (closed >= 0) {
                 Log::logf(CAT_OXI, subscription.probing() ? LOG_DEBUG : LOG_INFO,
                           "BLE disconnected addr=%s reason=0x%X\n", address, closed.load());
-                close(AfterClose::Release);
+                close(AfterClose::Interrupted);
             } else poll();
         }
         if (phase == Phase::Closing) finish(index);

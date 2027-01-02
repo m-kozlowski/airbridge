@@ -21,6 +21,7 @@ public:
     OxiCapabilities subscribe(NimBLEClient *client, const char *name);
     void detach();
     bool busy() const;
+    bool write_failed() const;
     void reset();
     // Decode the bounded batch in callback order before servicing any
     // protocol deadlines. Only the owner calls these once setup has exited.
@@ -30,6 +31,7 @@ public:
     const OxiArbiter::Pending *pending() const { return &arrivals; }
     bool probing() const;
     bool poll(bool downloads);
+    OxiBlePolicy::Power take_power();
     OxiBlePolicy::Disconnect check(uint32_t now, OxiBlePolicy::Power &power);
 
 private:
